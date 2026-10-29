@@ -1,0 +1,64 @@
+name: Bugbot Gate
+
+# Cursor Bugbot's own check never fails, so on its own it cannot block a merge. This job fails while
+# any cursor[bot] review thread is unresolved, not outdated, and Medium severity or higher.
+# Passes trivially when Bugbot has posted nothing (including when the app is not installed).
+#
+# Resolving a thread emits pull_request_review_thread, which cannot trigger a workflow, so a
+# failed gate stays failed until it is rerun (command in AGENTS.md) or a new push or review comment.
+#
+# On merge_group it re-checks the queued PR(s), closing the window where a finding lands after a
+# PR's green run but before the queue merges it. If no PR number can be parsed from the queue ref
+# it passes with a warning rather than freezing every merge (the pull_request path already gated).
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  bugbot-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts/bugbot-gate-check.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Check for unresolved Medium+ Bugbot findings (pull_request)
+        if: github.event_name != 'merge_group'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/bugbot-gate-check.sh
+
+      - name: Re-check queued PR(s) for unresolved Medium+ Bugbot findings (merge_group)
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          # head_ref looks like gh-readonly-queue/<base>/pr-<N>-<sha>; a batch may hold several.
+          mapfile -t pr_numbers < <(echo "$HEAD_REF" | grep -oE 'pr-[0-9]+' | grep -oE '[0-9]+' | sort -u)
+          if [ "${#pr_numbers[@]}" -eq 0 ]; then
+            echo "::warning::Could not parse any pr-<N> from merge_group head_ref '$HEAD_REF'; skipping re-check (fail-open)."
+            exit 0
+          fi
+          rc=0
+          for pr in "${pr_numbers[@]}"; do
+            echo "Re-checking PR #$pr from merge group..."
+            if ! PR_NUMBER="$pr" bash .github/scripts/bugbot-gate-check.sh; then
+              rc=1
+            fi
+          done
+          exit "$rc"

@@ -1,0 +1,25 @@
+name: Merge Gatekeeper
+
+# Waits for every other check on the commit, so a newly added CI job or review app gates merges
+# without editing the ruleset's required-check list.
+on:
+  pull_request:
+  merge_group:
+
+jobs:
+  merge-gatekeeper:
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      statuses: read
+      actions: read # detects superseded runs; without it the action hangs instead of concluding
+    steps:
+      - uses: starkware-libs/merge-gatekeeper@91ecc049e7218d79336ff11ccd8d714da81f7580 # v1.4.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # merge_group has no pull_request context, so fall back to its head sha.
+          ref: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          # Ceiling only (the gate concludes as soon as all checks finish). Slow review apps such as
+          # semgrep can exceed the 600s default; stay under the ~60-min merge-queue timeout.
+          timeout: 2100
+          interval: 10

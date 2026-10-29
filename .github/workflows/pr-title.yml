@@ -1,0 +1,50 @@
+name: PR title
+
+# PRs are squash-merged with the PR title as the commit subject, so the title is main's history.
+# `pr-title` is a required check: a title edited after a green run reruns this job and blocks
+# queue entry, and the merge_group run re-reads each queued PR's current title.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  merge_group:
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check conventional-commit title(s)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          titles=()
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            # head_ref looks like gh-readonly-queue/<base>/pr-<N>-<sha>; a batch may hold several.
+            mapfile -t pr_numbers < <(echo "$HEAD_REF" | grep -oE 'pr-[0-9]+' | grep -oE '[0-9]+' | sort -u)
+            if [ "${#pr_numbers[@]}" -eq 0 ]; then
+              # Fail open like bugbot-gate: the pull_request run already gated queue entry, and
+              # failing closed on an unexpected ref format would freeze every merge.
+              echo "::warning::Could not parse any pr-<N> from merge_group head_ref '$HEAD_REF'; skipping re-check (fail-open)."
+              exit 0
+            fi
+            for pr in "${pr_numbers[@]}"; do
+              titles+=("$(gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json title -q .title)")
+            done
+          else
+            titles+=("$PR_TITLE")
+          fi
+
+          pattern='^(feat|fix|perf|refactor|test|docs|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: [^ ].*$'
+          rc=0
+          for title in "${titles[@]}"; do
+            if [[ ! "$title" =~ $pattern ]]; then
+              echo "::error::PR title must be a conventional commit, e.g. 'feat(sig): add verifier'. Got: $title"
+              rc=1
+            fi
+          done
+          exit "$rc"
