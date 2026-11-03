@@ -1,0 +1,6 @@
+# The circuit prover uses unstable SIMD features, so this workspace builds on the nightly the
+# proving repo pins. Bump it together with the proving revision in `Cargo.toml`.
+[toolchain]
+channel = "nightly-2026-01-15"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

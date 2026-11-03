@@ -42,9 +42,7 @@ jobs:
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
           tool: cargo-nextest
-      # --no-tests=warn only while the workspace is a placeholder; drop it once the first tests land
-      # so a run that silently selects nothing fails.
-      - run: cargo nextest run --workspace --all-targets --locked --no-tests=warn
+      - run: cargo nextest run --workspace --all-targets --locked
       # nextest does not run doctests.
       - run: cargo test --doc --workspace --locked
 
@@ -57,6 +55,38 @@ jobs:
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
           tool: cargo-deny
+      - run: cargo deny --locked check
+
+  # The prover workspace, which builds on the proving repo's pinned nightly.
+  prover:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: prover
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from prover/rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: prover
+          cache-on-failure: true
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: cargo-nextest,cargo-deny
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The pq-aggregator binary never links the mocks crate, whose proofs prove nothing. Only
+      # dev-dependencies may pull it in, and `-e normal` leaves those out.
+      - name: No mocks in the pq-aggregator binary
+        run: |
+          dependencies=$(cargo tree -p aggregator_cli -e normal --prefix none --format '{p}' --locked)
+          if grep '^mocks ' <<<"$dependencies"; then
+            echo "the pq-aggregator binary links the mocks crate" >&2
+            exit 1
+          fi
+      - run: cargo nextest run --workspace --all-targets --locked
+      - run: cargo test --doc --workspace --locked
       - run: cargo deny --locked check
 
   # Scan the full git history for committed secrets.

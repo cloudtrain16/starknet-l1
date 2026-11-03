@@ -1,0 +1,16 @@
+[package]
+name = "ledger_core"
+description = "StarknetPQ ledger types, canonical encoding, the ledger hash, proof envelopes and the proof-verification interface."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

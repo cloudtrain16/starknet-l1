@@ -1,0 +1,93 @@
+# cargo-deny for the prover workspace: the root policy, plus what the proving repo brings in.
+#
+# Every exception below comes from the proving repo's own dependency tree, not from a crate this
+# workspace chose. Each says why it does not reach this workspace's use of the circuit prover.
+# Drop an exception as soon as the proving revision no longer needs it.
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # zip 0.6, via cairo-vm. Archive extraction only; the batch prover never reads or extracts an
+    # archive.
+    { id = "RUSTSEC-2026-0367", reason = "zip extraction, via cairo-vm; never called here" },
+    { id = "RUSTSEC-2026-0368", reason = "zip extraction, via cairo-vm; never called here" },
+    { id = "RUSTSEC-2026-0369", reason = "zip extraction, via cairo-vm; never called here" },
+    { id = "RUSTSEC-2026-0429", reason = "zip extraction, via cairo-vm; never called here" },
+    # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; the batch
+    # circuit hashes and proves public data only.
+    { id = "RUSTSEC-2026-0387", reason = "timing variability, via starknet-crypto; no secrets here" },
+    # Unmaintained, with no known vulnerability.
+    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, via cairo-air" },
+    { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained, a proc macro via ark-ff" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, a proc macro via ark-ff" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # A permissive BSD-style license, for the bzip2 port cairo-air depends on.
+    { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
+]
+unused-allowed-license = "allow"
+
+# Workspace crates are unpublished and carry no license field.
+[licenses.private]
+ignore = true
+
+# The proving repo's circuit crates carry no license field; the repo is StarkWare's own and
+# Apache-2.0 at its root. Each is named here, so a new crate from that repo is still checked.
+[[licenses.clarify]]
+crate = "circuit-common"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-multiverifier"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-prover"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-serialize"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-verifier"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuits"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuits-stark-verifier"
+expression = "Apache-2.0"
+license-files = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# The proving repo, pinned by revision in `Cargo.toml`.
+allow-git = ["https://github.com/starkware-libs/proving"]

@@ -1,0 +1,13 @@
+[package]
+name = "fakes"
+description = "Deterministic fake data for StarknetPQ tests, simulations and demos: transaction outputs and the seeded byte stream behind them. No proofs."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ledger_core = { path = "../ledger_core" }
+
+[lints]
+workspace = true

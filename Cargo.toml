@@ -1,11 +1,19 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The prover workspace builds on a nightly toolchain; see `prover/Cargo.toml`.
+exclude = ["prover"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99"
+# The prover workspace builds these crates on the proving repo's nightly, which is rustc 1.94.
+rust-version = "1.94"
 publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.dependencies]
+blake2 = "0.10.6"
+proptest = "1.6.0"
+zeroize = "1.8"

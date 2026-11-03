@@ -1,0 +1,20 @@
+[package]
+name = "aggregator"
+description = "The StarknetPQ aggregator: admits proven transactions, batches, proves and publishes them."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ledger_core = { path = "../ledger_core" }
+zeroize.workspace = true
+
+[dev-dependencies]
+fakes = { path = "../fakes" }
+# The mocks crate depends on this one, so only the integration tests in `tests/` can use it.
+mocks = { path = "../mocks" }
+proptest.workspace = true
+
+[lints]
+workspace = true
