@@ -11,13 +11,17 @@
 //! [`FeeNoteNamer::next_seq`].
 
 mod admission;
+mod aggregator;
 mod batch_network;
 mod batch_prover;
 mod fee_note;
 mod pool;
-mod service;
 
 pub use admission::{Admission, AdmissionError, FeePartDefect, MalformedReason};
+pub use aggregator::{
+    Aggregator, AggregatorConfig, ClosedBatch, FailedBatch, MIN_BATCH_OUTPUT_BYTES, PipelineError,
+    PublishedBatch,
+};
 pub use batch_network::{BatchNetwork, NetworkError};
 pub use batch_prover::{BatchProver, BatchProvingJob, ProveError};
 pub use fee_note::{
@@ -25,7 +29,3 @@ pub use fee_note::{
     FeeNoteWitness, NamedFeeNote, NamerError, SeededNamer,
 };
 pub use pool::{Pool, PooledTx};
-pub use service::{
-    Aggregator, AggregatorConfig, ClosedBatch, FailedBatch, MIN_BATCH_OUTPUT_BYTES, PipelineError,
-    PublishedBatch,
-};

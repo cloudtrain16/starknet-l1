@@ -5,7 +5,7 @@ use ledger_core::{Address, Digest, Encode, ServerAction, TxOutput, decode_exact}
 use crate::FakeTxGenerator;
 
 #[test]
-fn test_generated_transactions_have_the_fee_part_shape() {
+fn test_generated_outputs_have_the_fee_part_shape() {
     let mut generator = FakeTxGenerator::new(8, aggregator());
     for _ in 0..50 {
         let output = generator.output();
@@ -126,7 +126,7 @@ fn test_generated_fees_stay_in_their_documented_ranges() {
 }
 
 #[test]
-fn test_generated_transactions_are_distinct() {
+fn test_generated_outputs_are_distinct() {
     let mut generator = FakeTxGenerator::new(9, aggregator());
     let tx_hashes: HashSet<_> = (0..200).map(|_| generator.output().tx_hash()).collect();
     assert_eq!(tx_hashes.len(), 200);
