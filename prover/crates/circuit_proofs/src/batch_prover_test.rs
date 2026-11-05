@@ -2,7 +2,7 @@ use aggregator::{
     Aggregator, AggregatorConfig, BatchProver, BatchProvingJob, BatchSeq, ClosedBatch,
     FEE_NOTE_OWNER_TAG, FeeNoteNamer, ProveError, SeededNamer,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::{
     ActionList, Address, AllowedPrograms, Amount, BatchOutput, CellId, CellValue, Digest,
     DomainTag, Encode, LedgerHash, LedgerHasher, MAX_PROOF_BYTES, ProgramId, ProofEnvelope,
@@ -154,7 +154,7 @@ fn large_transaction(tx_index: u8) -> Transaction {
         aggregator: AGGREGATOR,
         body: TxBody {
             anchor: StateRoot(Digest([tx_index; 32])),
-            fee_agg: Amount(100),
+            fee_agg: MIN_FAKE_FEE_AGG,
             fee_cong: Amount(1),
             actions_fee: ActionList::new(vec![write_once(base, 1)]).expect("one action"),
             actions_main: ActionList::new(vec![
@@ -174,6 +174,7 @@ fn large_transaction(tx_index: u8) -> Transaction {
 fn config(max_batch_txs: usize) -> AggregatorConfig {
     AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: circuit_allowed_programs(),
         max_pool_txs: 10_000,
         max_batch_txs,

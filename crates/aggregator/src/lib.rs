@@ -4,7 +4,7 @@
 //! view of the chain, keeps them in an arrival-ordered pool, closes batches from the pool with
 //! fee-note names from a [`FeeNoteNamer`], proves each batch with a [`BatchProver`], checks the
 //! proof itself, and publishes the batch on a [`BatchNetwork`]. Checks that need the chain
-//! (anchors, gas, fees, cell claims) come after the MVP.
+//! (anchors, gas, the congestion fee, cell claims) come after the MVP.
 //!
 //! Nothing is persisted. A restarted aggregator forgets its pool and which transactions it has
 //! batched; its namer must resume from its persisted state, including

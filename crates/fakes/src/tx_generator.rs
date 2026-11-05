@@ -7,15 +7,19 @@ use ledger_core::{
 
 use crate::rng::FakeRng;
 
+/// The lowest aggregator fee [`FakeTxGenerator`] generates, in base units. An aggregator whose
+/// price per transaction is at most this accepts the aggregator fee of every generated output.
+pub const MIN_FAKE_FEE_AGG: Amount = Amount(100);
+
 /// Generates plausible fake transaction outputs bound to one aggregator. It makes no proofs: the
 /// `mocks` crate adds whole transactions with mock proofs on top of it.
 ///
 /// The shape this generator produces: a fee part of one or two WriteOnce actions with 1-byte
 /// values, sometimes followed by one more with a 16-byte value, and a main part of zero to three
 /// actions, each a WriteOnce with a 1- to 48-byte value or an AppendToVec with a 32- to 255-byte
-/// entry. The aggregator fee is 100 to 999 base units and the congestion fee 1 to 10,000, both
-/// inclusive. Nothing in the encoding marks these as nullifiers or notes; cells, anchors and
-/// payloads are random.
+/// entry. The aggregator fee is [`MIN_FAKE_FEE_AGG`] (100) to 999 base units and the congestion
+/// fee 1 to 10,000, both inclusive. Nothing in the encoding marks these as nullifiers or notes;
+/// cells, anchors and payloads are random.
 #[derive(Clone, Debug)]
 pub struct FakeTxGenerator {
     rng: FakeRng,
@@ -64,7 +68,7 @@ impl FakeTxGenerator {
             aggregator,
             body: TxBody {
                 anchor: StateRoot(self.rng.digest()),
-                fee_agg: Amount((100 + self.rng.below(900)).into()),
+                fee_agg: Amount(*MIN_FAKE_FEE_AGG + u128::from(self.rng.below(900))),
                 fee_cong: Amount((1 + self.rng.below(10_000)).into()),
                 actions_fee: ActionList::new(actions_fee).expect("at most 3 fee actions"),
                 actions_main: ActionList::new(actions_main).expect("at most 3 main actions"),

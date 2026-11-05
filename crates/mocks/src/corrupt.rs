@@ -5,7 +5,7 @@
 
 use crate::binding_mock::{MockTxProver, mock_tx_program};
 use ledger_core::output::MAX_ACTIONS_PER_PART;
-use ledger_core::{ActionList, ProgramId, ProofBytes, ServerAction, Transaction, TxHash};
+use ledger_core::{ActionList, Amount, ProgramId, ProofBytes, ServerAction, Transaction, TxHash};
 
 /// Flips one bit of the proof. The output is unchanged, so only proof verification fails.
 ///
@@ -80,6 +80,14 @@ pub fn with_repeated_fee_cell(mut tx: Transaction) -> Transaction {
     );
     actions.push(first_write);
     tx.output.body.actions_fee = ActionList::new(actions).expect("length checked above");
+    tx.proof = MockTxProver::new().prove(&tx.output.tx_hash());
+    tx
+}
+
+/// Sets the aggregator fee to `fee_agg` and re-proves, so the proof stays valid and only the fee
+/// changes. A fee below an aggregator's price is then the one defect.
+pub fn with_fee_agg(mut tx: Transaction, fee_agg: Amount) -> Transaction {
+    tx.output.body.fee_agg = fee_agg;
     tx.proof = MockTxProver::new().prove(&tx.output.tx_hash());
     tx
 }

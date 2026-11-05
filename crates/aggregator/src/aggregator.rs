@@ -7,8 +7,8 @@ use core::fmt;
 
 use ledger_core::output::{BATCH_OUTPUT_HEADER_BYTES, MAX_TX_BODY_BYTES};
 use ledger_core::{
-    Address, AllowedPrograms, Batch, BatchHash, BatchOutput, DIGEST_LEN, Encode, ProofEnvelope,
-    ProofError, ProofSystem, Transaction, TxHash, decode_exact,
+    Address, AllowedPrograms, Amount, Batch, BatchHash, BatchOutput, DIGEST_LEN, Encode,
+    ProofEnvelope, ProofError, ProofSystem, Transaction, TxHash, decode_exact,
 };
 
 use crate::admission::{self, Admission, AdmissionError, MalformedReason};
@@ -22,6 +22,9 @@ use crate::pool::Pool;
 pub struct AggregatorConfig {
     /// The account address transactions must name.
     pub address: Address,
+    /// The aggregator fee every transaction must pay at least, in STRK base units. Wallets read it
+    /// here before proving, since the fee is fixed in the proven output. Zero accepts any fee.
+    pub price_per_tx: Amount,
     /// The transaction programs whose proofs admission accepts, and the batch programs whose
     /// proofs the self-check accepts.
     pub allowed_programs: AllowedPrograms,
@@ -229,8 +232,9 @@ impl<P: ProofSystem, N: FeeNoteNamer> Aggregator<P, N> {
     /// 4. an already-pooled or already-batched transaction returns its status instead of
     ///    failing;
     /// 5. the fee part has a WriteOnce and no repeated cell;
-    /// 6. the pool has room;
-    /// 7. the proof verifies against the tx_hash.
+    /// 6. the aggregator fee is at least `price_per_tx`;
+    /// 7. the pool has room;
+    /// 8. the proof verifies against the tx_hash.
     pub fn submit(&mut self, transaction: Transaction) -> Result<Admission, AdmissionError> {
         let encoded_output = transaction.output.encode();
         admission::check_output_size(encoded_output.len())?;
@@ -240,7 +244,7 @@ impl<P: ProofSystem, N: FeeNoteNamer> Aggregator<P, N> {
         self.admit(transaction, tx_hash, num_body_bytes)
     }
 
-    /// Checks 2 to 7 of [`Self::submit`]. `tx_hash` is the hash of `transaction.output`, and
+    /// Checks 2 to 8 of [`Self::submit`]. `tx_hash` is the hash of `transaction.output`, and
     /// `num_body_bytes` the length of its encoded body.
     fn admit(
         &mut self,
@@ -260,6 +264,7 @@ impl<P: ProofSystem, N: FeeNoteNamer> Aggregator<P, N> {
             });
         }
         admission::check_fee_part(&transaction.output)?;
+        admission::check_fee_agg(&transaction.output, self.accepted_price())?;
         if self.pool.len() >= self.config.max_pool_txs {
             return Err(AdmissionError::PoolFull {
                 capacity: self.config.max_pool_txs,
@@ -271,6 +276,14 @@ impl<P: ProofSystem, N: FeeNoteNamer> Aggregator<P, N> {
         let inserted = self.pool.insert(tx_hash, transaction, num_body_bytes);
         debug_assert!(inserted, "containment was checked above under &mut self");
         Ok(Admission::Pooled { tx_hash })
+    }
+
+    /// The lowest aggregator fee admission accepts. The price is fixed for the aggregator's
+    /// lifetime, so this is `price_per_tx`. A price that changes while running must keep accepting
+    /// the previous price for a grace period, since a fee is fixed when the user proves; that
+    /// rule belongs here.
+    fn accepted_price(&self) -> Amount {
+        self.config.price_per_tx
     }
 
     /// Closes a batch of the oldest pooled transactions: as many as fit both `max_batch_txs` and

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
-use ledger_core::{Address, Digest, Encode, ServerAction, TxOutput, decode_exact};
+use ledger_core::{Address, Amount, Digest, Encode, ServerAction, TxOutput, decode_exact};
 
-use crate::FakeTxGenerator;
+use crate::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 
 #[test]
 fn test_generated_outputs_have_the_fee_part_shape() {
@@ -114,6 +114,7 @@ fn test_generated_fees_stay_in_their_documented_ranges() {
             (*body.fee_agg, *body.fee_cong)
         })
         .collect();
+    assert_eq!(MIN_FAKE_FEE_AGG, Amount(100));
     for (fee_agg, fee_cong) in &fees {
         assert!((100..=999).contains(fee_agg), "aggregator fee {fee_agg}");
         assert!((1..=10_000).contains(fee_cong), "congestion fee {fee_cong}");

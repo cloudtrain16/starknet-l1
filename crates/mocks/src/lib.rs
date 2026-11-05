@@ -24,7 +24,7 @@ pub use binding_mock::{
     mock_allowed_programs, mock_batch_program, mock_batch_proof, mock_tx_program,
 };
 pub use corrupt::{
-    with_empty_fee_part, with_proof_of, with_repeated_fee_cell, with_tampered_proof,
+    with_empty_fee_part, with_fee_agg, with_proof_of, with_repeated_fee_cell, with_tampered_proof,
     with_unknown_program,
 };
 pub use counting_proof_system::CountingProofSystem;

@@ -5,17 +5,17 @@ use aggregator::{
     Admission, AdmissionError, Aggregator, AggregatorConfig, FeePartDefect, MalformedReason,
     SeededNamer,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::ProofError;
 use ledger_core::envelope::{MAX_PROOF_BYTES, MAX_TRANSACTION_BYTES};
 use ledger_core::output::{MAX_CELL_VALUE_BYTES, MAX_TX_BODY_BYTES, MAX_TX_OUTPUT_BYTES};
 use ledger_core::{
-    ActionList, Address, CellId, CellValue, DecodeError, Digest, Encode, ProgramId, ProofBytes,
-    ProofEnvelope, ServerAction, Transaction, TxHash,
+    ActionList, Address, Amount, CellId, CellValue, DecodeError, Digest, Encode, ProgramId,
+    ProofBytes, ProofEnvelope, ServerAction, Transaction, TxHash,
 };
 use mocks::MockTransactions;
 use mocks::{
-    CountingProofSystem, with_empty_fee_part, with_proof_of, with_repeated_fee_cell,
+    CountingProofSystem, with_empty_fee_part, with_fee_agg, with_proof_of, with_repeated_fee_cell,
     with_tampered_proof, with_unknown_program,
 };
 use mocks::{MockTxProver, mock_allowed_programs};
@@ -218,6 +218,10 @@ fn test_admission_errors_expose_only_their_wrapped_cause_as_source() {
             program: ProgramId(Digest([0x77; 32])),
         },
         AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce),
+        AdmissionError::FeeAggTooLow {
+            offered: Amount(1),
+            price: Amount(2),
+        },
         AdmissionError::PoolFull { capacity: 1 },
     ];
     for error in without_cause {
@@ -329,6 +333,76 @@ fn test_fee_part_writing_a_cell_twice_is_rejected() {
     );
     assert_eq!(error.code(), 1005);
     assert_eq!(proof_system.num_tx_verifications(), 0);
+}
+
+#[test]
+fn test_aggregator_fee_below_the_price_is_rejected_without_verifying() {
+    let (mut aggregator, proof_system) = aggregator();
+    let underpaying = Amount(*MIN_FAKE_FEE_AGG - 1);
+    let error = aggregator
+        .submit(with_fee_agg(generator().transaction(), underpaying))
+        .expect_err("one below the price");
+    assert_eq!(
+        error,
+        AdmissionError::FeeAggTooLow {
+            offered: Amount(99),
+            price: Amount(100)
+        }
+    );
+    assert_eq!(error.code(), 1006);
+    assert_eq!(
+        error.to_string(),
+        "aggregator fee 99 is below the price 100"
+    );
+    assert_eq!(proof_system.num_tx_verifications(), 0);
+    assert_eq!(aggregator.pool().len(), 0);
+}
+
+#[test]
+fn test_aggregator_fee_at_the_price_is_admitted() {
+    let (mut aggregator, proof_system) = aggregator();
+    let tx = with_fee_agg(generator().transaction(), MIN_FAKE_FEE_AGG);
+    assert_eq!(
+        aggregator.submit(tx.clone()),
+        Ok(Admission::Pooled {
+            tx_hash: tx.output.tx_hash()
+        })
+    );
+    assert_eq!(proof_system.num_tx_verifications(), 1);
+}
+
+#[test]
+fn test_fee_part_is_reported_before_the_aggregator_fee() {
+    let (mut aggregator, proof_system) = aggregator();
+    let tx = with_fee_agg(
+        with_empty_fee_part(generator().transaction()),
+        Amount(*MIN_FAKE_FEE_AGG - 1),
+    );
+    let error = aggregator.submit(tx).expect_err("both defects");
+    assert_eq!(
+        error,
+        AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce)
+    );
+    assert_eq!(proof_system.num_tx_verifications(), 0);
+}
+
+#[test]
+fn test_aggregator_fee_is_reported_before_a_full_pool() {
+    let (mut aggregator, proof_system) = aggregator_with_capacity(2);
+    let mut generator = generator();
+    aggregator.submit(generator.transaction()).expect("room");
+    aggregator.submit(generator.transaction()).expect("room");
+    let error = aggregator
+        .submit(with_fee_agg(generator.transaction(), Amount(0)))
+        .expect_err("both defects");
+    assert_eq!(
+        error,
+        AdmissionError::FeeAggTooLow {
+            offered: Amount(0),
+            price: MIN_FAKE_FEE_AGG
+        }
+    );
+    assert_eq!(proof_system.num_tx_verifications(), 2);
 }
 
 #[test]
@@ -450,6 +524,7 @@ fn aggregator_with_capacity(max_pool_txs: usize) -> (TestAggregator, CountingPro
     let proof_system = CountingProofSystem::default();
     let config = AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: mock_allowed_programs(),
         max_pool_txs,
         max_batch_txs: 4,

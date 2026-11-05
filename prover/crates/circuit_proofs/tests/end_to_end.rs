@@ -10,7 +10,7 @@ use circuit_proofs::{
     CircuitBatchProver, CircuitProofSystem, MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program,
     circuit_allowed_programs, prove_tx, verify_batch_proof,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::{
     Address, Batch, BatchOutput, CellId, Digest, ProofEnvelope, ProofError, ProofSystem,
     ProofSystemId, Transaction,
@@ -123,6 +123,7 @@ fn test_proven_transactions_are_batched_proven_published_and_verified() {
 fn aggregator(max_batch_txs: usize) -> CircuitAggregator {
     let config = AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: circuit_allowed_programs(),
         max_pool_txs: 100,
         max_batch_txs,

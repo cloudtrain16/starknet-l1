@@ -35,7 +35,8 @@ fn test_demo_proves_admits_batches_and_publishes_every_transaction() {
     }
     assert_eq!(
         lines[2],
-        "admitted 2 transactions, each proof checked with the circuit verifier"
+        "admitted 2 transactions paying at least the price of 100, each proof checked with the \
+         circuit verifier"
     );
     for (line, batch) in [(3, &summary.batches[0]), (5, &summary.batches[1])] {
         assert_eq!(

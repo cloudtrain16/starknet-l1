@@ -125,6 +125,13 @@ impl DerefMut for Amount {
     }
 }
 
+impl fmt::Display for Amount {
+    /// The amount in base units, as a plain integer.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
 impl Encode for Amount {
     fn encode_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.to_le_bytes());

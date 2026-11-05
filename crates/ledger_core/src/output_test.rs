@@ -269,6 +269,16 @@ fn test_batch_with_a_body_at_the_cap_is_built_and_decodes() {
 }
 
 #[test]
+fn test_amount_displays_its_base_units() {
+    assert_eq!(Amount(0).to_string(), "0");
+    assert_eq!(Amount(1_000).to_string(), "1000");
+    assert_eq!(
+        Amount(u128::MAX).to_string(),
+        "340282366920938463463374607431768211455"
+    );
+}
+
+#[test]
 fn test_newtypes_deref_to_their_inner_value() {
     let mut amount = Amount(5);
     *amount += 2;

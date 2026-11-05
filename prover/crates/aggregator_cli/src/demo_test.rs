@@ -68,8 +68,9 @@ fn test_empty_demo_publishes_nothing() {
     );
     assert_eq!(
         String::from_utf8(log).expect("the log is UTF-8"),
-        "admitted 0 transactions, each proof checked with the circuit verifier\npublished 0 batches holding 0 transactions; \
-         the producer verified every batch proof with the circuit verifier\n"
+        "admitted 0 transactions paying at least the price of 100, each proof checked with the \
+         circuit verifier\npublished 0 batches holding 0 transactions; the producer verified \
+         every batch proof with the circuit verifier\n"
     );
 }
 

@@ -8,7 +8,7 @@ use aggregator::{
     ClosedBatch, FailedBatch, FeeNoteNamer, FeeNoteWitness, MIN_BATCH_OUTPUT_BYTES, NetworkError,
     PipelineError, ProveError, PublishedBatch, SeededNamer,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::output::MAX_BATCH_TXS;
 use ledger_core::{
     Address, Batch, BatchHash, Digest, Encode, ProgramId, ProofBytes, ProofEnvelope, TxHash,
@@ -139,6 +139,7 @@ fn test_mock_batch_prover_checks_transactions_against_the_programs_it_is_given()
     allowed_programs.tx.push(upgraded_program);
     let config = AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: allowed_programs.clone(),
         max_pool_txs: 10_000,
         max_batch_txs: 4,
@@ -399,6 +400,7 @@ fn aggregator_with_byte_limit(
 ) -> MvpAggregator {
     let config = AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: mock_allowed_programs(),
         max_pool_txs: 10_000,
         max_batch_txs,

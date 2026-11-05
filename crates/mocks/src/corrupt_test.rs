@@ -1,7 +1,7 @@
 use crate::binding_mock::{BindingMock, mock_allowed_programs, mock_tx_program};
 use ledger_core::output::MAX_ACTIONS_PER_PART;
 use ledger_core::{
-    ActionList, Address, CellId, CellValue, ChannelEntry, Digest, ProgramId, ProofBytes,
+    ActionList, Address, Amount, CellId, CellValue, ChannelEntry, Digest, ProgramId, ProofBytes,
     ServerAction, Transaction,
 };
 use ledger_core::{ProofError, ProofSystem};
@@ -9,7 +9,7 @@ use ledger_core::{ProofError, ProofSystem};
 use fakes::FakeTxGenerator;
 
 use crate::corrupt::{
-    with_empty_fee_part, with_proof_of, with_repeated_fee_cell, with_tampered_proof,
+    with_empty_fee_part, with_fee_agg, with_proof_of, with_repeated_fee_cell, with_tampered_proof,
     with_unknown_program,
 };
 use crate::transactions::MockTransactions;
@@ -75,6 +75,17 @@ fn test_fee_part_corruptions_keep_a_valid_proof() {
     );
     assert_eq!(fee_actions.last(), fee_actions.first());
     assert_eq!(verify(&repeated), Ok(()));
+}
+
+#[test]
+fn test_fee_agg_change_keeps_a_valid_proof_and_the_rest_of_the_output() {
+    let original = valid_tx(13);
+    let changed = with_fee_agg(original.clone(), Amount(7));
+    assert_eq!(changed.output.body.fee_agg, Amount(7));
+    let mut restored = changed.output.clone();
+    restored.body.fee_agg = original.output.body.fee_agg;
+    assert_eq!(restored, original.output);
+    assert_eq!(verify(&changed), Ok(()));
 }
 
 #[test]

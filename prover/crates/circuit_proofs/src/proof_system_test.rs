@@ -1,5 +1,5 @@
 use aggregator::{AdmissionError, Aggregator, AggregatorConfig, SeededNamer};
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::{
     ActionList, Address, BatchOutput, CellId, CellValue, Digest, Encode, OpenNoteName, ProgramId,
     ProofBytes, ProofEnvelope, ProofError, ProofSystem, ProofSystemId, ServerAction, TxBody,
@@ -216,6 +216,7 @@ fn note() -> OpenNoteName {
 fn config(max_batch_txs: usize) -> AggregatorConfig {
     AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: circuit_allowed_programs(),
         max_pool_txs: 10_000,
         max_batch_txs,

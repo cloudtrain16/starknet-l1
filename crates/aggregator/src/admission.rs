@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use ledger_core::envelope::MAX_TRANSACTION_BYTES;
 use ledger_core::output::MAX_TX_OUTPUT_BYTES;
 use ledger_core::{
-    Address, CellId, DecodeError, ProgramId, ProofEnvelope, ServerAction, TxHash, TxOutput,
+    Address, Amount, CellId, DecodeError, ProgramId, ProofEnvelope, ServerAction, TxHash, TxOutput,
 };
 use ledger_core::{AllowedPrograms, ProofError};
 
@@ -72,6 +72,8 @@ pub enum AdmissionError {
     UnsupportedProof { program: ProgramId },
     /// 1005: the fee part can never succeed.
     MalformedFeePart(FeePartDefect),
+    /// 1006: the aggregator fee `offered` is below this aggregator's `price` per transaction.
+    FeeAggTooLow { offered: Amount, price: Amount },
     /// 1013: the proof does not verify for this transaction's hash.
     InvalidProof(ProofError),
     /// 1014: the pool already holds `capacity` transactions.
@@ -86,6 +88,7 @@ impl AdmissionError {
             Self::WrongAggregator { .. } => 1002,
             Self::UnsupportedProof { .. } => 1003,
             Self::MalformedFeePart(_) => 1005,
+            Self::FeeAggTooLow { .. } => 1006,
             Self::InvalidProof(_) => 1013,
             Self::PoolFull { .. } => 1014,
         }
@@ -118,6 +121,12 @@ impl fmt::Display for AdmissionError {
             Self::MalformedFeePart(FeePartDefect::RepeatedCell { cell }) => {
                 write!(formatter, "fee part writes cell {cell} twice")
             }
+            Self::FeeAggTooLow { offered, price } => {
+                write!(
+                    formatter,
+                    "aggregator fee {offered} is below the price {price}"
+                )
+            }
             Self::InvalidProof(error) => write!(formatter, "invalid proof: {error}"),
             Self::PoolFull { capacity } => {
                 write!(formatter, "pool is full ({capacity} transactions)")
@@ -137,6 +146,7 @@ impl std::error::Error for AdmissionError {
             | Self::WrongAggregator { .. }
             | Self::UnsupportedProof { .. }
             | Self::MalformedFeePart(_)
+            | Self::FeeAggTooLow { .. }
             | Self::PoolFull { .. } => None,
         }
     }
@@ -204,3 +214,17 @@ pub(crate) fn check_fee_part(output: &TxOutput) -> Result<(), AdmissionError> {
     }
     Ok(())
 }
+
+/// The aggregator fee must be at least `price`. A fee above it is accepted: the excess goes to the
+/// batch's fee note with the rest.
+pub(crate) fn check_fee_agg(output: &TxOutput, price: Amount) -> Result<(), AdmissionError> {
+    let offered = output.body.fee_agg;
+    if offered < price {
+        return Err(AdmissionError::FeeAggTooLow { offered, price });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "admission_test.rs"]
+mod admission_test;

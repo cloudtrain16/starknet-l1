@@ -10,4 +10,4 @@ mod rng;
 mod tx_generator;
 
 pub use rng::FakeRng;
-pub use tx_generator::FakeTxGenerator;
+pub use tx_generator::{FakeTxGenerator, MIN_FAKE_FEE_AGG};

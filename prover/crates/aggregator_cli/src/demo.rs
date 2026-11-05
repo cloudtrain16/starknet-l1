@@ -16,7 +16,7 @@ use circuit_proofs::{
     CircuitBatchProver, CircuitProofSystem, MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES,
     TxProofSizeError, circuit_allowed_programs, prove_tx,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::ProofSystem;
 use ledger_core::{Address, Batch, Digest, Encode, ProofEnvelope, Transaction};
 
@@ -147,6 +147,7 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
             address: DEMO_AGGREGATOR,
+            price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: config.num_txs.max(1),
             max_batch_txs: config.max_batch_txs,
@@ -179,8 +180,10 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     }
     writeln!(
         log,
-        "admitted {num_admitted} {}, each proof checked with the circuit verifier",
-        noun(num_admitted, "transaction", "transactions")
+        "admitted {num_admitted} {} paying at least the price of {}, each proof checked with the \
+         circuit verifier",
+        noun(num_admitted, "transaction", "transactions"),
+        aggregator.config().price_per_tx
     )?;
 
     let prover = TimedProver::new(CircuitBatchProver);

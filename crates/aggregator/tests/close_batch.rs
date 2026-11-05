@@ -7,7 +7,7 @@ use aggregator::{
     Admission, AdmissionError, Aggregator, AggregatorConfig, BatchSeq, ClosedBatch, FeeNoteNamer,
     MIN_BATCH_OUTPUT_BYTES, NamerError, SeededNamer,
 };
-use fakes::FakeTxGenerator;
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::ProofSystem;
 use ledger_core::output::{
     BATCH_OUTPUT_HEADER_BYTES, MAX_BATCH_TXS, MAX_CELL_VALUE_BYTES, MAX_TX_BODY_BYTES,
@@ -337,6 +337,7 @@ fn aggregator_with_byte_limit(
 fn config(max_batch_txs: usize) -> AggregatorConfig {
     AggregatorConfig {
         address: AGGREGATOR,
+        price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: mock_allowed_programs(),
         max_pool_txs: 10_000,
         max_batch_txs,
