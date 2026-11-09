@@ -1,15 +1,9 @@
 use proptest::prelude::*;
 
 use crate::encoding::{DecodeError, Encode, decode_exact};
-use crate::envelope::{
-    Batch, MAX_PROOF_BYTES, MAX_TRANSACTION_BYTES, ProofBytes, ProofEnvelope, ProofSystemId,
-    Transaction,
-};
+use crate::envelope::{Batch, MAX_PROOF_BYTES, ProofBytes, ProofEnvelope, ProofSystemId};
 use crate::hash::{DIGEST_LEN, Digest};
-use crate::output::{
-    ActionList, Address, Amount, BatchOutput, CellId, CellValue, MAX_TX_OUTPUT_BYTES, OpenNoteName,
-    ProgramId, ServerAction, StateRoot, TxBody, TxOutput,
-};
+use crate::output::{Address, Amount, BatchOutput, Nonce, ProgramId, StateRoot, Transfers, TxBody};
 
 #[test]
 fn test_envelope_layout_and_round_trip() {
@@ -87,18 +81,6 @@ fn test_oversized_proof_is_rejected_before_reading_it() {
 }
 
 #[test]
-fn test_transaction_layout_is_output_then_envelope_and_round_trips() {
-    let transaction = Transaction {
-        output: output(),
-        proof: envelope(),
-    };
-    let mut expected = output().encode();
-    expected.extend(envelope().encode());
-    assert_eq!(transaction.encode(), expected);
-    assert_eq!(decode_exact::<Transaction>(&expected), Ok(transaction));
-}
-
-#[test]
 fn test_batch_layout_is_output_then_envelope_and_round_trips() {
     let output = batch_output();
     let batch = Batch {
@@ -113,29 +95,17 @@ fn test_batch_layout_is_output_then_envelope_and_round_trips() {
 
 #[test]
 fn test_every_truncated_encoding_fails_with_unexpected_end() {
-    let transaction = Transaction {
-        output: output(),
-        proof: envelope(),
-    };
     let batch = Batch {
         output: batch_output(),
         proof: envelope(),
     };
     let envelope_bytes = envelope().encode();
-    let transaction_bytes = transaction.encode();
     let batch_bytes = batch.encode();
     for len in 0..envelope_bytes.len() {
         let result = decode_exact::<ProofEnvelope>(&envelope_bytes[..len]);
         assert!(
             matches!(result, Err(DecodeError::UnexpectedEnd { .. })),
             "envelope cut to {len} bytes: {result:?}"
-        );
-    }
-    for len in 0..transaction_bytes.len() {
-        let result = decode_exact::<Transaction>(&transaction_bytes[..len]);
-        assert!(
-            matches!(result, Err(DecodeError::UnexpectedEnd { .. })),
-            "transaction cut to {len} bytes: {result:?}"
         );
     }
     for len in 0..batch_bytes.len() {
@@ -162,14 +132,6 @@ fn test_every_truncated_encoding_fails_with_unexpected_end() {
         })
     );
     // Cut between the output and the proof, the envelope's system tag is missing.
-    let output_len = output().encode().len();
-    assert_eq!(
-        decode_exact::<Transaction>(&transaction_bytes[..output_len]),
-        Err(DecodeError::UnexpectedEnd {
-            needed: 1,
-            remaining: 0
-        })
-    );
     let batch_output_len = batch_output().encode().len();
     assert_eq!(
         decode_exact::<Batch>(&batch_bytes[..batch_output_len]),
@@ -197,52 +159,6 @@ proptest! {
     }
 }
 
-#[test]
-fn test_transaction_at_both_caps_is_exactly_the_maximum_length() {
-    // An output of exactly MAX_TX_OUTPUT_BYTES: 104 fixed bytes, 4 actions of 37 bytes plus
-    // 65,284 value bytes.
-    let mut transaction = Transaction {
-        output: output(),
-        proof: ProofEnvelope {
-            bytes: ProofBytes::new(vec![0; MAX_PROOF_BYTES]).expect("at the cap"),
-            ..envelope()
-        },
-    };
-    transaction.output.body.actions_fee = ActionList::new(Vec::new()).expect("empty");
-    transaction.output.body.actions_main = ActionList::new(
-        [16_384, 16_384, 16_384, 16_132]
-            .into_iter()
-            .enumerate()
-            .map(|(index, len)| ServerAction::WriteOnce {
-                cell: CellId(Digest([u8::try_from(index).expect("< 4"); DIGEST_LEN])),
-                value: CellValue::new(vec![1; len]).expect("within the value cap"),
-            })
-            .collect(),
-    )
-    .expect("4 actions");
-    assert_eq!(transaction.output.encode().len(), MAX_TX_OUTPUT_BYTES);
-    let bytes = transaction.encode();
-    assert_eq!(bytes.len(), MAX_TRANSACTION_BYTES);
-    assert_eq!(decode_exact::<Transaction>(&bytes), Ok(transaction));
-}
-
-fn output() -> TxOutput {
-    TxOutput {
-        aggregator: Address(Digest([0x11; DIGEST_LEN])),
-        body: TxBody {
-            anchor: StateRoot(Digest([0x22; DIGEST_LEN])),
-            fee_agg: Amount(5),
-            fee_cong: Amount(7),
-            actions_fee: ActionList::new(vec![ServerAction::WriteOnce {
-                cell: CellId(Digest([0x33; DIGEST_LEN])),
-                value: CellValue::new(vec![0xaa]).expect("one byte"),
-            }])
-            .expect("one action"),
-            actions_main: ActionList::new(Vec::new()).expect("empty"),
-        },
-    }
-}
-
 fn envelope() -> ProofEnvelope {
     ProofEnvelope {
         system: ProofSystemId::Mock,
@@ -252,9 +168,20 @@ fn envelope() -> ProofEnvelope {
 }
 
 fn batch_output() -> BatchOutput {
-    let note_fee = OpenNoteName {
-        cell: CellId(Digest([0x55; DIGEST_LEN])),
-        owner_commitment: Digest([0x66; DIGEST_LEN]),
+    let aggregator = Address(Digest([0x11; DIGEST_LEN]));
+    let body = TxBody {
+        sender: Address(Digest([0x33; DIGEST_LEN])),
+        nonce: Nonce(1),
+        aggregator,
+        fee_agg: Amount(5),
+        price: Amount(7),
+        transfers: Transfers::new(Vec::new()).expect("empty"),
+        definition: None,
     };
-    BatchOutput::new(output().aggregator, note_fee, vec![output().body]).expect("one transaction")
+    BatchOutput::new(
+        aggregator,
+        StateRoot(Digest([0x22; DIGEST_LEN])),
+        vec![body],
+    )
+    .expect("one transaction")
 }

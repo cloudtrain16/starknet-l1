@@ -147,6 +147,11 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.take_array()?))
     }
 
+    /// Reads a little-endian `u64`.
+    pub fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take_array()?))
+    }
+
     /// Reads a little-endian `u128`.
     pub fn read_u128(&mut self) -> Result<u128, DecodeError> {
         Ok(u128::from_le_bytes(self.take_array()?))

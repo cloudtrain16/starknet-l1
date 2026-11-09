@@ -16,6 +16,19 @@ fn test_reader_reports_short_input() {
 }
 
 #[test]
+fn test_reader_reads_little_endian_u64() {
+    let mut reader = Reader::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(reader.read_u64(), Ok(0x0807_0605_0403_0201));
+    assert_eq!(
+        reader.read_u64(),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 8,
+            remaining: 1
+        })
+    );
+}
+
+#[test]
 fn test_length_over_cap_is_rejected_before_reading_the_items() {
     // Only the length prefix is present; the cap check must fire before any item is read.
     let bytes = 5u32.to_le_bytes();

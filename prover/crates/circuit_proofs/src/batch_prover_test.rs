@@ -1,22 +1,19 @@
 use aggregator::{
-    Aggregator, AggregatorConfig, BatchProver, BatchProvingJob, BatchSeq, ClosedBatch,
-    FEE_NOTE_OWNER_TAG, FeeNoteNamer, ProveError, SeededNamer,
+    Aggregator, AggregatorConfig, BatchProver, BatchSeq, ClosedBatch, ProveError, StateSnapshot,
+    StatementDefect,
 };
-use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
+use ledger_core::output::{MAX_BATCH_TXS, MAX_DEFINITION_BYTES};
 use ledger_core::{
-    ActionList, Address, AllowedPrograms, Amount, BatchOutput, CellId, CellValue, Digest,
-    DomainTag, Encode, LedgerHash, LedgerHasher, MAX_PROOF_BYTES, ProgramId, ProofEnvelope,
-    ProofError, ProofSystem, ProofSystemId, ServerAction, StateRoot, Transaction, TxBody, TxHash,
-    TxOutput,
+    AccountRecord, Address, Amount, AuthorizationError, BLOCK_GAS_LIMIT, BatchOutput, Definition,
+    Digest, DomainTag, LedgerHash, LedgerHasher, MAX_PROOF_BYTES, Nonce, ProgramId, ProofSystemId,
+    SigningKey, StateRoot, Transfers, TxBody,
 };
-use mocks::{MockTransactions, MockTxProver, mock_tx_program};
+use mocks::with_tampered_signature;
 
-use crate::batch_circuit::{MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program};
+use crate::batch_circuit::{MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program};
 use crate::batch_prover::{CircuitBatchProver, batch_proof_envelope};
 use crate::proof_system::{CircuitProofSystem, circuit_allowed_programs};
-
-const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
-const NAMER_SEED: [u8; 32] = [0x31; 32];
 
 #[test]
 fn test_batch_proof_over_the_proof_cap_is_an_error() {
@@ -38,7 +35,7 @@ fn test_batch_proof_over_the_proof_cap_is_an_error() {
 #[test]
 fn test_circuit_prover_advertises_the_circuit_limits() {
     // The aggregator checks these before proving, so it never closes a batch the circuit refuses.
-    assert_eq!(CircuitBatchProver.max_txs(), MAX_CIRCUIT_TXS);
+    assert_eq!(CircuitBatchProver.max_txs(), MAX_BATCH_TXS);
     assert_eq!(
         CircuitBatchProver.max_output_bytes(),
         MAX_PROVABLE_OUTPUT_BYTES
@@ -59,83 +56,57 @@ fn test_batch_circuit_program_is_pinned_to_this_circuit_version() {
 }
 
 #[test]
-fn test_fee_note_owner_tag_baked_into_the_circuit_is_pinned() {
-    // The batch circuit constrains this tag's bytes, so changing it changes the circuit. Once the
-    // circuit is released, that also bumps BATCH_CIRCUIT_PROGRAM_TAG.
-    assert_eq!(FEE_NOTE_OWNER_TAG.as_str(), "SNPQ/FEE-NOTE-OWNER/v0");
-}
-
-#[test]
-fn test_prover_names_the_transaction_without_a_valid_proof() {
-    let mut aggregator = permissive_aggregator(4);
-    let batch = closed_batch(&mut aggregator, 2);
-    // The fake transactions carry mock proofs, which are not transaction circuit proofs.
+fn test_prover_refuses_a_false_statement_before_proving() {
+    let mut batch = closed_batch(2);
+    batch.authorizations[1] = with_tampered_signature(ledger_core::Transaction {
+        body: batch.output.txs()[1].clone(),
+        authorization: batch.authorizations[1].clone(),
+    })
+    .authorization;
     assert_eq!(
-        prove(&aggregator, &batch, batch.batch_seq),
-        Err(ProveError::FalseStatement { tx_index: Some(0) })
+        CircuitBatchProver.prove(&batch),
+        Err(ProveError::FalseStatement(StatementDefect::Unauthorized {
+            tx_index: 1,
+            error: AuthorizationError::InvalidSignature
+        }))
     );
 }
 
 #[test]
-fn test_prover_refuses_a_missing_transaction_proof() {
-    let mut aggregator = permissive_aggregator(4);
-    let mut batch = closed_batch(&mut aggregator, 3);
-    batch.tx_proofs.pop();
-    assert_eq!(
-        prove(&aggregator, &batch, batch.batch_seq),
-        Err(ProveError::FalseStatement { tx_index: None })
-    );
-}
-
-#[test]
-fn test_prover_refuses_a_wrong_fee_note_witness() {
-    let mut aggregator = permissive_aggregator(4);
-    let batch = closed_batch(&mut aggregator, 3);
-    assert_eq!(
-        prove(&aggregator, &batch, BatchSeq(batch.batch_seq.0 + 1)),
-        Err(ProveError::FalseStatement { tx_index: None })
-    );
-}
-
-#[test]
-fn test_prover_refuses_a_batch_with_too_many_transactions() {
-    let num_txs = MAX_CIRCUIT_TXS + 1;
-    let mut aggregator = permissive_aggregator(num_txs);
-    let batch = closed_batch(&mut aggregator, num_txs);
-    assert_eq!(
-        prove(&aggregator, &batch, batch.batch_seq),
-        Err(ProveError::TooManyTxs {
-            num_txs,
-            max_txs: MAX_CIRCUIT_TXS
+fn test_prover_refuses_a_batch_over_the_size_cap_before_checking_it() {
+    // Sixteen transactions with the largest definition: over 256 KiB. The witness is empty, so a
+    // statement check would fail; the size check comes first.
+    let aggregator = Address(Digest([0xa9; 32]));
+    let bodies: Vec<TxBody> = (0..16u8)
+        .map(|index| TxBody {
+            sender: Address(Digest([index; 32])),
+            nonce: Nonce(0),
+            aggregator,
+            fee_agg: Amount(1),
+            price: Amount(1),
+            transfers: Transfers::new(Vec::new()).expect("empty"),
+            definition: Some(
+                Definition::new(vec![index; MAX_DEFINITION_BYTES]).expect("at the cap"),
+            ),
         })
-    );
-}
-
-#[test]
-fn test_prover_declares_the_circuit_size_cap() {
+        .collect();
+    let output = BatchOutput::new(aggregator, StateRoot(Digest([1; 32])), bodies)
+        .expect("under the transaction cap");
+    let output_bytes = output.encoded_len();
+    assert!(output_bytes > MAX_PROVABLE_OUTPUT_BYTES);
+    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let batch = ClosedBatch {
+        batch_seq: BatchSeq(0),
+        aggregator_authorization: signing_key
+            .authorize_batch(&output.batch_hash())
+            .expect("signs"),
+        output,
+        authorizations: Vec::new(),
+        sender_records: Vec::new(),
+        aggregator_record: AccountRecord::default(),
+    };
     assert_eq!(
-        CircuitBatchProver.max_output_bytes(),
-        MAX_PROVABLE_OUTPUT_BYTES
-    );
-}
-
-#[test]
-fn test_prover_refuses_a_batch_over_the_size_cap() {
-    // Six transactions of about 48 KB each: under the transaction cap, over the size cap.
-    let mut aggregator = permissive_aggregator(6);
-    for tx_index in 0..6 {
-        aggregator
-            .submit(large_transaction(tx_index))
-            .expect("valid");
-    }
-    let batch = aggregator
-        .close_batch()
-        .expect("namer has room")
-        .expect("pool is not empty");
-    let output_bytes = batch.output.encode().len();
-    assert!(output_bytes > MAX_PROVABLE_OUTPUT_BYTES, "{output_bytes}");
-    assert_eq!(
-        prove(&aggregator, &batch, batch.batch_seq),
+        CircuitBatchProver.prove(&batch),
         Err(ProveError::OutputTooLarge {
             output_bytes,
             max_output_bytes: MAX_PROVABLE_OUTPUT_BYTES
@@ -143,102 +114,33 @@ fn test_prover_refuses_a_batch_over_the_size_cap() {
     );
 }
 
-/// A transaction with three 16,000-byte main-part values, about 48 KB, and a mock proof.
-fn large_transaction(tx_index: u8) -> Transaction {
-    let write_once = |cell_byte: u8, num_bytes: usize| ServerAction::WriteOnce {
-        cell: CellId(Digest([cell_byte; 32])),
-        value: CellValue::new(vec![tx_index; num_bytes]).expect("within the cell value cap"),
-    };
-    let base = tx_index * 4;
-    let output = TxOutput {
-        aggregator: AGGREGATOR,
-        body: TxBody {
-            anchor: StateRoot(Digest([tx_index; 32])),
-            fee_agg: MIN_FAKE_FEE_AGG,
-            fee_cong: Amount(1),
-            actions_fee: ActionList::new(vec![write_once(base, 1)]).expect("one action"),
-            actions_main: ActionList::new(vec![
-                write_once(base + 1, 16_000),
-                write_once(base + 2, 16_000),
-                write_once(base + 3, 16_000),
-            ])
-            .expect("three actions"),
+/// A batch of `num_txs` fresh, funded, signed transactions, closed by an aggregator that proves
+/// with this crate.
+fn closed_batch(num_txs: usize) -> ClosedBatch {
+    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let mut generator = FakeTxGenerator::new(3, signing_key.address());
+    let mut aggregator = Aggregator::new(
+        AggregatorConfig {
+            price_per_tx: MIN_FAKE_FEE_AGG,
+            allowed_programs: circuit_allowed_programs(),
+            max_pool_txs: 100,
+            max_batch_txs: num_txs,
+            max_batch_output_bytes: MAX_PROVABLE_OUTPUT_BYTES,
+            max_batch_gas: BLOCK_GAS_LIMIT,
         },
-    };
-    Transaction {
-        proof: MockTxProver::new().prove(&output.tx_hash()),
-        output,
-    }
-}
-
-fn config(max_batch_txs: usize) -> AggregatorConfig {
-    AggregatorConfig {
-        address: AGGREGATOR,
-        price_per_tx: MIN_FAKE_FEE_AGG,
-        allowed_programs: circuit_allowed_programs(),
-        max_pool_txs: 10_000,
-        max_batch_txs,
-        max_batch_output_bytes: usize::MAX,
-    }
-}
-
-/// An aggregator that admits transactions with any proof, so that batches of fake transactions
-/// can be closed without proving them.
-fn permissive_aggregator(max_batch_txs: usize) -> Aggregator<AcceptAnyTxProof, SeededNamer> {
-    let mut config = config(max_batch_txs);
-    config.allowed_programs.tx.push(mock_tx_program());
-    Aggregator::new(
-        config,
-        AcceptAnyTxProof,
-        SeededNamer::new(NAMER_SEED, AGGREGATOR),
-    )
-}
-
-fn closed_batch(
-    aggregator: &mut Aggregator<AcceptAnyTxProof, SeededNamer>,
-    num_txs: usize,
-) -> ClosedBatch {
-    let mut generator = FakeTxGenerator::new(7, AGGREGATOR);
+        CircuitProofSystem,
+        signing_key,
+    );
+    let mut chain = StateSnapshot::new(StateRoot(Digest([0x99; 32])), MIN_FAKE_PRICE);
     for _ in 0..num_txs {
-        aggregator.submit(generator.transaction()).expect("valid");
+        let fake = generator.transaction().expect("signs");
+        chain.set_account(fake.transaction.body.sender, fake.sender_record);
+        aggregator
+            .submit(fake.transaction, &chain)
+            .expect("admitted");
     }
     aggregator
-        .close_batch()
-        .expect("namer has room")
-        .expect("pool is not empty")
-}
-
-fn prove(
-    aggregator: &Aggregator<AcceptAnyTxProof, SeededNamer>,
-    batch: &ClosedBatch,
-    witness_seq: BatchSeq,
-) -> Result<ProofEnvelope, ProveError> {
-    let witness = aggregator.namer().witness(witness_seq);
-    CircuitBatchProver.prove(&BatchProvingJob {
-        batch,
-        fee_note_witness: &witness,
-    })
-}
-
-/// Accepts every transaction proof; checks batch proofs with the circuit proof system.
-struct AcceptAnyTxProof;
-
-impl ProofSystem for AcceptAnyTxProof {
-    fn verify_tx(
-        &self,
-        _proof: &ProofEnvelope,
-        _tx_hash: &TxHash,
-        _allowed: &AllowedPrograms,
-    ) -> Result<(), ProofError> {
-        Ok(())
-    }
-
-    fn verify_batch(
-        &self,
-        proof: &ProofEnvelope,
-        batch: &BatchOutput,
-        allowed: &AllowedPrograms,
-    ) -> Result<(), ProofError> {
-        CircuitProofSystem.verify_batch(proof, batch, allowed)
-    }
+        .close_batch(&chain)
+        .expect("closes")
+        .expect("ready transactions")
 }

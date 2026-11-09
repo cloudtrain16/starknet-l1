@@ -15,5 +15,22 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 blake2 = "0.10.6"
+# ML-DSA (FIPS 204), the signature scheme behind addresses and authorizations. Default features off,
+# so neither its RNG support nor its PKCS#8 encoding is compiled: keys come from seeds and signing is
+# deterministic. The lockfile still lists `pkcs8`, since it records optional dependencies too.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 proptest = "1.6.0"
 zeroize = "1.8"
+
+# Most tests generate ML-DSA keys and sign and verify transactions. Unoptimized, a key, a signature
+# and a verification take about 14 ms together; optimized, about 4 ms.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3

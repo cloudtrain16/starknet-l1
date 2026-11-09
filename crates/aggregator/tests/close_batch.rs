@@ -1,407 +1,564 @@
-//! Closing batches from the pool: arrival order, the size limits, fresh fee-note names, and no
-//! transaction in two batches within one aggregator run.
-
-use std::collections::HashSet;
+//! Closing batches: anchoring, the witness a batch carries, which pooled transactions go in, stay
+//! or are evicted at the anchor, the batch limits, and the configuration bounds.
 
 use aggregator::{
-    Admission, AdmissionError, Aggregator, AggregatorConfig, BatchSeq, ClosedBatch, FeeNoteNamer,
-    MIN_BATCH_OUTPUT_BYTES, NamerError, SeededNamer,
+    Aggregator, AggregatorConfig, BatchSeq, ChainView, CloseError, ClosedBatch,
+    MIN_BATCH_OUTPUT_BYTES, StateSnapshot, check_batch_statement,
 };
-use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
-use ledger_core::ProofSystem;
+use fakes::{FakeTx, FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE, funded_record};
+use ledger_core::gas::GAS_MAX;
 use ledger_core::output::{
-    BATCH_OUTPUT_HEADER_BYTES, MAX_BATCH_TXS, MAX_CELL_VALUE_BYTES, MAX_TX_BODY_BYTES,
+    BATCH_OUTPUT_HEADER_BYTES, MAX_BATCH_TXS, MAX_DEFINITION_BYTES, MAX_RECIPIENTS,
 };
 use ledger_core::{
-    ActionList, Address, BatchHash, BatchOutput, CellId, CellValue, Digest, DomainTag, Encode,
-    LedgerHash, LedgerHasher, ProgramId, ServerAction, Transaction, TxHash,
+    AccountRecord, Address, Amount, BLOCK_GAS_LIMIT, Definition, Digest, Nonce, SigningKey,
+    StateRoot, Transfer, Transfers, TxBody, TxHash, tx_gas,
 };
-use mocks::MockTransactions;
-use mocks::{BindingMock, MockTxProver, mock_allowed_programs};
-use mocks::{CountingProofSystem, with_tampered_proof, with_unknown_program};
+use mocks::{BindingMock, mock_allowed_programs};
 use proptest::prelude::*;
 
-const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
-const NAMER_SEED: [u8; 32] = [0x5a; 32];
+const ANCHOR: StateRoot = StateRoot(Digest([0x99; 32]));
+
+type TestAggregator = Aggregator<BindingMock>;
 
 #[test]
-fn test_empty_pool_closes_nothing_and_uses_no_name() {
-    let mut aggregator = aggregator(4);
-    assert_eq!(aggregator.close_batch(), Ok(None));
-    submit_fresh(&mut aggregator, &mut FakeTxGenerator::new(1, AGGREGATOR));
-    let batch = aggregator.close_batch().expect("room").expect("one pooled");
+fn test_empty_pool_closes_nothing_and_uses_no_sequence_number() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    assert_eq!(aggregator.close_batch(&chain), Ok(None));
+    submit_fresh(&mut aggregator, &mut chain, &mut generator, 1);
+    let batch = close(&mut aggregator, &chain);
     assert_eq!(batch.batch_seq, BatchSeq(0));
 }
 
 #[test]
 fn test_batches_take_the_oldest_transactions_up_to_the_limit() {
-    let mut aggregator = aggregator(4);
-    let mut generator = FakeTxGenerator::new(2, AGGREGATOR);
-    let submitted: Vec<TxHash> = (0..10)
-        .map(|_| submit_fresh(&mut aggregator, &mut generator))
-        .collect();
-    let batches = close_all(&mut aggregator);
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 10);
+    let batches = close_all(&mut aggregator, &chain);
     let sizes: Vec<usize> = batches
         .iter()
         .map(|batch| batch.output.txs().len())
         .collect();
     assert_eq!(sizes, vec![4, 4, 2]);
-    let seqs: Vec<BatchSeq> = batches.iter().map(|batch| batch.batch_seq).collect();
-    assert_eq!(seqs, vec![BatchSeq(0), BatchSeq(1), BatchSeq(2)]);
+    let seqs: Vec<u64> = batches.iter().map(|batch| batch.batch_seq.0).collect();
+    assert_eq!(seqs, vec![0, 1, 2]);
     let batched: Vec<TxHash> = batches
         .iter()
         .flat_map(|batch| batch.output.tx_hashes())
         .collect();
-    assert_eq!(batched, submitted);
+    assert_eq!(batched, hashes(&submitted));
     assert!(aggregator.pool().is_empty());
 }
 
 #[test]
-fn test_closed_batch_is_named_hashed_and_carries_matching_proofs() {
-    let mut aggregator = aggregator(3);
-    let mut generator = FakeTxGenerator::new(3, AGGREGATOR);
-    for _ in 0..3 {
-        submit_fresh(&mut aggregator, &mut generator);
-    }
-    let batch = aggregator
-        .close_batch()
-        .expect("room")
-        .expect("three pooled");
-    let mut expected_namer = SeededNamer::new(NAMER_SEED, AGGREGATOR);
-    let expected_name = expected_namer.next_name().expect("room");
-    assert_eq!(batch.batch_seq, expected_name.batch_seq);
-    assert_eq!(*batch.output.note_fee(), expected_name.name);
-    assert_eq!(*batch.output.aggregator(), AGGREGATOR);
+fn test_a_closed_batch_is_anchored_signed_and_carries_its_witness() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 3);
+    let aggregator_record = AccountRecord {
+        balance: Amount(12),
+        nonce: Nonce(4),
+        definition: None,
+    };
+    chain.set_account(aggregator.address(), aggregator_record.clone());
+    let batch = close(&mut aggregator, &chain);
+
+    assert_eq!(*batch.output.aggregator(), aggregator.address());
+    assert_eq!(*batch.output.anchor(), ANCHOR);
+    let bodies: Vec<&TxBody> = submitted
+        .iter()
+        .map(|fake| &fake.transaction.body)
+        .collect();
+    assert_eq!(batch.output.txs().iter().collect::<Vec<_>>(), bodies);
+    let authorizations: Vec<_> = submitted
+        .iter()
+        .map(|fake| fake.transaction.authorization.clone())
+        .collect();
+    assert_eq!(batch.authorizations, authorizations);
+    let records: Vec<_> = submitted
+        .iter()
+        .map(|fake| fake.sender_record.clone())
+        .collect();
+    assert_eq!(batch.sender_records, records);
+    assert_eq!(batch.aggregator_record, aggregator_record);
     assert_eq!(
-        batch.output.batch_hash(),
-        expected_batch_hash(&batch.output)
+        batch
+            .aggregator_authorization
+            .verify_batch(&aggregator.address(), &batch.output.batch_hash()),
+        Ok(())
     );
-    let tx_hashes = batch.output.tx_hashes();
-    assert_eq!(batch.tx_proofs.len(), tx_hashes.len());
-    for (proof, tx_hash) in batch.tx_proofs.iter().zip(&tx_hashes) {
-        assert_eq!(
-            BindingMock.verify_tx(proof, tx_hash, &mock_allowed_programs()),
-            Ok(())
-        );
-    }
+    assert_eq!(check_batch_statement(&batch), Ok(()));
 }
 
 #[test]
-fn test_resubmitting_a_batched_transaction_returns_its_batch() {
-    let mut aggregator = aggregator(4);
-    let tx = FakeTxGenerator::new(4, AGGREGATOR).transaction();
-    aggregator.submit(tx.clone()).expect("valid");
-    let batch = aggregator.close_batch().expect("room").expect("one pooled");
+fn test_batched_senders_are_in_flight_until_the_anchor_shows_them_executed() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 2);
+    let batch = close(&mut aggregator, &chain);
+    let [first, second] = [&submitted[0], &submitted[1]].map(|fake| fake.transaction.body.sender);
+    assert_eq!(aggregator.in_flight_batch(&first), Some(batch.batch_seq));
+    assert_eq!(aggregator.in_flight_batch(&second), Some(batch.batch_seq));
+
+    // The anchor moves past the first transaction only; closing releases it.
+    let mut executed = submitted[0].sender_record.clone();
+    executed.nonce = Nonce(*executed.nonce + 1);
+    chain.set_account(first, executed);
+    chain.set_anchor(StateRoot(Digest([0x98; 32])));
+    assert_eq!(aggregator.close_batch(&chain), Ok(None));
+    assert_eq!(aggregator.in_flight_batch(&first), None);
+    assert_eq!(aggregator.in_flight_batch(&second), Some(batch.batch_seq));
+}
+
+#[test]
+fn test_drop_batch_releases_only_that_batches_senders() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(1));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 2);
+    let first = close(&mut aggregator, &chain);
+    let second = close(&mut aggregator, &chain);
+    assert_eq!(aggregator.drop_batch(first.batch_seq), 1);
+    assert_eq!(aggregator.drop_batch(first.batch_seq), 0);
     assert_eq!(
-        aggregator.submit(tx.clone()),
-        Ok(Admission::AlreadyBatched {
-            tx_hash: tx.output.tx_hash(),
-            batch_seq: batch.batch_seq
-        })
+        aggregator.in_flight_batch(&submitted[0].transaction.body.sender),
+        None
+    );
+    assert_eq!(
+        aggregator.in_flight_batch(&submitted[1].transaction.body.sender),
+        Some(second.batch_seq)
+    );
+}
+
+#[test]
+fn test_a_transaction_whose_nonce_the_anchor_shows_used_is_evicted() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 3);
+    let stale = &submitted[1];
+    let mut record = stale.sender_record.clone();
+    record.nonce = Nonce(*record.nonce + 1);
+    chain.set_account(stale.transaction.body.sender, record);
+
+    let batch = close(&mut aggregator, &chain);
+    assert_eq!(
+        batch.output.tx_hashes(),
+        hashes(&[submitted[0].clone(), submitted[2].clone()])
     );
     assert!(aggregator.pool().is_empty());
-    assert_eq!(aggregator.close_batch(), Ok(None));
+    assert_eq!(aggregator.close_batch(&chain), Ok(None));
 }
 
 #[test]
-fn test_batched_resubmission_is_still_checked_but_never_reverified() {
-    let proof_system = CountingProofSystem::default();
-    let config = config(4);
-    let mut aggregator = Aggregator::new(
-        config,
-        proof_system.clone(),
-        SeededNamer::new(NAMER_SEED, AGGREGATOR),
+fn test_stale_transactions_past_the_batch_cap_are_evicted_too() {
+    // One per batch: the first is batched, the second held for the next batch, the third stale.
+    let (mut aggregator, mut chain, mut generator) = setup(config(1));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 3);
+    let stale = &submitted[2];
+    let mut record = stale.sender_record.clone();
+    record.nonce = Nonce(*record.nonce + 1);
+    chain.set_account(stale.transaction.body.sender, record);
+
+    let batch = close(&mut aggregator, &chain);
+    assert_eq!(batch.output.tx_hashes(), hashes(&submitted[..1]));
+    let pooled: Vec<TxHash> = aggregator
+        .pool()
+        .iter()
+        .map(|pooled| pooled.tx_hash)
+        .collect();
+    assert_eq!(pooled, hashes(&submitted[1..2]));
+}
+
+#[test]
+fn test_stale_transactions_are_evicted_even_when_closing_fails() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 2);
+    let stale = &submitted[0];
+    let mut record = stale.sender_record.clone();
+    record.nonce = Nonce(*record.nonce + 1);
+    chain.set_account(stale.transaction.body.sender, record);
+    chain.set_account(
+        aggregator.address(),
+        AccountRecord {
+            definition: Some(Definition::new(vec![1]).expect("one byte")),
+            ..AccountRecord::default()
+        },
     );
-    let tx = FakeTxGenerator::new(4, AGGREGATOR).transaction();
-    aggregator.submit(tx.clone()).expect("valid");
-    let batch = aggregator.close_batch().expect("room").expect("one pooled");
-    let rogue = ProgramId(Digest([0x77; 32]));
-    let error = aggregator
-        .submit(with_unknown_program(tx.clone(), rogue))
-        .expect_err("the program check runs before the batched lookup");
-    assert_eq!(error, AdmissionError::UnsupportedProof { program: rogue });
-    assert_eq!(error.code(), 1003);
     assert_eq!(
-        aggregator.submit(with_tampered_proof(tx.clone())),
-        Ok(Admission::AlreadyBatched {
-            tx_hash: tx.output.tx_hash(),
-            batch_seq: batch.batch_seq
-        })
+        aggregator.close_batch(&chain),
+        Err(CloseError::UnsupportedAggregatorDefinition)
     );
-    assert_eq!(proof_system.num_tx_verifications(), 1);
+    let pooled: Vec<TxHash> = aggregator
+        .pool()
+        .iter()
+        .map(|pooled| pooled.tx_hash)
+        .collect();
+    assert_eq!(pooled, hashes(&submitted[1..]));
 }
 
 #[test]
-fn test_exhausted_namer_closes_nothing_and_leaves_the_pool() {
-    let config = config(4);
-    let namer = SeededNamer::starting_at(NAMER_SEED, AGGREGATOR, None);
-    let mut aggregator = Aggregator::new(config, BindingMock, namer);
-    let mut generator = FakeTxGenerator::new(9, AGGREGATOR);
-    let first = submit_fresh(&mut aggregator, &mut generator);
-    submit_fresh(&mut aggregator, &mut generator);
-    assert_eq!(aggregator.close_batch(), Err(NamerError::SequenceExhausted));
+fn test_a_sender_that_rotated_its_definition_is_evicted() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, 1);
+    let mut record = submitted[0].sender_record.clone();
+    record.definition = Some(Definition::new(vec![1]).expect("one byte"));
+    chain.set_account(submitted[0].transaction.body.sender, record);
+    assert_eq!(aggregator.close_batch(&chain), Ok(None));
+    assert!(aggregator.pool().is_empty());
+}
+
+#[test]
+fn test_transactions_not_valid_at_the_anchor_yet_are_held_and_batched_later() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    let mut submit = |chain: &mut StateSnapshot, change: fn(&mut TxBody)| {
+        let fake = funded_with(chain, &mut generator, change);
+        aggregator
+            .submit(fake.transaction.clone(), &*chain)
+            .expect("valid");
+        fake
+    };
+    let cheap = submit(&mut chain, |body| body.price = Amount(1));
+    let short = submit(&mut chain, |body| body.price = Amount(5));
+    let ahead = submit(&mut chain, |body| {
+        body.price = Amount(5);
+        body.nonce = Nonce(1);
+    });
+    let ready = submit(&mut chain, |body| body.price = Amount(5));
+
+    // The base price rises above the cheap transaction's price, the short sender's balance drops
+    // by one, and the anchor moves back before the ahead sender's previous transaction.
+    chain.set_expected_base_price(Amount(2));
+    chain.set_account(
+        short.transaction.body.sender,
+        AccountRecord {
+            balance: Amount(*short.sender_record.balance - 1),
+            ..short.sender_record.clone()
+        },
+    );
+    chain.set_account(
+        ahead.transaction.body.sender,
+        AccountRecord {
+            nonce: Nonce(0),
+            ..ahead.sender_record.clone()
+        },
+    );
+    let batch = close(&mut aggregator, &chain);
+    assert_eq!(batch.output.tx_hashes(), hashes(&[ready]));
+    assert_eq!(aggregator.pool().len(), 3);
+
+    // Restored, the held transactions are batched in arrival order.
+    chain.set_expected_base_price(MIN_FAKE_PRICE);
+    for fake in [&short, &ahead] {
+        chain.set_account(fake.transaction.body.sender, fake.sender_record.clone());
+    }
+    let restored = close(&mut aggregator, &chain);
+    assert_eq!(restored.output.tx_hashes(), hashes(&[cheap, short, ahead]));
+}
+
+#[test]
+fn test_batches_close_before_their_output_exceeds_the_byte_limit() {
+    let (mut aggregator, mut chain, mut generator) = setup(AggregatorConfig {
+        max_batch_output_bytes: MIN_BATCH_OUTPUT_BYTES,
+        ..config(4)
+    });
+    let submitted: Vec<FakeTx> = (0..3)
+        .map(|_| {
+            let fake = with_definition(&mut chain, &mut generator, MAX_DEFINITION_BYTES / 2);
+            aggregator
+                .submit(fake.transaction.clone(), &chain)
+                .expect("valid");
+            fake
+        })
+        .collect();
+    // Each body takes just over half the room after the header, so two fit and three do not.
+    let entry_bytes = submitted[0].transaction.body.encoded_len_in_batch();
+    assert_eq!(
+        (MIN_BATCH_OUTPUT_BYTES - BATCH_OUTPUT_HEADER_BYTES) / entry_bytes,
+        2
+    );
+    let batches = close_all(&mut aggregator, &chain);
+    let sizes: Vec<usize> = batches
+        .iter()
+        .map(|batch| batch.output.txs().len())
+        .collect();
+    assert_eq!(sizes, vec![2, 1]);
+    for batch in &batches {
+        assert!(batch.output.encoded_len() <= MIN_BATCH_OUTPUT_BYTES);
+    }
+}
+
+#[test]
+fn test_batches_close_before_their_gas_exceeds_the_gas_limit() {
+    let (mut aggregator, mut chain, mut generator) = setup(AggregatorConfig {
+        max_batch_gas: GAS_MAX,
+        ..config(MAX_BATCH_TXS)
+    });
+    let submitted: Vec<FakeTx> = (0..5)
+        .map(|_| {
+            let fake = with_definition(&mut chain, &mut generator, MAX_DEFINITION_BYTES / 2);
+            aggregator
+                .submit(fake.transaction.clone(), &chain)
+                .expect("valid");
+            fake
+        })
+        .collect();
+    // Every transaction has the same gas: two fit GAS_MAX and three do not.
+    let gas = tx_gas(&submitted[0].transaction.body);
+    assert!(2 * gas <= GAS_MAX && 3 * gas > GAS_MAX, "gas {gas}");
+    let batches = close_all(&mut aggregator, &chain);
+    let sizes: Vec<usize> = batches
+        .iter()
+        .map(|batch| batch.output.txs().len())
+        .collect();
+    assert_eq!(sizes, vec![2, 2, 1]);
+}
+
+#[test]
+fn test_largest_transaction_fills_a_minimum_size_batch_alone() {
+    let (mut aggregator, mut chain, mut generator) = setup(AggregatorConfig {
+        max_batch_output_bytes: MIN_BATCH_OUTPUT_BYTES,
+        max_batch_gas: GAS_MAX,
+        ..config(4)
+    });
+    let largest = funded_with(&mut chain, &mut generator, |body| {
+        body.transfers = Transfers::new(
+            (0..MAX_RECIPIENTS)
+                .map(|index| Transfer {
+                    recipient: Address(Digest([u8::try_from(index).expect("< 16"); 32])),
+                    amount: Amount(1),
+                })
+                .collect(),
+        )
+        .expect("at the cap");
+        body.definition =
+            Some(Definition::new(vec![0xde; MAX_DEFINITION_BYTES]).expect("at the cap"));
+    });
+    let small = funded(&mut chain, &mut generator);
+    for fake in [&largest, &small] {
+        aggregator
+            .submit(fake.transaction.clone(), &chain)
+            .expect("valid");
+    }
+    assert_eq!(tx_gas(&largest.transaction.body), GAS_MAX);
+    let batches = close_all(&mut aggregator, &chain);
+    let sizes: Vec<usize> = batches
+        .iter()
+        .map(|batch| batch.output.txs().len())
+        .collect();
+    assert_eq!(sizes, vec![1, 1]);
+    assert_eq!(batches[0].output.encoded_len(), MIN_BATCH_OUTPUT_BYTES);
+}
+
+#[test]
+fn test_minimum_byte_limit_is_the_header_plus_the_longest_body() {
+    assert_eq!(
+        MIN_BATCH_OUTPUT_BYTES,
+        BATCH_OUTPUT_HEADER_BYTES + ledger_core::output::MAX_BATCH_ENTRY_BYTES
+    );
+}
+
+#[test]
+fn test_an_aggregator_with_a_written_definition_cannot_close() {
+    let (mut aggregator, mut chain, mut generator) = setup(config(4));
+    submit_fresh(&mut aggregator, &mut chain, &mut generator, 2);
+    chain.set_account(
+        aggregator.address(),
+        AccountRecord {
+            definition: Some(Definition::new(vec![1]).expect("one byte")),
+            ..AccountRecord::default()
+        },
+    );
+    assert_eq!(
+        aggregator.close_batch(&chain),
+        Err(CloseError::UnsupportedAggregatorDefinition)
+    );
     assert_eq!(aggregator.pool().len(), 2);
-    // The pool is unchanged, so resubmitting still finds the transaction pooled.
-    let resubmission = FakeTxGenerator::new(9, AGGREGATOR).transaction();
-    assert_eq!(resubmission.output.tx_hash(), first);
     assert_eq!(
-        aggregator.submit(resubmission),
-        Ok(Admission::AlreadyPooled { tx_hash: first })
+        CloseError::UnsupportedAggregatorDefinition.to_string(),
+        "the aggregator's account has a written definition, so it cannot sign the batch"
     );
+}
+
+#[test]
+fn test_largest_limits_are_accepted() {
+    let _ = setup(AggregatorConfig {
+        max_batch_txs: MAX_BATCH_TXS,
+        max_batch_output_bytes: usize::MAX,
+        max_batch_gas: BLOCK_GAS_LIMIT,
+        ..config(4)
+    });
+    let _ = setup(AggregatorConfig {
+        max_batch_gas: GAS_MAX,
+        ..config(1)
+    });
+}
+
+#[test]
+#[should_panic(expected = "max_pool_txs must be at least 1")]
+fn test_zero_pool_capacity_is_rejected() {
+    let _ = setup(AggregatorConfig {
+        max_pool_txs: 0,
+        ..config(4)
+    });
 }
 
 #[test]
 #[should_panic(expected = "max_batch_txs must be between 1 and MAX_BATCH_TXS")]
 fn test_zero_batch_size_is_rejected() {
-    aggregator(0);
-}
-
-#[test]
-fn test_batches_close_before_their_output_exceeds_the_byte_limit() {
-    let mut aggregator = aggregator_with_byte_limit(4, MIN_BATCH_OUTPUT_BYTES);
-    let mut generator = FakeTxGenerator::new(9, AGGREGATOR);
-    // Two transactions with three 16000-byte values each cannot share a batch under the minimum
-    // limit; one of them and two small ones can.
-    let submitted: Vec<TxHash> = [16_000, 0, 0, 16_000, 16_000]
-        .into_iter()
-        .map(|value_len| {
-            let transaction = with_main_values(generator.transaction(), &[value_len; 3]);
-            submit(&mut aggregator, transaction)
-        })
-        .collect();
-    let batches = close_all(&mut aggregator);
-    let sizes: Vec<usize> = batches
-        .iter()
-        .map(|batch| batch.output.txs().len())
-        .collect();
-    assert_eq!(sizes, vec![3, 1, 1]);
-    for batch in &batches {
-        let num_body_bytes: usize = batch
-            .output
-            .txs()
-            .iter()
-            .map(|body| body.encode().len())
-            .sum();
-        assert_eq!(
-            batch.output.encode().len(),
-            BATCH_OUTPUT_HEADER_BYTES + num_body_bytes
-        );
-        assert!(batch.output.encode().len() <= MIN_BATCH_OUTPUT_BYTES);
-    }
-    let batched: Vec<TxHash> = batches
-        .iter()
-        .flat_map(|batch| batch.output.tx_hashes())
-        .collect();
-    assert_eq!(batched, submitted);
-}
-
-#[test]
-fn test_pooled_transactions_record_their_encoded_body_length_from_either_entry_point() {
-    let mut aggregator = aggregator_with_byte_limit(4, MIN_BATCH_OUTPUT_BYTES);
-    let mut generator = FakeTxGenerator::new(11, AGGREGATOR);
-    let small = generator.transaction();
-    let large = with_main_values(generator.transaction(), &[16_000; 3]);
-    let expected_lens = vec![
-        small.output.body.encode().len(),
-        large.output.body.encode().len(),
-    ];
-    submit(&mut aggregator, small);
-    let large_hash = large.output.tx_hash();
-    assert_eq!(
-        aggregator.submit_bytes(&large.encode()),
-        Ok(Admission::Pooled {
-            tx_hash: large_hash
-        })
-    );
-    let recorded_lens: Vec<usize> = aggregator
-        .pool()
-        .iter()
-        .map(|pooled| pooled.num_body_bytes)
-        .collect();
-    assert_eq!(recorded_lens, expected_lens);
-}
-
-#[test]
-fn test_largest_admissible_transaction_fills_a_minimum_size_batch_alone() {
-    let mut aggregator = aggregator_with_byte_limit(4, MIN_BATCH_OUTPUT_BYTES);
-    let mut generator = FakeTxGenerator::new(10, AGGREGATOR);
-    let largest = largest_admissible(generator.transaction());
-    assert_eq!(largest.output.body.encode().len(), MAX_TX_BODY_BYTES);
-    let largest_hash = submit(&mut aggregator, largest);
-    let small_hash = submit(&mut aggregator, generator.transaction());
-    let first = aggregator.close_batch().expect("room").expect("two pooled");
-    assert_eq!(first.output.tx_hashes(), vec![largest_hash]);
-    assert_eq!(first.output.encode().len(), MIN_BATCH_OUTPUT_BYTES);
-    let second = aggregator.close_batch().expect("room").expect("one pooled");
-    assert_eq!(second.output.tx_hashes(), vec![small_hash]);
-}
-
-#[test]
-fn test_minimum_byte_limit_is_the_header_plus_the_largest_body() {
-    let aggregator = aggregator_with_byte_limit(4, MIN_BATCH_OUTPUT_BYTES);
-    assert_eq!(
-        aggregator.config().max_batch_output_bytes,
-        BATCH_OUTPUT_HEADER_BYTES + MAX_TX_BODY_BYTES
-    );
-}
-
-#[test]
-fn test_largest_batch_size_is_accepted() {
-    assert_eq!(
-        aggregator(MAX_BATCH_TXS).config().max_batch_txs,
-        MAX_BATCH_TXS
-    );
-}
-
-#[test]
-#[should_panic(expected = "max_batch_output_bytes must be at least MIN_BATCH_OUTPUT_BYTES")]
-fn test_byte_limit_below_the_minimum_is_rejected() {
-    aggregator_with_byte_limit(4, MIN_BATCH_OUTPUT_BYTES - 1);
+    let _ = setup(config(0));
 }
 
 #[test]
 #[should_panic(expected = "max_batch_txs must be between 1 and MAX_BATCH_TXS")]
 fn test_batch_size_over_the_cap_is_rejected() {
-    aggregator(MAX_BATCH_TXS + 1);
+    let _ = setup(config(MAX_BATCH_TXS + 1));
 }
 
 #[test]
-#[should_panic(expected = "the namer must name fee notes for the configured aggregator")]
-fn test_namer_for_another_aggregator_is_rejected() {
-    let config = config(4);
-    let other_aggregator = Address(Digest([0x5e; 32]));
-    Aggregator::new(
-        config,
-        BindingMock,
-        SeededNamer::new(NAMER_SEED, other_aggregator),
-    );
+#[should_panic(expected = "max_batch_output_bytes must be at least MIN_BATCH_OUTPUT_BYTES")]
+fn test_byte_limit_below_the_minimum_is_rejected() {
+    let _ = setup(AggregatorConfig {
+        max_batch_output_bytes: MIN_BATCH_OUTPUT_BYTES - 1,
+        ..config(4)
+    });
+}
+
+#[test]
+#[should_panic(expected = "max_batch_gas must be between GAS_MAX and BLOCK_GAS_LIMIT")]
+fn test_gas_limit_below_gas_max_is_rejected() {
+    let _ = setup(AggregatorConfig {
+        max_batch_gas: GAS_MAX - 1,
+        ..config(4)
+    });
+}
+
+#[test]
+#[should_panic(expected = "max_batch_gas must be between GAS_MAX and BLOCK_GAS_LIMIT")]
+fn test_gas_limit_above_the_block_limit_is_rejected() {
+    let _ = setup(AggregatorConfig {
+        max_batch_gas: BLOCK_GAS_LIMIT + 1,
+        ..config(4)
+    });
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
     #[test]
     fn test_batches_partition_submissions_in_order(
+        num_txs in 0usize..12,
         max_batch_txs in 1usize..6,
-        operations in prop::collection::vec(any::<bool>(), 0..60),
         seed in any::<u64>(),
     ) {
-        // `true` submits a fresh transaction, `false` closes a batch; then everything left closes.
-        let mut aggregator = aggregator(max_batch_txs);
-        let mut generator = FakeTxGenerator::new(seed, AGGREGATOR);
-        let mut submitted = Vec::new();
-        let mut batches = Vec::new();
-        for submit in operations {
-            if submit {
-                submitted.push(submit_fresh(&mut aggregator, &mut generator));
-            } else if let Some(batch) = aggregator.close_batch().expect("room") {
-                batches.push(batch);
-            }
+        let (mut aggregator, mut chain, _) = setup(config(max_batch_txs));
+        let mut generator = FakeTxGenerator::new(seed, aggregator.address());
+        let submitted = submit_fresh(&mut aggregator, &mut chain, &mut generator, num_txs);
+        let batches = close_all(&mut aggregator, &chain);
+        for (index, batch) in batches.iter().enumerate() {
+            prop_assert_eq!(batch.batch_seq, BatchSeq(index as u64));
+            prop_assert!(batch.output.txs().len() <= max_batch_txs);
+            prop_assert_eq!(check_batch_statement(batch), Ok(()));
         }
-        batches.extend(close_all(&mut aggregator));
-
+        prop_assert_eq!(batches.len(), num_txs.div_ceil(max_batch_txs));
         let batched: Vec<TxHash> = batches
             .iter()
             .flat_map(|batch| batch.output.tx_hashes())
             .collect();
-        prop_assert_eq!(&batched, &submitted);
-        let distinct: HashSet<&TxHash> = batched.iter().collect();
-        prop_assert_eq!(distinct.len(), batched.len());
-        for (index, batch) in batches.iter().enumerate() {
-            prop_assert!((1..=max_batch_txs).contains(&batch.output.txs().len()));
-            prop_assert_eq!(batch.batch_seq, BatchSeq(u64::try_from(index).expect("small")));
-            prop_assert_eq!(batch.output.batch_hash(), expected_batch_hash(&batch.output));
-        }
+        prop_assert_eq!(batched, hashes(&submitted));
     }
 }
 
-fn aggregator(max_batch_txs: usize) -> Aggregator<BindingMock, SeededNamer> {
-    aggregator_with_byte_limit(max_batch_txs, usize::MAX)
+fn config(max_batch_txs: usize) -> AggregatorConfig {
+    AggregatorConfig {
+        price_per_tx: MIN_FAKE_FEE_AGG,
+        allowed_programs: mock_allowed_programs(),
+        max_pool_txs: 1_000,
+        max_batch_txs,
+        max_batch_output_bytes: usize::MAX,
+        max_batch_gas: BLOCK_GAS_LIMIT,
+    }
 }
 
-fn aggregator_with_byte_limit(
-    max_batch_txs: usize,
-    max_batch_output_bytes: usize,
-) -> Aggregator<BindingMock, SeededNamer> {
-    let config = AggregatorConfig {
-        max_batch_output_bytes,
-        ..config(max_batch_txs)
-    };
-    Aggregator::new(
-        config,
-        BindingMock,
-        SeededNamer::new(NAMER_SEED, AGGREGATOR),
+fn setup(config: AggregatorConfig) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
+    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let generator = FakeTxGenerator::new(2026, signing_key.address());
+    let aggregator = Aggregator::new(config, BindingMock, signing_key);
+    (
+        aggregator,
+        StateSnapshot::new(ANCHOR, MIN_FAKE_PRICE),
+        generator,
     )
 }
 
-/// The one test config: this file's aggregator, the mock programs, a large pool and no byte
-/// limit.
-fn config(max_batch_txs: usize) -> AggregatorConfig {
-    AggregatorConfig {
-        address: AGGREGATOR,
-        price_per_tx: MIN_FAKE_FEE_AGG,
-        allowed_programs: mock_allowed_programs(),
-        max_pool_txs: 10_000,
-        max_batch_txs,
-        max_batch_output_bytes: usize::MAX,
-    }
+/// A fresh transaction whose sender `chain` funds exactly.
+fn funded(chain: &mut StateSnapshot, generator: &mut FakeTxGenerator) -> FakeTx {
+    let fake = generator.transaction().expect("signs");
+    chain.set_account(fake.transaction.body.sender, fake.sender_record.clone());
+    fake
 }
 
-fn submit_fresh(
-    aggregator: &mut Aggregator<BindingMock, SeededNamer>,
+/// A fresh account's random body, changed by `change`, signed, and funded exactly in `chain`.
+fn funded_with(
+    chain: &mut StateSnapshot,
     generator: &mut FakeTxGenerator,
-) -> TxHash {
-    submit(aggregator, generator.transaction())
-}
-
-fn submit(
-    aggregator: &mut Aggregator<BindingMock, SeededNamer>,
-    transaction: Transaction,
-) -> TxHash {
-    let tx_hash = transaction.output.tx_hash();
-    let admission = aggregator
-        .submit(transaction)
-        .expect("the transaction is valid");
-    assert_eq!(admission, Admission::Pooled { tx_hash });
-    tx_hash
-}
-
-/// `transaction` with its main part replaced by one WriteOnce per entry of `value_lens`, each
-/// writing that many bytes, and a fresh mock proof. A length of 0 keeps the main part as is.
-fn with_main_values(mut transaction: Transaction, value_lens: &[usize]) -> Transaction {
-    if value_lens.iter().all(|value_len| *value_len == 0) {
-        return transaction;
+    change: impl FnOnce(&mut TxBody),
+) -> FakeTx {
+    let account = generator.account();
+    let mut body = generator.body(account.address());
+    change(&mut body);
+    let sender_record = funded_record(&body).expect("small amounts");
+    chain.set_account(body.sender, sender_record.clone());
+    FakeTx {
+        transaction: account.sign(body).expect("signs"),
+        sender_record,
     }
-    let actions: Vec<ServerAction> = value_lens
-        .iter()
-        .zip(0u8..)
-        .map(|(value_len, index)| ServerAction::WriteOnce {
-            cell: CellId(Digest([index; 32])),
-            value: CellValue::new(vec![0x77; *value_len]).expect("1 to MAX_CELL_VALUE_BYTES"),
+}
+
+/// A fresh account's transaction with no transfers and a definition of `num_definition_bytes`,
+/// funded exactly in `chain`.
+fn with_definition(
+    chain: &mut StateSnapshot,
+    generator: &mut FakeTxGenerator,
+    num_definition_bytes: usize,
+) -> FakeTx {
+    funded_with(chain, generator, |body| {
+        body.transfers = Transfers::new(Vec::new()).expect("empty");
+        body.definition =
+            Some(Definition::new(vec![0xde; num_definition_bytes]).expect("in range"));
+    })
+}
+
+/// Submits `num_txs` fresh funded transactions, each from a new account, and returns them.
+fn submit_fresh(
+    aggregator: &mut TestAggregator,
+    chain: &mut StateSnapshot,
+    generator: &mut FakeTxGenerator,
+    num_txs: usize,
+) -> Vec<FakeTx> {
+    (0..num_txs)
+        .map(|_| {
+            let fake = funded(chain, generator);
+            aggregator
+                .submit(fake.transaction.clone(), &*chain)
+                .expect("valid");
+            fake
         })
-        .collect();
-    transaction.output.body.actions_main = ActionList::new(actions).expect("a few actions");
-    transaction.proof = MockTxProver::new().prove(&transaction.output.tx_hash());
-    transaction
+        .collect()
 }
 
-/// `transaction` grown to the largest body admission accepts: [`MAX_TX_BODY_BYTES`] bytes.
-fn largest_admissible(transaction: Transaction) -> Transaction {
-    let full = [MAX_CELL_VALUE_BYTES; 3];
-    let probe = with_main_values(transaction.clone(), &[full[0], full[1], full[2], 1]);
-    let last_value_len = 1 + MAX_TX_BODY_BYTES - probe.output.body.encode().len();
-    with_main_values(transaction, &[full[0], full[1], full[2], last_value_len])
+fn hashes(fakes: &[FakeTx]) -> Vec<TxHash> {
+    fakes
+        .iter()
+        .map(|fake| fake.transaction.body.tx_hash())
+        .collect()
 }
 
-/// The hash of `output` under the batch tag. It checks that `close_batch` stored the hash of the
-/// output it closed, not the hash's definition: `ledger_core`'s
-/// `test_batch_hash_is_the_tagged_hash_of_the_flat_encoding` pins that against a preimage built
-/// byte by byte.
-fn expected_batch_hash(output: &BatchOutput) -> BatchHash {
-    BatchHash(LedgerHasher::hash(
-        DomainTag::new("SNPQ/BATCH/v0"),
-        &output.encode(),
-    ))
+fn close(aggregator: &mut TestAggregator, chain: &impl ChainView) -> ClosedBatch {
+    aggregator
+        .close_batch(chain)
+        .expect("closes")
+        .expect("a ready transaction")
 }
 
-fn close_all(aggregator: &mut Aggregator<BindingMock, SeededNamer>) -> Vec<ClosedBatch> {
-    std::iter::from_fn(|| aggregator.close_batch().expect("namer has room")).collect()
+fn close_all(aggregator: &mut TestAggregator, chain: &impl ChainView) -> Vec<ClosedBatch> {
+    let mut batches = Vec::new();
+    while let Some(batch) = aggregator.close_batch(chain).expect("closes") {
+        batches.push(batch);
+    }
+    batches
 }

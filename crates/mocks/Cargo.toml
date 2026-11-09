@@ -1,6 +1,6 @@
 [package]
 name = "mocks"
-description = "Test doubles for StarknetPQ: the binding mock proof system, a mock batch prover and producer, mock-proven fake transactions and single-defect corruptions. None is sound; only tests depend on this crate."
+description = "Test doubles for StarknetPQ: the binding mock proof system, a mock batch prover and producer, and transactions broken in exactly one way. None is sound; only tests depend on this crate."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,10 @@ publish.workspace = true
 
 [dependencies]
 aggregator = { path = "../aggregator" }
-fakes = { path = "../fakes" }
 ledger_core = { path = "../ledger_core" }
+
+[dev-dependencies]
+fakes = { path = "../fakes" }
 
 [lints]
 workspace = true

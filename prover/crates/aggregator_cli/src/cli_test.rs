@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 
-use circuit_proofs::{MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES};
+use circuit_proofs::MAX_PROVABLE_OUTPUT_BYTES;
+use ledger_core::output::MAX_BATCH_TXS;
 
 use crate::cli::{CliError, Command, USAGE, parse_args};
 use crate::demo::{DemoConfig, MAX_DEMO_TXS};
@@ -40,10 +41,10 @@ fn test_every_flag_sets_its_field() {
 #[test]
 fn test_counts_at_their_bounds_are_accepted() {
     assert_eq!(
-        parse_args(args(&["demo", "--txs", "10000", "--batch-size", "16"])),
+        parse_args(args(&["demo", "--txs", "10000", "--batch-size", "4096"])),
         Ok(Command::Demo(DemoConfig {
             num_txs: MAX_DEMO_TXS,
-            max_batch_txs: MAX_CIRCUIT_TXS,
+            max_batch_txs: MAX_BATCH_TXS,
             seed: 2026
         }))
     );
@@ -103,13 +104,13 @@ fn test_bad_command_lines_name_the_problem() {
         ),
         (
             &["demo", "--batch-size", "0"],
-            out_of_range("--batch-size", MAX_CIRCUIT_TXS, "0"),
-            "`--batch-size` must be between 1 and 16, got 0",
+            out_of_range("--batch-size", MAX_BATCH_TXS, "0"),
+            "`--batch-size` must be between 1 and 4096, got 0",
         ),
         (
-            &["demo", "--batch-size", "17"],
-            out_of_range("--batch-size", MAX_CIRCUIT_TXS, "17"),
-            "`--batch-size` must be between 1 and 16, got 17",
+            &["demo", "--batch-size", "4097"],
+            out_of_range("--batch-size", MAX_BATCH_TXS, "4097"),
+            "`--batch-size` must be between 1 and 4096, got 4097",
         ),
         (
             &["demo", "--fast", "1"],
@@ -155,8 +156,8 @@ fn test_numbers_too_large_for_a_u64_are_out_of_range() {
             "--batch-size",
             "99999999999999999999",
             1,
-            16,
-            "`--batch-size` must be between 1 and 16, got 99999999999999999999",
+            4096,
+            "`--batch-size` must be between 1 and 4096, got 99999999999999999999",
         ),
         (
             "--seed",
@@ -217,13 +218,13 @@ fn test_usage_states_the_bounds_the_parser_enforces() {
         defaults.num_txs
     )));
     assert!(USAGE.contains(&format!(
-        "1 to {MAX_CIRCUIT_TXS} (default {})",
+        "1 to {MAX_BATCH_TXS} (default {})",
         defaults.max_batch_txs
     )));
     assert!(USAGE.contains(&format!("(default {})", defaults.seed)));
     assert_eq!(MAX_PROVABLE_OUTPUT_BYTES, 256 * 1024);
     assert!(USAGE.contains("passes 256 KiB"));
-    assert_eq!(MAX_CIRCUIT_TXS, 16);
+    assert_eq!(MAX_BATCH_TXS, 4096);
 }
 
 fn args(line: &[&str]) -> Vec<OsString> {

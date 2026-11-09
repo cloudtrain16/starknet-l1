@@ -4,7 +4,7 @@ use core::fmt;
 use core::num::IntErrorKind;
 use std::ffi::OsString;
 
-use circuit_proofs::MAX_CIRCUIT_TXS;
+use ledger_core::output::MAX_BATCH_TXS;
 
 use crate::demo::{DemoConfig, MAX_DEMO_TXS};
 
@@ -12,18 +12,18 @@ use crate::demo::{DemoConfig, MAX_DEMO_TXS};
 pub const USAGE: &str = "\
 usage: pq-aggregator demo [--txs N] [--batch-size N] [--seed N]
 
-Runs the aggregator end to end on fake transactions, each with a real proof of the placeholder
-transaction circuit: admission, batching, real batch proofs from the stwo circuit prover that
-verify every transaction proof inside the batch circuit, the aggregator's self-check, and a
-producer that verifies each batch with the circuit verifier. On a 4-core machine each transaction
-takes 13 to 22 seconds to prove, and a batch about 13 seconds to prove for one transaction and 30
-for three, growing with its size (16 need about 30 GB of memory), plus its two verifications:
---txs 10000 takes days.
+Runs the aggregator end to end on fake transactions, each signed with ML-DSA-44 by a fresh fake
+account funded in an in-memory state: admission verifies each signature and checks each sender's
+nonce and balance at the anchor; each batch is signed by the aggregator, proven with the stwo
+circuit prover, checked by the aggregator, and verified by a producer with the circuit verifier.
+The batch circuit is a placeholder that proves only the batch hash; the prover checks the batch
+statement natively first. A batch of a few transactions proves in seconds; time and memory grow
+with the batch's bytes.
 
   --txs N         transactions to submit, 1 to 10000 (default 4)
-  --batch-size N  most transactions per batch, 1 to 16 (default 2), the most the batch circuit
-                  verifies; a batch also closes before its output passes 256 KiB
-  --seed N        seed for the fake transactions and fee notes (default 2026)";
+  --batch-size N  most transactions per batch, 1 to 4096 (default 2); a batch also closes before
+                  its output passes 256 KiB
+  --seed N        seed for the fake accounts, the aggregator's key and the anchor (default 2026)";
 
 /// A parsed command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         match demo_flag {
             DemoFlag::Txs => config.num_txs = parse_count(flag, value, 1, MAX_DEMO_TXS)?,
             DemoFlag::BatchSize => {
-                config.max_batch_txs = parse_count(flag, value, 1, MAX_CIRCUIT_TXS)?;
+                config.max_batch_txs = parse_count(flag, value, 1, MAX_BATCH_TXS)?;
             }
             DemoFlag::Seed => config.seed = parse_in_range(flag, value, 0, u64::MAX)?,
         }

@@ -1,11 +1,10 @@
-//! The demo end to end, with real proofs: it proves two transactions and two batches, which
-//! takes about a minute.
+//! The demo end to end, with real batch proofs: two signed transactions in two batches.
 
 use aggregator::BatchSeq;
 use aggregator_cli::{DemoConfig, run_demo};
 
 #[test]
-fn test_demo_proves_admits_batches_and_publishes_every_transaction() {
+fn test_demo_signs_admits_batches_proves_and_publishes_every_transaction() {
     let config = DemoConfig {
         num_txs: 2,
         max_batch_txs: 1,
@@ -27,22 +26,26 @@ fn test_demo_proves_admits_batches_and_publishes_every_transaction() {
     assert_eq!(lines.len(), 8, "{log}");
     for (line, tx_index) in [(0, 0), (1, 1)] {
         assert!(
-            lines[line].starts_with(&format!("transaction {tx_index}: proven in ")),
+            lines[line].starts_with(&format!("transaction {tx_index}: ")),
             "{}",
             lines[line]
         );
-        assert!(lines[line].ends_with("-byte proof)"), "{}", lines[line]);
+        assert!(
+            lines[line].ends_with("signed with a 2420-byte ML-DSA-44 signature"),
+            "{}",
+            lines[line]
+        );
     }
     assert_eq!(
         lines[2],
-        "admitted 2 transactions paying at least the price of 100, each proof checked with the \
-         circuit verifier"
+        "admitted 2 transactions paying at least the price of 100, each signature verified and \
+         each sender's nonce and balance checked at the anchor"
     );
     for (line, batch) in [(3, &summary.batches[0]), (5, &summary.batches[1])] {
         assert_eq!(
             lines[line],
             format!(
-                "batch {}: proving {} {} ({}-byte output)",
+                "batch {}: signed by the aggregator, proving {} {} ({}-byte output)",
                 batch.batch_seq.0,
                 batch.num_txs,
                 if batch.num_txs == 1 {

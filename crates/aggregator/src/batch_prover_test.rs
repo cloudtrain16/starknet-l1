@@ -1,14 +1,13 @@
+use std::error::Error;
+
 use crate::batch_prover::ProveError;
+use crate::batch_statement::StatementDefect;
 
 #[test]
 fn test_prove_error_messages() {
     assert_eq!(
-        ProveError::FalseStatement { tx_index: Some(2) }.to_string(),
-        "transaction 2 has no valid proof"
-    );
-    assert_eq!(
-        ProveError::FalseStatement { tx_index: None }.to_string(),
-        "batch statement is false"
+        ProveError::FalseStatement(StatementDefect::NonceMismatch { tx_index: 2 }).to_string(),
+        "batch statement is false: the sender's nonce does not match transaction 2"
     );
     assert_eq!(
         ProveError::OutputTooLarge {
@@ -37,4 +36,16 @@ fn test_prove_error_messages() {
         .to_string(),
         "proof of 1048577 bytes is over the proof cap of 1048576 bytes"
     );
+}
+
+#[test]
+fn test_a_false_statement_exposes_its_defect_as_source() {
+    let defect = StatementDefect::DuplicateSender { tx_index: 1 };
+    assert_eq!(
+        ProveError::FalseStatement(defect)
+            .source()
+            .and_then(|source| source.downcast_ref::<StatementDefect>()),
+        Some(&defect)
+    );
+    assert!(ProveError::ProvingFailed.source().is_none());
 }

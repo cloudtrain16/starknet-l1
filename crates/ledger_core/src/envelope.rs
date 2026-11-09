@@ -1,4 +1,4 @@
-//! Proof envelopes and the proof-carrying wire objects: transactions and batches.
+//! Proof envelopes and the proof-carrying wire object: the batch.
 //!
 //! The envelope says which proof system and program produced the proof, so a proof from one
 //! system can never verify under another. Verification itself is the [`ProofSystem`] trait.
@@ -6,18 +6,10 @@
 //! [`ProofSystem`]: crate::ProofSystem
 
 use crate::encoding::{BoundedBytes, Decode, DecodeError, Encode, Reader};
-use crate::hash::DIGEST_LEN;
-use crate::output::{BatchOutput, MAX_TX_OUTPUT_BYTES, ProgramId, TxOutput};
+use crate::output::{BatchOutput, ProgramId};
 
-/// Longest proof, in bytes. Circuit proofs run from about 173 KB (a transaction proof) to 546 KB
-/// (the largest batch proof); the mock proof is 32 bytes.
+/// Longest proof, in bytes. Circuit batch proofs are under 1 MB; the mock proof is 32 bytes.
 pub const MAX_PROOF_BYTES: usize = 1 << 20;
-
-/// Longest decodable [`Transaction`], in bytes: an output, the envelope header and a proof.
-/// Decoding enforces the output and proof caps, so no decoded transaction is longer, and code
-/// that receives raw requests can reject anything longer before decoding it. A transaction built
-/// in memory is not checked here and can encode longer, as [`MAX_TX_OUTPUT_BYTES`] explains.
-pub const MAX_TRANSACTION_BYTES: usize = MAX_TX_OUTPUT_BYTES + 1 + DIGEST_LEN + 4 + MAX_PROOF_BYTES;
 
 /// Proof bytes, at most [`MAX_PROOF_BYTES`].
 pub type ProofBytes = BoundedBytes<MAX_PROOF_BYTES>;
@@ -92,40 +84,11 @@ impl Decode for ProofEnvelope {
     }
 }
 
-/// A transaction: a proof of the transaction program and its output.
-/// Identified by `output.tx_hash()`, never by the proof bytes. The derived equality and `Hash`
-/// compare the whole value, proof included, so two proofs of one output are unequal values of
-/// the same transaction: key maps and deduplication on the tx_hash, not on `Transaction`.
-///
-/// Encoded as `output || proof`, with no framing between them.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Transaction {
-    pub output: TxOutput,
-    pub proof: ProofEnvelope,
-}
-
-impl Encode for Transaction {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        self.output.encode_to(out);
-        self.proof.encode_to(out);
-    }
-}
-
-impl Decode for Transaction {
-    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            output: TxOutput::decode_from(reader)?,
-            proof: ProofEnvelope::decode_from(reader)?,
-        })
-    }
-}
-
 /// A batch: a proof of the batch program and its output.
 ///
-/// Encoded as `output || proof`, with no framing between them. Unlike [`Transaction`], a batch
-/// has no pre-decode byte cap: decoding is bounded by the per-field caps (at most
-/// `MAX_BATCH_TXS` bodies of at most `MAX_TX_BODY_BYTES` each, and a proof of at most
-/// [`MAX_PROOF_BYTES`]), about 269 MB in all. A consumer reading batches off the network caps the
+/// Encoded as `output || proof`, with no framing between them. A batch has no pre-decode byte
+/// cap: decoding is bounded by the per-field caps (at most `MAX_BATCH_TXS` bodies of at most
+/// `MAX_TX_BODY_BYTES` each, and a proof of at most [`MAX_PROOF_BYTES`]), about 72 MB in all. A consumer reading batches off the network caps the
 /// request itself; the protocol does not fix that cap yet.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Batch {

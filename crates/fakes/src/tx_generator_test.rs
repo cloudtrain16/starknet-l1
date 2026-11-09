@@ -1,62 +1,58 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-use ledger_core::{Address, Amount, Digest, Encode, ServerAction, TxOutput, decode_exact};
+use ledger_core::{Address, Amount, Digest, Nonce, required_balance};
 
-use crate::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
+use crate::{FakeTxGenerator, MAX_FAKE_PRICE, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE, funded_record};
 
 #[test]
-fn test_generated_outputs_have_the_fee_part_shape() {
+fn test_generated_transactions_are_authorized_bound_and_funded_exactly() {
     let mut generator = FakeTxGenerator::new(8, aggregator());
-    for _ in 0..50 {
-        let output = generator.output();
-        let fee_actions = output.body.actions_fee.as_slice();
+    for _ in 0..20 {
+        let fake = generator.transaction().expect("signs");
+        let body = &fake.transaction.body;
+        assert_eq!(body.aggregator, aggregator());
+        assert_eq!(
+            fake.transaction.authorization.public_key.address(),
+            body.sender
+        );
+        assert_eq!(
+            fake.transaction
+                .authorization
+                .verify_tx(&body.sender, &body.tx_hash()),
+            Ok(())
+        );
+        assert_eq!(fake.sender_record.nonce, body.nonce);
+        assert_eq!(Some(fake.sender_record.balance), required_balance(body));
+        assert_eq!(fake.sender_record.definition, None);
+    }
+}
+
+#[test]
+fn test_generated_bodies_stay_within_the_documented_ranges() {
+    let mut generator = FakeTxGenerator::new(8, aggregator());
+    for _ in 0..200 {
+        let body = generator.body(Address(Digest([1; 32])));
+        assert!(*body.nonce <= 3, "nonce {}", body.nonce);
         assert!(
-            (1..=3).contains(&fee_actions.len()),
-            "{} fee actions",
-            fee_actions.len()
+            (*MIN_FAKE_FEE_AGG..=999).contains(&*body.fee_agg),
+            "fee {}",
+            body.fee_agg
         );
         assert!(
-            fee_actions
-                .iter()
-                .all(|action| matches!(action, ServerAction::WriteOnce { .. })),
-            "fee actions {fee_actions:?}"
+            (MIN_FAKE_PRICE..=MAX_FAKE_PRICE).contains(&body.price),
+            "price {}",
+            body.price
         );
         assert!(
-            output.body.actions_main.len() <= 3,
-            "{} main actions",
-            output.body.actions_main.len()
+            body.transfers.len() <= 3,
+            "{} transfers",
+            body.transfers.len()
         );
-        // One or two 1-byte values, then optionally one 16-byte value.
-        let fee_value_lens: Vec<usize> = fee_actions.iter().map(value_len).collect();
-        let (num_one_byte, rest) = match fee_value_lens.as_slice() {
-            [rest @ .., 16] => (fee_value_lens.len() - 1, rest),
-            all => (all.len(), all),
-        };
-        assert!(
-            (1..=2).contains(&num_one_byte),
-            "fee values {fee_value_lens:?}"
-        );
-        assert!(
-            rest.iter().all(|len| *len == 1),
-            "fee values {fee_value_lens:?}"
-        );
-        for action in output.body.actions_main.as_slice() {
-            match action {
-                ServerAction::WriteOnce { value, .. } => {
-                    let value_len = value.as_slice().len();
-                    assert!(
-                        (1..=48).contains(&value_len),
-                        "main value of {value_len} bytes"
-                    );
-                }
-                ServerAction::AppendToVec { entry, .. } => {
-                    let entry_len = entry.as_slice().len();
-                    assert!(
-                        (32..=255).contains(&entry_len),
-                        "entry of {entry_len} bytes"
-                    );
-                }
-            }
+        for transfer in body.transfers.as_slice() {
+            assert!((1..=10_000).contains(&*transfer.amount), "{transfer:?}");
+        }
+        if let Some(definition) = &body.definition {
+            assert!((16..=128).contains(&definition.len()), "{definition:?}");
         }
     }
 }
@@ -64,100 +60,85 @@ fn test_generated_outputs_have_the_fee_part_shape() {
 #[test]
 fn test_generator_produces_every_shape_it_documents() {
     let mut generator = FakeTxGenerator::new(8, aggregator());
-    let mut fee_shapes: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
-    let mut main_action_counts: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut num_main_write_once = 0;
-    let mut num_main_append = 0;
-    for _ in 0..50 {
-        let output = generator.output();
-        let fee_value_lens: Vec<usize> = output
-            .body
-            .actions_fee
-            .as_slice()
-            .iter()
-            .map(value_len)
-            .collect();
-        *fee_shapes.entry(fee_value_lens).or_default() += 1;
-        let main_actions = output.body.actions_main.as_slice();
-        *main_action_counts.entry(main_actions.len()).or_default() += 1;
-        for action in main_actions {
-            match action {
-                ServerAction::WriteOnce { .. } => num_main_write_once += 1,
-                ServerAction::AppendToVec { .. } => num_main_append += 1,
-            }
+    let mut nonces = BTreeSet::new();
+    let mut transfer_counts = BTreeSet::new();
+    let mut prices = BTreeSet::new();
+    let (mut num_with_definition, mut num_without_definition) = (0, 0);
+    for _ in 0..200 {
+        let body = generator.body(Address(Digest([1; 32])));
+        nonces.insert(*body.nonce);
+        transfer_counts.insert(body.transfers.len());
+        prices.insert(*body.price);
+        match body.definition {
+            Some(_) => num_with_definition += 1,
+            None => num_without_definition += 1,
         }
     }
-    // Pinned for seed 8: every fee-part shape (value lengths), every main-part action count and
-    // both main-part action kinds occur.
-    assert_eq!(
-        fee_shapes,
-        BTreeMap::from([
-            (vec![1], 10),
-            (vec![1, 1], 15),
-            (vec![1, 1, 16], 13),
-            (vec![1, 16], 12),
-        ])
-    );
-    assert_eq!(
-        main_action_counts,
-        BTreeMap::from([(0, 14), (1, 15), (2, 12), (3, 9)])
-    );
-    assert_eq!((num_main_write_once, num_main_append), (34, 32));
+    assert_eq!(nonces, BTreeSet::from([0, 1, 2, 3]));
+    assert_eq!(transfer_counts, BTreeSet::from([0, 1, 2, 3]));
+    assert_eq!(prices, (1..=10).collect());
+    assert!(num_with_definition > 0 && num_without_definition > num_with_definition);
 }
 
 #[test]
-fn test_generated_fees_stay_in_their_documented_ranges() {
+fn test_every_transaction_comes_from_a_fresh_account() {
     let mut generator = FakeTxGenerator::new(8, aggregator());
-    let fees: Vec<(u128, u128)> = (0..500)
+    let senders: HashSet<Address> = (0..20)
         .map(|_| {
-            let body = generator.output().body;
-            (*body.fee_agg, *body.fee_cong)
+            generator
+                .transaction()
+                .expect("signs")
+                .transaction
+                .body
+                .sender
         })
         .collect();
-    assert_eq!(MIN_FAKE_FEE_AGG, Amount(100));
-    for (fee_agg, fee_cong) in &fees {
-        assert!((100..=999).contains(fee_agg), "aggregator fee {fee_agg}");
-        assert!((1..=10_000).contains(fee_cong), "congestion fee {fee_cong}");
-    }
-    // Pinned for seed 8, so a change to either draw fails even while it stays in range.
-    assert_eq!(
-        fees[..4],
-        [(694, 9744), (433, 6745), (510, 8087), (830, 2657)]
+    assert_eq!(senders.len(), 20);
+}
+
+#[test]
+fn test_same_seed_reproduces_and_another_seed_differs() {
+    let first: Vec<_> = (0..3)
+        .map({
+            let mut generator = FakeTxGenerator::new(8, aggregator());
+            move |_| generator.transaction().expect("signs")
+        })
+        .collect();
+    let again: Vec<_> = (0..3)
+        .map({
+            let mut generator = FakeTxGenerator::new(8, aggregator());
+            move |_| generator.transaction().expect("signs")
+        })
+        .collect();
+    let other = FakeTxGenerator::new(9, aggregator())
+        .transaction()
+        .expect("signs");
+    assert_eq!(first, again);
+    assert_ne!(
+        first[0].transaction.body.sender,
+        other.transaction.body.sender
     );
 }
 
 #[test]
-fn test_generated_outputs_are_distinct() {
-    let mut generator = FakeTxGenerator::new(9, aggregator());
-    let tx_hashes: HashSet<_> = (0..200).map(|_| generator.output().tx_hash()).collect();
-    assert_eq!(tx_hashes.len(), 200);
+fn test_transaction_for_binds_to_the_given_aggregator() {
+    let other = Address(Digest([0x5e; 32]));
+    let mut generator = FakeTxGenerator::new(8, aggregator());
+    let fake = generator.transaction_for(other).expect("signs");
+    assert_eq!(fake.transaction.body.aggregator, other);
+    assert_eq!(generator.aggregator(), aggregator());
 }
 
 #[test]
-fn test_same_seed_gives_the_same_outputs() {
-    let mut first = FakeTxGenerator::new(42, aggregator());
-    let mut second = FakeTxGenerator::new(42, aggregator());
-    for _ in 0..20 {
-        assert_eq!(first.output(), second.output());
-    }
-}
-
-#[test]
-fn test_generated_outputs_round_trip_through_the_encoding() {
-    let mut generator = FakeTxGenerator::new(10, aggregator());
-    for _ in 0..20 {
-        let output = generator.output();
-        assert_eq!(decode_exact::<TxOutput>(&output.encode()), Ok(output));
-    }
+fn test_funded_record_is_none_when_the_required_balance_overflows() {
+    let mut body = FakeTxGenerator::new(8, aggregator()).body(Address(Digest([1; 32])));
+    body.nonce = Nonce(5);
+    let record = funded_record(&body).expect("small amounts");
+    assert_eq!(record.nonce, Nonce(5));
+    body.fee_agg = Amount(u128::MAX);
+    assert_eq!(funded_record(&body), None);
 }
 
 fn aggregator() -> Address {
     Address(Digest([0xa9; 32]))
-}
-
-fn value_len(action: &ServerAction) -> usize {
-    match action {
-        ServerAction::WriteOnce { value, .. } => value.as_slice().len(),
-        ServerAction::AppendToVec { entry, .. } => entry.as_slice().len(),
-    }
 }

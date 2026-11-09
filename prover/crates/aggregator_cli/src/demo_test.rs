@@ -1,10 +1,11 @@
 use std::error::Error as _;
 use std::io::{self, Write};
 
-use circuit_proofs::{MAX_CIRCUIT_TXS, TxProofSizeError};
-use ledger_core::MAX_PROOF_BYTES;
+use aggregator::CloseError;
+use ledger_core::output::MAX_BATCH_TXS;
+use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SigningError};
 
-use crate::demo::{DemoConfig, DemoError, DemoSummary, MAX_DEMO_TXS, noun, run_demo};
+use crate::demo::{DemoConfig, DemoError, DemoSummary, MAX_DEMO_TXS, derive, noun, run_demo};
 
 #[test]
 fn test_log_nouns_are_singular_only_for_one() {
@@ -14,17 +15,29 @@ fn test_log_nouns_are_singular_only_for_one() {
 }
 
 #[test]
-fn test_oversized_transaction_proof_error_names_the_cause() {
-    let too_large = TxProofSizeError {
-        proof_bytes: MAX_PROOF_BYTES + 1,
-    };
-    let error = DemoError::TxProof(too_large);
+fn test_signing_and_closing_errors_name_their_cause() {
+    let error = DemoError::Signing(SigningError);
     assert_eq!(
         error.to_string(),
-        format!("transaction not proven: {too_large}")
+        "transaction not signed: ML-DSA signing found no signature"
     );
-    let source = error.source().expect("the oversized proof");
-    assert_eq!(source.downcast_ref::<TxProofSizeError>(), Some(&too_large));
+    let source = error.source().expect("the signing error");
+    assert_eq!(source.downcast_ref::<SigningError>(), Some(&SigningError));
+    let error = DemoError::Close(CloseError::SequenceExhausted);
+    assert_eq!(
+        error.to_string(),
+        "batch not closed: batch sequence numbers exhausted"
+    );
+}
+
+#[test]
+fn test_seed_derivations_are_the_tagged_hash_of_the_seed_and_purpose() {
+    let mut preimage = 7u64.to_le_bytes().to_vec();
+    preimage.extend_from_slice(b"anchor");
+    assert_eq!(
+        derive(7, b"anchor"),
+        LedgerHasher::hash(DomainTag::new("SNPQ/DEMO-SEED/v0"), &preimage).0
+    );
 }
 
 #[test]
@@ -68,9 +81,9 @@ fn test_empty_demo_publishes_nothing() {
     );
     assert_eq!(
         String::from_utf8(log).expect("the log is UTF-8"),
-        "admitted 0 transactions paying at least the price of 100, each proof checked with the \
-         circuit verifier\npublished 0 batches holding 0 transactions; the producer verified \
-         every batch proof with the circuit verifier\n"
+        "admitted 0 transactions paying at least the price of 100, each signature verified and \
+         each sender's nonce and balance checked at the anchor\npublished 0 batches holding 0 \
+         transactions; the producer verified every batch proof with the circuit verifier\n"
     );
 }
 
@@ -86,11 +99,11 @@ fn test_demo_over_the_transaction_guard_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "max_batch_txs must be at most MAX_CIRCUIT_TXS")]
-fn test_demo_batches_larger_than_the_circuit_verifies_are_rejected() {
+#[should_panic(expected = "max_batch_txs must be between 1 and MAX_BATCH_TXS")]
+fn test_demo_batches_larger_than_a_batch_output_holds_are_rejected() {
     let config = DemoConfig {
         num_txs: 1,
-        max_batch_txs: MAX_CIRCUIT_TXS + 1,
+        max_batch_txs: MAX_BATCH_TXS + 1,
         seed: 7,
     };
     let _ = run_demo(&config, &mut Vec::new());

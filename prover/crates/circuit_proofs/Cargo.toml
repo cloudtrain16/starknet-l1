@@ -1,6 +1,6 @@
 [package]
 name = "circuit_proofs"
-description = "The StarknetPQ circuit proof system: transaction and batch circuits, their prover and verifier, on the stwo circuit prover."
+description = "The StarknetPQ circuit proof system: the placeholder batch circuit, its prover and its verifier, on the stwo circuit prover."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 aggregator.workspace = true
 circuit-common.workspace = true
-circuit-multiverifier.workspace = true
 circuit-prover.workspace = true
 circuit-serialize.workspace = true
 circuit-verifier.workspace = true

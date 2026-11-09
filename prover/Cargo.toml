@@ -25,7 +25,6 @@ mocks = { path = "../crates/mocks" }
 blake2 = "0.10.6"
 
 # The public proving repo, pinned to one revision. Every crate below must use the same `rev`.
-circuit-multiverifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf", features = ["prover"] }
 circuit-prover = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
@@ -59,10 +58,20 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.circuit-common]
 opt-level = 3
-# The in-circuit verifier of transaction proofs is built for every batch.
+# The circuit verifier checks every batch proof.
 [profile.dev.package.circuit-verifier]
 opt-level = 3
 [profile.dev.package.circuits-stark-verifier]
 opt-level = 3
-[profile.dev.package.circuit-multiverifier]
+# Tests and the demo generate ML-DSA keys and sign and verify transactions; see the root
+# workspace's profile.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.hybrid-array]
 opt-level = 3

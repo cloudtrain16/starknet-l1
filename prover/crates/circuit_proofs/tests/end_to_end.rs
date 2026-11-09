@@ -1,56 +1,69 @@
-//! Real batch proofs end to end: two transactions are proven with the transaction circuit,
-//! admitted, batched, proven with the batch circuit, published and verified. It takes about a
-//! minute.
+//! Real batch proofs end to end: two signed transactions are admitted, batched against an
+//! anchored state, signed by the aggregator, proven with the batch circuit, published and
+//! verified; a proof verifies for its own batch only.
 
 use aggregator::{
-    Aggregator, AggregatorConfig, BatchNetwork, BatchProver, BatchProvingJob, BatchSeq,
-    ClosedBatch, FeeNoteNamer, NetworkError, ProveError, PublishedBatch, SeededNamer,
+    Aggregator, AggregatorConfig, BatchNetwork, BatchProver, BatchSeq, NetworkError, ProveError,
+    PublishedBatch, StateSnapshot, StatementDefect,
 };
 use circuit_proofs::{
     CircuitBatchProver, CircuitProofSystem, MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program,
-    circuit_allowed_programs, prove_tx, verify_batch_proof,
+    circuit_allowed_programs, verify_batch_proof,
 };
-use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
 use ledger_core::{
-    Address, Batch, BatchOutput, CellId, Digest, ProofEnvelope, ProofError, ProofSystem,
-    ProofSystemId, Transaction,
+    AuthorizationError, BLOCK_GAS_LIMIT, Batch, BatchOutput, Digest, ProofError, ProofSystem,
+    ProofSystemId, SigningKey, StateRoot,
 };
 
-const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
-const NAMER_SEED: [u8; 32] = [0x31; 32];
+const ANCHOR: StateRoot = StateRoot(Digest([0x99; 32]));
 
 /// The first byte after the 16-byte channel salt, where the serializer writes the trace
 /// commitment today. The tamper test does not depend on that layout: a flipped bit anywhere in
 /// the proof must be rejected.
 const TRACE_ROOT_OFFSET: usize = 16;
 
-type CircuitAggregator = Aggregator<CircuitProofSystem, SeededNamer>;
-
 #[test]
-fn test_proven_transactions_are_batched_proven_published_and_verified() {
-    let mut aggregator = aggregator(2);
-    let mut generator = FakeTxGenerator::new(7, AGGREGATOR);
+fn test_signed_transactions_are_batched_proven_published_and_verified() {
+    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let aggregator_address = signing_key.address();
+    let mut aggregator = Aggregator::new(
+        AggregatorConfig {
+            price_per_tx: MIN_FAKE_FEE_AGG,
+            allowed_programs: circuit_allowed_programs(),
+            max_pool_txs: 100,
+            max_batch_txs: 2,
+            max_batch_output_bytes: MAX_PROVABLE_OUTPUT_BYTES,
+            max_batch_gas: BLOCK_GAS_LIMIT,
+        },
+        CircuitProofSystem,
+        signing_key,
+    );
+    let mut chain = StateSnapshot::new(ANCHOR, MIN_FAKE_PRICE);
+    let mut generator = FakeTxGenerator::new(7, aggregator_address);
     for _ in 0..2 {
-        let output = generator.output();
-        let tx = Transaction {
-            proof: prove_tx(&output.tx_hash()).expect("a transaction proof fits the proof cap"),
-            output,
-        };
+        let fake = generator.transaction().expect("signs");
+        chain.set_account(fake.transaction.body.sender, fake.sender_record);
         aggregator
-            .submit(tx)
-            .expect("a proven transaction is admitted");
+            .submit(fake.transaction, &chain)
+            .expect("a signed, funded transaction is admitted");
     }
     let batch = aggregator
-        .close_batch()
-        .expect("namer has room")
-        .expect("pool is not empty");
+        .close_batch(&chain)
+        .expect("closes")
+        .expect("two ready transactions");
 
-    // The second transaction carrying the first one's proof is a false statement.
+    // Each transaction carrying the other's authorization is a false statement.
     let mut swapped = batch.clone();
-    swapped.tx_proofs[1] = swapped.tx_proofs[0].clone();
+    swapped.authorizations.swap(0, 1);
     assert_eq!(
-        prove(&aggregator, &swapped),
-        Err(ProveError::FalseStatement { tx_index: Some(1) })
+        CircuitBatchProver.prove(&swapped),
+        Err(ProveError::FalseStatement(StatementDefect::Unauthorized {
+            tx_index: 0,
+            error: AuthorizationError::KeyMismatch {
+                key_address: batch.output.txs()[1].sender
+            }
+        }))
     );
 
     let batch_hash = batch.output.batch_hash();
@@ -71,21 +84,25 @@ fn test_proven_transactions_are_batched_proven_published_and_verified() {
     };
     assert_eq!(sent.proof.system, ProofSystemId::StwoCircuit);
     assert_eq!(sent.proof.program, batch_circuit_program());
+    assert_eq!(*sent.output.anchor(), ANCHOR);
     let allowed = circuit_allowed_programs();
     assert_eq!(
         CircuitProofSystem.verify_batch(&sent.proof, &sent.output, &allowed),
         Ok(())
     );
 
-    // Another batch of the same length (so the same circuit), and one of another length.
-    let same_length = with_note_cell(&sent.output, CellId(Digest([0xcc; 32])));
-    let other_length = BatchOutput::new(
-        AGGREGATOR,
-        *sent.output.note_fee(),
-        sent.output.txs()[..1].to_vec(),
+    // The same transactions at another anchor (the same length, so the same circuit), and a batch
+    // of another length.
+    let other_anchor = BatchOutput::new(
+        aggregator_address,
+        StateRoot(Digest([0x98; 32])),
+        sent.output.txs().to_vec(),
     )
-    .expect("one transaction");
-    for other in [&same_length, &other_length] {
+    .expect("same transactions");
+    let other_length =
+        BatchOutput::new(aggregator_address, ANCHOR, sent.output.txs()[..1].to_vec())
+            .expect("one transaction");
+    for other in [&other_anchor, &other_length] {
         assert_eq!(
             CircuitProofSystem.verify_batch(&sent.proof, other, &allowed),
             Err(ProofError::StatementMismatch)
@@ -118,37 +135,6 @@ fn test_proven_transactions_are_batched_proven_published_and_verified() {
         verify_batch_proof(&extended, &sent.output),
         Err(ProofError::Malformed)
     );
-}
-
-fn aggregator(max_batch_txs: usize) -> CircuitAggregator {
-    let config = AggregatorConfig {
-        address: AGGREGATOR,
-        price_per_tx: MIN_FAKE_FEE_AGG,
-        allowed_programs: circuit_allowed_programs(),
-        max_pool_txs: 100,
-        max_batch_txs,
-        max_batch_output_bytes: MAX_PROVABLE_OUTPUT_BYTES,
-    };
-    Aggregator::new(
-        config,
-        CircuitProofSystem,
-        SeededNamer::new(NAMER_SEED, AGGREGATOR),
-    )
-}
-
-fn prove(aggregator: &CircuitAggregator, batch: &ClosedBatch) -> Result<ProofEnvelope, ProveError> {
-    let witness = aggregator.namer().witness(batch.batch_seq);
-    CircuitBatchProver.prove(&BatchProvingJob {
-        batch,
-        fee_note_witness: &witness,
-    })
-}
-
-/// `output` with its fee note's cell replaced by `cell`: the same length, another batch hash.
-fn with_note_cell(output: &BatchOutput, cell: CellId) -> BatchOutput {
-    let mut note = *output.note_fee();
-    note.cell = cell;
-    BatchOutput::new(*output.aggregator(), note, output.txs().to_vec()).expect("same transactions")
 }
 
 /// A batch network that keeps every batch it is sent.

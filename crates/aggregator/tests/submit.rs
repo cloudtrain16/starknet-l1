@@ -1,127 +1,145 @@
-//! Admission: every rejection path with its exact error and code, and the ordering that runs every
-//! cheap check before the proof verification, so invalid proofs cost no verification.
+//! Admission: every rejection path with its exact error and code, one transaction per sender
+//! (replacement and transactions in flight), and the ordering that runs every other check before
+//! the signature verification, so an invalid transaction costs no verification.
 
 use aggregator::{
-    Admission, AdmissionError, Aggregator, AggregatorConfig, FeePartDefect, MalformedReason,
-    SeededNamer,
+    Admission, AdmissionError, Aggregator, AggregatorConfig, BatchSeq, ChainView,
+    MIN_BATCH_OUTPUT_BYTES, MalformedReason, StateSnapshot,
 };
-use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
-use ledger_core::ProofError;
-use ledger_core::envelope::{MAX_PROOF_BYTES, MAX_TRANSACTION_BYTES};
-use ledger_core::output::{MAX_CELL_VALUE_BYTES, MAX_TX_BODY_BYTES, MAX_TX_OUTPUT_BYTES};
+use fakes::{
+    FakeAccount, FakeTx, FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE, funded_record,
+};
+use ledger_core::output::{MAX_DEFINITION_BYTES, MAX_RECIPIENTS};
 use ledger_core::{
-    ActionList, Address, Amount, CellId, CellValue, DecodeError, Digest, Encode, ProgramId,
-    ProofBytes, ProofEnvelope, ServerAction, Transaction, TxHash,
+    AccountRecord, Address, Amount, AuthorizationError, BLOCK_GAS_LIMIT, DecodeError, Definition,
+    Digest, Encode, MAX_TRANSACTION_BYTES, Nonce, SigningKey, StateRoot, Transaction, Transfer,
+    Transfers, TxBody, required_balance,
 };
-use mocks::MockTransactions;
 use mocks::{
-    CountingProofSystem, with_empty_fee_part, with_fee_agg, with_proof_of, with_repeated_fee_cell,
-    with_tampered_proof, with_unknown_program,
+    BindingMock, mock_allowed_programs, with_authorization_of, with_malformed_signature,
+    with_tampered_signature,
 };
-use mocks::{MockTxProver, mock_allowed_programs};
 
-const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
-const OTHER_AGGREGATOR: Address = Address(Digest([0x5e; 32]));
-
-type TestAggregator = Aggregator<CountingProofSystem, SeededNamer>;
+type TestAggregator = Aggregator<BindingMock>;
 
 #[test]
 fn test_valid_transactions_are_pooled_in_arrival_order() {
-    let (mut aggregator, proof_system) = aggregator();
-    let mut generator = generator();
-    let transactions: Vec<Transaction> = (0..10).map(|_| generator.transaction()).collect();
-    for tx in &transactions {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fakes: Vec<FakeTx> = (0..10)
+        .map(|_| funded(&mut chain, &mut generator))
+        .collect();
+    for fake in &fakes {
         assert_eq!(
-            aggregator.submit(tx.clone()),
+            aggregator.submit(fake.transaction.clone(), &chain),
             Ok(Admission::Pooled {
-                tx_hash: tx.output.tx_hash()
+                tx_hash: fake.transaction.body.tx_hash()
             })
         );
     }
-    let pooled_hashes: Vec<TxHash> = aggregator
+    let pooled: Vec<_> = aggregator
         .pool()
         .iter()
         .map(|pooled| pooled.tx_hash)
         .collect();
-    let submitted_hashes: Vec<TxHash> = transactions.iter().map(|tx| tx.output.tx_hash()).collect();
-    assert_eq!(pooled_hashes, submitted_hashes);
-    assert_eq!(proof_system.num_tx_verifications(), 10);
+    let submitted: Vec<_> = fakes
+        .iter()
+        .map(|fake| fake.transaction.body.tx_hash())
+        .collect();
+    assert_eq!(pooled, submitted);
+    assert_eq!(aggregator.num_authorizations_verified(), 10);
 }
 
 #[test]
 fn test_encoded_transactions_are_admitted() {
-    let (mut aggregator, _) = aggregator();
-    let tx = generator().transaction();
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
     assert_eq!(
-        aggregator.submit_bytes(&tx.encode()),
+        aggregator.submit_bytes(&fake.transaction.encode(), &chain),
         Ok(Admission::Pooled {
-            tx_hash: tx.output.tx_hash()
+            tx_hash: fake.transaction.body.tx_hash()
+        })
+    );
+}
+
+#[test]
+fn test_largest_transaction_is_admitted_from_its_encoding() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let account = generator.account();
+    let body = TxBody {
+        transfers: Transfers::new(
+            (0..MAX_RECIPIENTS)
+                .map(|index| Transfer {
+                    recipient: Address(Digest([u8::try_from(index).expect("< 16"); 32])),
+                    amount: Amount(1),
+                })
+                .collect(),
+        )
+        .expect("at the cap"),
+        definition: Some(Definition::new(vec![7; MAX_DEFINITION_BYTES]).expect("at the cap")),
+        ..generator.body(account.address())
+    };
+    let transaction = account.sign(body).expect("signs");
+    fund_body(&mut chain, &transaction.body);
+    let bytes = transaction.encode();
+    assert_eq!(bytes.len(), MAX_TRANSACTION_BYTES);
+    assert_eq!(
+        aggregator.submit_bytes(&bytes, &chain),
+        Ok(Admission::Pooled {
+            tx_hash: transaction.body.tx_hash()
         })
     );
 }
 
 #[test]
 fn test_resubmitting_a_pooled_transaction_returns_its_status_without_reverifying() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = generator().transaction();
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
     aggregator
-        .submit(tx.clone())
+        .submit(fake.transaction.clone(), &chain)
         .expect("first submission is admitted");
+    // Even with a tampered signature: the pool keeps the authorization it verified.
     assert_eq!(
-        aggregator.submit(tx.clone()),
+        aggregator.submit(with_tampered_signature(fake.transaction.clone()), &chain),
         Ok(Admission::AlreadyPooled {
-            tx_hash: tx.output.tx_hash()
+            tx_hash: fake.transaction.body.tx_hash()
         })
     );
     assert_eq!(aggregator.pool().len(), 1);
-    assert_eq!(proof_system.num_tx_verifications(), 1);
-}
-
-#[test]
-fn test_resubmitting_a_pooled_output_with_a_tampered_proof_keeps_the_verified_proof() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = generator().transaction();
-    aggregator
-        .submit(tx.clone())
-        .expect("first submission is admitted");
-    assert_eq!(
-        aggregator.submit(with_tampered_proof(tx.clone())),
-        Ok(Admission::AlreadyPooled {
-            tx_hash: tx.output.tx_hash()
-        })
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 1);
-    let pooled_proofs: Vec<&ProofEnvelope> = aggregator
+    assert_eq!(aggregator.num_authorizations_verified(), 1);
+    let pooled: Vec<&Transaction> = aggregator
         .pool()
         .iter()
-        .map(|pooled| &pooled.transaction.proof)
+        .map(|pooled| &pooled.transaction)
         .collect();
-    assert_eq!(pooled_proofs, vec![&tx.proof]);
+    assert_eq!(pooled, vec![&fake.transaction]);
 }
 
 #[test]
-fn test_resubmitting_a_pooled_output_under_a_disallowed_program_is_rejected() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = generator().transaction();
+fn test_resubmitting_a_pooled_transaction_the_anchor_shows_stale_evicts_it() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
     aggregator
-        .submit(tx.clone())
+        .submit(fake.transaction.clone(), &chain)
         .expect("first submission is admitted");
-    let rogue = ProgramId(Digest([0x0b; 32]));
-    let resubmission = with_unknown_program(tx, rogue);
-    let error = aggregator
-        .submit(resubmission)
-        .expect_err("the program check runs before the pool lookup");
-    assert_eq!(error, AdmissionError::UnsupportedProof { program: rogue });
-    assert_eq!(error.code(), 1003);
-    assert_eq!(aggregator.pool().len(), 1);
-    assert_eq!(proof_system.num_tx_verifications(), 1);
+    let nonce = fake.transaction.body.nonce;
+    let mut record = fake.sender_record.clone();
+    record.nonce = Nonce(*nonce + 1);
+    chain.set_account(fake.transaction.body.sender, record);
+    assert_eq!(
+        aggregator.submit(fake.transaction, &chain),
+        Err(AdmissionError::NonceUsed {
+            nonce,
+            expected: Nonce(*nonce + 1)
+        })
+    );
+    assert!(aggregator.pool().is_empty());
 }
 
 #[test]
 fn test_oversized_request_is_rejected_before_decoding() {
-    let (mut aggregator, proof_system) = aggregator();
+    let (mut aggregator, chain, _) = setup();
     let error = aggregator
-        .submit_bytes(&vec![0; MAX_TRANSACTION_BYTES + 1])
+        .submit_bytes(&vec![0; MAX_TRANSACTION_BYTES + 1], &chain)
         .expect_err("too large");
     assert_eq!(
         error,
@@ -130,22 +148,22 @@ fn test_oversized_request_is_rejected_before_decoding() {
         })
     );
     assert_eq!(error.code(), 1001);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
 }
 
 #[test]
 fn test_undecodable_request_is_malformed() {
-    let (mut aggregator, _) = aggregator();
-    let mut bytes = generator().transaction().encode();
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let mut bytes = funded(&mut chain, &mut generator).transaction.encode();
     bytes.push(0);
     assert_eq!(
-        aggregator.submit_bytes(&bytes),
+        aggregator.submit_bytes(&bytes, &chain),
         Err(AdmissionError::Malformed(MalformedReason::Decode(
             DecodeError::TrailingBytes { num_bytes: 1 }
         )))
     );
     assert_eq!(
-        aggregator.submit_bytes(&[1, 2, 3]),
+        aggregator.submit_bytes(&[1, 2, 3], &chain),
         Err(AdmissionError::Malformed(MalformedReason::Decode(
             DecodeError::UnexpectedEnd {
                 needed: 32,
@@ -156,425 +174,554 @@ fn test_undecodable_request_is_malformed() {
 }
 
 #[test]
-fn test_oversized_output_is_malformed() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = oversized_output_transaction(generator().transaction());
-    let output_len = tx.output.encode().len();
-    assert!(output_len > MAX_TX_OUTPUT_BYTES);
-    assert_eq!(
-        aggregator.submit(tx),
-        Err(AdmissionError::Malformed(MalformedReason::OutputTooLarge {
-            len: output_len
-        }))
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_oversized_output_is_reported_before_the_binding() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = oversized_output_transaction(generator().transaction_for(OTHER_AGGREGATOR));
-    let output_len = tx.output.encode().len();
-    let error = aggregator.submit(tx).expect_err("both defects");
-    assert_eq!(
-        error,
-        AdmissionError::Malformed(MalformedReason::OutputTooLarge { len: output_len })
-    );
-    assert_eq!(error.code(), 1001);
-    assert_eq!(
-        error.to_string(),
-        format!("output is {output_len} bytes, above the cap {MAX_TX_OUTPUT_BYTES}")
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_admission_errors_expose_only_their_wrapped_cause_as_source() {
-    use std::error::Error;
-
-    let decode_error = DecodeError::TrailingBytes { num_bytes: 3 };
-    let malformed = AdmissionError::Malformed(MalformedReason::Decode(decode_error.clone()));
-    assert_eq!(
-        malformed
-            .source()
-            .and_then(|source| source.downcast_ref::<DecodeError>()),
-        Some(&decode_error)
-    );
-    let proof_error = ProofError::StatementMismatch;
-    let invalid_proof = AdmissionError::InvalidProof(proof_error);
-    assert_eq!(
-        invalid_proof
-            .source()
-            .and_then(|source| source.downcast_ref::<ProofError>()),
-        Some(&proof_error)
-    );
-    let without_cause = [
-        AdmissionError::Malformed(MalformedReason::TooLarge { len: 1 }),
-        AdmissionError::Malformed(MalformedReason::OutputTooLarge { len: 1 }),
-        AdmissionError::WrongAggregator {
-            named: OTHER_AGGREGATOR,
-        },
-        AdmissionError::UnsupportedProof {
-            program: ProgramId(Digest([0x77; 32])),
-        },
-        AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce),
-        AdmissionError::FeeAggTooLow {
-            offered: Amount(1),
-            price: Amount(2),
-        },
-        AdmissionError::PoolFull { capacity: 1 },
-    ];
-    for error in without_cause {
-        assert!(error.source().is_none(), "{error:?}");
-    }
-}
-
-#[test]
-fn test_binding_is_reported_before_the_program() {
-    let (mut aggregator, proof_system) = aggregator();
-    let rogue = ProgramId(Digest([0x77; 32]));
-    let tx = with_unknown_program(generator().transaction_for(OTHER_AGGREGATOR), rogue);
-    let error = aggregator.submit(tx).expect_err("both defects");
-    assert_eq!(
-        error,
-        AdmissionError::WrongAggregator {
-            named: OTHER_AGGREGATOR
-        }
-    );
+fn test_transaction_for_another_aggregator_is_rejected_first() {
+    let (mut aggregator, chain, mut generator) = setup();
+    let other = Address(Digest([0x5e; 32]));
+    let fake = generator.transaction_for(other).expect("signs");
+    // Unfunded and badly signed too: the binding is checked first.
+    let error = aggregator
+        .submit(with_tampered_signature(fake.transaction), &chain)
+        .expect_err("bound elsewhere");
+    assert_eq!(error, AdmissionError::WrongAggregator { named: other });
     assert_eq!(error.code(), 1002);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_fee_part_is_reported_before_a_full_pool() {
-    let (mut aggregator, proof_system) = aggregator_with_capacity(2);
-    let mut generator = generator();
-    aggregator.submit(generator.transaction()).expect("room");
-    aggregator.submit(generator.transaction()).expect("room");
-    let error = aggregator
-        .submit(with_empty_fee_part(generator.transaction()))
-        .expect_err("both defects");
-    assert_eq!(
-        error,
-        AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce)
-    );
-    assert_eq!(error.code(), 1005);
-    assert_eq!(proof_system.num_tx_verifications(), 2);
-}
-
-#[test]
-fn test_transaction_for_another_aggregator_is_rejected_without_verifying() {
-    let (mut aggregator, proof_system) = aggregator();
-    let error = aggregator
-        .submit(generator().transaction_for(OTHER_AGGREGATOR))
-        .expect_err("wrong aggregator");
-    assert_eq!(
-        error,
-        AdmissionError::WrongAggregator {
-            named: OTHER_AGGREGATOR
-        }
-    );
-    assert_eq!(error.code(), 1002);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_binding_is_checked_before_the_proof() {
-    // Both defects at once: the cheap binding check must be the one reported.
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = with_tampered_proof(generator().transaction_for(OTHER_AGGREGATOR));
-    assert_eq!(
-        aggregator.submit(tx),
-        Err(AdmissionError::WrongAggregator {
-            named: OTHER_AGGREGATOR
-        })
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_unknown_program_is_unsupported() {
-    let (mut aggregator, proof_system) = aggregator();
-    let rogue = ProgramId(Digest([0x0b; 32]));
-    let error = aggregator
-        .submit(with_unknown_program(generator().transaction(), rogue))
-        .expect_err("unknown program");
-    assert_eq!(error, AdmissionError::UnsupportedProof { program: rogue });
-    assert_eq!(error.code(), 1003);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_fee_part_without_write_once_is_rejected() {
-    let (mut aggregator, proof_system) = aggregator();
-    let error = aggregator
-        .submit(with_empty_fee_part(generator().transaction()))
-        .expect_err("empty fee part");
-    assert_eq!(
-        error,
-        AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce)
-    );
-    assert_eq!(error.code(), 1005);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_fee_part_writing_a_cell_twice_is_rejected() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = with_repeated_fee_cell(generator().transaction());
-    let ServerAction::WriteOnce { cell, .. } = tx.output.body.actions_fee.as_slice()[0].clone()
-    else {
-        panic!("generated fee parts start with a WriteOnce");
-    };
-    let error = aggregator.submit(tx).expect_err("repeated fee cell");
-    assert_eq!(
-        error,
-        AdmissionError::MalformedFeePart(FeePartDefect::RepeatedCell { cell })
-    );
-    assert_eq!(error.code(), 1005);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
 }
 
 #[test]
 fn test_aggregator_fee_below_the_price_is_rejected_without_verifying() {
-    let (mut aggregator, proof_system) = aggregator();
-    let underpaying = Amount(*MIN_FAKE_FEE_AGG - 1);
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = signed_with(&mut chain, &mut generator, |body| {
+        body.fee_agg = Amount(*MIN_FAKE_FEE_AGG - 1);
+    });
     let error = aggregator
-        .submit(with_fee_agg(generator().transaction(), underpaying))
-        .expect_err("one below the price");
+        .submit(fake.transaction, &chain)
+        .expect_err("fee too low");
     assert_eq!(
         error,
         AdmissionError::FeeAggTooLow {
-            offered: Amount(99),
-            price: Amount(100)
+            offered: Amount(*MIN_FAKE_FEE_AGG - 1),
+            price: MIN_FAKE_FEE_AGG
         }
     );
     assert_eq!(error.code(), 1006);
-    assert_eq!(
-        error.to_string(),
-        "aggregator fee 99 is below the price 100"
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-    assert_eq!(aggregator.pool().len(), 0);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
 }
 
 #[test]
 fn test_aggregator_fee_at_the_price_is_admitted() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = with_fee_agg(generator().transaction(), MIN_FAKE_FEE_AGG);
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = signed_with(&mut chain, &mut generator, |body| {
+        body.fee_agg = MIN_FAKE_FEE_AGG;
+    });
     assert_eq!(
-        aggregator.submit(tx.clone()),
+        aggregator.submit(fake.transaction.clone(), &chain),
         Ok(Admission::Pooled {
-            tx_hash: tx.output.tx_hash()
+            tx_hash: fake.transaction.body.tx_hash()
         })
     );
-    assert_eq!(proof_system.num_tx_verifications(), 1);
 }
 
 #[test]
-fn test_fee_part_is_reported_before_the_aggregator_fee() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = with_fee_agg(
-        with_empty_fee_part(generator().transaction()),
-        Amount(*MIN_FAKE_FEE_AGG - 1),
-    );
-    let error = aggregator.submit(tx).expect_err("both defects");
-    assert_eq!(
-        error,
-        AdmissionError::MalformedFeePart(FeePartDefect::NoWriteOnce)
-    );
-    assert_eq!(proof_system.num_tx_verifications(), 0);
-}
-
-#[test]
-fn test_aggregator_fee_is_reported_before_a_full_pool() {
-    let (mut aggregator, proof_system) = aggregator_with_capacity(2);
-    let mut generator = generator();
-    aggregator.submit(generator.transaction()).expect("room");
-    aggregator.submit(generator.transaction()).expect("room");
+fn test_price_below_the_expected_base_price_is_rejected_and_at_it_admitted() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    chain.set_expected_base_price(Amount(5));
+    let below = signed_with(&mut chain, &mut generator, |body| body.price = Amount(4));
     let error = aggregator
-        .submit(with_fee_agg(generator.transaction(), Amount(0)))
-        .expect_err("both defects");
+        .submit(below.transaction, &chain)
+        .expect_err("price too low");
     assert_eq!(
         error,
-        AdmissionError::FeeAggTooLow {
-            offered: Amount(0),
-            price: MIN_FAKE_FEE_AGG
+        AdmissionError::PriceBelowBasePrice {
+            offered: Amount(4),
+            expected: Amount(5)
         }
     );
-    assert_eq!(proof_system.num_tx_verifications(), 2);
+    assert_eq!(error.code(), 1007);
+    let at = signed_with(&mut chain, &mut generator, |body| body.price = Amount(5));
+    assert_eq!(
+        aggregator.submit(at.transaction.clone(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: at.transaction.body.tx_hash()
+        })
+    );
+    assert_eq!(aggregator.num_authorizations_verified(), 1);
 }
 
 #[test]
-fn test_tampered_proof_is_invalid() {
-    let (mut aggregator, proof_system) = aggregator();
+fn test_sender_with_a_written_definition_is_unsupported() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
+    let mut record = fake.sender_record.clone();
+    record.definition = Some(Definition::new(vec![1, 2, 3]).expect("three bytes"));
+    chain.set_account(fake.transaction.body.sender, record);
     let error = aggregator
-        .submit(with_tampered_proof(generator().transaction()))
-        .expect_err("tampered proof");
+        .submit(fake.transaction, &chain)
+        .expect_err("written definition");
+    assert_eq!(error, AdmissionError::UnsupportedDefinition);
+    assert_eq!(error.code(), 1008);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
+}
+
+#[test]
+fn test_a_rotation_by_an_account_under_the_default_definition_is_admitted() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = signed_with(&mut chain, &mut generator, |body| {
+        body.definition = Some(Definition::new(vec![0xde; 64]).expect("64 bytes"));
+    });
+    assert_eq!(
+        aggregator.submit(fake.transaction.clone(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: fake.transaction.body.tx_hash()
+        })
+    );
+}
+
+#[test]
+fn test_used_nonce_is_rejected_without_verifying() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
+    let nonce = fake.transaction.body.nonce;
+    let mut record = fake.sender_record.clone();
+    record.nonce = Nonce(*nonce + 1);
+    chain.set_account(fake.transaction.body.sender, record);
+    let error = aggregator
+        .submit(fake.transaction, &chain)
+        .expect_err("nonce used");
     assert_eq!(
         error,
-        AdmissionError::InvalidProof(ProofError::StatementMismatch)
+        AdmissionError::NonceUsed {
+            nonce,
+            expected: Nonce(*nonce + 1)
+        }
+    );
+    assert_eq!(error.code(), 1010);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
+}
+
+#[test]
+fn test_nonce_ahead_of_the_anchor_is_rejected_without_verifying() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = signed_with(&mut chain, &mut generator, |body| body.nonce = Nonce(3));
+    let mut record = fake.sender_record.clone();
+    record.nonce = Nonce(2);
+    chain.set_account(fake.transaction.body.sender, record);
+    let error = aggregator
+        .submit(fake.transaction, &chain)
+        .expect_err("nonce ahead");
+    assert_eq!(
+        error,
+        AdmissionError::NonceAhead {
+            nonce: Nonce(3),
+            expected: Nonce(2)
+        }
+    );
+    assert_eq!(error.code(), 1011);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
+}
+
+#[test]
+fn test_balance_one_short_is_rejected_and_exactly_the_required_balance_is_admitted() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
+    let sender = fake.transaction.body.sender;
+    let required = fake.sender_record.balance;
+    let mut short = fake.sender_record.clone();
+    short.balance = Amount(*required - 1);
+    chain.set_account(sender, short);
+    let error = aggregator
+        .submit(fake.transaction.clone(), &chain)
+        .expect_err("one short");
+    assert_eq!(
+        error,
+        AdmissionError::InsufficientBalance {
+            balance: Amount(*required - 1),
+            required: Some(required)
+        }
+    );
+    assert_eq!(error.code(), 1012);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
+
+    chain.set_account(sender, fake.sender_record.clone());
+    assert_eq!(
+        aggregator.submit(fake.transaction.clone(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: fake.transaction.body.tx_hash()
+        })
+    );
+}
+
+#[test]
+fn test_a_sender_without_a_record_has_no_balance() {
+    let (mut aggregator, chain, mut generator) = setup();
+    let account = generator.account();
+    let body = TxBody {
+        nonce: Nonce(0),
+        ..generator.body(account.address())
+    };
+    let required = required_balance(&body);
+    let error = aggregator
+        .submit(account.sign(body).expect("signs"), &chain)
+        .expect_err("no record");
+    assert_eq!(
+        error,
+        AdmissionError::InsufficientBalance {
+            balance: Amount(0),
+            required
+        }
+    );
+}
+
+#[test]
+fn test_tampered_signature_is_rejected_after_one_verification() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
+    let error = aggregator
+        .submit(with_tampered_signature(fake.transaction), &chain)
+        .expect_err("tampered");
+    assert_eq!(
+        error,
+        AdmissionError::InvalidAuthorization(AuthorizationError::InvalidSignature)
     );
     assert_eq!(error.code(), 1013);
-    assert_eq!(proof_system.num_tx_verifications(), 1);
+    assert_eq!(aggregator.num_authorizations_verified(), 1);
     assert!(aggregator.pool().is_empty());
 }
 
 #[test]
-fn test_proof_of_another_transaction_is_invalid() {
-    let (mut aggregator, _) = aggregator();
-    let mut generator = generator();
-    let other_hash = generator.transaction().output.tx_hash();
+fn test_malformed_signature_is_rejected() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
     assert_eq!(
-        aggregator.submit(with_proof_of(generator.transaction(), &other_hash)),
-        Err(AdmissionError::InvalidProof(ProofError::StatementMismatch))
+        aggregator.submit(with_malformed_signature(fake.transaction), &chain),
+        Err(AdmissionError::InvalidAuthorization(
+            AuthorizationError::MalformedSignature
+        ))
+    );
+    assert!(aggregator.pool().is_empty());
+}
+
+#[test]
+fn test_authorization_by_another_account_is_a_key_mismatch() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let fake = funded(&mut chain, &mut generator);
+    let other = funded(&mut chain, &mut generator);
+    assert_eq!(
+        aggregator.submit(
+            with_authorization_of(fake.transaction, &other.transaction),
+            &chain
+        ),
+        Err(AdmissionError::InvalidAuthorization(
+            AuthorizationError::KeyMismatch {
+                key_address: other.transaction.body.sender
+            }
+        ))
     );
 }
 
 #[test]
-fn test_full_pool_rejects_before_verifying() {
-    let (mut aggregator, proof_system) = aggregator_with_capacity(2);
-    let mut generator = generator();
-    aggregator.submit(generator.transaction()).expect("room");
-    aggregator.submit(generator.transaction()).expect("room");
+fn test_full_pool_rejects_a_new_sender_before_verifying() {
+    let (mut aggregator, mut chain, mut generator) = setup_with_capacity(2);
+    for _ in 0..2 {
+        let fake = funded(&mut chain, &mut generator);
+        aggregator.submit(fake.transaction, &chain).expect("room");
+    }
+    let fake = funded(&mut chain, &mut generator);
     let error = aggregator
-        .submit(with_tampered_proof(generator.transaction()))
-        .expect_err("pool full");
+        .submit(with_tampered_signature(fake.transaction), &chain)
+        .expect_err("full");
     assert_eq!(error, AdmissionError::PoolFull { capacity: 2 });
     assert_eq!(error.code(), 1014);
-    // The two admitted transactions were verified; the third never reached verification.
-    assert_eq!(proof_system.num_tx_verifications(), 2);
+    assert_eq!(aggregator.num_authorizations_verified(), 2);
 }
 
 #[test]
-fn test_resubmitting_into_a_full_pool_still_returns_already_pooled() {
-    let (mut aggregator, proof_system) = aggregator_with_capacity(2);
-    let mut generator = generator();
-    let first = generator.transaction();
-    aggregator.submit(first.clone()).expect("room");
-    aggregator.submit(generator.transaction()).expect("room");
+fn test_full_pool_still_accepts_a_replacement_and_a_resubmission() {
+    let (mut aggregator, mut chain, mut generator) = setup_with_capacity(1);
+    let account = generator.account();
+    let first = sign_funded(&mut chain, &account, generator.body(account.address()));
+    aggregator.submit(first.clone(), &chain).expect("room");
     assert_eq!(
-        aggregator.submit(first.clone()),
+        aggregator.submit(first.clone(), &chain),
         Ok(Admission::AlreadyPooled {
-            tx_hash: first.output.tx_hash()
+            tx_hash: first.body.tx_hash()
         })
     );
-    assert_eq!(proof_system.num_tx_verifications(), 2);
-}
-
-#[test]
-fn test_output_exactly_at_the_byte_cap_is_admitted() {
-    let (mut aggregator, proof_system) = aggregator();
-    let tx = at_cap_transaction();
-    let tx_hash = tx.output.tx_hash();
-    assert_eq!(tx.output.encode().len(), MAX_TX_OUTPUT_BYTES);
-    assert_eq!(
-        aggregator.submit_bytes(&tx.encode()),
-        Ok(Admission::Pooled { tx_hash })
+    let replacement = sign_funded(
+        &mut chain,
+        &account,
+        TxBody {
+            fee_agg: Amount(*first.body.fee_agg + 1),
+            ..first.body.clone()
+        },
     );
-    assert_eq!(proof_system.num_tx_verifications(), 1);
+    assert_eq!(
+        aggregator.submit(replacement.clone(), &chain),
+        Ok(Admission::Replaced {
+            tx_hash: replacement.body.tx_hash(),
+            replaced: first.body.tx_hash()
+        })
+    );
 }
 
 #[test]
-fn test_encoded_output_one_byte_over_the_cap_fails_decoding() {
-    // One more byte in the last value: the body is one byte over its cap, so the wire path
-    // rejects it while decoding, never as OutputTooLarge.
-    let (mut aggregator, proof_system) = aggregator();
-    let mut tx = at_cap_transaction();
-    let mut actions = tx.output.body.actions_main.as_slice().to_vec();
-    actions[3] = ServerAction::WriteOnce {
-        cell: CellId(Digest([0x74; 32])),
-        value: CellValue::new(vec![1; 16_095]).expect("within the value cap"),
-    };
-    tx.output.body.actions_main = ActionList::new(actions).expect("4 actions");
-    tx.proof = MockTxProver::new().prove(&tx.output.tx_hash());
-    assert_eq!(tx.output.body.encode().len(), MAX_TX_BODY_BYTES + 1);
+fn test_a_second_transaction_with_the_same_nonce_replaces_the_pooled_one_at_the_back() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let account = generator.account();
+    let first = sign_funded(&mut chain, &account, generator.body(account.address()));
+    aggregator.submit(first.clone(), &chain).expect("valid");
+    let later = funded(&mut chain, &mut generator);
+    aggregator
+        .submit(later.transaction.clone(), &chain)
+        .expect("valid");
+    let replacement = sign_funded(
+        &mut chain,
+        &account,
+        TxBody {
+            transfers: Transfers::new(Vec::new()).expect("empty"),
+            ..first.body.clone()
+        },
+    );
+    assert_ne!(replacement.body.tx_hash(), first.body.tx_hash());
+    assert_eq!(
+        aggregator.submit(replacement.clone(), &chain),
+        Ok(Admission::Replaced {
+            tx_hash: replacement.body.tx_hash(),
+            replaced: first.body.tx_hash()
+        })
+    );
+    let pooled: Vec<_> = aggregator
+        .pool()
+        .iter()
+        .map(|pooled| pooled.tx_hash)
+        .collect();
+    assert_eq!(
+        pooled,
+        vec![later.transaction.body.tx_hash(), replacement.body.tx_hash()]
+    );
+}
+
+#[test]
+fn test_a_replacement_with_a_bad_signature_leaves_the_pooled_transaction() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let account = generator.account();
+    let first = sign_funded(&mut chain, &account, generator.body(account.address()));
+    aggregator.submit(first.clone(), &chain).expect("valid");
+    let replacement = sign_funded(
+        &mut chain,
+        &account,
+        TxBody {
+            fee_agg: Amount(*first.body.fee_agg + 1),
+            ..first.body.clone()
+        },
+    );
+    assert_eq!(
+        aggregator.submit(with_tampered_signature(replacement), &chain),
+        Err(AdmissionError::InvalidAuthorization(
+            AuthorizationError::InvalidSignature
+        ))
+    );
+    let pooled: Vec<_> = aggregator
+        .pool()
+        .iter()
+        .map(|pooled| pooled.tx_hash)
+        .collect();
+    assert_eq!(pooled, vec![first.body.tx_hash()]);
+}
+
+#[test]
+fn test_a_sender_with_a_batched_transaction_waits_until_it_executes() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let account = generator.account();
+    let first = sign_funded(&mut chain, &account, generator.body(account.address()));
+    aggregator.submit(first.clone(), &chain).expect("valid");
+    let batch = aggregator
+        .close_batch(&chain)
+        .expect("closes")
+        .expect("one ready");
+
+    // The batched transaction itself reports its batch.
+    assert_eq!(
+        aggregator.submit(first.clone(), &chain),
+        Ok(Admission::AlreadyBatched {
+            tx_hash: first.body.tx_hash(),
+            batch_seq: batch.batch_seq
+        })
+    );
+    // Another with the same nonce is refused while the batch is in flight, before verifying.
+    let same_nonce = sign_funded(
+        &mut chain,
+        &account,
+        TxBody {
+            fee_agg: Amount(*first.body.fee_agg + 1),
+            ..first.body.clone()
+        },
+    );
     let error = aggregator
-        .submit_bytes(&tx.encode())
-        .expect_err("one byte over the cap");
+        .submit(same_nonce, &chain)
+        .expect_err("in flight");
     assert_eq!(
         error,
-        AdmissionError::Malformed(MalformedReason::Decode(DecodeError::TooLong {
-            type_name: "TxBody",
-            cap: MAX_TX_BODY_BYTES
-        }))
+        AdmissionError::AccountInFlight {
+            batch_seq: batch.batch_seq
+        }
     );
-    assert_eq!(error.code(), 1001);
-    assert_eq!(proof_system.num_tx_verifications(), 0);
+    assert_eq!(error.code(), 1009);
+    assert_eq!(aggregator.num_authorizations_verified(), 1);
+
+    // So is the next nonce: the in-flight check comes before the nonce check.
+    let next = account
+        .sign(TxBody {
+            nonce: Nonce(*first.body.nonce + 1),
+            ..first.body.clone()
+        })
+        .expect("signs");
+    assert_eq!(
+        aggregator.submit(next.clone(), &chain),
+        Err(AdmissionError::AccountInFlight {
+            batch_seq: batch.batch_seq
+        })
+    );
+
+    // Once the anchor shows it executed, the next nonce is admitted and the old one is used.
+    fund_body(&mut chain, &next.body);
+    chain.set_anchor(StateRoot(Digest([0x98; 32])));
+    assert_eq!(
+        aggregator.submit(next.clone(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: next.body.tx_hash()
+        })
+    );
+    assert_eq!(aggregator.in_flight_batch(&account.address()), None);
+    assert_eq!(
+        aggregator.submit(first.clone(), &chain),
+        Err(AdmissionError::NonceUsed {
+            nonce: first.body.nonce,
+            expected: next.body.nonce
+        })
+    );
 }
 
 #[test]
-fn test_request_exactly_at_the_byte_cap_passes_the_size_gate() {
-    // A maximal proof cannot be a valid mock proof, so the request passes every check before
-    // verification and fails only there.
-    let (mut aggregator, proof_system) = aggregator();
-    let mut tx = at_cap_transaction();
-    tx.proof.bytes = ProofBytes::new(vec![0; MAX_PROOF_BYTES]).expect("at the cap");
-    let bytes = tx.encode();
-    assert_eq!(bytes.len(), MAX_TRANSACTION_BYTES);
-    let error = aggregator
-        .submit_bytes(&bytes)
-        .expect_err("not a mock proof");
-    assert_eq!(error, AdmissionError::InvalidProof(ProofError::Malformed));
-    assert_eq!(error.code(), 1013);
-    assert_eq!(proof_system.num_tx_verifications(), 1);
-}
-
-fn aggregator_with_capacity(max_pool_txs: usize) -> (TestAggregator, CountingProofSystem) {
-    let proof_system = CountingProofSystem::default();
-    let config = AggregatorConfig {
-        address: AGGREGATOR,
-        price_per_tx: MIN_FAKE_FEE_AGG,
-        allowed_programs: mock_allowed_programs(),
-        max_pool_txs,
-        max_batch_txs: 4,
-        max_batch_output_bytes: usize::MAX,
-    };
-    let namer = SeededNamer::new([0x5a; 32], AGGREGATOR);
-    (
-        Aggregator::new(config, proof_system.clone(), namer),
-        proof_system,
-    )
-}
-
-fn aggregator() -> (TestAggregator, CountingProofSystem) {
-    aggregator_with_capacity(1_000)
-}
-
-/// A valid transaction whose output encodes to exactly `MAX_TX_OUTPUT_BYTES`: 104 fixed bytes,
-/// five WriteOnce actions of 37 bytes each, and 65,247 value bytes.
-fn at_cap_transaction() -> Transaction {
-    let write_once = |cell: u8, len: usize| ServerAction::WriteOnce {
-        cell: CellId(Digest([cell; 32])),
-        value: CellValue::new(vec![1; len]).expect("within the value cap"),
-    };
-    let mut tx = generator().transaction();
-    tx.output.body.actions_fee = ActionList::new(vec![write_once(0x70, 1)]).expect("1 action");
-    tx.output.body.actions_main = ActionList::new(vec![
-        write_once(0x71, MAX_CELL_VALUE_BYTES),
-        write_once(0x72, MAX_CELL_VALUE_BYTES),
-        write_once(0x73, MAX_CELL_VALUE_BYTES),
-        write_once(0x74, 16_094),
-    ])
-    .expect("4 actions");
-    tx.proof = MockTxProver::new().prove(&tx.output.tx_hash());
-    tx
-}
-
-/// `tx` with four maximal cell values in its main part, which push the encoded output past
-/// `MAX_TX_OUTPUT_BYTES`, and a fresh mock proof.
-fn oversized_output_transaction(mut tx: Transaction) -> Transaction {
-    let big_writes: Vec<ServerAction> = (0u8..4)
-        .map(|index| ServerAction::WriteOnce {
-            cell: CellId(Digest([index; 32])),
-            value: CellValue::new(vec![1; MAX_CELL_VALUE_BYTES]).expect("at the cap"),
+fn test_dropping_a_batch_lets_its_senders_submit_again() {
+    let (mut aggregator, mut chain, mut generator) = setup();
+    let account = generator.account();
+    let first = sign_funded(&mut chain, &account, generator.body(account.address()));
+    aggregator.submit(first.clone(), &chain).expect("valid");
+    let batch = aggregator
+        .close_batch(&chain)
+        .expect("closes")
+        .expect("one ready");
+    assert_eq!(aggregator.drop_batch(BatchSeq(batch.batch_seq.0 + 1)), 0);
+    assert_eq!(aggregator.drop_batch(batch.batch_seq), 1);
+    let replacement = sign_funded(
+        &mut chain,
+        &account,
+        TxBody {
+            fee_agg: Amount(*first.body.fee_agg + 1),
+            ..first.body.clone()
+        },
+    );
+    assert_eq!(
+        aggregator.submit(replacement.clone(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: replacement.body.tx_hash()
         })
-        .collect();
-    tx.output.body.actions_main = ActionList::new(big_writes).expect("4 actions");
-    tx.proof = MockTxProver::new().prove(&tx.output.tx_hash());
-    tx
+    );
 }
 
-fn generator() -> FakeTxGenerator {
-    FakeTxGenerator::new(1, AGGREGATOR)
+#[test]
+fn test_checks_run_in_the_documented_order() {
+    let (mut aggregator, mut chain, mut generator) = setup_with_capacity(1);
+    let filler = funded(&mut chain, &mut generator);
+    aggregator.submit(filler.transaction, &chain).expect("room");
+    chain.set_expected_base_price(Amount(2));
+    let account = generator.account();
+    // Every defect at once; each step fixes the one reported and finds the next.
+    let mut body = TxBody {
+        fee_agg: Amount(0),
+        price: Amount(1),
+        nonce: Nonce(1),
+        ..generator.body(account.address())
+    };
+    let mut record = AccountRecord {
+        balance: Amount(0),
+        nonce: Nonce(0),
+        definition: Some(Definition::new(vec![1]).expect("one byte")),
+    };
+    let mut expected_errors = Vec::new();
+    for step in 0..6 {
+        chain.set_account(account.address(), record.clone());
+        let transaction = with_tampered_signature(account.sign(body.clone()).expect("signs"));
+        let error = aggregator
+            .submit(transaction, &chain)
+            .expect_err("still a defect left");
+        expected_errors.push(error.code());
+        match step {
+            0 => body.fee_agg = MIN_FAKE_FEE_AGG,
+            1 => body.price = Amount(2),
+            2 => record.definition = None,
+            3 => record.nonce = Nonce(1),
+            4 => record = funded_record(&body).expect("small amounts"),
+            _ => {}
+        }
+    }
+    assert_eq!(expected_errors, vec![1006, 1007, 1008, 1011, 1012, 1014]);
+    assert_eq!(aggregator.num_authorizations_verified(), 1);
+}
+
+fn setup() -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
+    setup_with_capacity(100)
+}
+
+fn setup_with_capacity(max_pool_txs: usize) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
+    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let generator = FakeTxGenerator::new(2026, signing_key.address());
+    let aggregator = Aggregator::new(
+        AggregatorConfig {
+            price_per_tx: MIN_FAKE_FEE_AGG,
+            allowed_programs: mock_allowed_programs(),
+            max_pool_txs,
+            max_batch_txs: 4,
+            max_batch_output_bytes: MIN_BATCH_OUTPUT_BYTES,
+            max_batch_gas: BLOCK_GAS_LIMIT,
+        },
+        BindingMock,
+        signing_key,
+    );
+    let chain = StateSnapshot::new(StateRoot(Digest([0x99; 32])), MIN_FAKE_PRICE);
+    (aggregator, chain, generator)
+}
+
+/// A fresh transaction whose sender `chain` funds exactly.
+fn funded(chain: &mut StateSnapshot, generator: &mut FakeTxGenerator) -> FakeTx {
+    let fake = generator.transaction().expect("signs");
+    chain.set_account(fake.transaction.body.sender, fake.sender_record.clone());
+    fake
+}
+
+/// A fresh account's random body, changed by `change`, signed, and funded exactly in `chain`.
+fn signed_with(
+    chain: &mut StateSnapshot,
+    generator: &mut FakeTxGenerator,
+    change: impl FnOnce(&mut TxBody),
+) -> FakeTx {
+    let account = generator.account();
+    let mut body = generator.body(account.address());
+    change(&mut body);
+    let transaction = sign_funded(chain, &account, body);
+    let sender_record = chain.account(&transaction.body.sender);
+    FakeTx {
+        transaction,
+        sender_record,
+    }
+}
+
+/// `body` signed by `account`, whose record `chain` sets to fund it exactly.
+fn sign_funded(chain: &mut StateSnapshot, account: &FakeAccount, body: TxBody) -> Transaction {
+    fund_body(chain, &body);
+    account.sign(body).expect("signs")
+}
+
+fn fund_body(chain: &mut StateSnapshot, body: &TxBody) {
+    chain.set_account(body.sender, funded_record(body).expect("small amounts"));
 }

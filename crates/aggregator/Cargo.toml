@@ -1,6 +1,6 @@
 [package]
 name = "aggregator"
-description = "The StarknetPQ aggregator: admits proven transactions, batches, proves and publishes them."
+description = "The StarknetPQ aggregator: admits signed transactions, batches them against an anchored state, signs, proves and publishes the batches."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 ledger_core = { path = "../ledger_core" }
-zeroize.workspace = true
 
 [dev-dependencies]
 fakes = { path = "../fakes" }

@@ -1,25 +1,47 @@
-//! Fake transaction outputs.
+//! Fake signed transactions, and the account records that fund them.
 
 use ledger_core::{
-    ActionList, Address, Amount, CellId, CellValue, ChannelEntry, ServerAction, StateRoot, TxBody,
-    TxOutput,
+    AccountRecord, Address, Amount, Definition, Nonce, SigningError, Transaction, Transfer,
+    Transfers, TxBody, required_balance,
 };
 
+use crate::fake_account::FakeAccount;
 use crate::rng::FakeRng;
 
 /// The lowest aggregator fee [`FakeTxGenerator`] generates, in base units. An aggregator whose
-/// price per transaction is at most this accepts the aggregator fee of every generated output.
+/// price per transaction is at most this accepts the aggregator fee of every generated body.
 pub const MIN_FAKE_FEE_AGG: Amount = Amount(100);
+/// The lowest price per unit of gas [`FakeTxGenerator`] generates. An aggregator that expects a
+/// base price of at most this accepts the price of every generated body.
+pub const MIN_FAKE_PRICE: Amount = Amount(1);
+/// The highest price per unit of gas [`FakeTxGenerator`] generates.
+pub const MAX_FAKE_PRICE: Amount = Amount(10);
 
-/// Generates plausible fake transaction outputs bound to one aggregator. It makes no proofs: the
-/// `mocks` crate adds whole transactions with mock proofs on top of it.
+/// A signed fake transaction, with the record that funds its sender exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeTx {
+    pub transaction: Transaction,
+    /// The sender's record at an anchor where the transaction is valid: see [`funded_record`].
+    pub sender_record: AccountRecord,
+}
+
+/// The record that funds `body` exactly: the nonce is `body`'s, the balance is the required
+/// balance, and the definition is the default. `None` if the required balance overflows a `u128`.
+pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
+    Some(AccountRecord {
+        balance: required_balance(body)?,
+        nonce: body.nonce,
+        definition: None,
+    })
+}
+
+/// Generates plausible fake accounts and signed transactions bound to one aggregator. It makes no
+/// proofs.
 ///
-/// The shape this generator produces: a fee part of one or two WriteOnce actions with 1-byte
-/// values, sometimes followed by one more with a 16-byte value, and a main part of zero to three
-/// actions, each a WriteOnce with a 1- to 48-byte value or an AppendToVec with a 32- to 255-byte
-/// entry. The aggregator fee is [`MIN_FAKE_FEE_AGG`] (100) to 999 base units and the congestion
-/// fee 1 to 10,000, both inclusive. Nothing in the encoding marks these as nullifiers or notes;
-/// cells, anchors and payloads are random.
+/// The shape of a generated body: a nonce of 0 to 3, an aggregator fee of [`MIN_FAKE_FEE_AGG`]
+/// (100) to 999 base units, a price of [`MIN_FAKE_PRICE`] (1) to [`MAX_FAKE_PRICE`] (10), zero to
+/// three transfers of 1 to 10,000 to random addresses, and, one time in eight, a new definition of
+/// 16 to 128 random bytes. All bounds are inclusive.
 #[derive(Clone, Debug)]
 pub struct FakeTxGenerator {
     rng: FakeRng,
@@ -35,63 +57,63 @@ impl FakeTxGenerator {
         }
     }
 
-    /// The default aggregator, which [`Self::output`] binds to. [`Self::output_for`] binds to the
-    /// aggregator it is given.
+    /// The aggregator [`Self::body`] and [`Self::transaction`] bind to.
     pub fn aggregator(&self) -> Address {
         self.aggregator
     }
 
-    /// A fake transaction output bound to this generator's aggregator.
-    pub fn output(&mut self) -> TxOutput {
-        self.output_for(self.aggregator)
+    /// A fresh account, its key seeded from this generator's stream.
+    pub fn account(&mut self) -> FakeAccount {
+        let seed: [u8; 32] = self
+            .rng
+            .bytes(32)
+            .try_into()
+            .expect("bytes(32) returns 32 bytes");
+        FakeAccount::from_seed(&seed)
     }
 
-    /// A fake transaction output bound to `aggregator`.
-    pub fn output_for(&mut self, aggregator: Address) -> TxOutput {
-        let num_fee_writes = 1 + self.rng.below(2);
-        let mut actions_fee: Vec<ServerAction> =
-            (0..num_fee_writes).map(|_| self.write_once(1)).collect();
-        if self.rng.below(2) == 1 {
-            actions_fee.push(self.write_once(16));
-        }
-        let actions_main: Vec<ServerAction> = (0..self.rng.below(4))
-            .map(|_| {
-                if self.rng.below(2) == 0 {
-                    let value_len = 1 + self.rng.below(48);
-                    self.write_once(value_len)
-                } else {
-                    self.append()
-                }
+    /// A random body from `sender`, bound to this generator's aggregator.
+    pub fn body(&mut self, sender: Address) -> TxBody {
+        let transfers = (0..self.rng.below(4))
+            .map(|_| Transfer {
+                recipient: Address(self.rng.digest()),
+                amount: Amount((1 + self.rng.below(10_000)).into()),
             })
             .collect();
-        TxOutput {
+        let definition = (self.rng.below(8) == 0).then(|| {
+            let len = usize::try_from(16 + self.rng.below(113)).expect("below 129");
+            Definition::new(self.rng.bytes(len)).expect("16 to 128 bytes")
+        });
+        TxBody {
+            sender,
+            nonce: Nonce(self.rng.below(4)),
+            aggregator: self.aggregator,
+            fee_agg: Amount(*MIN_FAKE_FEE_AGG + u128::from(self.rng.below(900))),
+            price: Amount(*MIN_FAKE_PRICE + u128::from(self.rng.below(10))),
+            transfers: Transfers::new(transfers).expect("at most 3 transfers"),
+            definition,
+        }
+    }
+
+    /// A transaction from a fresh account, signed by it and bound to this generator's
+    /// aggregator, with the record that funds it exactly.
+    pub fn transaction(&mut self) -> Result<FakeTx, SigningError> {
+        self.transaction_for(self.aggregator)
+    }
+
+    /// Like [`Self::transaction`], but bound to `aggregator`.
+    pub fn transaction_for(&mut self, aggregator: Address) -> Result<FakeTx, SigningError> {
+        let account = self.account();
+        let body = TxBody {
             aggregator,
-            body: TxBody {
-                anchor: StateRoot(self.rng.digest()),
-                fee_agg: Amount(*MIN_FAKE_FEE_AGG + u128::from(self.rng.below(900))),
-                fee_cong: Amount((1 + self.rng.below(10_000)).into()),
-                actions_fee: ActionList::new(actions_fee).expect("at most 3 fee actions"),
-                actions_main: ActionList::new(actions_main).expect("at most 3 main actions"),
-            },
-        }
-    }
-
-    fn write_once(&mut self, value_len: u64) -> ServerAction {
-        let value_len: usize = value_len
-            .try_into()
-            .expect("value lengths here are below 64");
-        ServerAction::WriteOnce {
-            cell: CellId(self.rng.digest()),
-            value: CellValue::new(self.rng.bytes(value_len)).expect("1 to 48 bytes"),
-        }
-    }
-
-    fn append(&mut self) -> ServerAction {
-        let entry_len: usize = (32 + self.rng.below(224)).try_into().expect("below 256");
-        ServerAction::AppendToVec {
-            list: Address(self.rng.digest()),
-            entry: ChannelEntry::new(self.rng.bytes(entry_len)).expect("below the entry cap"),
-        }
+            ..self.body(account.address())
+        };
+        let sender_record =
+            funded_record(&body).expect("fake amounts are far too small to overflow");
+        Ok(FakeTx {
+            transaction: account.sign(body)?,
+            sender_record,
+        })
     }
 }
 

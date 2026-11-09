@@ -1,6 +1,6 @@
 [package]
 name = "ledger_core"
-description = "StarknetPQ ledger types, canonical encoding, the ledger hash, proof envelopes and the proof-verification interface."
+description = "StarknetPQ ledger types: transaction bodies, batch outputs, account records, authorization, gas, canonical encoding, the ledger hash, proof envelopes and the batch-proof verification interface."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 blake2.workspace = true
+ml-dsa.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

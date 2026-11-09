@@ -1,7 +1,11 @@
-//! The demo: fake transactions, each with a real proof of the placeholder transaction circuit, go
-//! through admission and batching; each batch is proven with the stwo circuit prover, whose batch
-//! circuit verifies every transaction proof inside it, and self-checked by the aggregator; a
-//! producer verifies every batch it receives with the circuit verifier.
+//! The demo: fake accounts sign transactions with ML-DSA-44 and are funded in an in-memory state;
+//! the aggregator verifies each signature and checks each sender's nonce and balance at the
+//! anchor, batches the transactions, signs each batch, proves it with the stwo circuit prover and
+//! checks the proof; a producer verifies every batch it receives with the circuit verifier.
+//!
+//! The batch circuit is a placeholder that proves only the batch hash; the prover checks the batch
+//! statement natively before proving. Every key here, the aggregator's included, comes from the
+//! seed and protects nothing.
 
 use core::fmt;
 use std::cell::Cell;
@@ -9,33 +13,34 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use aggregator::{
-    Admission, AdmissionError, Aggregator, AggregatorConfig, BatchNetwork, BatchProver,
-    BatchProvingJob, BatchSeq, NamerError, NetworkError, PipelineError, ProveError, SeededNamer,
+    Admission, AdmissionError, Aggregator, AggregatorConfig, BatchNetwork, BatchProver, BatchSeq,
+    CloseError, ClosedBatch, NetworkError, PipelineError, ProveError, StateSnapshot,
 };
 use circuit_proofs::{
-    CircuitBatchProver, CircuitProofSystem, MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES,
-    TxProofSizeError, circuit_allowed_programs, prove_tx,
+    CircuitBatchProver, CircuitProofSystem, MAX_PROVABLE_OUTPUT_BYTES, circuit_allowed_programs,
 };
-use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
-use ledger_core::ProofSystem;
-use ledger_core::{Address, Batch, Digest, Encode, ProofEnvelope, Transaction};
-
-/// The aggregator account the demo runs as.
-const DEMO_AGGREGATOR: Address = Address(Digest([0xa9; 32]));
+use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
+use ledger_core::{
+    BLOCK_GAS_LIMIT, Batch, Digest, DomainTag, Encode, LedgerHash, LedgerHasher, ProofEnvelope,
+    ProofSystem, SIGNATURE_BYTES, SigningError, SigningKey, StateRoot,
+};
 
 /// Most transactions one demo run submits: a guard against a mistyped count, not a limit of the
 /// aggregator.
 pub const MAX_DEMO_TXS: usize = 10_000;
+
+/// Domain tag of the demo's derivations from its seed: the aggregator's key seed and the anchor.
+const DEMO_SEED_TAG: DomainTag = DomainTag::new("SNPQ/DEMO-SEED/v0");
 
 /// What the demo runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DemoConfig {
     /// Transactions to submit; at most [`MAX_DEMO_TXS`]. With 0 the demo publishes nothing.
     pub num_txs: usize,
-    /// Most transactions in one batch; between 1 and `MAX_CIRCUIT_TXS`. A batch also closes before
+    /// Most transactions in one batch; between 1 and `MAX_BATCH_TXS`. A batch also closes before
     /// its output passes `MAX_PROVABLE_OUTPUT_BYTES`, so every batch is one the circuit proves.
     pub max_batch_txs: usize,
-    /// Seed for the fake transactions and the fee-note names.
+    /// Seed for the fake accounts, the aggregator's key and the anchor.
     pub seed: u64,
 }
 
@@ -58,7 +63,7 @@ pub struct BatchReport {
     pub output_bytes: usize,
     /// Length of the batch proof, in bytes.
     pub proof_bytes: usize,
-    /// How long the circuit prover took.
+    /// How long the circuit prover took, including its native check of the batch statement.
     pub prove_time: Duration,
     /// How long the producer took to verify the proof.
     pub verify_time: Duration,
@@ -67,8 +72,7 @@ pub struct BatchReport {
 /// What the demo did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DemoSummary {
-    /// Transactions admitted to the pool. A submission accepted as already pooled or already
-    /// batched is not counted.
+    /// Transactions admitted to the pool. A submission accepted as already pooled is not counted.
     pub num_admitted: usize,
     /// The published batches, in order.
     pub batches: Vec<BatchReport>,
@@ -77,12 +81,12 @@ pub struct DemoSummary {
 /// Why the demo stopped.
 #[derive(Debug)]
 pub enum DemoError {
-    /// A generated transaction's proof came out over the proof cap.
-    TxProof(TxProofSizeError),
+    /// A fake account could not sign its transaction.
+    Signing(SigningError),
     /// A generated transaction was not admitted.
     Admission(AdmissionError),
-    /// No fee-note name was left for a batch.
-    Namer(NamerError),
+    /// A batch could not be closed.
+    Close(CloseError),
     /// A batch was not proven, self-checked or published.
     Pipeline(PipelineError),
     /// Writing the progress log failed.
@@ -92,9 +96,9 @@ pub enum DemoError {
 impl fmt::Display for DemoError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TxProof(error) => write!(formatter, "transaction not proven: {error}"),
+            Self::Signing(error) => write!(formatter, "transaction not signed: {error}"),
             Self::Admission(error) => write!(formatter, "transaction not admitted: {error}"),
-            Self::Namer(error) => write!(formatter, "no fee-note name: {error}"),
+            Self::Close(error) => write!(formatter, "batch not closed: {error}"),
             Self::Pipeline(error) => write!(formatter, "batch not published: {error}"),
             Self::Io(error) => write!(formatter, "cannot write the log: {error}"),
         }
@@ -104,9 +108,9 @@ impl fmt::Display for DemoError {
 impl std::error::Error for DemoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::TxProof(error) => Some(error),
+            Self::Signing(error) => Some(error),
             Self::Admission(error) => Some(error),
-            Self::Namer(error) => Some(error),
+            Self::Close(error) => Some(error),
             Self::Pipeline(error) => Some(error),
             Self::Io(error) => Some(error),
         }
@@ -123,56 +127,55 @@ impl From<io::Error> for DemoError {
 ///
 /// # Errors
 ///
-/// If a generated transaction cannot be proven or is not admitted, a batch cannot be named,
-/// proven, self-checked or published, or `log` cannot be written. With `config` within its
-/// documented bounds, nothing the config controls fails: what can still fail is writing `log`, a
-/// transaction proof over the proof cap ([`DemoError::TxProof`]), or a batch the proving backend
-/// fails on ([`ProveError::ProvingFailed`]), whose proof comes out over the proof cap
-/// ([`ProveError::ProofTooLarge`]), or whose proof fails the aggregator's own check
-/// ([`PipelineError::SelfCheck`]), each as [`DemoError::Pipeline`].
+/// If a transaction cannot be signed or is not admitted, a batch cannot be closed, proven,
+/// self-checked or published, or `log` cannot be written. With `config` within its documented
+/// bounds, nothing the config controls fails: what can still fail is writing `log`, ML-DSA signing
+/// ([`DemoError::Signing`] or [`CloseError::Signing`], with negligible probability), or a batch the
+/// proving backend fails on ([`ProveError::ProvingFailed`]), whose proof comes out over the proof
+/// cap ([`ProveError::ProofTooLarge`]), or whose proof fails the aggregator's own check
+/// ([`PipelineError::SelfCheck`]).
 ///
 /// # Panics
 ///
 /// If `config.num_txs` is above [`MAX_DEMO_TXS`], or `config.max_batch_txs` is 0 or above
-/// `MAX_CIRCUIT_TXS`.
+/// `MAX_BATCH_TXS`.
 pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary, DemoError> {
     assert!(
         config.num_txs <= MAX_DEMO_TXS,
         "num_txs must be at most MAX_DEMO_TXS"
     );
-    assert!(
-        config.max_batch_txs <= MAX_CIRCUIT_TXS,
-        "max_batch_txs must be at most MAX_CIRCUIT_TXS"
-    );
+    let signing_key = SigningKey::from_seed(&derive(config.seed, b"aggregator key"));
+    let aggregator_address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
-            address: DEMO_AGGREGATOR,
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: config.num_txs.max(1),
             max_batch_txs: config.max_batch_txs,
             max_batch_output_bytes: MAX_PROVABLE_OUTPUT_BYTES,
+            max_batch_gas: BLOCK_GAS_LIMIT,
         },
         CircuitProofSystem,
-        SeededNamer::new(namer_seed(config.seed), DEMO_AGGREGATOR),
+        signing_key,
     );
-    let mut generator = FakeTxGenerator::new(config.seed, DEMO_AGGREGATOR);
+    let mut chain = StateSnapshot::new(
+        StateRoot(Digest(derive(config.seed, b"anchor"))),
+        MIN_FAKE_PRICE,
+    );
+    let mut generator = FakeTxGenerator::new(config.seed, aggregator_address);
     let mut num_admitted = 0;
     for tx_index in 0..config.num_txs {
-        let output = generator.output();
-        let start = Instant::now();
-        let tx = Transaction {
-            proof: prove_tx(&output.tx_hash()).map_err(DemoError::TxProof)?,
-            output,
-        };
+        let fake = generator.transaction().map_err(DemoError::Signing)?;
+        chain.set_account(fake.transaction.body.sender, fake.sender_record);
         writeln!(
             log,
-            "transaction {tx_index}: proven in {:.1} s ({}-byte proof)",
-            start.elapsed().as_secs_f64(),
-            tx.proof.bytes.len()
+            "transaction {tx_index}: {}-byte body from {}, signed with a {SIGNATURE_BYTES}-byte \
+             ML-DSA-44 signature",
+            fake.transaction.body.encoded_len(),
+            fake.transaction.body.sender
         )?;
         let admission = aggregator
-            .submit_bytes(&tx.encode())
+            .submit_bytes(&fake.transaction.encode(), &chain)
             .map_err(DemoError::Admission)?;
         if matches!(admission, Admission::Pooled { .. }) {
             num_admitted += 1;
@@ -180,8 +183,8 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     }
     writeln!(
         log,
-        "admitted {num_admitted} {} paying at least the price of {}, each proof checked with the \
-         circuit verifier",
+        "admitted {num_admitted} {} paying at least the price of {}, each signature verified and \
+         each sender's nonce and balance checked at the anchor",
         noun(num_admitted, "transaction", "transactions"),
         aggregator.config().price_per_tx
     )?;
@@ -189,12 +192,13 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     let prover = TimedProver::new(CircuitBatchProver);
     let mut producer = VerifyingProducer::default();
     let mut batches = Vec::new();
-    while let Some(batch) = aggregator.close_batch().map_err(DemoError::Namer)? {
+    while let Some(batch) = aggregator.close_batch(&chain).map_err(DemoError::Close)? {
         let num_txs = batch.output.txs().len();
-        let output_bytes = batch.output.encode().len();
+        let output_bytes = batch.output.encoded_len();
         writeln!(
             log,
-            "batch {}: proving {num_txs} {} ({output_bytes}-byte output)",
+            "batch {}: signed by the aggregator, proving {num_txs} {} ({output_bytes}-byte \
+             output)",
             batch.batch_seq.0,
             noun(num_txs, "transaction", "transactions")
         )?;
@@ -234,11 +238,12 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     })
 }
 
-/// The fee-note namer's seed: `seed` as 8 little-endian bytes, then zeros.
-fn namer_seed(seed: u64) -> [u8; 32] {
-    let mut namer_seed = [0; 32];
-    namer_seed[..8].copy_from_slice(&seed.to_le_bytes());
-    namer_seed
+/// A 32-byte value derived from the demo's `seed` for `purpose`: H(`DEMO_SEED_TAG`, seed as 8
+/// little-endian bytes, then `purpose`). Not secret.
+pub(crate) fn derive(seed: u64, purpose: &[u8]) -> [u8; 32] {
+    let mut preimage = seed.to_le_bytes().to_vec();
+    preimage.extend_from_slice(purpose);
+    LedgerHasher::hash(DEMO_SEED_TAG, &preimage).0
 }
 
 /// A batch prover that records how long its last proof took.
@@ -256,20 +261,20 @@ impl<P> TimedProver<P> {
     }
 }
 
-impl<W, P: BatchProver<W>> BatchProver<W> for TimedProver<P> {
+impl<P: BatchProver> BatchProver for TimedProver<P> {
+    fn prove(&self, batch: &ClosedBatch) -> Result<ProofEnvelope, ProveError> {
+        let start = Instant::now();
+        let proof = self.inner.prove(batch);
+        self.last_time.set(start.elapsed());
+        proof
+    }
+
     fn max_output_bytes(&self) -> usize {
         self.inner.max_output_bytes()
     }
 
     fn max_txs(&self) -> usize {
         self.inner.max_txs()
-    }
-
-    fn prove(&self, job: &BatchProvingJob<'_, W>) -> Result<ProofEnvelope, ProveError> {
-        let start = Instant::now();
-        let proof = self.inner.prove(job);
-        self.last_time.set(start.elapsed());
-        proof
     }
 }
 

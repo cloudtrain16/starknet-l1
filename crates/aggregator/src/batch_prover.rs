@@ -5,20 +5,13 @@ use core::fmt;
 use ledger_core::ProofEnvelope;
 
 use crate::ClosedBatch;
-
-/// Everything a batch prover needs: the closed batch with its transaction proofs, and the
-/// witness that the fee note's owner commitment opens to the aggregator.
-pub struct BatchProvingJob<'a, W> {
-    pub batch: &'a ClosedBatch,
-    pub fee_note_witness: &'a W,
-}
+use crate::batch_statement::StatementDefect;
 
 /// Why a batch could not be proven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProveError {
-    /// The batch statement is false. `tx_index` names the transaction whose proof failed, or is
-    /// `None` when the fee-note opening or the proof count is wrong.
-    FalseStatement { tx_index: Option<usize> },
+    /// The batch statement is false, for the given reason.
+    FalseStatement(StatementDefect),
     /// The batch is too large for this prover: its output encodes to `output_bytes`, over the
     /// prover's limit of `max_output_bytes`.
     OutputTooLarge {
@@ -37,11 +30,8 @@ pub enum ProveError {
 impl fmt::Display for ProveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FalseStatement {
-                tx_index: Some(index),
-            } => write!(formatter, "transaction {index} has no valid proof"),
-            Self::FalseStatement { tx_index: None } => {
-                write!(formatter, "batch statement is false")
+            Self::FalseStatement(defect) => {
+                write!(formatter, "batch statement is false: {defect}")
             }
             Self::OutputTooLarge {
                 output_bytes,
@@ -65,17 +55,27 @@ impl fmt::Display for ProveError {
     }
 }
 
-impl std::error::Error for ProveError {}
+impl std::error::Error for ProveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::FalseStatement(defect) => Some(defect),
+            Self::OutputTooLarge { .. }
+            | Self::TooManyTxs { .. }
+            | Self::ProvingFailed
+            | Self::ProofTooLarge { .. } => None,
+        }
+    }
+}
 
-/// Produces the proof of a batch. `W` is the fee-note namer's witness type.
+/// Produces the proof of a batch.
 ///
 /// Synchronous and in-process: the aggregator waits for the proof. Proving remotely, or
 /// overlapping it with the next batch, is left for later.
-pub trait BatchProver<W> {
-    /// A batch proof whose public statement is the batch hash of `job.batch.output`, or the reason
-    /// the batch statement is false or cannot be proven. The aggregator checks the proof against
-    /// that hash.
-    fn prove(&self, job: &BatchProvingJob<'_, W>) -> Result<ProofEnvelope, ProveError>;
+pub trait BatchProver {
+    /// A batch proof whose public statement is the batch hash of `batch.output`, proven from
+    /// `batch`'s witness, or the reason the batch statement is false or cannot be proven. The
+    /// aggregator checks the proof against that hash.
+    fn prove(&self, batch: &ClosedBatch) -> Result<ProofEnvelope, ProveError>;
 
     /// The longest batch output this prover proves, in encoded bytes. The aggregator refuses to
     /// prove with a prover whose limit is below its `max_batch_output_bytes`, since it would close
