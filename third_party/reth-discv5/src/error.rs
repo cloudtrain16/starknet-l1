@@ -6,18 +6,14 @@ pub enum Error {
     /// Failure adding node to [`discv5::Discv5`].
     #[error("failed adding node to discv5, {0}")]
     AddNodeFailed(&'static str),
-    /// Node record has incompatible key type.
-    #[error("incompatible key type (not secp256k1)")]
-    IncompatibleKeyType,
-    /// No key used to identify rlpx network is configured.
-    #[error("network stack identifier is not configured")]
-    NetworkStackIdNotConfigured,
-    /// Missing key used to identify rlpx network.
-    #[error("fork missing on enr, key {0:?} and key 'eth' missing")]
-    ForkMissing(&'static [u8]),
-    /// Failed to decode [`ForkId`](reth_ethereum_forks::ForkId) rlp value.
-    #[error("failed to decode fork id, 'eth': {0:?}")]
-    ForkIdDecodeError(#[from] alloy_rlp::Error),
+    /// The discovered node record advertises no TCP port for the session's address family, so
+    /// there is no transport socket to dial.
+    #[error("node record advertises no tcp port")]
+    TransportPortMissing,
+    /// The local node record could not be built or signed, e.g. it exceeds the 300-byte ENR limit
+    /// (EIP-778).
+    #[error("failed to build local enr, {0}")]
+    LocalEnr(enr::Error),
     /// Peer is unreachable over discovery.
     #[error("discovery socket missing")]
     UnreachableDiscovery,
@@ -28,6 +24,15 @@ pub enum Error {
     #[error("sigp/discv5 error, {0}")]
     Discv5Error(discv5::Error),
     /// The [`ListenConfig`](discv5::ListenConfig) has been misconfigured.
-    #[error("misconfigured listen config, RLPx TCP address must also be supported by discv5")]
+    #[error("misconfigured listen config, transport TCP address must also be supported by discv5")]
     ListenConfigMisconfigured,
+    /// The node key is not secp256k1. sigp/discv5 derives session keys with secp256k1 ECDH and
+    /// signs handshakes with ECDSA, so an Ed25519 key can sign a node record but never open a
+    /// session: the node would discover nobody.
+    #[error("node key must be secp256k1, discv5 sessions do not support Ed25519")]
+    UnsupportedNodeKey,
+    /// A boot node, or a node added by hand, advertises another StarknetPQ network or no network
+    /// id. The reason is the [`NetworkIdFilter`](crate::filter::NetworkIdFilter)'s.
+    #[error("node record is not on this network, {0}")]
+    OtherNetwork(String),
 }

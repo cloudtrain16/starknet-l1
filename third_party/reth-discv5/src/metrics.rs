@@ -1,21 +1,17 @@
 //! Tracks peer discovery for [`Discv5`](crate::Discv5).
-use metrics::{Counter, Gauge};
-use reth_metrics::Metrics;
+use std::fmt;
 
-use crate::NetworkStackId;
+use metrics::{counter, gauge, Counter, Gauge};
 
 /// Information tracked by [`Discv5`](crate::Discv5).
 #[derive(Debug, Default, Clone)]
 pub struct Discv5Metrics {
-    /// Frequency of networks advertised in discovered peers' node records.
-    pub discovered_peers_advertised_networks: AdvertisedChainMetrics,
     /// Tracks discovered peers.
     pub discovered_peers: DiscoveredPeersMetrics,
 }
 
-/// Tracks discovered peers.
-#[derive(Metrics, Clone)]
-#[metrics(scope = "discv5")]
+/// Tracks discovered peers. Metric names are the field names, prefixed with `discv5_`.
+#[derive(Clone)]
 pub struct DiscoveredPeersMetrics {
     ////////////////////////////////////////////////////////////////////////////////////////////////
     // Kbuckets
@@ -27,8 +23,6 @@ pub struct DiscoveredPeersMetrics {
     /// This is a subset of the total established sessions, in which all peers advertise a udp
     /// socket in their node record which is reachable from the local node. Only these peers make
     /// it into [`discv5::Discv5`]'s kbuckets and will hence be included in queries.
-    ///
-    /// Note: the definition of 'discovered' is not exactly synonymous in `reth_discv4::Discv4`.
     inserted_kbucket_peers_raw_total: Counter,
 
     ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -38,12 +32,13 @@ pub struct DiscoveredPeersMetrics {
     sessions_raw_total: Gauge,
     /// Total number of sessions established by [`discv5::Discv5`].
     established_sessions_raw_total: Counter,
-    /// Total number of sessions established by [`discv5::Discv5`], with peers that don't advertise
-    /// a socket which is reachable from the local node in their node record.
+    /// Total number of sessions established by [`discv5::Discv5`] with peers whose node record
+    /// advertises no TCP port for the session's address family, so there is no transport socket
+    /// to dial ([`Error::TransportPortMissing`](crate::Error::TransportPortMissing)).
     ///
-    /// These peers can't make it into [`discv5::Discv5`]'s kbuckets, and hence won't be part of
-    /// queries (neither shared with peers in NODES responses, nor queried for peers with FINDNODE
-    /// requests).
+    /// Such a peer stays in [`discv5::Discv5`]'s kbuckets (the table filter checks only that a
+    /// network id entry exists) and takes part in queries; it is just never passed up to the
+    /// transport layer.
     established_sessions_unreachable_enr_total: Counter,
     /// Total number of sessions established by [`discv5::Discv5`], that pass configured
     /// [`filter`](crate::filter) rules.
@@ -55,6 +50,30 @@ pub struct DiscoveredPeersMetrics {
     /// These peers will be denied a session (and hence can't make it into kbuckets) until they
     /// have update their ENR, to reflect their actual UDP socket.
     unverifiable_enrs_raw_total: Counter,
+}
+
+impl Default for DiscoveredPeersMetrics {
+    fn default() -> Self {
+        Self {
+            kbucket_peers_raw_total: gauge!("discv5_kbucket_peers_raw_total"),
+            inserted_kbucket_peers_raw_total: counter!("discv5_inserted_kbucket_peers_raw_total"),
+            sessions_raw_total: gauge!("discv5_sessions_raw_total"),
+            established_sessions_raw_total: counter!("discv5_established_sessions_raw_total"),
+            established_sessions_unreachable_enr_total: counter!(
+                "discv5_established_sessions_unreachable_enr_total"
+            ),
+            established_sessions_custom_filtered_total: counter!(
+                "discv5_established_sessions_custom_filtered_total"
+            ),
+            unverifiable_enrs_raw_total: counter!("discv5_unverifiable_enrs_raw_total"),
+        }
+    }
+}
+
+impl fmt::Debug for DiscoveredPeersMetrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredPeersMetrics").finish_non_exhaustive()
+    }
 }
 
 impl DiscoveredPeersMetrics {
@@ -95,45 +114,5 @@ impl DiscoveredPeersMetrics {
     /// socket they are making the connection from.
     pub fn increment_unverifiable_enrs_raw_total(&self, num: u64) {
         self.unverifiable_enrs_raw_total.increment(num)
-    }
-}
-
-/// Tracks frequency of networks that are advertised by discovered peers.
-///
-/// Peers advertise the chain they belong to as a kv-pair in their node record, using the network
-/// as key.
-#[derive(Metrics, Clone)]
-#[metrics(scope = "discv5")]
-pub struct AdvertisedChainMetrics {
-    /// Frequency of node records with a kv-pair with [`OPEL`](NetworkStackId::OPEL) as
-    /// key.
-    opel: Counter,
-
-    /// Frequency of node records with a kv-pair with [`OPSTACK`](NetworkStackId::OPSTACK) as
-    /// key.
-    opstack: Counter,
-
-    /// Frequency of node records with a kv-pair with [`ETH`](NetworkStackId::ETH) as key.
-    eth: Counter,
-
-    /// Frequency of node records with a kv-pair with [`ETH2`](NetworkStackId::ETH2) as key.
-    eth2: Counter,
-}
-
-impl AdvertisedChainMetrics {
-    /// Counts each recognised network stack type that is advertised on node record, once.
-    pub fn increment_once_by_network_type(&self, enr: &discv5::Enr) {
-        if enr.get_raw_rlp(NetworkStackId::OPEL).is_some() {
-            self.opel.increment(1u64)
-        }
-        if enr.get_raw_rlp(NetworkStackId::OPSTACK).is_some() {
-            self.opstack.increment(1u64)
-        }
-        if enr.get_raw_rlp(NetworkStackId::ETH).is_some() {
-            self.eth.increment(1u64)
-        }
-        if enr.get_raw_rlp(NetworkStackId::ETH2).is_some() {
-            self.eth2.increment(1u64)
-        }
     }
 }
