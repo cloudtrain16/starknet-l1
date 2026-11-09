@@ -2,8 +2,8 @@ use std::error::Error as _;
 use std::io::{self, Write};
 
 use aggregator::CloseError;
-use ledger_core::output::MAX_BATCH_TXS;
-use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SignatureScheme, SigningError};
+use circuit_proofs::MAX_CIRCUIT_TXS;
+use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SigningError};
 
 use crate::demo::{
     DemoConfig, DemoError, DemoSummary, MAX_DEMO_TXS, MAX_DERIVED_BYTES, derive, noun, run_demo,
@@ -78,7 +78,6 @@ fn test_demo_stops_with_an_io_error_when_the_log_cannot_be_written() {
         num_txs: 0,
         max_batch_txs: 1,
         seed: 7,
-        scheme: SignatureScheme::MlDsa44,
     };
     let error = run_demo(&config, &mut FailingLog).expect_err("the log refuses every write");
     let DemoError::Io(io_error) = &error else {
@@ -101,7 +100,6 @@ fn test_empty_demo_publishes_nothing() {
         num_txs: 0,
         max_batch_txs: 1,
         seed: 7,
-        scheme: SignatureScheme::MlDsa44,
     };
     let mut log = Vec::new();
     let summary = run_demo(&config, &mut log).expect("nothing to fail");
@@ -127,19 +125,17 @@ fn test_demo_over_the_transaction_guard_is_rejected() {
         num_txs: MAX_DEMO_TXS + 1,
         max_batch_txs: 1,
         seed: 7,
-        scheme: SignatureScheme::MlDsa44,
     };
     let _ = run_demo(&config, &mut Vec::new());
 }
 
 #[test]
-#[should_panic(expected = "max_batch_txs must be between 1 and MAX_BATCH_TXS")]
-fn test_demo_batches_larger_than_a_batch_output_holds_are_rejected() {
+#[should_panic(expected = "max_batch_txs must be at most MAX_CIRCUIT_TXS")]
+fn test_demo_batches_larger_than_the_circuit_proves_are_rejected() {
     let config = DemoConfig {
         num_txs: 1,
-        max_batch_txs: MAX_BATCH_TXS + 1,
+        max_batch_txs: MAX_CIRCUIT_TXS + 1,
         seed: 7,
-        scheme: SignatureScheme::MlDsa44,
     };
     let _ = run_demo(&config, &mut Vec::new());
 }

@@ -24,6 +24,8 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "ze
 # support is not optional, so `pkcs8` is compiled for it; nothing here uses it.
 slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"] }
 proptest = "1.6.0"
+# SHAKE, for the FIPS 205 known-answer tests of the generic SLH-DSA in ledger_core. Test-only.
+sha3 = { version = "0.11", default-features = false }
 zeroize = "1.8"
 
 # Most tests generate ML-DSA keys and sign and verify transactions. Unoptimized, a key, a signature
@@ -42,6 +44,9 @@ opt-level = 3
 [profile.dev.package.slh-dsa]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+# SLH-BLAKE2s signing computes millions of BLAKE2s compressions.
+[profile.dev.package.blake2]
 opt-level = 3
 # Both schemes' generic code is compiled where it is instantiated, in ledger_core: optimized,
 # SLH-DSA signing takes about 90 ms instead of 2 s. Debug assertions and overflow checks stay on.

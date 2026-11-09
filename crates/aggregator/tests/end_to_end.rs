@@ -371,6 +371,31 @@ fn test_prove_and_publish_refuses_a_prover_that_cannot_prove_every_batch() {
 }
 
 #[test]
+fn test_a_prover_lacking_an_accepted_scheme_is_refused_before_proving() {
+    // The aggregator accepts every scheme; the prover proves ML-DSA-44 only.
+    let (mut aggregator, mut chain, mut generator) = setup(4, usize::MAX);
+    let batch = one_closed_batch(&mut aggregator, &mut chain, &mut generator, 1);
+    let mut producer = MockProducer::default();
+    let failed = aggregator
+        .prove_and_publish(batch.clone(), &LimitedProver::ml_dsa_only(), &mut producer)
+        .expect_err("the prover lacks a scheme");
+    assert_eq!(
+        failed,
+        FailedBatch {
+            error: PipelineError::ProverLacksScheme {
+                scheme: SignatureScheme::SlhDsaSha2_128s
+            },
+            batch: Box::new(batch),
+        }
+    );
+    assert_eq!(
+        failed.error.to_string(),
+        "the prover does not prove SLH-DSA-SHA2-128s signatures"
+    );
+    assert!(producer.received().is_empty());
+}
+
+#[test]
 fn test_a_prover_whose_limit_matches_the_aggregator_is_accepted() {
     let (mut aggregator, mut chain, mut generator) = setup(4, MIN_BATCH_OUTPUT_BYTES);
     let batch = one_closed_batch(&mut aggregator, &mut chain, &mut generator, 1);
@@ -448,6 +473,7 @@ fn one_closed_batch(
 struct LimitedProver {
     max_output_bytes: usize,
     max_txs: usize,
+    schemes: Vec<SignatureScheme>,
 }
 
 impl LimitedProver {
@@ -456,6 +482,7 @@ impl LimitedProver {
         Self {
             max_output_bytes: MIN_BATCH_OUTPUT_BYTES,
             max_txs: MAX_BATCH_TXS,
+            schemes: SignatureScheme::ALL.to_vec(),
         }
     }
 
@@ -464,6 +491,16 @@ impl LimitedProver {
         Self {
             max_output_bytes: usize::MAX,
             max_txs: 1,
+            schemes: SignatureScheme::ALL.to_vec(),
+        }
+    }
+
+    /// Proves ML-DSA-44 signatures only.
+    fn ml_dsa_only() -> Self {
+        Self {
+            max_output_bytes: usize::MAX,
+            max_txs: MAX_BATCH_TXS,
+            schemes: vec![SignatureScheme::MlDsa44],
         }
     }
 }
@@ -471,6 +508,10 @@ impl LimitedProver {
 impl BatchProver for LimitedProver {
     fn prove(&self, batch: &ClosedBatch) -> Result<ProofEnvelope, ProveError> {
         MockBatchProver.prove(batch)
+    }
+
+    fn proves_scheme(&self, scheme: SignatureScheme) -> bool {
+        self.schemes.contains(&scheme)
     }
 
     fn max_output_bytes(&self) -> usize {
@@ -491,6 +532,10 @@ impl BatchProver for LyingProver {
             mock_batch_program(),
             &BatchHash(Digest([0xee; 32])),
         ))
+    }
+
+    fn proves_scheme(&self, _scheme: SignatureScheme) -> bool {
+        true
     }
 
     fn max_output_bytes(&self) -> usize {

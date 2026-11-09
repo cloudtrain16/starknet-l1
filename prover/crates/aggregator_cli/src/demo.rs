@@ -1,12 +1,12 @@
-//! The demo: fake accounts sign transactions with the configured signature scheme and are funded
-//! in an in-memory state;
+//! The demo: fake accounts sign transactions with SLH-BLAKE2s-128s and are funded in an in-memory
+//! state;
 //! the aggregator verifies each signature and checks each sender's nonce and balance at the
 //! anchor, batches the transactions, signs each batch, proves it with the stwo circuit prover and
 //! checks the proof; a producer verifies every batch it receives with the circuit verifier.
 //!
-//! The batch circuit is a placeholder that proves only the batch hash; the prover checks the batch
-//! statement natively before proving. Every key here, the aggregator's included, comes from the
-//! seed and protects nothing.
+//! The batch circuit verifies every signature and that the senders are distinct; the prover also
+//! checks the nonces and balances natively, which the circuit does not prove yet. Every key here,
+//! the aggregator's included, comes from the seed and protects nothing.
 
 use core::fmt;
 use std::cell::Cell;
@@ -18,7 +18,8 @@ use aggregator::{
     CloseError, ClosedBatch, NetworkError, PipelineError, ProveError, StateSnapshot,
 };
 use circuit_proofs::{
-    CircuitBatchProver, CircuitProofSystem, MAX_PROVABLE_OUTPUT_BYTES, circuit_allowed_programs,
+    CircuitBatchProver, CircuitProofSystem, MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES,
+    circuit_allowed_programs,
 };
 use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
 use ledger_core::{
@@ -38,15 +39,15 @@ const DEMO_SEED_TAG: DomainTag = DomainTag::new("SNPQ/DEMO-SEED/v0");
 pub struct DemoConfig {
     /// Transactions to submit; at most [`MAX_DEMO_TXS`]. With 0 the demo publishes nothing.
     pub num_txs: usize,
-    /// Most transactions in one batch; between 1 and `MAX_BATCH_TXS`. A batch also closes before
+    /// Most transactions in one batch; between 1 and `MAX_CIRCUIT_TXS`. A batch also closes before
     /// its output passes `MAX_PROVABLE_OUTPUT_BYTES`, so every batch is one the circuit proves.
     pub max_batch_txs: usize,
     /// Seed for the fake accounts, the aggregator's key and the anchor.
     pub seed: u64,
-    /// The signature scheme of the fake accounts and the aggregator's key, and the only one the
-    /// aggregator accepts.
-    pub scheme: SignatureScheme,
 }
+
+/// The signature scheme of the demo's accounts and aggregator: the one the batch circuit verifies.
+const DEMO_SCHEME: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 
 impl Default for DemoConfig {
     fn default() -> Self {
@@ -54,7 +55,6 @@ impl Default for DemoConfig {
             num_txs: 4,
             max_batch_txs: 2,
             seed: 2026,
-            scheme: SignatureScheme::MlDsa44,
         }
     }
 }
@@ -134,31 +134,34 @@ impl From<io::Error> for DemoError {
 ///
 /// If a transaction cannot be signed or is not admitted, a batch cannot be closed, proven,
 /// self-checked or published, or `log` cannot be written. With `config` within its documented
-/// bounds, nothing the config controls fails: what can still fail is writing `log`, signing when
-/// `config.scheme` is ML-DSA-44 ([`DemoError::Signing`] or [`CloseError::Signing`], with negligible
-/// probability; SLH-DSA signing does not fail), or a batch the
-/// proving backend fails on ([`ProveError::ProvingFailed`]), whose proof comes out over the proof
-/// cap ([`ProveError::ProofTooLarge`]), or whose proof fails the aggregator's own check
+/// bounds, nothing the config controls fails, and signing does not fail either, since the demo
+/// signs with SLH-BLAKE2s-128s: what can still fail is writing `log`, or a batch the proving
+/// backend fails on ([`ProveError::ProvingFailed`]), whose proof comes out over the proof cap
+/// ([`ProveError::ProofTooLarge`]), or whose proof fails the aggregator's own check
 /// ([`PipelineError::SelfCheck`]).
 ///
 /// # Panics
 ///
 /// If `config.num_txs` is above [`MAX_DEMO_TXS`], or `config.max_batch_txs` is 0 or above
-/// `MAX_BATCH_TXS`.
+/// `MAX_CIRCUIT_TXS`.
 pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary, DemoError> {
     assert!(
         config.num_txs <= MAX_DEMO_TXS,
         "num_txs must be at most MAX_DEMO_TXS"
     );
+    assert!(
+        config.max_batch_txs <= MAX_CIRCUIT_TXS,
+        "max_batch_txs must be at most MAX_CIRCUIT_TXS"
+    );
     let signing_key = SigningKey::from_seed(
-        config.scheme,
-        &derive(config.seed, b"aggregator key", config.scheme.seed_bytes()),
+        DEMO_SCHEME,
+        &derive(config.seed, b"aggregator key", DEMO_SCHEME.seed_bytes()),
     )
     .expect("derive returns the scheme's seed length");
     let aggregator_address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
-            accepted_schemes: vec![config.scheme],
+            accepted_schemes: vec![DEMO_SCHEME],
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: config.num_txs.max(1),
@@ -177,8 +180,7 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
         )),
         MIN_FAKE_PRICE,
     );
-    let mut generator =
-        FakeTxGenerator::with_scheme(config.seed, aggregator_address, config.scheme);
+    let mut generator = FakeTxGenerator::with_scheme(config.seed, aggregator_address, DEMO_SCHEME);
     let mut num_admitted = 0;
     for tx_index in 0..config.num_txs {
         let fake = generator.transaction().map_err(DemoError::Signing)?;
@@ -188,8 +190,8 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
             "transaction {tx_index}: {}-byte body from {}, signed with a {}-byte {} signature",
             fake.transaction.body.encoded_len(),
             fake.transaction.body.sender,
-            config.scheme.signature_bytes(),
-            config.scheme
+            DEMO_SCHEME.signature_bytes(),
+            DEMO_SCHEME
         )?;
         let admission = aggregator
             .submit_bytes(&fake.transaction.encode(), &chain)
@@ -313,6 +315,10 @@ impl<P: BatchProver> BatchProver for TimedProver<P> {
 
     fn max_txs(&self) -> usize {
         self.inner.max_txs()
+    }
+
+    fn proves_scheme(&self, scheme: SignatureScheme) -> bool {
+        self.inner.proves_scheme(scheme)
     }
 }
 

@@ -82,3 +82,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+# SLH-BLAKE2s signing computes millions of BLAKE2s compressions.
+[profile.dev.package.blake2]
+opt-level = 3

@@ -1,6 +1,7 @@
-//! Real batch proofs end to end: two signed transactions are admitted, batched against an
-//! anchored state, signed by the aggregator, proven with the batch circuit, published and
-//! verified; a proof verifies for its own batch only.
+//! Real batch proofs end to end: two transactions signed with SLH-BLAKE2s-128s are admitted,
+//! batched against an anchored state, signed by the aggregator, proven with the batch circuit,
+//! which verifies every signature inside it, published and verified; a proof verifies for its own
+//! batch only.
 
 use aggregator::{
     Aggregator, AggregatorConfig, BatchNetwork, BatchProver, BatchSeq, NetworkError, ProveError,
@@ -25,11 +26,11 @@ const TRACE_ROOT_OFFSET: usize = 16;
 
 #[test]
 fn test_signed_transactions_are_batched_proven_published_and_verified() {
-    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
+    let signing_key = SigningKey::slh_blake2s_128s(&[0x0a; 48]);
     let aggregator_address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
-            accepted_schemes: SignatureScheme::ALL.to_vec(),
+            accepted_schemes: vec![SignatureScheme::SlhBlake2s128s],
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: 100,
@@ -41,7 +42,8 @@ fn test_signed_transactions_are_batched_proven_published_and_verified() {
         signing_key,
     );
     let mut chain = StateSnapshot::new(ANCHOR, MIN_FAKE_PRICE);
-    let mut generator = FakeTxGenerator::new(7, aggregator_address);
+    let mut generator =
+        FakeTxGenerator::with_scheme(7, aggregator_address, SignatureScheme::SlhBlake2s128s);
     for _ in 0..2 {
         let fake = generator.transaction().expect("signs");
         chain.set_account(fake.transaction.body.sender, fake.sender_record);

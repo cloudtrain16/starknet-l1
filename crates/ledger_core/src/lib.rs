@@ -13,6 +13,8 @@ pub mod gas;
 pub mod hash;
 pub mod output;
 pub mod proof_system;
+pub mod slh_blake2s;
+pub mod slh_dsa;
 pub mod transaction;
 
 pub use account::AccountRecord;

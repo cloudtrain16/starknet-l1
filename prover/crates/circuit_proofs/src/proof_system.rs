@@ -3,7 +3,9 @@
 use ledger_core::{AllowedPrograms, ProofError, ProofSystem};
 use ledger_core::{BatchOutput, ProofEnvelope, ProofSystemId};
 
-use crate::batch_circuit::{MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program, circuit_shape};
+use crate::batch_circuit::{
+    BatchLayout, MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program, circuit_shape,
+};
 use crate::stwo_backend::verify_serialized;
 
 /// Verifies batch circuit proofs.
@@ -33,22 +35,24 @@ impl ProofSystem for CircuitProofSystem {
     }
 }
 
-/// Verifies the bytes of a batch circuit proof of `batch`: the circuit is rebuilt for `batch`'s
-/// encoded length, and the proof's public output must be `batch`'s batch hash.
+/// Verifies the bytes of a batch circuit proof of `batch`: the circuit is rebuilt from `batch`'s
+/// layout, and the proof's public output must be `batch`'s batch hash.
 ///
 /// # Errors
 ///
-/// [`ProofError::StatementMismatch`] if `batch` encodes to more than
-/// [`MAX_PROVABLE_OUTPUT_BYTES`], so no batch proof of it exists, or if the circuit verifier
-/// rejects the proof, which includes a proof of another batch. [`ProofError::Malformed`] if
-/// `proof_bytes` is not exactly one circuit proof for that circuit.
+/// [`ProofError::StatementMismatch`] if `batch` has more than [`MAX_CIRCUIT_TXS`] transactions or
+/// encodes to more than [`MAX_PROVABLE_OUTPUT_BYTES`], so no batch proof of it exists, or if the
+/// circuit verifier rejects the proof, which includes a proof of another batch.
+/// [`ProofError::Malformed`] if `proof_bytes` is not exactly one circuit proof for that circuit.
 pub fn verify_batch_proof(proof_bytes: &[u8], batch: &BatchOutput) -> Result<(), ProofError> {
-    // Computed without encoding, so an oversized output costs nothing here.
-    let num_output_bytes = batch.encoded_len();
-    if num_output_bytes > MAX_PROVABLE_OUTPUT_BYTES {
+    if batch.txs().len() > MAX_CIRCUIT_TXS {
         return Err(ProofError::StatementMismatch);
     }
-    let circuit = circuit_shape(num_output_bytes);
+    // Computed without encoding, so an oversized output costs nothing here.
+    if batch.encoded_len() > MAX_PROVABLE_OUTPUT_BYTES {
+        return Err(ProofError::StatementMismatch);
+    }
+    let circuit = circuit_shape(&BatchLayout::of(batch));
     verify_serialized(
         proof_bytes,
         &circuit.preprocessed.preprocessed_trace.log_sizes(),

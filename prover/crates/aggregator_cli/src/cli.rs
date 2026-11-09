@@ -4,29 +4,25 @@ use core::fmt;
 use core::num::IntErrorKind;
 use std::ffi::OsString;
 
-use ledger_core::SignatureScheme;
-use ledger_core::output::MAX_BATCH_TXS;
+use circuit_proofs::MAX_CIRCUIT_TXS;
 
 use crate::demo::{DemoConfig, MAX_DEMO_TXS};
 
 /// The usage text.
 pub const USAGE: &str = "\
-usage: pq-aggregator demo [--txs N] [--batch-size N] [--seed N] [--scheme NAME]
+usage: pq-aggregator demo [--txs N] [--batch-size N] [--seed N]
 
-Runs the aggregator end to end on fake transactions, each signed by a fresh fake account funded in
-an in-memory state: admission verifies each signature and checks each sender's
-nonce and balance at the anchor; each batch is signed by the aggregator, proven with the stwo
-circuit prover, checked by the aggregator, and verified by a producer with the circuit verifier.
-The batch circuit is a placeholder that proves only the batch hash; the prover checks the batch
-statement natively first. A batch of a few transactions proves in seconds; time and memory grow
-with the batch's bytes.
+Runs the aggregator end to end on fake transactions, each signed with SLH-BLAKE2s-128s by a fresh
+fake account funded in an in-memory state: admission verifies each signature and checks each
+sender's nonce and balance at the anchor; each batch is signed by the aggregator and proven with
+the stwo circuit prover, whose batch circuit verifies every signature and that the senders are
+distinct; the aggregator checks the proof, and a producer verifies it with the circuit verifier.
+A batch of two transactions proves in a few seconds; 16 need about 22 GB of memory.
 
   --txs N         transactions to submit, 1 to 10000 (default 4)
-  --batch-size N  most transactions per batch, 1 to 4096 (default 2); a batch also closes before
-                  its output passes 256 KiB
-  --seed N        seed for the fake accounts, the aggregator's key and the anchor (default 2026)
-  --scheme NAME   signature scheme of the accounts and the aggregator, and the only one it
-                  accepts: ml-dsa-44 (default) or slh-dsa-sha2-128s, which signs in about 0.1 s";
+  --batch-size N  most transactions per batch, 1 to 16 (default 2), the most the batch circuit
+                  proves; a batch also closes before its output passes 256 KiB
+  --seed N        seed for the fake accounts, the aggregator's key and the anchor (default 2026)";
 
 /// A parsed command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +56,6 @@ pub enum CliError {
     },
     /// An argument is not valid UTF-8; `lossy` shows it with replacement characters.
     NotUnicode { lossy: String },
-    /// The `--scheme` value names no signature scheme.
-    UnknownScheme { value: String },
 }
 
 impl fmt::Display for CliError {
@@ -84,10 +78,6 @@ impl fmt::Display for CliError {
                 "`{flag}` must be between {min} and {max}, got {value}"
             ),
             Self::NotUnicode { lossy } => write!(formatter, "argument `{lossy}` is not UTF-8"),
-            Self::UnknownScheme { value } => write!(
-                formatter,
-                "`--scheme` must be ml-dsa-44 or slh-dsa-sha2-128s, got `{value}`"
-            ),
         }
     }
 }
@@ -129,7 +119,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--txs" => DemoFlag::Txs,
             "--batch-size" => DemoFlag::BatchSize,
             "--seed" => DemoFlag::Seed,
-            "--scheme" => DemoFlag::Scheme,
             other => return Err(CliError::UnknownFlag(other.to_string())),
         };
         let value = flags.next().ok_or_else(|| CliError::MissingValue {
@@ -138,10 +127,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         match demo_flag {
             DemoFlag::Txs => config.num_txs = parse_count(flag, value, 1, MAX_DEMO_TXS)?,
             DemoFlag::BatchSize => {
-                config.max_batch_txs = parse_count(flag, value, 1, MAX_BATCH_TXS)?;
+                config.max_batch_txs = parse_count(flag, value, 1, MAX_CIRCUIT_TXS)?;
             }
             DemoFlag::Seed => config.seed = parse_in_range(flag, value, 0, u64::MAX)?,
-            DemoFlag::Scheme => config.scheme = parse_scheme(value)?,
         }
     }
     Ok(Command::Demo(config))
@@ -152,17 +140,6 @@ enum DemoFlag {
     Txs,
     BatchSize,
     Seed,
-    Scheme,
-}
-
-/// The scheme whose standard name is `value`, in any case: `ml-dsa-44` or `slh-dsa-sha2-128s`.
-fn parse_scheme(value: &str) -> Result<SignatureScheme, CliError> {
-    SignatureScheme::ALL
-        .into_iter()
-        .find(|scheme| scheme.name().eq_ignore_ascii_case(value))
-        .ok_or_else(|| CliError::UnknownScheme {
-            value: value.to_string(),
-        })
 }
 
 /// Parses `value` as a count in `min..=max`.

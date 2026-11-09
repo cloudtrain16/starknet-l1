@@ -1,8 +1,6 @@
 use std::ffi::OsString;
 
-use circuit_proofs::MAX_PROVABLE_OUTPUT_BYTES;
-use ledger_core::SignatureScheme;
-use ledger_core::output::MAX_BATCH_TXS;
+use circuit_proofs::{MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES};
 
 use crate::cli::{CliError, Command, USAGE, parse_args};
 use crate::demo::{DemoConfig, MAX_DEMO_TXS};
@@ -15,7 +13,6 @@ fn test_demo_alone_uses_the_defaults() {
             num_txs: 4,
             max_batch_txs: 2,
             seed: 2026,
-            scheme: SignatureScheme::MlDsa44,
         }))
     );
 }
@@ -36,7 +33,6 @@ fn test_every_flag_sets_its_field() {
             num_txs: 3,
             max_batch_txs: 2,
             seed: 7,
-            scheme: SignatureScheme::MlDsa44,
         }))
     );
 }
@@ -44,12 +40,11 @@ fn test_every_flag_sets_its_field() {
 #[test]
 fn test_counts_at_their_bounds_are_accepted() {
     assert_eq!(
-        parse_args(args(&["demo", "--txs", "10000", "--batch-size", "4096"])),
+        parse_args(args(&["demo", "--txs", "10000", "--batch-size", "16"])),
         Ok(Command::Demo(DemoConfig {
             num_txs: MAX_DEMO_TXS,
-            max_batch_txs: MAX_BATCH_TXS,
+            max_batch_txs: MAX_CIRCUIT_TXS,
             seed: 2026,
-            scheme: SignatureScheme::MlDsa44,
         }))
     );
 }
@@ -108,13 +103,13 @@ fn test_bad_command_lines_name_the_problem() {
         ),
         (
             &["demo", "--batch-size", "0"],
-            out_of_range("--batch-size", MAX_BATCH_TXS, "0"),
-            "`--batch-size` must be between 1 and 4096, got 0",
+            out_of_range("--batch-size", MAX_CIRCUIT_TXS, "0"),
+            "`--batch-size` must be between 1 and 16, got 0",
         ),
         (
-            &["demo", "--batch-size", "4097"],
-            out_of_range("--batch-size", MAX_BATCH_TXS, "4097"),
-            "`--batch-size` must be between 1 and 4096, got 4097",
+            &["demo", "--batch-size", "17"],
+            out_of_range("--batch-size", MAX_CIRCUIT_TXS, "17"),
+            "`--batch-size` must be between 1 and 16, got 17",
         ),
         (
             &["demo", "--fast", "1"],
@@ -160,8 +155,8 @@ fn test_numbers_too_large_for_a_u64_are_out_of_range() {
             "--batch-size",
             "99999999999999999999",
             1,
-            4096,
-            "`--batch-size` must be between 1 and 4096, got 99999999999999999999",
+            16,
+            "`--batch-size` must be between 1 and 16, got 99999999999999999999",
         ),
         (
             "--seed",
@@ -222,69 +217,15 @@ fn test_usage_states_the_bounds_the_parser_enforces() {
         defaults.num_txs
     )));
     assert!(USAGE.contains(&format!(
-        "1 to {MAX_BATCH_TXS} (default {})",
+        "1 to {MAX_CIRCUIT_TXS} (default {})",
         defaults.max_batch_txs
     )));
     assert!(USAGE.contains(&format!("(default {})", defaults.seed)));
     assert_eq!(MAX_PROVABLE_OUTPUT_BYTES, 256 * 1024);
     assert!(USAGE.contains("passes 256 KiB"));
-    assert_eq!(MAX_BATCH_TXS, 4096);
+    assert_eq!(MAX_CIRCUIT_TXS, 16);
 }
 
 fn args(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
-}
-
-#[test]
-fn test_scheme_flag_selects_a_scheme_by_its_name_in_any_case() {
-    for (value, scheme) in [
-        ("ml-dsa-44", SignatureScheme::MlDsa44),
-        ("slh-dsa-sha2-128s", SignatureScheme::SlhDsaSha2_128s),
-        ("SLH-DSA-SHA2-128s", SignatureScheme::SlhDsaSha2_128s),
-    ] {
-        assert_eq!(
-            parse_args(args(&["demo", "--scheme", value])),
-            Ok(Command::Demo(DemoConfig {
-                scheme,
-                ..DemoConfig::default()
-            })),
-            "{value}"
-        );
-    }
-}
-
-#[test]
-fn test_unknown_scheme_is_a_usage_error() {
-    let error = parse_args(args(&["demo", "--scheme", "rsa"])).expect_err("no such scheme");
-    assert_eq!(
-        error,
-        CliError::UnknownScheme {
-            value: "rsa".to_string()
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        "`--scheme` must be ml-dsa-44 or slh-dsa-sha2-128s, got `rsa`"
-    );
-    assert_eq!(
-        parse_args(args(&["demo", "--scheme"])),
-        Err(CliError::MissingValue {
-            flag: "--scheme".to_string()
-        })
-    );
-}
-
-#[test]
-fn test_usage_and_errors_name_every_scheme() {
-    let error = CliError::UnknownScheme {
-        value: String::new(),
-    }
-    .to_string();
-    for scheme in SignatureScheme::ALL {
-        let name = scheme.name().to_ascii_lowercase();
-        assert!(USAGE.contains(&name), "{name}");
-        assert!(error.contains(&name), "{name}");
-    }
-    assert_eq!(DemoConfig::default().scheme, SignatureScheme::MlDsa44);
-    assert!(USAGE.contains("ml-dsa-44 (default)"));
 }

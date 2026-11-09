@@ -1,6 +1,6 @@
 [package]
 name = "circuit_proofs"
-description = "The StarknetPQ circuit proof system: the placeholder batch circuit, its prover and its verifier, on the stwo circuit prover."
+description = "The StarknetPQ circuit proof system: the batch circuit, which verifies SLH-BLAKE2s signatures and distinct senders, its prover and its verifier, on the stwo circuit prover."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

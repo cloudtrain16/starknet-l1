@@ -328,6 +328,7 @@ dependencies = [
  "blake2",
  "ml-dsa",
  "proptest",
+ "sha3",
  "slh-dsa",
  "zeroize",
 ]

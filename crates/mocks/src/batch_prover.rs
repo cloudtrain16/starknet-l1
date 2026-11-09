@@ -2,8 +2,8 @@
 //! no soundness.
 
 use aggregator::{BatchProver, ClosedBatch, ProveError, check_batch_statement};
-use ledger_core::ProofEnvelope;
 use ledger_core::output::MAX_BATCH_TXS;
+use ledger_core::{ProofEnvelope, SignatureScheme};
 
 use crate::binding_mock::{mock_batch_program, mock_batch_proof};
 
@@ -33,5 +33,10 @@ impl BatchProver for MockBatchProver {
     /// Any number of transactions the batch output allows.
     fn max_txs(&self) -> usize {
         MAX_BATCH_TXS
+    }
+
+    /// Every scheme: the statement is checked natively.
+    fn proves_scheme(&self, _scheme: SignatureScheme) -> bool {
+        true
     }
 }

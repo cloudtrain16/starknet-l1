@@ -151,6 +151,9 @@ pub enum PipelineError {
     /// Batch `batch_seq` was dropped, or every one of its transactions has executed or been
     /// superseded, so it is neither proven nor published again.
     BatchNotOpen { batch_seq: BatchSeq },
+    /// The prover does not prove signatures of `scheme`, which the aggregator accepts or signs
+    /// with, so it was not asked to prove.
+    ProverLacksScheme { scheme: SignatureScheme },
 }
 
 impl fmt::Display for PipelineError {
@@ -181,6 +184,9 @@ impl fmt::Display for PipelineError {
                 formatter,
                 "batch {batch_seq} was dropped or its transactions have executed"
             ),
+            Self::ProverLacksScheme { scheme } => {
+                write!(formatter, "the prover does not prove {scheme} signatures")
+            }
         }
     }
 }
@@ -193,7 +199,8 @@ impl std::error::Error for PipelineError {
             Self::Network(error) => Some(error),
             Self::ProverTooSmall { .. }
             | Self::ProverTooFewTxs { .. }
-            | Self::BatchNotOpen { .. } => None,
+            | Self::BatchNotOpen { .. }
+            | Self::ProverLacksScheme { .. } => None,
         }
     }
 }
@@ -630,10 +637,12 @@ impl<P: ProofSystem> Aggregator<P> {
     /// executed or been superseded, is neither proven nor published: it comes back with
     /// [`PipelineError::BatchNotOpen`].
     ///
-    /// A prover that proves shorter outputs than `max_batch_output_bytes`, or fewer transactions
-    /// than `max_batch_txs`, is not asked to prove: the batch comes back with
-    /// [`PipelineError::ProverTooSmall`] or [`PipelineError::ProverTooFewTxs`], to retry with a
-    /// prover that fits. See [`BatchProver::max_output_bytes`] and [`BatchProver::max_txs`].
+    /// A prover that proves shorter outputs than `max_batch_output_bytes`, fewer transactions than
+    /// `max_batch_txs`, or not every accepted scheme and the aggregator's own, is not asked to
+    /// prove: the batch comes back with [`PipelineError::ProverTooSmall`],
+    /// [`PipelineError::ProverTooFewTxs`] or [`PipelineError::ProverLacksScheme`], to retry with a
+    /// prover that fits. See [`BatchProver::max_output_bytes`], [`BatchProver::max_txs`] and
+    /// [`BatchProver::proves_scheme`].
     pub fn prove_and_publish<B, Net>(
         &self,
         batch: ClosedBatch,
@@ -717,6 +726,17 @@ impl<P: ProofSystem> Aggregator<P> {
                 max_txs,
                 max_batch_txs: self.config.max_batch_txs,
             });
+        }
+        let own_scheme = self.signing_key.scheme();
+        if let Some(scheme) = self
+            .config
+            .accepted_schemes
+            .iter()
+            .copied()
+            .chain([own_scheme])
+            .find(|scheme| !prover.proves_scheme(*scheme))
+        {
+            return Err(PipelineError::ProverLacksScheme { scheme });
         }
         Ok(())
     }

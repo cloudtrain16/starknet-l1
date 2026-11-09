@@ -5,7 +5,7 @@ use ledger_core::{
     ProofError, ProofSystem, ProofSystemId, StateRoot, Transfer, Transfers, TxBody,
 };
 
-use crate::batch_circuit::{MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program};
+use crate::batch_circuit::{MAX_CIRCUIT_TXS, MAX_PROVABLE_OUTPUT_BYTES, batch_circuit_program};
 use crate::proof_system::{CircuitProofSystem, circuit_allowed_programs, verify_batch_proof};
 
 const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
@@ -82,6 +82,24 @@ fn test_batch_over_the_size_cap_has_no_proof() {
     assert!(big.encoded_len() > MAX_PROVABLE_OUTPUT_BYTES);
     assert_eq!(
         verify_batch_proof(&[0; 64], &big),
+        Err(ProofError::StatementMismatch)
+    );
+}
+
+#[test]
+fn test_batch_with_more_transactions_than_the_circuit_proves_has_no_proof() {
+    let bodies: Vec<TxBody> = (0..=MAX_CIRCUIT_TXS)
+        .map(|index| TxBody {
+            transfers: Transfers::new(Vec::new()).expect("empty"),
+            definition: None,
+            ..maximal_body(u8::try_from(index).expect("small"))
+        })
+        .collect();
+    let crowded = BatchOutput::new(AGGREGATOR, StateRoot(Digest([1; 32])), bodies)
+        .expect("under the transaction cap");
+    assert!(crowded.encoded_len() <= MAX_PROVABLE_OUTPUT_BYTES);
+    assert_eq!(
+        verify_batch_proof(&[0; 64], &crowded),
         Err(ProofError::StatementMismatch)
     );
 }

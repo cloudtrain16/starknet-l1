@@ -36,6 +36,13 @@ fn test_prove_error_messages() {
         .to_string(),
         "proof of 1048577 bytes is over the proof cap of 1048576 bytes"
     );
+    assert_eq!(
+        ProveError::UnsupportedScheme {
+            scheme: ledger_core::SignatureScheme::MlDsa44
+        }
+        .to_string(),
+        "the prover does not prove ML-DSA-44 signatures"
+    );
 }
 
 #[test]

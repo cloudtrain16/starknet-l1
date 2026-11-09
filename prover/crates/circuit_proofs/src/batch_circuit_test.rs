@@ -1,20 +1,20 @@
+//! The batch circuit: its hash preimages, and that it holds exactly for batches whose every
+//! transaction and whose aggregator signed it, with distinct senders.
+
 use blake2::{Blake2s256, Digest as _};
-use circuit_common::N_RESERVED;
-use circuits::context::{Context, FinalizedContext, Var};
+use circuits::context::FinalizedContext;
 use circuits::ivalue::IValue;
-use fakes::FakeTxGenerator;
+use fakes::{FakeAccount, FakeTxGenerator};
 use ledger_core::hash::domain_prefix;
-use ledger_core::output::BATCH_HASH_TAG;
-use ledger_core::{Address, BatchOutput, Digest, Encode, StateRoot};
-use stwo::core::fields::m31::M31;
+use ledger_core::output::{BATCH_HASH_TAG, TX_HASH_TAG};
+use ledger_core::{
+    BatchOutput, Digest, Encode, Nonce, SignatureScheme, SigningKey, StateRoot, TxBody,
+};
 use stwo::core::fields::qm31::QM31;
 
-use crate::MAX_PROVABLE_OUTPUT_BYTES;
-use crate::batch_circuit::{
-    Byte, circuit_shape, circuit_with_witness, constant_bytes, guess_bytes, hash_bytes, words,
-};
+use crate::batch_circuit::{BatchLayout, SignerWitness, circuit_shape, circuit_with_witness};
+use crate::batch_prover::signer_witness;
 
-const AGGREGATOR: Address = Address(Digest([0xa9; 32]));
 /// Address of the first reserved wire; the circuit's eight output words sit there in order.
 const FIRST_OUTPUT_WIRE: usize = 3;
 
@@ -26,151 +26,105 @@ fn test_batch_tag_framing_is_the_tag_length_then_the_tag() {
 }
 
 #[test]
-fn test_framing_then_encoding_hashes_to_the_batch_hash() {
-    // The preimage the circuit hashes: the batch tag's framing, then the output's encoding.
-    let output = batch_output(3, 0x99);
-    let preimage = [domain_prefix(BATCH_HASH_TAG), output.encode()].concat();
-    let digest: [u8; 32] = Blake2s256::digest(preimage).into();
-    assert_eq!(digest, output.batch_hash().0.0);
+fn test_layout_locates_every_transaction_and_its_hash_preimage() {
+    let batch = SignedBatch::new(&[0, 1]);
+    let layout = BatchLayout::of(&batch.output);
+    let encoded = &layout.encoded_output;
+    // The batch hash preimage: the batch tag's framing, then the output's encoding.
+    let batch_digest: [u8; 32] =
+        Blake2s256::digest([domain_prefix(BATCH_HASH_TAG), encoded.clone()].concat()).into();
+    assert_eq!(batch_digest, batch.output.batch_hash().0.0);
+    for ((range, body), tx_hash) in layout
+        .tx_ranges
+        .iter()
+        .zip(batch.output.txs())
+        .zip(batch.output.tx_hashes())
+    {
+        // The circuit's transaction hash preimage: the body's sender and nonce, the batch's
+        // aggregator, then the rest of the body.
+        let in_batch = &encoded[range.clone()];
+        let preimage = [
+            domain_prefix(TX_HASH_TAG).as_slice(),
+            &in_batch[..40],
+            &encoded[..32],
+            &in_batch[40..],
+        ]
+        .concat();
+        assert_eq!(preimage[domain_prefix(TX_HASH_TAG).len()..], body.encode());
+        let digest: [u8; 32] = Blake2s256::digest(preimage).into();
+        assert_eq!(digest, tx_hash.0.0);
+    }
 }
 
 #[test]
-fn test_every_byte_value_passes_the_range_check() {
-    let mut context = Context::<QM31>::new(0);
-    let all_bytes: Vec<u8> = (0..=255).collect();
-    guess_bytes(&mut context, &all_bytes);
-    assert!(context.finalize(false).is_circuit_valid());
+fn test_circuit_holds_for_a_signed_batch_and_outputs_its_hash() {
+    let batch = SignedBatch::new(&[0, 1]);
+    let circuit = batch.circuit(batch.tx_signers(), batch.aggregator_signer());
+    assert!(circuit.is_circuit_valid());
+    assert_outputs_are_the_batch_hash(&circuit, &batch.output);
 }
 
 #[test]
-fn test_a_byte_of_256_fails_the_range_check() {
-    let mut context = Context::<QM31>::new(0);
-    let [Byte::Wire(byte)] = guess_bytes(&mut context, &[7])[..] else {
-        panic!("one guessed byte");
-    };
-    let context = context.finalize(false);
-    assert!(context.is_circuit_valid());
-    // 256 with a complement of -1 keeps their sum at 255; the complement is no 16-bit value.
-    let complement_index = byte.idx + 1;
-    // Guard the wire layout this relies on: the complement of 7 sits right after the byte.
-    assert_eq!(
-        context.values()[complement_index],
-        QM31::from(M31::from(248))
+fn test_signers_of_other_transactions_fail_the_circuit() {
+    // Each transaction carries the other's key and signature: neither key is its sender's.
+    let batch = SignedBatch::new(&[0, 1]);
+    let mut swapped = batch.tx_signers();
+    swapped.swap(0, 1);
+    assert!(
+        !batch
+            .circuit(swapped, batch.aggregator_signer())
+            .is_circuit_valid()
     );
-    let mut values = context.values().clone();
-    values[byte.idx] = QM31::from(M31::from(256));
-    values[complement_index] = -QM31::from(M31::from(1));
-    assert!(context.circuit().check(&values).is_err());
 }
 
 #[test]
-fn test_words_pack_constant_and_wire_bytes_little_endian() {
-    let mut context = Context::<QM31>::new(0);
-    let wires = guess_bytes(&mut context, &[0xab, 0xcd, 0x7f]);
-    let bytes = [
-        Byte::Constant(0x01),
-        wires[0],
-        Byte::Constant(0x02),
-        wires[1],
-        wires[2],
-    ];
-    let packed = words(&mut context, &bytes);
-    assert_eq!(packed.len(), 2);
-    assert_eq!(
-        context.get(*packed[0].raw()),
-        *QM31::pack_u32(u32::from_le_bytes([0x01, 0xab, 0x02, 0xcd])).raw()
+fn test_a_changed_transaction_signature_fails_the_circuit() {
+    let batch = SignedBatch::new(&[0]);
+    let mut signers = batch.tx_signers();
+    signers[0].signature_words[7] ^= 1;
+    assert!(
+        !batch
+            .circuit(signers, batch.aggregator_signer())
+            .is_circuit_valid()
     );
-    assert_eq!(context.get(*packed[1].raw()), *QM31::pack_u32(0x7f).raw());
 }
 
 #[test]
-fn test_hash_gadget_matches_blake2s_at_the_size_cap() {
-    // The longest preimage a batch hash covers: the batch tag's framing, then an output at the cap.
-    // Thousands of BLAKE2s blocks, so the block counter runs far past the short cases.
-    let prefix = domain_prefix(BATCH_HASH_TAG);
-    let data: Vec<u8> = (0..MAX_PROVABLE_OUTPUT_BYTES)
-        .map(|index| u8::try_from((index * 31 + 7) % 256).expect("below 256"))
-        .collect();
-    let mut context = Context::<QM31>::new(N_RESERVED);
-    let preimage = [constant_bytes(&prefix), guess_bytes(&mut context, &data)].concat();
-    let digest = hash_bytes(&mut context, &preimage);
-    let expected: [u8; 32] = Blake2s256::digest([prefix.as_slice(), &data].concat()).into();
-    for (index, word) in expected.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(word.try_into().expect("4-byte chunk"));
-        assert_eq!(
-            context.get(*digest.0[index].raw()),
-            *QM31::pack_u32(word).raw(),
-            "word {index}"
-        );
-    }
-    let outputs: Vec<Var> = digest.0.iter().map(|word| *word.raw()).collect();
-    context.set_outputs(&outputs);
-    assert!(context.finalize(false).is_circuit_valid());
+fn test_an_aggregator_signature_on_another_batch_fails_the_circuit() {
+    let batch = SignedBatch::new(&[0]);
+    let other = SignedBatch::new(&[1]);
+    assert!(
+        !batch
+            .circuit(batch.tx_signers(), other.aggregator_signer())
+            .is_circuit_valid()
+    );
 }
 
 #[test]
-fn test_hash_gadget_matches_blake2s_for_misaligned_preimages() {
-    // A 3-byte constant prefix puts the guessed bytes one byte off every word boundary.
-    let prefix = [0x10, 0x20, 0x30];
-    for num_bytes in [0, 1, 13, 61, 62, 64, 65, 130] {
-        let data: Vec<u8> = (0..num_bytes)
-            .map(|index| u8::try_from(index * 37 % 256).expect("below 256"))
-            .collect();
-        let mut context = Context::<QM31>::new(N_RESERVED);
-        let preimage = [constant_bytes(&prefix), guess_bytes(&mut context, &data)].concat();
-        let digest = hash_bytes(&mut context, &preimage);
-        let expected: [u8; 32] = Blake2s256::digest([prefix.as_slice(), &data].concat()).into();
-        for (index, word) in expected.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes(word.try_into().expect("4-byte chunk"));
-            assert_eq!(
-                context.get(*digest.0[index].raw()),
-                *QM31::pack_u32(word).raw(),
-                "{num_bytes} bytes"
-            );
-        }
-        let outputs: Vec<Var> = digest.0.iter().map(|word| *word.raw()).collect();
-        context.set_outputs(&outputs);
-        assert!(
-            context.finalize(false).is_circuit_valid(),
-            "{num_bytes} bytes"
-        );
-    }
+fn test_two_transactions_of_one_sender_fail_the_circuit() {
+    // Both are signed by their sender, and the aggregator signed the batch: only the distinct
+    // senders check fails.
+    let batch = SignedBatch::new(&[0, 0]);
+    let circuit = batch.circuit(batch.tx_signers(), batch.aggregator_signer());
+    assert!(!circuit.is_circuit_valid());
 }
 
 #[test]
-fn test_circuit_holds_for_its_bytes_and_outputs_their_batch_hash() {
-    let output = batch_output(2, 0x99);
-    let circuit = circuit_with_witness(&output.encode());
-    assert!(circuit.context.is_circuit_valid());
-    assert_outputs_are_the_batch_hash(&circuit.context, &output);
-}
-
-#[test]
-fn test_outputs_set_to_another_batch_hash_fail_the_circuit() {
-    let output = batch_output(2, 0x99);
-    let other = batch_output(2, 0x98);
-    assert_eq!(output.encoded_len(), other.encoded_len());
-    let circuit = circuit_with_witness(&output.encode());
-    let mut values = circuit.context.values().clone();
-    for (index, word) in other.batch_hash().0.0.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(word.try_into().expect("4-byte chunk"));
-        values[FIRST_OUTPUT_WIRE + index] = *QM31::pack_u32(word).raw();
-    }
-    assert!(circuit.context.circuit().check(&values).is_err());
-}
-
-#[test]
-fn test_shape_depends_only_on_the_encoded_length() {
-    let output = batch_output(2, 0x99);
-    let num_bytes = output.encoded_len();
-    let shape = circuit_shape(num_bytes);
-    // Another batch of the same length has the same circuit.
-    let same_length = circuit_with_witness(&batch_output(2, 0x98).encode());
-    assert_eq!(shape.preprocessed, same_length.preprocessed);
-    assert_eq!(shape.pcs_config, same_length.pcs_config);
-    // A batch of another length does not.
-    let other = circuit_shape(batch_output(1, 0x99).encoded_len());
-    assert_ne!(other.preprocessed, shape.preprocessed);
+fn test_shape_matches_the_witness_circuit_and_fits_2_pow_20_rows() {
+    let batch = SignedBatch::new(&[0, 1]);
+    let layout = BatchLayout::of(&batch.output);
+    let shape = circuit_shape(&layout);
+    let with_witness = circuit_with_witness(
+        BatchLayout::of(&batch.output),
+        batch.tx_signers(),
+        batch.aggregator_signer(),
+    );
+    assert_eq!(shape.preprocessed, with_witness.preprocessed);
+    assert_eq!(shape.pcs_config, with_witness.pcs_config);
+    assert_eq!(shape.preprocessed.trace_log_size(), 20);
+    // Another layout gives another circuit.
+    let other = circuit_shape(&BatchLayout::of(&SignedBatch::new(&[0]).output));
+    assert!(other.preprocessed != shape.preprocessed);
 }
 
 /// Asserts that `context`'s eight output wires hold `output`'s batch hash, word by word.
@@ -186,16 +140,64 @@ fn assert_outputs_are_the_batch_hash(context: &FinalizedContext<QM31>, output: &
     }
 }
 
-/// A batch of `num_txs` fake bodies anchored at a root filled with `anchor_byte`. The bodies'
-/// lengths do not depend on the anchor, so batches that differ only in it have the same length.
-fn batch_output(num_txs: usize, anchor_byte: u8) -> BatchOutput {
-    let mut generator = FakeTxGenerator::new(5, AGGREGATOR);
-    let bodies = (0..num_txs)
-        .map(|_| {
-            let account = generator.account();
-            generator.body(account.address())
-        })
-        .collect();
-    BatchOutput::new(AGGREGATOR, StateRoot(Digest([anchor_byte; 32])), bodies)
-        .expect("one to three transactions")
+/// A batch output signed by its senders and by its aggregator, all SLH-BLAKE2s-128s keys.
+struct SignedBatch {
+    output: BatchOutput,
+    tx_authorizations: Vec<ledger_core::Authorization>,
+    aggregator_authorization: ledger_core::Authorization,
+}
+
+impl SignedBatch {
+    /// One transaction per entry of `senders`, each an index into a fixed set of accounts, with
+    /// nonces counting up per sender.
+    fn new(senders: &[usize]) -> Self {
+        let aggregator_key = SigningKey::slh_blake2s_128s(&[0x0a; 48]);
+        let mut generator = FakeTxGenerator::with_scheme(
+            5,
+            aggregator_key.address(),
+            SignatureScheme::SlhBlake2s128s,
+        );
+        let accounts: Vec<FakeAccount> = (0..2).map(|_| generator.account()).collect();
+        let mut bodies = Vec::new();
+        let mut tx_authorizations = Vec::new();
+        for (position, sender) in senders.iter().enumerate() {
+            let account = &accounts[*sender];
+            let body = TxBody {
+                nonce: Nonce(position as u64),
+                ..generator.body(account.address())
+            };
+            tx_authorizations.push(account.sign(body.clone()).expect("signs").authorization);
+            bodies.push(body);
+        }
+        let output = BatchOutput::new(
+            aggregator_key.address(),
+            StateRoot(Digest([0x99; 32])),
+            bodies,
+        )
+        .expect("bound to the aggregator");
+        let aggregator_authorization = aggregator_key
+            .authorize_batch(&output.batch_hash())
+            .expect("signs");
+        Self {
+            output,
+            tx_authorizations,
+            aggregator_authorization,
+        }
+    }
+
+    fn tx_signers(&self) -> Vec<SignerWitness> {
+        self.tx_authorizations.iter().map(signer_witness).collect()
+    }
+
+    fn aggregator_signer(&self) -> SignerWitness {
+        signer_witness(&self.aggregator_authorization)
+    }
+
+    fn circuit(
+        &self,
+        tx_signers: Vec<SignerWitness>,
+        aggregator_signer: SignerWitness,
+    ) -> FinalizedContext<QM31> {
+        circuit_with_witness(BatchLayout::of(&self.output), tx_signers, aggregator_signer).context
+    }
 }

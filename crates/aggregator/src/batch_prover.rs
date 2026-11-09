@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use ledger_core::ProofEnvelope;
+use ledger_core::{ProofEnvelope, SignatureScheme};
 
 use crate::ClosedBatch;
 use crate::batch_statement::StatementDefect;
@@ -25,6 +25,8 @@ pub enum ProveError {
     ProvingFailed,
     /// The proof came out at `proof_bytes` bytes, over [`ledger_core::MAX_PROOF_BYTES`].
     ProofTooLarge { proof_bytes: usize },
+    /// A signature in the batch is of `scheme`, which this prover does not prove.
+    UnsupportedScheme { scheme: SignatureScheme },
 }
 
 impl fmt::Display for ProveError {
@@ -51,6 +53,9 @@ impl fmt::Display for ProveError {
                 "proof of {proof_bytes} bytes is over the proof cap of {} bytes",
                 ledger_core::MAX_PROOF_BYTES
             ),
+            Self::UnsupportedScheme { scheme } => {
+                write!(formatter, "the prover does not prove {scheme} signatures")
+            }
         }
     }
 }
@@ -62,7 +67,8 @@ impl std::error::Error for ProveError {
             Self::OutputTooLarge { .. }
             | Self::TooManyTxs { .. }
             | Self::ProvingFailed
-            | Self::ProofTooLarge { .. } => None,
+            | Self::ProofTooLarge { .. }
+            | Self::UnsupportedScheme { .. } => None,
         }
     }
 }
@@ -86,6 +92,10 @@ pub trait BatchProver {
     /// a prover whose limit is below its `max_batch_txs`, since it would close batches the prover
     /// can never prove.
     fn max_txs(&self) -> usize;
+
+    /// Whether this prover proves signatures of `scheme`. The aggregator refuses to prove with a
+    /// prover that does not prove every scheme it accepts and its own key's scheme.
+    fn proves_scheme(&self, scheme: SignatureScheme) -> bool;
 }
 
 #[cfg(test)]
