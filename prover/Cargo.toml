@@ -40,8 +40,11 @@ stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving",
 # crates do.
 [profile.dev.package."*"]
 debug = false
+# Both signature schemes' generic code is compiled in ledger_core, where it is instantiated:
+# optimized, SLH-DSA signing takes about 90 ms instead of 2 s. See the root workspace's profile.
 [profile.dev.package.ledger_core]
 debug = true
+opt-level = 3
 [profile.dev.package.aggregator]
 debug = true
 [profile.dev.package.fakes]
@@ -74,4 +77,8 @@ opt-level = 3
 [profile.dev.package.shake]
 opt-level = 3
 [profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3

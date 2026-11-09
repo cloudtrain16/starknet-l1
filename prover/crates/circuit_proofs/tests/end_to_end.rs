@@ -13,7 +13,7 @@ use circuit_proofs::{
 use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
 use ledger_core::{
     AuthorizationError, BLOCK_GAS_LIMIT, Batch, BatchOutput, Digest, ProofError, ProofSystem,
-    ProofSystemId, SigningKey, StateRoot,
+    ProofSystemId, SignatureScheme, SigningKey, StateRoot,
 };
 
 const ANCHOR: StateRoot = StateRoot(Digest([0x99; 32]));
@@ -25,10 +25,11 @@ const TRACE_ROOT_OFFSET: usize = 16;
 
 #[test]
 fn test_signed_transactions_are_batched_proven_published_and_verified() {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let aggregator_address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes: SignatureScheme::ALL.to_vec(),
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: 100,

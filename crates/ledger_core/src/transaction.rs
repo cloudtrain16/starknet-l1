@@ -1,13 +1,13 @@
 //! The transaction a wallet sends an aggregator: a body and its authorization (Definition 1).
 
-use crate::authorization::{Authorization, PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use crate::authorization::{Authorization, MAX_AUTHORIZATION_BYTES};
 use crate::encoding::{Decode, DecodeError, Encode, Reader};
 use crate::output::{MAX_TX_BODY_BYTES, TxBody};
 
-/// Longest encoded [`Transaction`], in bytes: the longest body and an authorization. Every field
-/// is capped or fixed-size, so no transaction encodes longer, and code that receives raw requests
-/// can reject anything longer before decoding it.
-pub const MAX_TRANSACTION_BYTES: usize = MAX_TX_BODY_BYTES + PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+/// Longest encoded [`Transaction`], in bytes: the longest body and the longest authorization of
+/// any scheme. Every field is capped or fixed by its scheme, so no transaction encodes longer, and
+/// code that receives raw requests can reject anything longer before decoding it.
+pub const MAX_TRANSACTION_BYTES: usize = MAX_TX_BODY_BYTES + MAX_AUTHORIZATION_BYTES;
 
 /// A transaction: a body and the authorization the sender's definition requires to accept it.
 ///

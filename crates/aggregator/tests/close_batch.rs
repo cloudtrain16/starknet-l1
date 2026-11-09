@@ -11,8 +11,8 @@ use ledger_core::output::{
     BATCH_OUTPUT_HEADER_BYTES, MAX_BATCH_TXS, MAX_DEFINITION_BYTES, MAX_RECIPIENTS,
 };
 use ledger_core::{
-    AccountRecord, Address, Amount, BLOCK_GAS_LIMIT, Definition, Digest, Nonce, SigningKey,
-    StateRoot, Transfer, Transfers, TxBody, TxHash, tx_gas,
+    AccountRecord, Address, Amount, BLOCK_GAS_LIMIT, Definition, Digest, Nonce, SignatureScheme,
+    SigningKey, StateRoot, Transfer, Transfers, TxBody, TxHash, tx_gas,
 };
 use mocks::{BindingMock, mock_allowed_programs};
 use proptest::prelude::*;
@@ -86,6 +86,32 @@ fn test_a_closed_batch_is_anchored_signed_and_carries_its_witness() {
             .verify_batch(&aggregator.address(), &batch.output.batch_hash()),
         Ok(())
     );
+    assert_eq!(check_batch_statement(&batch), Ok(()));
+}
+
+#[test]
+fn test_a_batch_mixes_schemes_and_an_slh_dsa_aggregator_signs_it() {
+    let signing_key = SigningKey::slh_dsa_sha2_128s(&[0x0a; 48]);
+    let address = signing_key.address();
+    let mut aggregator = Aggregator::new(config(4), BindingMock, signing_key);
+    let mut chain = StateSnapshot::new(ANCHOR, MIN_FAKE_PRICE);
+    let mut submitted = Vec::new();
+    for scheme in SignatureScheme::ALL {
+        let mut generator = FakeTxGenerator::with_scheme(9, address, scheme);
+        submitted.extend(submit_fresh(&mut aggregator, &mut chain, &mut generator, 1));
+    }
+    let batch = close(&mut aggregator, &chain);
+    let schemes: Vec<SignatureScheme> = batch
+        .authorizations
+        .iter()
+        .map(|authorization| authorization.scheme())
+        .collect();
+    assert_eq!(schemes, SignatureScheme::ALL);
+    assert_eq!(
+        batch.aggregator_authorization.scheme(),
+        SignatureScheme::SlhDsaSha2_128s
+    );
+    assert_eq!(batch.output.tx_hashes(), hashes(&submitted));
     assert_eq!(check_batch_statement(&batch), Ok(()));
 }
 
@@ -465,6 +491,7 @@ proptest! {
 
 fn config(max_batch_txs: usize) -> AggregatorConfig {
     AggregatorConfig {
+        accepted_schemes: SignatureScheme::ALL.to_vec(),
         price_per_tx: MIN_FAKE_FEE_AGG,
         allowed_programs: mock_allowed_programs(),
         max_pool_txs: 1_000,
@@ -475,7 +502,7 @@ fn config(max_batch_txs: usize) -> AggregatorConfig {
 }
 
 fn setup(config: AggregatorConfig) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let generator = FakeTxGenerator::new(2026, signing_key.address());
     let aggregator = Aggregator::new(config, BindingMock, signing_key);
     (

@@ -1,6 +1,6 @@
 //! StarknetPQ ledger core: what wallets, aggregators, block producers and nodes share. That is
 //! transaction bodies and batch outputs, their canonical encoding and hashes, account records,
-//! authorization under the default definition, gas, proof envelopes, and the [`ProofSystem`]
+//! authorization under the default definition with a configurable signature scheme, gas, proof envelopes, and the [`ProofSystem`]
 //! interface that verifies batch proofs.
 //!
 //! Section numbers in the docs refer to the StarknetPQ design (November 2026 draft).
@@ -17,8 +17,8 @@ pub mod transaction;
 
 pub use account::AccountRecord;
 pub use authorization::{
-    Authorization, AuthorizationError, PUBLIC_KEY_BYTES, PublicKey, SEED_BYTES, SIGNATURE_BYTES,
-    Signature, SigningError, SigningKey,
+    Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
+    SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
 };
 pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,

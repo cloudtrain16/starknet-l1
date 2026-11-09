@@ -3,8 +3,8 @@
 use core::fmt;
 
 use ledger_core::{
-    AccountRecord, Address, Amount, AuthorizationError, DecodeError, MAX_TRANSACTION_BYTES, Nonce,
-    TxBody, TxHash, required_balance,
+    AccountRecord, Address, Amount, Authorization, AuthorizationError, DecodeError,
+    MAX_TRANSACTION_BYTES, Nonce, SignatureScheme, TxBody, TxHash, required_balance,
 };
 
 use crate::aggregator::BatchSeq;
@@ -85,6 +85,8 @@ pub enum AdmissionError {
     InvalidAuthorization(AuthorizationError),
     /// 1014: the pool already holds `capacity` transactions.
     PoolFull { capacity: usize },
+    /// 1015: the authorization is of `scheme`, which this aggregator does not accept.
+    UnsupportedScheme { scheme: SignatureScheme },
 }
 
 impl AdmissionError {
@@ -102,6 +104,7 @@ impl AdmissionError {
             Self::InsufficientBalance { .. } => 1012,
             Self::InvalidAuthorization(_) => 1013,
             Self::PoolFull { .. } => 1014,
+            Self::UnsupportedScheme { .. } => 1015,
         }
     }
 }
@@ -164,6 +167,9 @@ impl fmt::Display for AdmissionError {
             Self::PoolFull { capacity } => {
                 write!(formatter, "pool is full ({capacity} transactions)")
             }
+            Self::UnsupportedScheme { scheme } => {
+                write!(formatter, "{scheme} signatures are not accepted here")
+            }
         }
     }
 }
@@ -182,7 +188,8 @@ impl std::error::Error for AdmissionError {
             | Self::NonceUsed { .. }
             | Self::NonceAhead { .. }
             | Self::InsufficientBalance { .. }
-            | Self::PoolFull { .. } => None,
+            | Self::PoolFull { .. }
+            | Self::UnsupportedScheme { .. } => None,
         }
     }
 }
@@ -203,6 +210,18 @@ pub(crate) fn check_binding(body: &TxBody, address: &Address) -> Result<(), Admi
         return Err(AdmissionError::WrongAggregator {
             named: body.aggregator,
         });
+    }
+    Ok(())
+}
+
+/// The authorization's scheme must be one of `accepted`.
+pub(crate) fn check_scheme(
+    authorization: &Authorization,
+    accepted: &[SignatureScheme],
+) -> Result<(), AdmissionError> {
+    let scheme = authorization.scheme();
+    if !accepted.contains(&scheme) {
+        return Err(AdmissionError::UnsupportedScheme { scheme });
     }
     Ok(())
 }

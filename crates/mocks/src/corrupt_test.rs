@@ -1,5 +1,5 @@
 use fakes::FakeTxGenerator;
-use ledger_core::{Address, AuthorizationError, Digest, Transaction};
+use ledger_core::{Address, AuthorizationError, Digest, SignatureScheme, Transaction};
 
 use crate::corrupt::{with_authorization_of, with_malformed_signature, with_tampered_signature};
 
@@ -9,8 +9,8 @@ fn test_tampered_signature_fails_verification_with_the_body_unchanged() {
     let tampered = with_tampered_signature(tx.clone());
     assert_eq!(tampered.body, tx.body);
     assert_eq!(
-        tampered.authorization.public_key,
-        tx.authorization.public_key
+        tampered.authorization.public_key(),
+        tx.authorization.public_key()
     );
     assert_eq!(verify(&tampered), Err(AuthorizationError::InvalidSignature));
 }
@@ -38,6 +38,37 @@ fn test_authorization_of_another_account_is_a_key_mismatch() {
             key_address: other.body.sender
         })
     );
+}
+
+#[test]
+fn test_tampered_slh_dsa_signature_fails_verification() {
+    let tx = FakeTxGenerator::with_scheme(
+        6,
+        Address(Digest([0xa9; 32])),
+        SignatureScheme::SlhDsaSha2_128s,
+    )
+    .transaction()
+    .expect("signs")
+    .transaction;
+    assert_eq!(verify(&tx), Ok(()));
+    assert_eq!(
+        verify(&with_tampered_signature(tx)),
+        Err(AuthorizationError::InvalidSignature)
+    );
+}
+
+#[test]
+#[should_panic(expected = "only ML-DSA-44 signatures can be malformed")]
+fn test_malforming_an_slh_dsa_signature_panics() {
+    let tx = FakeTxGenerator::with_scheme(
+        6,
+        Address(Digest([0xa9; 32])),
+        SignatureScheme::SlhDsaSha2_128s,
+    )
+    .transaction()
+    .expect("signs")
+    .transaction;
+    let _ = with_malformed_signature(tx);
 }
 
 #[test]

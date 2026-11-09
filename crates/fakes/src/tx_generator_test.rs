@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use ledger_core::{Address, Amount, Digest, Nonce, required_balance};
+use ledger_core::{Address, Amount, Digest, Nonce, SignatureScheme, required_balance};
 
 use crate::{FakeTxGenerator, MAX_FAKE_PRICE, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE, funded_record};
 
@@ -12,7 +12,7 @@ fn test_generated_transactions_are_authorized_bound_and_funded_exactly() {
         let body = &fake.transaction.body;
         assert_eq!(body.aggregator, aggregator());
         assert_eq!(
-            fake.transaction.authorization.public_key.address(),
+            fake.transaction.authorization.public_key().address(),
             body.sender
         );
         assert_eq!(
@@ -25,6 +25,27 @@ fn test_generated_transactions_are_authorized_bound_and_funded_exactly() {
         assert_eq!(Some(fake.sender_record.balance), required_balance(body));
         assert_eq!(fake.sender_record.definition, None);
     }
+}
+
+#[test]
+fn test_accounts_sign_with_the_generators_scheme() {
+    for scheme in SignatureScheme::ALL {
+        let mut generator = FakeTxGenerator::with_scheme(8, aggregator(), scheme);
+        assert_eq!(generator.scheme(), scheme);
+        let fake = generator.transaction().expect("signs");
+        assert_eq!(fake.transaction.authorization.scheme(), scheme);
+        assert_eq!(
+            fake.transaction.authorization.verify_tx(
+                &fake.transaction.body.sender,
+                &fake.transaction.body.tx_hash()
+            ),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        FakeTxGenerator::new(8, aggregator()).scheme(),
+        SignatureScheme::MlDsa44
+    );
 }
 
 #[test]

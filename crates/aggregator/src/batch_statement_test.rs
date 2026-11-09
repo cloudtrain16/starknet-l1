@@ -3,8 +3,8 @@
 
 use fakes::{FakeAccount, FakeTxGenerator, funded_record};
 use ledger_core::{
-    AccountRecord, Amount, AuthorizationError, BatchHash, BatchOutput, Definition, Digest, Nonce,
-    SIGNATURE_BYTES, Signature, SigningKey, StateRoot, TxBody,
+    AccountRecord, Amount, Authorization, AuthorizationError, BatchHash, BatchOutput, Definition,
+    Digest, Nonce, Signature, SigningKey, StateRoot, TxBody,
 };
 
 use crate::aggregator::{BatchSeq, ClosedBatch};
@@ -105,9 +105,7 @@ fn test_an_authorization_by_another_key_is_unauthorized() {
 #[test]
 fn test_a_tampered_signature_is_unauthorized() {
     let mut batch = valid_batch();
-    let mut bytes = *batch.authorizations[2].signature.as_bytes();
-    bytes[0] ^= 1;
-    batch.authorizations[2].signature = Signature::from_bytes(bytes);
+    batch.authorizations[2] = with_signature_bytes(&batch.authorizations[2], |bytes| bytes[0] ^= 1);
     assert_eq!(
         check_batch_statement(&batch),
         Err(StatementDefect::Unauthorized {
@@ -144,7 +142,7 @@ fn test_an_aggregator_signature_on_another_batch_is_unauthorized() {
 #[test]
 fn test_a_batch_signed_by_another_key_is_unauthorized() {
     let mut batch = valid_batch();
-    let other = SigningKey::from_seed(&[0x0b; 32]);
+    let other = SigningKey::ml_dsa_44(&[0x0b; 32]);
     batch.aggregator_authorization = other
         .authorize_batch(&batch.output.batch_hash())
         .expect("signs");
@@ -161,7 +159,8 @@ fn test_a_batch_signed_by_another_key_is_unauthorized() {
 #[test]
 fn test_cheap_defects_are_reported_before_signatures() {
     let mut batch = valid_batch();
-    batch.authorizations[0].signature = Signature::from_bytes([0xff; SIGNATURE_BYTES]);
+    batch.authorizations[0] =
+        with_signature_bytes(&batch.authorizations[0], |bytes| bytes.fill(0xff));
     let nonce = batch.sender_records[1].nonce;
     batch.sender_records[1].nonce = Nonce(*nonce + 1);
     assert_eq!(
@@ -219,7 +218,7 @@ fn test_defect_messages() {
 }
 
 fn aggregator_key() -> SigningKey {
-    SigningKey::from_seed(&[0x0a; 32])
+    SigningKey::ml_dsa_44(&[0x0a; 32])
 }
 
 /// A batch of three transactions from fresh accounts, each funded exactly, signed by
@@ -264,4 +263,15 @@ fn signed_batch(aggregator_key: &SigningKey, bodies: &[(&FakeAccount, TxBody)]) 
         },
         output,
     }
+}
+
+/// `authorization` with its signature bytes changed by `change`.
+fn with_signature_bytes(
+    authorization: &Authorization,
+    change: impl FnOnce(&mut Vec<u8>),
+) -> Authorization {
+    let mut bytes = authorization.signature().as_bytes().to_vec();
+    change(&mut bytes);
+    let signature = Signature::new(authorization.scheme(), &bytes).expect("same length");
+    Authorization::new(authorization.public_key().clone(), signature).expect("same scheme")
 }

@@ -1,8 +1,8 @@
 //! Fake signed transactions, and the account records that fund them.
 
 use ledger_core::{
-    AccountRecord, Address, Amount, Definition, Nonce, SigningError, Transaction, Transfer,
-    Transfers, TxBody, required_balance,
+    AccountRecord, Address, Amount, Definition, Nonce, SignatureScheme, SigningError, Transaction,
+    Transfer, Transfers, TxBody, required_balance,
 };
 
 use crate::fake_account::FakeAccount;
@@ -35,8 +35,8 @@ pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
     })
 }
 
-/// Generates plausible fake accounts and signed transactions bound to one aggregator. It makes no
-/// proofs.
+/// Generates plausible fake accounts of one signature scheme, and signed transactions bound to one
+/// aggregator. It makes no proofs.
 ///
 /// The shape of a generated body: a nonce of 0 to 3, an aggregator fee of [`MIN_FAKE_FEE_AGG`]
 /// (100) to 999 base units, a price of [`MIN_FAKE_PRICE`] (1) to [`MAX_FAKE_PRICE`] (10), zero to
@@ -46,15 +46,28 @@ pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
 pub struct FakeTxGenerator {
     rng: FakeRng,
     aggregator: Address,
+    scheme: SignatureScheme,
 }
 
 impl FakeTxGenerator {
-    /// A generator for transactions bound to `aggregator`, seeded with `seed`.
+    /// A generator for transactions bound to `aggregator`, seeded with `seed`, whose accounts sign
+    /// with ML-DSA-44.
     pub fn new(seed: u64, aggregator: Address) -> Self {
+        Self::with_scheme(seed, aggregator, SignatureScheme::MlDsa44)
+    }
+
+    /// A generator like [`Self::new`] whose accounts sign with `scheme`.
+    pub fn with_scheme(seed: u64, aggregator: Address, scheme: SignatureScheme) -> Self {
         Self {
             rng: FakeRng::from_seed(seed),
             aggregator,
+            scheme,
         }
+    }
+
+    /// The scheme the generated accounts sign with.
+    pub fn scheme(&self) -> SignatureScheme {
+        self.scheme
     }
 
     /// The aggregator [`Self::body`] and [`Self::transaction`] bind to.
@@ -62,14 +75,10 @@ impl FakeTxGenerator {
         self.aggregator
     }
 
-    /// A fresh account, its key seeded from this generator's stream.
+    /// A fresh account of this generator's scheme, its key seeded from this generator's stream.
     pub fn account(&mut self) -> FakeAccount {
-        let seed: [u8; 32] = self
-            .rng
-            .bytes(32)
-            .try_into()
-            .expect("bytes(32) returns 32 bytes");
-        FakeAccount::from_seed(&seed)
+        let seed = self.rng.bytes(self.scheme.seed_bytes());
+        FakeAccount::from_seed(self.scheme, &seed).expect("the stream gives the seed's length")
     }
 
     /// A random body from `sender`, bound to this generator's aggregator.

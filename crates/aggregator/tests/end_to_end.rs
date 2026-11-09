@@ -11,7 +11,7 @@ use fakes::{FakeTx, FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
 use ledger_core::output::MAX_BATCH_TXS;
 use ledger_core::{
     Address, AuthorizationError, BLOCK_GAS_LIMIT, Batch, BatchHash, Digest, Encode, Nonce,
-    ProofEnvelope, SigningKey, StateRoot, TxBody, TxHash,
+    ProofEnvelope, SignatureScheme, SigningKey, StateRoot, TxBody, TxHash,
 };
 use ledger_core::{ProofError, ProofSystem};
 use mocks::{
@@ -386,10 +386,11 @@ fn setup(
     max_batch_txs: usize,
     max_batch_output_bytes: usize,
 ) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let generator = FakeTxGenerator::new(2026, signing_key.address());
     let aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes: SignatureScheme::ALL.to_vec(),
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: mock_allowed_programs(),
             max_pool_txs: 10_000,

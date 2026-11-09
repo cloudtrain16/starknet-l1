@@ -9,8 +9,8 @@ use ledger_core::gas::{BLOCK_GAS_LIMIT, GAS_MAX};
 use ledger_core::output::{BATCH_OUTPUT_HEADER_BYTES, MAX_BATCH_ENTRY_BYTES, MAX_BATCH_TXS};
 use ledger_core::{
     AccountRecord, Address, AllowedPrograms, Amount, Authorization, Batch, BatchHash, BatchOutput,
-    Nonce, ProofEnvelope, ProofError, ProofSystem, SigningError, SigningKey, Transaction, TxBody,
-    TxHash, decode_exact, required_balance, tx_gas,
+    Nonce, ProofEnvelope, ProofError, ProofSystem, SignatureScheme, SigningError, SigningKey,
+    Transaction, TxBody, TxHash, decode_exact, required_balance, tx_gas,
 };
 
 use crate::admission::{self, Admission, AdmissionError, MalformedReason};
@@ -20,9 +20,14 @@ use crate::chain_view::ChainView;
 use crate::pool::Pool;
 
 /// What an aggregator is configured with. Its address is not here: it is the address of the
-/// aggregator's signing key.
+/// aggregator's signing key, whose scheme is the aggregator's own choice, apart from the schemes it
+/// accepts.
 #[derive(Clone, Debug)]
 pub struct AggregatorConfig {
+    /// The signature schemes admission accepts. An aggregator's cost per transaction is mostly
+    /// proving the verification of its authorization, which depends on the scheme (Section 3.5),
+    /// so it accepts the schemes it prices.
+    pub accepted_schemes: Vec<SignatureScheme>,
     /// The aggregator fee every transaction must pay at least, in STRK base units. Wallets read it
     /// here before signing, since the fee is part of the signed body. Zero accepts any fee.
     pub price_per_tx: Amount,
@@ -352,14 +357,15 @@ impl<P: ProofSystem> Aggregator<P> {
     /// 2. a transaction already pooled, or already in a batch still in flight, returns its status
     ///    instead of failing; a pooled transaction of the sender that the anchor shows stale is
     ///    evicted first, so resubmitting it fails the checks below;
-    /// 3. the aggregator fee is at least `price_per_tx`;
-    /// 4. the price is at least the expected base price;
-    /// 5. the sender's account is under the default definition at the anchor;
-    /// 6. the sender has no transaction in a batch still in flight;
-    /// 7. the nonce is the sender's nonce at the anchor;
-    /// 8. the sender's balance at the anchor covers the required balance;
-    /// 9. the pool has room, unless the transaction replaces the sender's pooled one;
-    /// 10. the authorization verifies: the public key's address is the sender, and the signature
+    /// 3. the authorization's scheme is one of `accepted_schemes`;
+    /// 4. the aggregator fee is at least `price_per_tx`;
+    /// 5. the price is at least the expected base price;
+    /// 6. the sender's account is under the default definition at the anchor;
+    /// 7. the sender has no transaction in a batch still in flight;
+    /// 8. the nonce is the sender's nonce at the anchor;
+    /// 9. the sender's balance at the anchor covers the required balance;
+    /// 10. the pool has room, unless the transaction replaces the sender's pooled one;
+    /// 11. the authorization verifies: the public key's address is the sender, and the signature
     ///     is on the transaction hash.
     ///
     /// An admitted transaction replaces a pooled transaction of the same sender.
@@ -390,6 +396,7 @@ impl<P: ProofSystem> Aggregator<P> {
                 batch_seq: in_flight.batch_seq,
             });
         }
+        admission::check_scheme(&transaction.authorization, &self.config.accepted_schemes)?;
         admission::check_fee_agg(body, self.config.price_per_tx)?;
         admission::check_price(body, chain.expected_base_price())?;
         admission::check_definition(&record)?;

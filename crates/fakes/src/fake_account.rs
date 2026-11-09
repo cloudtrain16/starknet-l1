@@ -1,8 +1,10 @@
-//! Fake accounts: an ML-DSA signing key from a seed that is not secret.
+//! Fake accounts: a signing key of any signature scheme, from a seed that is not secret.
 
 use core::fmt;
 
-use ledger_core::{Address, SEED_BYTES, SigningError, SigningKey, Transaction, TxBody};
+use ledger_core::{
+    Address, SchemeLengthError, SignatureScheme, SigningError, SigningKey, Transaction, TxBody,
+};
 
 /// An account under the default definition, with its signing key. Its seed comes from fake,
 /// non-secret randomness, so the key protects nothing.
@@ -11,14 +13,20 @@ pub struct FakeAccount {
 }
 
 impl FakeAccount {
-    /// The account whose key ML-DSA derives from `seed`.
-    pub fn from_seed(seed: &[u8; SEED_BYTES]) -> Self {
-        Self {
-            signing_key: SigningKey::from_seed(seed),
-        }
+    /// The account whose `scheme` key derives from `seed`, which must be `scheme.seed_bytes()`
+    /// long.
+    pub fn from_seed(scheme: SignatureScheme, seed: &[u8]) -> Result<Self, SchemeLengthError> {
+        Ok(Self {
+            signing_key: SigningKey::from_seed(scheme, seed)?,
+        })
     }
 
-    /// The account's address: the hash of its public key.
+    /// The account's signature scheme.
+    pub fn scheme(&self) -> SignatureScheme {
+        self.signing_key.scheme()
+    }
+
+    /// The account's address: H(`ADDRESS_TAG`, scheme tag || public key).
     pub fn address(&self) -> Address {
         self.signing_key.address()
     }
@@ -39,10 +47,15 @@ impl FakeAccount {
     }
 }
 
-/// `FakeAccount(address=<hex>)`.
+/// `FakeAccount(<scheme>, address=<hex>)`.
 impl fmt::Debug for FakeAccount {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "FakeAccount(address={})", self.address())
+        write!(
+            formatter,
+            "FakeAccount({}, address={})",
+            self.scheme(),
+            self.address()
+        )
     }
 }
 

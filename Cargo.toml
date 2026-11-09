@@ -16,9 +16,13 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 blake2 = "0.10.6"
 # ML-DSA (FIPS 204), the signature scheme behind addresses and authorizations. Default features off,
-# so neither its RNG support nor its PKCS#8 encoding is compiled: keys come from seeds and signing is
-# deterministic. The lockfile still lists `pkcs8`, since it records optional dependencies too.
+# so neither its RNG support nor its PKCS#8 encoding is enabled: keys come from seeds and signing is
+# deterministic.
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+# SLH-DSA (FIPS 205), the hash-based alternative. Pinned exactly: 0.2 is a release candidate, and
+# it shares ml-dsa's dependencies, where the stable 0.1 pulls pre-release ones of its own. Its PKCS#8
+# support is not optional, so `pkcs8` is compiled for it; nothing here uses it.
+slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"] }
 proptest = "1.6.0"
 zeroize = "1.8"
 
@@ -33,4 +37,13 @@ opt-level = 3
 [profile.dev.package.shake]
 opt-level = 3
 [profile.dev.package.hybrid-array]
+opt-level = 3
+# SLH-DSA signing computes millions of SHA-256 compressions.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+# Both schemes' generic code is compiled where it is instantiated, in ledger_core: optimized,
+# SLH-DSA signing takes about 90 ms instead of 2 s. Debug assertions and overflow checks stay on.
+[profile.dev.package.ledger_core]
 opt-level = 3

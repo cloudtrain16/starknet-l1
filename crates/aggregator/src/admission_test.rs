@@ -2,12 +2,13 @@
 
 use ledger_core::{
     AccountRecord, Address, Amount, AuthorizationError, DecodeError, Definition, Digest,
-    MAX_TRANSACTION_BYTES, Nonce, Transfer, Transfers, TxBody, required_balance,
+    MAX_TRANSACTION_BYTES, Nonce, SignatureScheme, SigningKey, Transfer, Transfers, TxBody, TxHash,
+    required_balance,
 };
 
 use crate::admission::{
     AdmissionError, MalformedReason, check_balance, check_binding, check_definition, check_fee_agg,
-    check_nonce, check_price, check_size,
+    check_nonce, check_price, check_scheme, check_size,
 };
 use crate::aggregator::BatchSeq;
 
@@ -46,6 +47,37 @@ fn test_body_for_another_aggregator_is_rejected() {
     assert_eq!(
         error.to_string(),
         format!("transaction is bound to aggregator {}", aggregator())
+    );
+}
+
+#[test]
+fn test_only_accepted_schemes_pass() {
+    let authorization = SigningKey::slh_dsa_sha2_128s(&[1; 48])
+        .authorize_tx(&TxHash(Digest([2; 32])))
+        .expect("signs");
+    assert_eq!(check_scheme(&authorization, &SignatureScheme::ALL), Ok(()));
+    assert_eq!(
+        check_scheme(&authorization, &[SignatureScheme::SlhDsaSha2_128s]),
+        Ok(())
+    );
+    let error =
+        check_scheme(&authorization, &[SignatureScheme::MlDsa44]).expect_err("not accepted");
+    assert_eq!(
+        error,
+        AdmissionError::UnsupportedScheme {
+            scheme: SignatureScheme::SlhDsaSha2_128s
+        }
+    );
+    assert_eq!(error.code(), 1015);
+    assert_eq!(
+        error.to_string(),
+        "SLH-DSA-SHA2-128s signatures are not accepted here"
+    );
+    assert_eq!(
+        check_scheme(&authorization, &[]),
+        Err(AdmissionError::UnsupportedScheme {
+            scheme: SignatureScheme::SlhDsaSha2_128s
+        })
     );
 }
 
@@ -275,6 +307,9 @@ fn test_admission_errors_expose_only_their_wrapped_cause_as_source() {
             required: None,
         },
         AdmissionError::PoolFull { capacity: 1 },
+        AdmissionError::UnsupportedScheme {
+            scheme: SignatureScheme::MlDsa44,
+        },
     ];
     for error in without_cause {
         assert!(error.source().is_none(), "{error:?}");

@@ -12,8 +12,8 @@ use fakes::{
 use ledger_core::output::{MAX_DEFINITION_BYTES, MAX_RECIPIENTS};
 use ledger_core::{
     AccountRecord, Address, Amount, AuthorizationError, BLOCK_GAS_LIMIT, DecodeError, Definition,
-    Digest, Encode, MAX_TRANSACTION_BYTES, Nonce, SigningKey, StateRoot, Transaction, Transfer,
-    Transfers, TxBody, required_balance,
+    Digest, Encode, MAX_TRANSACTION_BYTES, Nonce, SignatureScheme, SigningKey, StateRoot,
+    Transaction, Transfer, Transfers, TxBody, required_balance,
 };
 use mocks::{
     BindingMock, mock_allowed_programs, with_authorization_of, with_malformed_signature,
@@ -63,7 +63,10 @@ fn test_encoded_transactions_are_admitted() {
 
 #[test]
 fn test_largest_transaction_is_admitted_from_its_encoding() {
-    let (mut aggregator, mut chain, mut generator) = setup();
+    // SLH-DSA's authorization is the longer one.
+    let (mut aggregator, mut chain, _) = setup();
+    let mut generator =
+        FakeTxGenerator::with_scheme(2027, aggregator.address(), SignatureScheme::SlhDsaSha2_128s);
     let account = generator.account();
     let body = TxBody {
         transfers: Transfers::new(
@@ -185,6 +188,58 @@ fn test_transaction_for_another_aggregator_is_rejected_first() {
     assert_eq!(error, AdmissionError::WrongAggregator { named: other });
     assert_eq!(error.code(), 1002);
     assert_eq!(aggregator.num_authorizations_verified(), 0);
+}
+
+#[test]
+fn test_a_scheme_the_aggregator_does_not_accept_is_rejected_without_verifying() {
+    let (mut aggregator, mut chain, _) = setup_accepting(vec![SignatureScheme::MlDsa44], 100);
+    let mut generator =
+        FakeTxGenerator::with_scheme(2027, aggregator.address(), SignatureScheme::SlhDsaSha2_128s);
+    let fake = funded(&mut chain, &mut generator);
+    let error = aggregator
+        .submit(fake.transaction, &chain)
+        .expect_err("ML-DSA-44 only");
+    assert_eq!(
+        error,
+        AdmissionError::UnsupportedScheme {
+            scheme: SignatureScheme::SlhDsaSha2_128s
+        }
+    );
+    assert_eq!(error.code(), 1015);
+    assert_eq!(aggregator.num_authorizations_verified(), 0);
+}
+
+#[test]
+fn test_an_aggregator_that_accepts_slh_dsa_admits_and_verifies_it() {
+    let (mut aggregator, mut chain, _) =
+        setup_accepting(vec![SignatureScheme::SlhDsaSha2_128s], 100);
+    let mut generator =
+        FakeTxGenerator::with_scheme(2027, aggregator.address(), SignatureScheme::SlhDsaSha2_128s);
+    let fake = funded(&mut chain, &mut generator);
+    assert_eq!(
+        aggregator.submit_bytes(&fake.transaction.encode(), &chain),
+        Ok(Admission::Pooled {
+            tx_hash: fake.transaction.body.tx_hash()
+        })
+    );
+    let other = funded(&mut chain, &mut generator);
+    assert_eq!(
+        aggregator.submit(with_tampered_signature(other.transaction), &chain),
+        Err(AdmissionError::InvalidAuthorization(
+            AuthorizationError::InvalidSignature
+        ))
+    );
+    let ml_dsa = funded(
+        &mut chain,
+        &mut FakeTxGenerator::new(1, aggregator.address()),
+    );
+    assert_eq!(
+        aggregator.submit(ml_dsa.transaction, &chain),
+        Err(AdmissionError::UnsupportedScheme {
+            scheme: SignatureScheme::MlDsa44
+        })
+    );
+    assert_eq!(aggregator.num_authorizations_verified(), 2);
 }
 
 #[test]
@@ -674,10 +729,19 @@ fn setup() -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
 }
 
 fn setup_with_capacity(max_pool_txs: usize) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    setup_accepting(SignatureScheme::ALL.to_vec(), max_pool_txs)
+}
+
+/// An aggregator accepting `accepted_schemes`, an empty chain, and an ML-DSA-44 generator.
+fn setup_accepting(
+    accepted_schemes: Vec<SignatureScheme>,
+    max_pool_txs: usize,
+) -> (TestAggregator, StateSnapshot, FakeTxGenerator) {
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let generator = FakeTxGenerator::new(2026, signing_key.address());
     let aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes,
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: mock_allowed_programs(),
             max_pool_txs,

@@ -7,7 +7,7 @@ use ledger_core::output::{MAX_BATCH_TXS, MAX_DEFINITION_BYTES};
 use ledger_core::{
     AccountRecord, Address, Amount, AuthorizationError, BLOCK_GAS_LIMIT, BatchOutput, Definition,
     Digest, DomainTag, LedgerHash, LedgerHasher, MAX_PROOF_BYTES, Nonce, ProgramId, ProofSystemId,
-    SigningKey, StateRoot, Transfers, TxBody,
+    SignatureScheme, SigningKey, StateRoot, Transfers, TxBody,
 };
 use mocks::with_tampered_signature;
 
@@ -94,7 +94,7 @@ fn test_prover_refuses_a_batch_over_the_size_cap_before_checking_it() {
         .expect("under the transaction cap");
     let output_bytes = output.encoded_len();
     assert!(output_bytes > MAX_PROVABLE_OUTPUT_BYTES);
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let batch = ClosedBatch {
         batch_seq: BatchSeq(0),
         aggregator_authorization: signing_key
@@ -117,10 +117,11 @@ fn test_prover_refuses_a_batch_over_the_size_cap_before_checking_it() {
 /// A batch of `num_txs` fresh, funded, signed transactions, closed by an aggregator that proves
 /// with this crate.
 fn closed_batch(num_txs: usize) -> ClosedBatch {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let mut generator = FakeTxGenerator::new(3, signing_key.address());
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes: SignatureScheme::ALL.to_vec(),
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: 100,

@@ -3,9 +3,11 @@ use std::io::{self, Write};
 
 use aggregator::CloseError;
 use ledger_core::output::MAX_BATCH_TXS;
-use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SigningError};
+use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SignatureScheme, SigningError};
 
-use crate::demo::{DemoConfig, DemoError, DemoSummary, MAX_DEMO_TXS, derive, noun, run_demo};
+use crate::demo::{
+    DemoConfig, DemoError, DemoSummary, MAX_DEMO_TXS, MAX_DERIVED_BYTES, derive, noun, run_demo,
+};
 
 #[test]
 fn test_log_nouns_are_singular_only_for_one() {
@@ -19,7 +21,7 @@ fn test_signing_and_closing_errors_name_their_cause() {
     let error = DemoError::Signing(SigningError);
     assert_eq!(
         error.to_string(),
-        "transaction not signed: ML-DSA signing found no signature"
+        "transaction not signed: signing found no signature"
     );
     let source = error.source().expect("the signing error");
     assert_eq!(source.downcast_ref::<SigningError>(), Some(&SigningError));
@@ -31,13 +33,42 @@ fn test_signing_and_closing_errors_name_their_cause() {
 }
 
 #[test]
-fn test_seed_derivations_are_the_tagged_hash_of_the_seed_and_purpose() {
-    let mut preimage = 7u64.to_le_bytes().to_vec();
-    preimage.extend_from_slice(b"anchor");
-    assert_eq!(
-        derive(7, b"anchor"),
+fn test_seed_derivations_are_tagged_hash_blocks_of_the_seed_index_and_purpose() {
+    let block = |index: u8| {
+        let mut preimage = 7u64.to_le_bytes().to_vec();
+        preimage.push(index);
+        preimage.extend_from_slice(b"aggregator key");
         LedgerHasher::hash(DomainTag::new("SNPQ/DEMO-SEED/v0"), &preimage).0
+    };
+    assert_eq!(derive(7, b"aggregator key", 32), block(0).to_vec());
+    // An SLH-DSA seed takes a second block's first half.
+    assert_eq!(
+        derive(7, b"aggregator key", 48),
+        [block(0).as_slice(), &block(1)[..16]].concat()
     );
+}
+
+#[test]
+fn test_derive_gives_up_to_256_blocks() {
+    assert_eq!(MAX_DERIVED_BYTES, 8_192);
+    let longest = derive(7, b"x", MAX_DERIVED_BYTES);
+    assert_eq!(longest.len(), 8_192);
+    // The last block has index 255.
+    let mut preimage = 7u64.to_le_bytes().to_vec();
+    preimage.push(255);
+    preimage.extend_from_slice(b"x");
+    assert_eq!(
+        &longest[8_160..],
+        LedgerHasher::hash(DomainTag::new("SNPQ/DEMO-SEED/v0"), &preimage)
+            .0
+            .as_slice()
+    );
+}
+
+#[test]
+#[should_panic(expected = "derive gives at most MAX_DERIVED_BYTES")]
+fn test_derive_past_256_blocks_panics() {
+    let _ = derive(7, b"x", MAX_DERIVED_BYTES + 1);
 }
 
 #[test]
@@ -47,6 +78,7 @@ fn test_demo_stops_with_an_io_error_when_the_log_cannot_be_written() {
         num_txs: 0,
         max_batch_txs: 1,
         seed: 7,
+        scheme: SignatureScheme::MlDsa44,
     };
     let error = run_demo(&config, &mut FailingLog).expect_err("the log refuses every write");
     let DemoError::Io(io_error) = &error else {
@@ -69,6 +101,7 @@ fn test_empty_demo_publishes_nothing() {
         num_txs: 0,
         max_batch_txs: 1,
         seed: 7,
+        scheme: SignatureScheme::MlDsa44,
     };
     let mut log = Vec::new();
     let summary = run_demo(&config, &mut log).expect("nothing to fail");
@@ -94,6 +127,7 @@ fn test_demo_over_the_transaction_guard_is_rejected() {
         num_txs: MAX_DEMO_TXS + 1,
         max_batch_txs: 1,
         seed: 7,
+        scheme: SignatureScheme::MlDsa44,
     };
     let _ = run_demo(&config, &mut Vec::new());
 }
@@ -105,6 +139,7 @@ fn test_demo_batches_larger_than_a_batch_output_holds_are_rejected() {
         num_txs: 1,
         max_batch_txs: MAX_BATCH_TXS + 1,
         seed: 7,
+        scheme: SignatureScheme::MlDsa44,
     };
     let _ = run_demo(&config, &mut Vec::new());
 }

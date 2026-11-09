@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 blake2.workspace = true
 ml-dsa.workspace = true
+slh-dsa.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

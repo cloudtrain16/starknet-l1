@@ -1,7 +1,9 @@
-//! The demo end to end, with real batch proofs: two signed transactions in two batches.
+//! The demo end to end, with real batch proofs: signed transactions in batches, under each
+//! signature scheme.
 
 use aggregator::BatchSeq;
 use aggregator_cli::{DemoConfig, run_demo};
+use ledger_core::SignatureScheme;
 
 #[test]
 fn test_demo_signs_admits_batches_proves_and_publishes_every_transaction() {
@@ -9,6 +11,7 @@ fn test_demo_signs_admits_batches_proves_and_publishes_every_transaction() {
         num_txs: 2,
         max_batch_txs: 1,
         seed: 7,
+        scheme: SignatureScheme::MlDsa44,
     };
     let mut log = Vec::new();
     let summary = run_demo(&config, &mut log).expect("the demo runs");
@@ -72,4 +75,31 @@ fn test_demo_signs_admits_batches_proves_and_publishes_every_transaction() {
         "published 2 batches holding 2 transactions; the producer verified every batch proof with \
          the circuit verifier"
     );
+}
+
+#[test]
+fn test_demo_runs_with_slh_dsa_signatures() {
+    let config = DemoConfig {
+        num_txs: 2,
+        max_batch_txs: 2,
+        seed: 7,
+        scheme: SignatureScheme::SlhDsaSha2_128s,
+    };
+    let mut log = Vec::new();
+    let summary = run_demo(&config, &mut log).expect("the demo runs");
+    assert_eq!(summary.num_admitted, 2);
+    let batches: Vec<(BatchSeq, usize)> = summary
+        .batches
+        .iter()
+        .map(|batch| (batch.batch_seq, batch.num_txs))
+        .collect();
+    assert_eq!(batches, [(BatchSeq(0), 2)]);
+    let log = String::from_utf8(log).expect("the log is UTF-8");
+    let lines: Vec<&str> = log.lines().collect();
+    for line in &lines[..2] {
+        assert!(
+            line.ends_with("signed with a 7856-byte SLH-DSA-SHA2-128s signature"),
+            "{line}"
+        );
+    }
 }

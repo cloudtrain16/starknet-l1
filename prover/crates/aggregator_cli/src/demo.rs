@@ -1,4 +1,5 @@
-//! The demo: fake accounts sign transactions with ML-DSA-44 and are funded in an in-memory state;
+//! The demo: fake accounts sign transactions with the configured signature scheme and are funded
+//! in an in-memory state;
 //! the aggregator verifies each signature and checks each sender's nonce and balance at the
 //! anchor, batches the transactions, signs each batch, proves it with the stwo circuit prover and
 //! checks the proof; a producer verifies every batch it receives with the circuit verifier.
@@ -21,8 +22,8 @@ use circuit_proofs::{
 };
 use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG, MIN_FAKE_PRICE};
 use ledger_core::{
-    BLOCK_GAS_LIMIT, Batch, Digest, DomainTag, Encode, LedgerHash, LedgerHasher, ProofEnvelope,
-    ProofSystem, SIGNATURE_BYTES, SigningError, SigningKey, StateRoot,
+    BLOCK_GAS_LIMIT, Batch, DIGEST_LEN, Digest, DomainTag, Encode, LedgerHash, LedgerHasher,
+    ProofEnvelope, ProofSystem, SignatureScheme, SigningError, SigningKey, StateRoot,
 };
 
 /// Most transactions one demo run submits: a guard against a mistyped count, not a limit of the
@@ -42,6 +43,9 @@ pub struct DemoConfig {
     pub max_batch_txs: usize,
     /// Seed for the fake accounts, the aggregator's key and the anchor.
     pub seed: u64,
+    /// The signature scheme of the fake accounts and the aggregator's key, and the only one the
+    /// aggregator accepts.
+    pub scheme: SignatureScheme,
 }
 
 impl Default for DemoConfig {
@@ -50,6 +54,7 @@ impl Default for DemoConfig {
             num_txs: 4,
             max_batch_txs: 2,
             seed: 2026,
+            scheme: SignatureScheme::MlDsa44,
         }
     }
 }
@@ -129,8 +134,9 @@ impl From<io::Error> for DemoError {
 ///
 /// If a transaction cannot be signed or is not admitted, a batch cannot be closed, proven,
 /// self-checked or published, or `log` cannot be written. With `config` within its documented
-/// bounds, nothing the config controls fails: what can still fail is writing `log`, ML-DSA signing
-/// ([`DemoError::Signing`] or [`CloseError::Signing`], with negligible probability), or a batch the
+/// bounds, nothing the config controls fails: what can still fail is writing `log`, signing when
+/// `config.scheme` is ML-DSA-44 ([`DemoError::Signing`] or [`CloseError::Signing`], with negligible
+/// probability; SLH-DSA signing does not fail), or a batch the
 /// proving backend fails on ([`ProveError::ProvingFailed`]), whose proof comes out over the proof
 /// cap ([`ProveError::ProofTooLarge`]), or whose proof fails the aggregator's own check
 /// ([`PipelineError::SelfCheck`]).
@@ -144,10 +150,15 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
         config.num_txs <= MAX_DEMO_TXS,
         "num_txs must be at most MAX_DEMO_TXS"
     );
-    let signing_key = SigningKey::from_seed(&derive(config.seed, b"aggregator key"));
+    let signing_key = SigningKey::from_seed(
+        config.scheme,
+        &derive(config.seed, b"aggregator key", config.scheme.seed_bytes()),
+    )
+    .expect("derive returns the scheme's seed length");
     let aggregator_address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes: vec![config.scheme],
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: circuit_allowed_programs(),
             max_pool_txs: config.num_txs.max(1),
@@ -159,20 +170,26 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
         signing_key,
     );
     let mut chain = StateSnapshot::new(
-        StateRoot(Digest(derive(config.seed, b"anchor"))),
+        StateRoot(Digest(
+            derive(config.seed, b"anchor", 32)
+                .try_into()
+                .expect("derive returns 32 bytes"),
+        )),
         MIN_FAKE_PRICE,
     );
-    let mut generator = FakeTxGenerator::new(config.seed, aggregator_address);
+    let mut generator =
+        FakeTxGenerator::with_scheme(config.seed, aggregator_address, config.scheme);
     let mut num_admitted = 0;
     for tx_index in 0..config.num_txs {
         let fake = generator.transaction().map_err(DemoError::Signing)?;
         chain.set_account(fake.transaction.body.sender, fake.sender_record);
         writeln!(
             log,
-            "transaction {tx_index}: {}-byte body from {}, signed with a {SIGNATURE_BYTES}-byte \
-             ML-DSA-44 signature",
+            "transaction {tx_index}: {}-byte body from {}, signed with a {}-byte {} signature",
             fake.transaction.body.encoded_len(),
-            fake.transaction.body.sender
+            fake.transaction.body.sender,
+            config.scheme.signature_bytes(),
+            config.scheme
         )?;
         let admission = aggregator
             .submit_bytes(&fake.transaction.encode(), &chain)
@@ -238,13 +255,34 @@ pub fn run_demo(config: &DemoConfig, log: &mut dyn Write) -> Result<DemoSummary,
     })
 }
 
-/// A 32-byte value derived from the demo's `seed` for `purpose`: H(`DEMO_SEED_TAG`, seed as 8
-/// little-endian bytes, then `purpose`). Not secret.
-pub(crate) fn derive(seed: u64, purpose: &[u8]) -> [u8; 32] {
-    let mut preimage = seed.to_le_bytes().to_vec();
-    preimage.extend_from_slice(purpose);
-    LedgerHasher::hash(DEMO_SEED_TAG, &preimage).0
+/// `num_bytes` bytes derived from the demo's `seed` for `purpose`: block `i` (counting from 0) is
+/// H(`DEMO_SEED_TAG`, seed as 8 little-endian bytes, `i` as one byte, then `purpose`), and the
+/// blocks are concatenated and cut to `num_bytes`. Not secret.
+///
+/// # Panics
+///
+/// If `num_bytes` is over [`MAX_DERIVED_BYTES`]: a one-byte index counts 256 blocks.
+pub(crate) fn derive(seed: u64, purpose: &[u8], num_bytes: usize) -> Vec<u8> {
+    assert!(
+        num_bytes <= MAX_DERIVED_BYTES,
+        "derive gives at most MAX_DERIVED_BYTES"
+    );
+    let mut bytes = Vec::with_capacity(num_bytes.next_multiple_of(DIGEST_LEN));
+    for block_index in 0..=u8::MAX {
+        if bytes.len() >= num_bytes {
+            break;
+        }
+        let mut preimage = seed.to_le_bytes().to_vec();
+        preimage.push(block_index);
+        preimage.extend_from_slice(purpose);
+        bytes.extend_from_slice(LedgerHasher::hash(DEMO_SEED_TAG, &preimage).as_bytes());
+    }
+    bytes.truncate(num_bytes);
+    bytes
 }
+
+/// The most bytes [`derive`] gives: 256 blocks of one digest each.
+pub(crate) const MAX_DERIVED_BYTES: usize = 256 * DIGEST_LEN;
 
 /// A batch prover that records how long its last proof took.
 struct TimedProver<P> {

@@ -5,7 +5,7 @@ use fakes::{FakeTxGenerator, MIN_FAKE_FEE_AGG};
 use ledger_core::gas::{BLOCK_GAS_LIMIT, GAS_MAX};
 use ledger_core::{
     AllowedPrograms, Amount, BatchOutput, Digest, ProofEnvelope, ProofError, ProofSystem,
-    SigningKey, StateRoot,
+    SignatureScheme, SigningKey, StateRoot,
 };
 
 use crate::aggregator::{
@@ -29,10 +29,11 @@ impl ProofSystem for NoProofs {
 
 #[test]
 fn test_the_last_sequence_number_is_used_and_then_closing_fails_without_touching_the_pool() {
-    let signing_key = SigningKey::from_seed(&[0x0a; 32]);
+    let signing_key = SigningKey::ml_dsa_44(&[0x0a; 32]);
     let address = signing_key.address();
     let mut aggregator = Aggregator::new(
         AggregatorConfig {
+            accepted_schemes: vec![SignatureScheme::MlDsa44],
             price_per_tx: MIN_FAKE_FEE_AGG,
             allowed_programs: AllowedPrograms::default(),
             max_pool_txs: 10,

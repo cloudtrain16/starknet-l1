@@ -1,20 +1,37 @@
 use ledger_core::{
-    Address, Amount, AuthorizationError, Digest, Nonce, SigningKey, Transfers, TxBody,
+    Address, Amount, AuthorizationError, Digest, Nonce, SchemeLengthError, SignatureScheme,
+    SigningKey, Transfers, TxBody,
 };
 
 use crate::FakeAccount;
 
 #[test]
 fn test_account_is_the_key_from_its_seed() {
-    let account = FakeAccount::from_seed(&[4; 32]);
-    let key = SigningKey::from_seed(&[4; 32]);
-    assert_eq!(account.address(), key.address());
-    assert_eq!(account.signing_key().public_key(), key.public_key());
+    for scheme in SignatureScheme::ALL {
+        let seed = vec![4; scheme.seed_bytes()];
+        let account = FakeAccount::from_seed(scheme, &seed).expect("the scheme's length");
+        let key = SigningKey::from_seed(scheme, &seed).expect("the scheme's length");
+        assert_eq!(account.scheme(), scheme);
+        assert_eq!(account.address(), key.address());
+        assert_eq!(account.signing_key().public_key(), key.public_key());
+    }
+}
+
+#[test]
+fn test_seed_of_the_wrong_length_is_rejected() {
+    assert_eq!(
+        FakeAccount::from_seed(SignatureScheme::SlhDsaSha2_128s, &[4; 32]).map(|_| ()),
+        Err(SchemeLengthError {
+            scheme: SignatureScheme::SlhDsaSha2_128s,
+            expected: 48,
+            len: 32
+        })
+    );
 }
 
 #[test]
 fn test_signed_body_is_authorized_for_its_sender() {
-    let account = FakeAccount::from_seed(&[4; 32]);
+    let account = account();
     let transaction = account.sign(body(account.address())).expect("signs");
     assert_eq!(transaction.body, body(account.address()));
     assert_eq!(
@@ -27,7 +44,7 @@ fn test_signed_body_is_authorized_for_its_sender() {
 
 #[test]
 fn test_body_of_another_sender_is_signed_but_not_authorized() {
-    let account = FakeAccount::from_seed(&[4; 32]);
+    let account = account();
     let other = Address(Digest([0x77; 32]));
     let transaction = account.sign(body(other)).expect("signs");
     assert_eq!(
@@ -42,10 +59,10 @@ fn test_body_of_another_sender_is_signed_but_not_authorized() {
 
 #[test]
 fn test_debug_shows_only_the_address() {
-    let account = FakeAccount::from_seed(&[4; 32]);
+    let account = account();
     assert_eq!(
         format!("{account:?}"),
-        format!("FakeAccount(address={})", account.address())
+        format!("FakeAccount(ML-DSA-44, address={})", account.address())
     );
 }
 
@@ -59,4 +76,8 @@ fn body(sender: Address) -> TxBody {
         transfers: Transfers::new(Vec::new()).expect("empty"),
         definition: None,
     }
+}
+
+fn account() -> FakeAccount {
+    FakeAccount::from_seed(SignatureScheme::MlDsa44, &[4; 32]).expect("32 bytes")
 }
