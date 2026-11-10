@@ -9,12 +9,14 @@ use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{BlockHash, Digest, StateRoot};
+use starknet_pq_p2p::mock_proof_verifier::MockProofVerifier;
 use starknet_pq_p2p::node::Node;
 use starknet_pq_p2p::pool::{AnchorWindow, PoolLimits};
-use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules, MockProofVerifier};
+use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::store::MemoryStore;
 use starknet_pq_p2p::types::{
-    Batch, BatchOutput, BlockHeader, NetworkId, ProtocolVersion, Role, Target, TransactionSummary,
+    Batch, BatchOutput, BlockHeader, Height, NetworkId, ProtocolVersion, Role, Target,
+    TransactionSummary,
 };
 
 const NETWORK: NetworkId = NetworkId(7);
@@ -148,6 +150,7 @@ async fn batches_and_blocks_relay_by_role_and_a_late_joiner_syncs() {
         batch_node.has_batch(batch_hash).await.unwrap()
     })
     .await;
+    assert_eq!(batch_node.pool_size().await.unwrap(), 1);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!full_node.has_batch(batch_hash).await.unwrap());
 
@@ -167,14 +170,23 @@ async fn batches_and_blocks_relay_by_role_and_a_late_joiner_syncs() {
     };
     let block_hash = producer.own_block_found(mined).await.unwrap().unwrap();
     assert_eq!(producer.tip().await.unwrap().hash, block_hash);
+    let stored = producer.header(block_hash).await.unwrap().unwrap();
+    assert_eq!(stored.height, Height(1));
+    assert_eq!(stored.header, mined);
+    assert_eq!(
+        producer.header(BlockHash(Digest([9; 32]))).await.unwrap(),
+        None
+    );
     wait_for("block relay", || async {
         batch_node.tip().await.unwrap().hash == block_hash
             && full_node.tip().await.unwrap().hash == block_hash
     })
     .await;
     // The full node fetched the batch to validate the block (design §2.8, "a node outside the
-    // batch network").
+    // batch network"). The block took the batch out of the pools.
     assert!(full_node.has_batch(batch_hash).await.unwrap());
+    assert_eq!(producer.pool_size().await.unwrap(), 0);
+    assert_eq!(batch_node.pool_size().await.unwrap(), 0);
 
     // A node joining later learns the chain from the producer: headers first, then the batch.
     let late = spawn_node(Role::BatchNode, false).await;

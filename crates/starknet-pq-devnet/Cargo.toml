@@ -1,0 +1,22 @@
+[package]
+name = "starknet-pq-devnet"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The spq-devnet binary: one block producer of a StarknetPQ development network, the block producer library with the devnet's parameters, a mock proof verifier and fabricated batches"
+
+[[bin]]
+name = "spq-devnet"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+starknet-pq-net = { path = "../starknet-pq-net" }
+starknet-pq-producer = { path = "../starknet-pq-producer" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p", features = ["mock-proofs"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tracing = { version = "0.1.0", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

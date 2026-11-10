@@ -15,7 +15,7 @@ use starknet_pq_p2p::node::{Action, Node, NodeMetrics, OwnBlockError};
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::{ConsensusRules, ProofVerifier};
-use starknet_pq_p2p::store::{ChainTip, Store};
+use starknet_pq_p2p::store::{ChainTip, Store, StoredHeader};
 use starknet_pq_p2p::types::{Batch, BlockHeader, ExecutionResult, NetworkId, PeerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -100,6 +100,8 @@ enum Command {
     NumPeers(oneshot::Sender<usize>),
     HasBatch(BatchHash, oneshot::Sender<bool>),
     Template(oneshot::Sender<Option<Template>>),
+    Header(BlockHash, oneshot::Sender<Option<StoredHeader>>),
+    PoolSize(oneshot::Sender<usize>),
     Shutdown,
 }
 
@@ -187,6 +189,19 @@ impl NodeHandle {
 
     pub async fn template(&self) -> Result<Option<Template>, ServiceStopped> {
         self.ask(Command::Template).await
+    }
+
+    /// A fully validated block's header; `None` for an unknown or still pending block.
+    pub async fn header(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<StoredHeader>, ServiceStopped> {
+        self.ask(|reply| Command::Header(block_hash, reply)).await
+    }
+
+    /// Batches in the pool: held, verified and not included by the current chain.
+    pub async fn pool_size(&self) -> Result<usize, ServiceStopped> {
+        self.ask(Command::PoolSize).await
     }
 
     /// Stops the service; peers are dropped.
@@ -368,6 +383,12 @@ where
             }
             Command::Template(reply) => {
                 let _ = reply.send(self.node.template().cloned());
+            }
+            Command::Header(block_hash, reply) => {
+                let _ = reply.send(self.node.chain().get(block_hash).copied());
+            }
+            Command::PoolSize(reply) => {
+                let _ = reply.send(self.node.pool().len());
             }
             Command::Shutdown => return false,
         }

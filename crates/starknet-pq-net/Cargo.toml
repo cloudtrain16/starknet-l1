@@ -17,4 +17,5 @@ rand = "0.10"
 tracing = { version = "0.1.0", default-features = false, features = ["attributes"] }
 
 [dev-dependencies]
+starknet-pq-p2p = { path = "../starknet-pq-p2p", features = ["mock-proofs"] }
 tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "test-util"] }

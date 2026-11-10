@@ -18,6 +18,8 @@ pub mod encoding;
 pub mod hash;
 pub mod merkle;
 pub mod message;
+#[cfg(any(test, feature = "mock-proofs"))]
+pub mod mock_proof_verifier;
 pub mod node;
 pub mod peer;
 pub mod pending;

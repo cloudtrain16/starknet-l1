@@ -9,6 +9,10 @@ description = "StarknetPQ peer protocol: messages, batch pool, block relay, head
 [lints]
 workspace = true
 
+[features]
+# The mock proof verifier, for tests and development networks only.
+mock-proofs = []
+
 [dependencies]
 blake2.workspace = true
 

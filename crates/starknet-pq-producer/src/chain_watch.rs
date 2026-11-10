@@ -1,0 +1,184 @@
+//! The producer's main chain as seen from its tip changes: which blocks each switch dropped and
+//! added, how deep the reorgs went, and whose blocks survived. These are the propagation
+//! figures the design wants from a test network (design §7.1).
+
+use core::fmt;
+
+use starknet_pq_p2p::hash::{BlockHash, Digest};
+use starknet_pq_p2p::store::{ChainTip, StoredHeader};
+use starknet_pq_p2p::types::{BlockHeader, Height};
+
+/// What the watch keeps per main-chain block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainBlock {
+    pub hash: BlockHash,
+    pub reward_address: Digest,
+    /// The header's gas: zero for a block without batches.
+    pub gas: u64,
+}
+
+/// What one tip change did to the main chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TipSwitch {
+    pub height: Height,
+    /// Blocks of the old main chain no longer on it; zero for a plain extension.
+    pub dropped: u64,
+    pub added: u64,
+}
+
+/// The tip's ancestry could not be walked back to the known chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainWatchError {
+    /// The producer has no validated header for this block.
+    MissingHeader(BlockHash),
+    /// The walk reached a genesis other than the watched chain's.
+    ForeignGenesis(BlockHash),
+}
+
+impl fmt::Display for ChainWatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingHeader(block_hash) => {
+                write!(formatter, "no validated header for block {block_hash}")
+            }
+            Self::ForeignGenesis(block_hash) => {
+                write!(
+                    formatter,
+                    "block {block_hash} descends from another genesis"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ChainWatchError {}
+
+/// The main chain from genesis, by height, with reorg counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainWatch {
+    main_chain: Vec<ChainBlock>,
+    num_reorgs: u64,
+    max_reorg_depth: u64,
+    blocks_dropped: u64,
+}
+
+impl ChainWatch {
+    pub fn new(genesis: &BlockHeader) -> Self {
+        Self {
+            main_chain: vec![ChainBlock {
+                hash: genesis.hash(),
+                reward_address: genesis.reward_address,
+                gas: genesis.gas,
+            }],
+            num_reorgs: 0,
+            max_reorg_depth: 0,
+            blocks_dropped: 0,
+        }
+    }
+
+    /// Walks from `tip` back to the first block already on the watched chain, through
+    /// `header` (the producer's validated headers), and replaces everything above it.
+    ///
+    /// # Errors
+    ///
+    /// A block on the way has no validated header, or the walk ended at another genesis.
+    pub async fn tip_changed<Fut>(
+        &mut self,
+        tip: ChainTip,
+        header: impl Fn(BlockHash) -> Fut,
+    ) -> Result<TipSwitch, ChainWatchError>
+    where
+        Fut: Future<Output = Option<StoredHeader>>,
+    {
+        let mut new_blocks = Vec::new();
+        let mut current = tip.hash;
+        let fork_height = loop {
+            if let Some(height) = self.height_of(current) {
+                break height;
+            }
+            let Some(stored) = header(current).await else {
+                return Err(ChainWatchError::MissingHeader(current));
+            };
+            if stored.height == Height::GENESIS {
+                return Err(ChainWatchError::ForeignGenesis(current));
+            }
+            new_blocks.push(ChainBlock {
+                hash: current,
+                reward_address: stored.header.reward_address,
+                gas: stored.header.gas,
+            });
+            current = stored.header.parent_hash;
+        };
+        let dropped = self.main_chain.len() - (fork_height + 1);
+        self.main_chain.truncate(fork_height + 1);
+        new_blocks.reverse();
+        let added = new_blocks.len();
+        self.main_chain.extend(new_blocks);
+        let dropped = u64::try_from(dropped).expect("a chain length fits in a u64");
+        if dropped > 0 {
+            self.num_reorgs += 1;
+            self.max_reorg_depth = self.max_reorg_depth.max(dropped);
+            self.blocks_dropped += dropped;
+        }
+        Ok(TipSwitch {
+            height: self.height(),
+            dropped,
+            added: u64::try_from(added).expect("a chain length fits in a u64"),
+        })
+    }
+
+    /// The height of `block_hash` if it is on the watched chain.
+    fn height_of(&self, block_hash: BlockHash) -> Option<usize> {
+        // Switches are near the tip, so the search starts there.
+        self.main_chain
+            .iter()
+            .rposition(|block| block.hash == block_hash)
+    }
+
+    pub fn height(&self) -> Height {
+        Height(u64::try_from(self.main_chain.len() - 1).expect("a chain length fits in a u64"))
+    }
+
+    pub fn tip(&self) -> ChainBlock {
+        *self
+            .main_chain
+            .last()
+            .expect("the chain always holds genesis")
+    }
+
+    /// Main-chain blocks rewarded to `reward_address`.
+    pub fn blocks_by(&self, reward_address: Digest) -> u64 {
+        self.count(|block| block.reward_address == reward_address)
+    }
+
+    /// Main-chain blocks with at least one batch.
+    pub fn blocks_with_batches(&self) -> u64 {
+        self.count(|block| block.gas > 0)
+    }
+
+    fn count(&self, predicate: impl Fn(&ChainBlock) -> bool) -> u64 {
+        u64::try_from(
+            self.main_chain[1..]
+                .iter()
+                .filter(|block| predicate(block))
+                .count(),
+        )
+        .expect("a chain length fits in a u64")
+    }
+
+    pub const fn num_reorgs(&self) -> u64 {
+        self.num_reorgs
+    }
+
+    pub const fn max_reorg_depth(&self) -> u64 {
+        self.max_reorg_depth
+    }
+
+    pub const fn blocks_dropped(&self) -> u64 {
+        self.blocks_dropped
+    }
+}
+
+#[cfg(test)]
+#[path = "chain_watch_test.rs"]
+mod chain_watch_test;

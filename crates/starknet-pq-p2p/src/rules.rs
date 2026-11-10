@@ -1,12 +1,13 @@
 //! What the design leaves out of scope, as traits the node is given: proof verification
 //! (original design §3.3), the PoW function and the difficulty adjustment (original design §5.1, the Work rule;
 //! design §6 "a `pow_hash(header)` interface, compared against the target"), and the base-price
-//! rule (original design §4.5).
+//! rule (original design §4.5). The mock verifier for tests and development networks is
+//! [`crate::mock_proof_verifier`], behind the `mock-proofs` feature.
 
 use crate::encoding::Encode;
 use crate::hash::{BlockHash, Digest, DomainTag, ledger_hash};
 use crate::store::StoredHeader;
-use crate::types::{Batch, BatchOutput, BlockHeader, Target};
+use crate::types::{Batch, BlockHeader, Target};
 
 /// Domain tag of the default PoW hash: `H(tag, header encoding)`.
 pub const POW_TAG: DomainTag = DomainTag::new("SNPQ/POW/v0");
@@ -112,33 +113,10 @@ impl ConsensusRules for FixedTargetRules {
     }
 }
 
-/// Domain tag of the mock proof.
-pub const MOCK_PROOF_TAG: DomainTag = DomainTag::new("SNPQ/MOCK-PROOF/v0");
-
-/// A binding mock with no soundness: the proof of an output is `H(MOCK_PROOF_TAG, output)`.
-/// For tests and development networks only.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MockProofVerifier;
-
-impl MockProofVerifier {
-    /// The proof the mock accepts for `output`.
-    pub fn prove(output: &BatchOutput) -> Vec<u8> {
-        ledger_hash(MOCK_PROOF_TAG, &[&output.encode()])
-            .as_bytes()
-            .to_vec()
-    }
-}
-
-impl ProofVerifier for MockProofVerifier {
-    fn verify(&self, batch: &Batch) -> bool {
-        batch.proof() == Self::prove(batch.output())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::test_support::{batch, header, root};
+    use crate::types::test_support::header;
     use crate::types::{Height, Work};
 
     fn rule() -> BasePriceRule {
@@ -218,21 +196,5 @@ mod tests {
             ledger_hash(POW_TAG, &[&block.encode()])
         );
         assert_ne!(rules.pow_hash(&block), block.hash().0);
-    }
-
-    #[test]
-    fn mock_verifier_accepts_only_its_own_proof() {
-        let wrong = batch(1, 1, 10, 100, root(1));
-        assert!(!MockProofVerifier.verify(&wrong));
-        let right = Batch::new(
-            wrong.output().clone(),
-            MockProofVerifier::prove(wrong.output()),
-        )
-        .unwrap();
-        assert!(MockProofVerifier.verify(&right));
-        let mut tampered = right.proof().to_vec();
-        tampered[0] ^= 1;
-        assert!(!MockProofVerifier.verify(&Batch::new(right.output().clone(), tampered).unwrap()));
-        assert!(!MockProofVerifier.verify(&Batch::new(right.output().clone(), vec![]).unwrap()));
     }
 }

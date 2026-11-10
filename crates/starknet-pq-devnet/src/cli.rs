@@ -1,0 +1,255 @@
+//! Command-line parsing.
+
+use core::fmt;
+use core::num::IntErrorKind;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use starknet_pq_p2p::types::NetworkId;
+
+use crate::chain_params::ChainParams;
+use crate::devnet_producer::DevnetConfig;
+use crate::fake_batches::MAX_BATCHES_PER_MINUTE;
+
+/// Expected hashes per block when `--difficulty` is not given: about 10 seconds for three
+/// producers of 2.5 million hashes per second each (one optimized thread on a 2026 laptop).
+pub const DEFAULT_DIFFICULTY: u64 = 75_000_000;
+pub const DEFAULT_NETWORK: NetworkId = NetworkId(1);
+pub const DEFAULT_SEED: u64 = 2026;
+pub const DEFAULT_STATUS_SECS: u64 = 5;
+pub const MAX_STATUS_SECS: u64 = 3_600;
+
+/// The usage text.
+pub const USAGE: &str = "\
+usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--difficulty N]
+                    [--inject-batches N] [--network N] [--seed N] [--status-secs N]
+                    [--run-secs N] [--verbose]
+
+Runs one block producer of a StarknetPQ development network: the real producer (relay, sync,
+templates, mining) with the devnet's parameters, a mock proof verifier and fabricated batches.
+Every producer of a network must be started with the same --network and --difficulty. Logs go
+to stderr, status lines to stdout.
+
+  --listen ADDR       address to accept peers on (default 127.0.0.1:0, a port the OS picks)
+  --peer ADDR         a peer to dial; repeatable
+  --producer N        mine, with the reward address made from N (1 or more); without it the
+                      process only relays
+  --difficulty N      expected hashes per block, 1 or more (default 75000000)
+  --inject-batches N  fabricated batches to submit per minute, up to 6000 (default 0)
+  --network N         network id (default 1)
+  --seed N            seed of the fabricated batches (default 2026)
+  --status-secs N     seconds between status lines, 1 to 3600 (default 5)
+  --run-secs N        stop after N seconds; 0 runs until Ctrl-C (default 0)
+  --verbose           log at debug level";
+
+/// A parsed command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run a block producer.
+    Run(DevnetConfig),
+    /// Print the usage text.
+    Help,
+}
+
+/// Why a command line was not understood.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// No command was given.
+    MissingCommand,
+    /// The command is not one this binary has.
+    UnknownCommand(String),
+    /// The flag is not one the command takes.
+    UnknownFlag(String),
+    /// The flag is the last argument, with no value after it.
+    MissingValue { flag: String },
+    /// The flag's value is not a whole number.
+    NotAWholeNumber { flag: String, value: String },
+    /// The flag's value, `value` as given, is a whole number outside `min..=max`, possibly
+    /// one too large for a `u64`.
+    OutOfRange {
+        flag: String,
+        min: u64,
+        max: u64,
+        value: String,
+    },
+    /// The flag's value is not an `ip:port` socket address.
+    NotAnAddress { flag: String, value: String },
+    /// An argument is not valid UTF-8; `lossy` shows it with replacement characters.
+    NotUnicode { lossy: String },
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCommand => write!(formatter, "missing command"),
+            Self::UnknownCommand(command) => write!(formatter, "unknown command `{command}`"),
+            Self::UnknownFlag(flag) => write!(formatter, "unknown flag `{flag}`"),
+            Self::MissingValue { flag } => write!(formatter, "`{flag}` needs a value"),
+            Self::NotAWholeNumber { flag, value } => {
+                write!(formatter, "`{flag}` needs a whole number, got `{value}`")
+            }
+            Self::OutOfRange {
+                flag,
+                min,
+                max,
+                value,
+            } => write!(
+                formatter,
+                "`{flag}` must be between {min} and {max}, got {value}"
+            ),
+            Self::NotAnAddress { flag, value } => {
+                write!(
+                    formatter,
+                    "`{flag}` needs an ip:port address, got `{value}`"
+                )
+            }
+            Self::NotUnicode { lossy } => write!(formatter, "argument `{lossy}` is not UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+/// The configuration `run` starts from before its flags apply.
+pub fn default_config() -> DevnetConfig {
+    DevnetConfig {
+        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        peers: Vec::new(),
+        params: ChainParams {
+            network: DEFAULT_NETWORK,
+            difficulty: DEFAULT_DIFFICULTY,
+        },
+        producer_id: None,
+        batches_per_minute: 0,
+        seed: DEFAULT_SEED,
+        status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
+        run_for: None,
+        verbose: false,
+    }
+}
+
+/// Parses the arguments after the program name, as the operating system passed them.
+///
+/// # Errors
+///
+/// The first argument that is not UTF-8, or the first that is missing, unknown, malformed or
+/// out of range.
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|arg| CliError::NotUnicode {
+                lossy: arg.to_string_lossy().into_owned(),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let Some((command, flags)) = args.split_first() else {
+        return Err(CliError::MissingCommand);
+    };
+    match command.as_str() {
+        "run" => {}
+        "help" | "--help" | "-h" => return Ok(Command::Help),
+        other => return Err(CliError::UnknownCommand(other.to_string())),
+    }
+    let mut config = default_config();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if flag == "--help" || flag == "-h" {
+            return Ok(Command::Help);
+        }
+        if flag == "--verbose" {
+            config.verbose = true;
+            continue;
+        }
+        // The flag is recognized before its value is read, so a stray word or an unknown
+        // flag in the last position is reported as unknown, not as missing a value.
+        let run_flag = match flag.as_str() {
+            "--listen" => RunFlag::Listen,
+            "--peer" => RunFlag::Peer,
+            "--producer" => RunFlag::Producer,
+            "--difficulty" => RunFlag::Difficulty,
+            "--inject-batches" => RunFlag::InjectBatches,
+            "--network" => RunFlag::Network,
+            "--seed" => RunFlag::Seed,
+            "--status-secs" => RunFlag::StatusSecs,
+            "--run-secs" => RunFlag::RunSecs,
+            other => return Err(CliError::UnknownFlag(other.to_string())),
+        };
+        let value = flags.next().ok_or_else(|| CliError::MissingValue {
+            flag: flag.to_string(),
+        })?;
+        match run_flag {
+            RunFlag::Listen => config.listen = parse_addr(flag, value)?,
+            RunFlag::Peer => config.peers.push(parse_addr(flag, value)?),
+            RunFlag::Producer => {
+                config.producer_id = Some(parse_in_range(flag, value, 1, u64::MAX)?)
+            }
+            RunFlag::Difficulty => {
+                config.params.difficulty = parse_in_range(flag, value, 1, u64::MAX)?;
+            }
+            RunFlag::InjectBatches => {
+                config.batches_per_minute = parse_in_range(flag, value, 0, MAX_BATCHES_PER_MINUTE)?;
+            }
+            RunFlag::Network => {
+                config.params.network = NetworkId(parse_in_range(flag, value, 0, u64::MAX)?);
+            }
+            RunFlag::Seed => config.seed = parse_in_range(flag, value, 0, u64::MAX)?,
+            RunFlag::StatusSecs => {
+                config.status_interval =
+                    Duration::from_secs(parse_in_range(flag, value, 1, MAX_STATUS_SECS)?);
+            }
+            RunFlag::RunSecs => {
+                let run_secs = parse_in_range(flag, value, 0, u64::MAX)?;
+                config.run_for = (run_secs > 0).then(|| Duration::from_secs(run_secs));
+            }
+        }
+    }
+    Ok(Command::Run(config))
+}
+
+/// The flags `run` takes with a value.
+enum RunFlag {
+    Listen,
+    Peer,
+    Producer,
+    Difficulty,
+    InjectBatches,
+    Network,
+    Seed,
+    StatusSecs,
+    RunSecs,
+}
+
+fn parse_addr(flag: &str, value: &str) -> Result<SocketAddr, CliError> {
+    value.parse().map_err(|_| CliError::NotAnAddress {
+        flag: flag.to_string(),
+        value: value.to_string(),
+    })
+}
+
+/// Parses `value` as a whole number in `min..=max`. A whole number too large for a `u64` is
+/// out of range, not malformed.
+fn parse_in_range(flag: &str, value: &str, min: u64, max: u64) -> Result<u64, CliError> {
+    let out_of_range = || CliError::OutOfRange {
+        flag: flag.to_string(),
+        min,
+        max,
+        value: value.to_string(),
+    };
+    let number = value.parse::<u64>().map_err(|error| match error.kind() {
+        IntErrorKind::PosOverflow => out_of_range(),
+        _ => CliError::NotAWholeNumber {
+            flag: flag.to_string(),
+            value: value.to_string(),
+        },
+    })?;
+    if !(min..=max).contains(&number) {
+        return Err(out_of_range());
+    }
+    Ok(number)
+}
+
+#[cfg(test)]
+#[path = "cli_test.rs"]
+mod cli_test;

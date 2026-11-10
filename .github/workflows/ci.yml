@@ -29,6 +29,14 @@ jobs:
           cache-on-failure: true
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The block producer library is the real producer: no mocks, fakes, or the p2p crate's mock proofs.
+      - name: No mocks in the block producer library
+        run: |
+          dependencies=$(cargo tree -p starknet-pq-producer -e normal,features --prefix none --format '{p} {f}' --locked)
+          if grep -E '^(mocks|fakes) |mock-proofs' <<<"$dependencies"; then
+            echo "the block producer library links mocks, fakes or mock proofs" >&2
+            exit 1
+          fi
 
   test:
     runs-on: ubuntu-latest
