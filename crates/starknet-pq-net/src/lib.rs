@@ -1,0 +1,20 @@
+//! StarknetPQ networking: the peer protocol of `starknet-pq-p2p` on real sockets.
+//!
+//! - [`framing`]: length-prefixed frames and the preamble that opens every connection.
+//! - [`transport`]: the two TCP connections per peer (control and bulk, design §1.2), dialing,
+//!   accepting and pairing them, and the session-authentication hook.
+//! - [`peer_manager`]: the connection manager after reth's design: slot refill, backoff,
+//!   inbound cap and bans.
+//! - [`service`]: the loop that runs a node on its peers, and the handle to it.
+//! - [`discovery`]: feeding discovered peers from `starknet-pq-discv5` to the manager.
+//!
+//! Not here yet: TLS with the hybrid `X25519MLKEM768` key exchange and the post-quantum
+//! session signature (design §1.2–1.3), whose scheme is still open. Connections are plain
+//! TCP, which the design accepts for safety (everything relayed is self-verifying) but not
+//! for liveness against an on-path attacker.
+
+pub mod discovery;
+pub mod framing;
+pub mod peer_manager;
+pub mod service;
+pub mod transport;
