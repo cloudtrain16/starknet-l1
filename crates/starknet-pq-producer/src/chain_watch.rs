@@ -173,6 +173,14 @@ impl ChainWatch {
         self.count(|block| block.gas > 0)
     }
 
+    /// Gas of the main chain's blocks above genesis. A reorg can lower it.
+    pub fn gas_used(&self) -> u128 {
+        self.main_chain[1..]
+            .iter()
+            .map(|block| u128::from(block.gas))
+            .sum()
+    }
+
     fn count(&self, predicate: impl Fn(&ChainBlock) -> bool) -> u64 {
         u64::try_from(
             self.main_chain[1..]

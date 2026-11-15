@@ -31,6 +31,12 @@ spec:
     metadata:
       labels:
         app: spq-producer
+      # For a Prometheus that finds its targets by annotation. Google Managed Prometheus
+      # does not read these: it takes pod-monitoring.yaml.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
     spec:
       terminationGracePeriodSeconds: 30
       securityContext:
@@ -53,6 +59,9 @@ spec:
           ports:
             - name: p2p
               containerPort: 9000
+            # Keep equal to METRICS_PORT in config.yaml.
+            - name: metrics
+              containerPort: 9464
           resources:
             # Mining keeps one core busy; the rest is for the network and validation. Without
             # a full core per producer the hash rates differ and so does who mines.

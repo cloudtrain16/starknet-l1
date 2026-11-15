@@ -13,6 +13,8 @@ data:
   PRODUCERS: "3"
   PORT: "9000"
   STATUS_SECS: "30"
+  # Where each pod answers GET /metrics; keep equal to the `metrics` container port.
+  METRICS_PORT: "9464"
   # Wallet only.
   TXS_PER_MINUTE: "30"
   SPLIT_ACCOUNTS: "true"

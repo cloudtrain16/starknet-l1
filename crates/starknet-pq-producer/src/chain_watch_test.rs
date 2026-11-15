@@ -96,6 +96,7 @@ async fn extensions_add_without_dropping_and_a_reorg_counts_its_depth() {
     assert_eq!(watch.tip().hash, a2);
     assert_eq!(watch.blocks_by(Address::from([1; 32])), 2);
     assert_eq!(watch.blocks_with_txs(), 1);
+    assert_eq!(watch.gas_used(), 10);
     assert_eq!(watch.num_reorgs(), 0);
 
     // A heavier side chain from a1 replaces a2.
@@ -117,6 +118,7 @@ async fn extensions_add_without_dropping_and_a_reorg_counts_its_depth() {
     assert_eq!(watch.blocks_by(Address::from([1; 32])), 1);
     assert_eq!(watch.blocks_by(Address::from([2; 32])), 2);
     assert_eq!(watch.blocks_with_txs(), 1);
+    assert_eq!(watch.gas_used(), 7);
     assert_eq!(watch.num_reorgs(), 1);
     assert_eq!(watch.max_reorg_depth(), 1);
     assert_eq!(watch.blocks_dropped(), 1);

@@ -20,7 +20,7 @@ starknet-pq-storage = { path = "../starknet-pq-storage" }
 starknet-pq-wallet = { path = "../starknet-pq-wallet" }
 ledger_core = { path = "../ledger_core" }
 starknet-pq-p2p = { path = "../starknet-pq-p2p" }
-tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
 tracing = { version = "0.1.0", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 

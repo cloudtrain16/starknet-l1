@@ -26,6 +26,7 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         split_accounts: false,
         seed: 1,
         data_dir: None,
+        metrics_listen: None,
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,

@@ -15,6 +15,8 @@
 #   PORT              the port every process listens on (default 9000)
 #   DATA_DIR          where the chain and the state are kept (default /data)
 #   STATUS_SECS       seconds between status lines (default 30)
+#   METRICS_PORT      the port that answers GET /metrics for Prometheus (default 9464); 0 for
+#                     no metrics endpoint
 #   TXS_PER_MINUTE    (wallet) payments per minute (default 30)
 #   SPLIT_ACCOUNTS    (wallet) true: each account's payments go to one producer (default true)
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
@@ -31,6 +33,11 @@ port=${PORT:-9000}
 
 args=(--listen "0.0.0.0:$port" --network "$network" --difficulty "$difficulty"
     --scheme "$scheme" --data-dir "${DATA_DIR:-/data}" --status-secs "${STATUS_SECS:-30}")
+
+metrics_port=${METRICS_PORT:-9464}
+if [ "$metrics_port" != 0 ]; then
+    args+=(--metrics-listen "0.0.0.0:$metrics_port")
+fi
 
 peer() {
     args+=(--peer "$prefix-$1.$domain:$port")

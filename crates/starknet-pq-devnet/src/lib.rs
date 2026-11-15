@@ -12,6 +12,8 @@
 //! - [`devnet_producer`]: the block producer library composed with the above, or a wallet's
 //!   node (the `starknet-pq-wallet` library on a node that does not mine), and the run loop of
 //!   the binary.
+//! - [`metrics_endpoint`]: the process's figures in the Prometheus text format, served over
+//!   HTTP for a monitoring system.
 //! - [`cli`]: the command line.
 //!
 //! Peers come from the command line and the storage is in memory; both are the block producer library's
@@ -21,3 +23,4 @@ pub mod chain_params;
 pub mod cli;
 pub mod devnet_producer;
 pub mod fake_payments;
+pub mod metrics_endpoint;

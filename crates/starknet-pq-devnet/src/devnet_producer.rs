@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
 use starknet_pq_p2p::config::NodeConfig;
@@ -20,21 +20,27 @@ use starknet_pq_producer::runner::{
 use starknet_pq_storage::redb_storage::RedbStorage;
 use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
 use starknet_pq_wallet::wallet_loop::{self, Routing, SharedWallet};
+use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::MutexGuard;
+use tokio::sync::{MutexGuard, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::chain_params::{
     BLOCK_INTERVAL_SECS, ChainParams, FundedAccounts, network_params, reward_address,
 };
 use crate::fake_payments::{FakePayments, MAX_TXS_PER_MINUTE};
+use crate::metrics_endpoint::{
+    MAX_CONCURRENT_SCRAPES, MetricsSnapshot, ProcessInfo, Role, answer_scrape, render,
+};
 
 /// A wallet announces a transaction again if it is not included after this many block
 /// intervals.
 pub const REBROADCAST_AFTER_INTERVALS: u64 = 6;
 /// A wallet remembers the transactions it sent this many nonces back, for reorgs.
 pub const WALLET_KEEP_NONCES: u64 = 16;
+/// How long the metrics endpoint waits after a connection it could not accept.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// The database file inside a process's data directory.
 pub const STORAGE_FILE_NAME: &str = "chain.redb";
 
@@ -62,6 +68,9 @@ pub struct DevnetConfig {
     /// Where the node keeps its chain, state and pool across runs; `None` keeps them in
     /// memory, so every run starts from genesis.
     pub data_dir: Option<PathBuf>,
+    /// Where [`run`] answers `GET /metrics` in the Prometheus text format; `None` for no
+    /// metrics endpoint.
+    pub metrics_listen: Option<SocketAddr>,
     pub status_interval: Duration,
     /// How long [`run`] runs; `None` until interrupted.
     pub run_for: Option<Duration>,
@@ -227,6 +236,32 @@ impl DevnetProducer {
         })
     }
 
+    /// The process's figures now, for a scrape of its metrics.
+    ///
+    /// # Errors
+    ///
+    /// The service stopped.
+    pub async fn metrics_snapshot(&self) -> Result<MetricsSnapshot, ServiceStopped> {
+        let status = self.status().await?;
+        let handle = self.handle();
+        let node = handle.metrics().await?;
+        let waiting_size = handle.waiting_size().await?;
+        // The header of the status's tip, which the chain may have left since.
+        let tip_header = handle
+            .header(status.producer.tip)
+            .await?
+            .map(|stored| stored.header);
+        let chain_watch = self.chain_watch().await;
+        Ok(MetricsSnapshot {
+            status,
+            node,
+            waiting_size,
+            blocks_dropped: chain_watch.blocks_dropped(),
+            chain_gas: chain_watch.gas_used(),
+            tip_header,
+        })
+    }
+
     /// The main chain as the producer reported it; held while the guard lives, so keep it short.
     pub async fn chain_watch(&self) -> MutexGuard<'_, ChainWatch> {
         self.producer.chain_watch().await
@@ -241,19 +276,60 @@ impl DevnetProducer {
     }
 }
 
+/// What `config` makes of the process, for its metrics.
+fn process_info(config: &DevnetConfig) -> ProcessInfo {
+    let role = if config.txs_per_minute > 0 {
+        Role::Wallet
+    } else if config.producer_id.is_some() {
+        Role::Producer
+    } else {
+        Role::Relay
+    };
+    ProcessInfo {
+        network: config.params.network,
+        scheme: config.params.scheme,
+        role,
+        difficulty: config.params.difficulty,
+        start_time_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs()),
+    }
+}
+
+/// The next connection to the metrics endpoint; never, without an endpoint.
+async fn next_scrape(metrics_listener: Option<&TcpListener>) -> io::Result<tokio::net::TcpStream> {
+    match metrics_listener {
+        Some(metrics_listener) => metrics_listener.accept().await.map(|(stream, _)| stream),
+        None => std::future::pending().await,
+    }
+}
+
 /// Launches the producer, writes a status line to `out` every `config.status_interval` for
-/// `config.run_for` (or until Ctrl-C or SIGTERM), and returns the last status.
+/// `config.run_for` (or until Ctrl-C or SIGTERM), and returns the last status. With
+/// `config.metrics_listen`, answers scrapes of the metrics there meanwhile, each with the
+/// figures at that moment.
 ///
 /// # Errors
 ///
-/// [`launch`] failed, the service stopped, or `out` could not be written.
+/// [`launch`] failed, the metrics address could not be bound, the service stopped, or `out`
+/// could not be written.
 pub async fn run(
     config: &DevnetConfig,
     out: &mut (impl Write + ?Sized),
 ) -> Result<DevnetStatus, RunError> {
+    // Bound before the launch, so a taken metrics port fails before any storage is opened.
+    let metrics_listener = match config.metrics_listen {
+        Some(metrics_listen) => Some(TcpListener::bind(metrics_listen).await?),
+        None => None,
+    };
+    let info = process_info(config);
+    let scrape_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
     let producer = launch(config).await?;
     if let Some(local_addr) = producer.handle().local_addr() {
         writeln!(out, "listening on {local_addr}")?;
+    }
+    if let Some(metrics_listener) = &metrics_listener {
+        writeln!(out, "metrics on {}", metrics_listener.local_addr()?)?;
     }
     let deadline = config.run_for.map(|run_for| Instant::now() + run_for);
     let until_deadline = async move {
@@ -274,6 +350,23 @@ pub async fn run(
                 let status = producer.status().await?;
                 writeln!(out, "{status}")?;
             }
+            scrape = next_scrape(metrics_listener.as_ref()) => match scrape {
+                Ok(stream) => {
+                    // Beyond the slots the connection is dropped: the scraper asks again.
+                    if let Ok(slot) = Arc::clone(&scrape_slots).try_acquire_owned() {
+                        let metrics = render(&info, &producer.metrics_snapshot().await?);
+                        tokio::spawn(async move {
+                            answer_scrape(stream, metrics).await;
+                            drop(slot);
+                        });
+                    }
+                }
+                Err(error) => {
+                    warn!(target: "devnet::metrics", %error, "metrics connection not accepted");
+                    // An accept that fails for lack of file descriptors fails again at once.
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                }
+            },
             () = &mut until_deadline => break,
             _ = &mut interrupted => break,
             _ = terminate.recv() => break,

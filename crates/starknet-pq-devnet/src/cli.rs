@@ -30,11 +30,11 @@ pub const DEFAULT_WALLET_TXS_PER_MINUTE: u64 = 30;
 /// The usage text.
 pub const USAGE: &str = "\
 usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-dir DIR]
-                      [--difficulty N] [--scheme NAME] [--network N] [--status-secs N]
-                      [--run-secs N] [--verbose]
+                      [--difficulty N] [--scheme NAME] [--network N] [--metrics-listen ADDR]
+                      [--status-secs N] [--run-secs N] [--verbose]
        spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-minute N] [--seed N]
                       [--split-accounts] [--data-dir DIR] [--difficulty N] [--scheme NAME] [--network N]
-                      [--status-secs N] [--run-secs N] [--verbose]
+                      [--metrics-listen ADDR] [--status-secs N] [--run-secs N] [--verbose]
 
 `run` runs one block producer of a StarknetPQ development network: the real producer (relay,
 sync, templates, mining, signature verification, execution) with the devnet's parameters.
@@ -64,6 +64,9 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --scheme NAME         signature scheme of the network's accounts: ML-DSA-44,
                         SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s (default SLH-BLAKE2s-128s)
   --network N           network id (default 1)
+  --metrics-listen ADDR answer GET /metrics on ADDR (ip:port) with the process's figures in
+                        the Prometheus text format; without it there is no metrics endpoint.
+                        Not authenticated: keep it inside the deployment
   --status-secs N       seconds between status lines, 1 to 3600 (default 5)
   --run-secs N          stop after N seconds; 0 runs until Ctrl-C (default 0)
   --verbose             log at debug level";
@@ -72,7 +75,7 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Run a block producer, or a wallet.
-    Run(DevnetConfig),
+    Run(Box<DevnetConfig>),
     /// Print the usage text.
     Help,
 }
@@ -165,6 +168,7 @@ pub fn default_config() -> DevnetConfig {
         split_accounts: false,
         seed: DEFAULT_SEED,
         data_dir: None,
+        metrics_listen: None,
         status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
         run_for: None,
         verbose: false,
@@ -226,6 +230,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--txs-per-minute" if wallet => RunFlag::TxsPerMinute,
             "--network" => RunFlag::Network,
             "--seed" if wallet => RunFlag::Seed,
+            "--metrics-listen" => RunFlag::MetricsListen,
             "--status-secs" => RunFlag::StatusSecs,
             "--run-secs" => RunFlag::RunSecs,
             other => return Err(CliError::UnknownFlag(other.to_string())),
@@ -260,6 +265,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
                 config.params.network = NetworkId(parse_in_range(flag, value, 0, u64::MAX)?);
             }
             RunFlag::Seed => config.seed = parse_in_range(flag, value, 0, u64::MAX)?,
+            RunFlag::MetricsListen => config.metrics_listen = Some(parse_addr(flag, value)?),
             RunFlag::StatusSecs => {
                 config.status_interval =
                     Duration::from_secs(parse_in_range(flag, value, 1, MAX_STATUS_SECS)?);
@@ -270,7 +276,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             }
         }
     }
-    Ok(Command::Run(config))
+    Ok(Command::Run(Box::new(config)))
 }
 
 /// The flags `run` and `wallet` take with a value.
@@ -284,6 +290,7 @@ enum RunFlag {
     TxsPerMinute,
     Network,
     Seed,
+    MetricsListen,
     StatusSecs,
     RunSecs,
 }

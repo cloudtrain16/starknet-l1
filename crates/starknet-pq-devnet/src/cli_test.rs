@@ -10,7 +10,10 @@ fn addr(text: &str) -> SocketAddr {
 
 #[test]
 fn run_without_flags_is_the_default_relay_node() {
-    assert_eq!(parse(&["run"]), Ok(Command::Run(default_config())));
+    assert_eq!(
+        parse(&["run"]),
+        Ok(Command::Run(Box::new(default_config())))
+    );
     let config = default_config();
     assert_eq!(config.listen, addr("127.0.0.1:0"));
     assert_eq!(config.producer_id, None);
@@ -19,6 +22,7 @@ fn run_without_flags_is_the_default_relay_node() {
     assert_eq!(config.params.scheme, SignatureScheme::SlhBlake2s128s);
     assert_eq!(config.txs_per_minute, 0);
     assert_eq!(config.run_for, None);
+    assert_eq!(config.metrics_listen, None);
     assert!(!config.verbose);
 }
 
@@ -46,11 +50,13 @@ fn every_flag_applies() {
         "60",
         "--data-dir",
         "/var/lib/spq/producer-3",
+        "--metrics-listen",
+        "0.0.0.0:9100",
         "--verbose",
     ]);
     assert_eq!(
         parsed,
-        Ok(Command::Run(DevnetConfig {
+        Ok(Command::Run(Box::new(DevnetConfig {
             listen: addr("127.0.0.1:9000"),
             peers: vec![addr("127.0.0.1:9001"), addr("[::1]:9002")],
             peer_names: vec![],
@@ -65,10 +71,11 @@ fn every_flag_applies() {
             split_accounts: false,
             seed: DEFAULT_SEED,
             data_dir: Some("/var/lib/spq/producer-3".into()),
+            metrics_listen: Some(addr("0.0.0.0:9100")),
             status_interval: Duration::from_secs(2),
             run_for: Some(Duration::from_secs(60)),
             verbose: true,
-        }))
+        })))
     );
 }
 
@@ -313,4 +320,28 @@ fn wallet_is_a_node_without_a_pool_that_sends_payments() {
         parse(&["wallet", "--txs-per-minute", "0"]),
         Err(CliError::OutOfRange { .. })
     ));
+}
+
+#[test]
+fn the_metrics_address_is_an_ip_and_a_port_for_a_producer_or_a_wallet() {
+    for command in ["run", "wallet"] {
+        let Ok(Command::Run(config)) = parse(&[command, "--metrics-listen", "[::]:9100"]) else {
+            panic!("{command} takes --metrics-listen");
+        };
+        assert_eq!(config.metrics_listen, Some(addr("[::]:9100")));
+    }
+    // A name is for peers only: the process binds this address itself.
+    assert_eq!(
+        parse(&["run", "--metrics-listen", "localhost:9100"]),
+        Err(CliError::NotAnAddress {
+            flag: "--metrics-listen".to_string(),
+            value: "localhost:9100".to_string(),
+        })
+    );
+    assert_eq!(
+        parse(&["run", "--metrics-listen"]),
+        Err(CliError::MissingValue {
+            flag: "--metrics-listen".to_string(),
+        })
+    );
 }

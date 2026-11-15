@@ -40,7 +40,7 @@ fn entrypoint(env: &[(&str, &str)]) -> Result<Vec<String>, String> {
 fn parsed(env: &[(&str, &str)]) -> DevnetConfig {
     let words = entrypoint(env).unwrap();
     match parse_args(words.iter().map(Into::into)) {
-        Ok(Command::Run(config)) => config,
+        Ok(Command::Run(config)) => *config,
         other => panic!("{words:?} parsed as {other:?}"),
     }
 }
@@ -56,6 +56,7 @@ fn a_producer_pod_mines_and_dials_the_producers_before_it() {
     assert_eq!(first.params.difficulty, 5000);
     assert_eq!(first.params.scheme, SignatureScheme::MlDsa44);
     assert!(first.relay_txs && first.txs_per_minute == 0);
+    assert_eq!(first.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
 
     let third = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-2")]);
     assert_eq!(third.producer_id, Some(3));
@@ -91,6 +92,41 @@ fn the_wallet_pod_dials_every_producer_and_splits_its_accounts() {
     assert!(!renamed.split_accounts);
     assert_eq!(renamed.peer_names[2], "bp-2.bps.spq.svc.cluster.local:9100");
     assert_eq!(renamed.listen, "0.0.0.0:9100".parse().unwrap());
+}
+
+#[test]
+fn every_pod_serves_metrics_unless_the_port_is_zero() {
+    let wallet = parsed(&[("ROLE", "wallet")]);
+    assert_eq!(wallet.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
+    let moved = parsed(&[("ROLE", "wallet"), ("METRICS_PORT", "9500")]);
+    assert_eq!(moved.metrics_listen, Some("0.0.0.0:9500".parse().unwrap()));
+    for role in [
+        &[("ROLE", "wallet")][..],
+        &[("ROLE", "producer"), ("POD_NAME", "producer-1")],
+    ] {
+        let mut env = role.to_vec();
+        env.push(("METRICS_PORT", "0"));
+        assert_eq!(parsed(&env).metrics_listen, None);
+    }
+}
+
+/// The manifests name the metrics port in four places that must agree with the entrypoint's
+/// default: the shared configuration, and each pod's container port and scrape annotation.
+#[test]
+fn the_manifests_agree_on_the_metrics_port() {
+    let manifest = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/k8s")
+            .join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert!(manifest("config.yaml").contains("\n  METRICS_PORT: \"9464\"\n"));
+    for pods in ["producers.yaml", "wallet.yaml"] {
+        let pods = manifest(pods);
+        assert!(pods.contains("            - name: metrics\n              containerPort: 9464\n"));
+        assert!(pods.contains("        prometheus.io/port: \"9464\"\n"));
+    }
+    assert!(manifest("pod-monitoring.yaml").contains("    - port: metrics\n"));
 }
 
 #[test]

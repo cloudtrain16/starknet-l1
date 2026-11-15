@@ -41,6 +41,7 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
         split_accounts: false,
         seed: 1,
         data_dir: data_dir.map(Path::to_path_buf),
+        metrics_listen: None,
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,
