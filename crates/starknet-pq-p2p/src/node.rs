@@ -971,8 +971,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Whether `new` is above `old` by at least the replacement margin (`replace_bump`).
     fn bumps(&self, new: u128, old: u128) -> bool {
-        let bumped = old.saturating_mul(100 + u128::from(self.config.replace_bump_percent));
-        new > old && new.saturating_mul(100) >= bumped
+        is_bumped(new, old, self.config.replace_bump_percent)
     }
 
     /// Puts a transaction in the pool: memory, tables, the announcement and the template.
@@ -2338,6 +2337,24 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.rebuild_template(now, false);
         }
     }
+}
+
+/// Whether `new` is above `old` by at least `bump_percent` percent, and strictly above it:
+/// `new − old ≥ ⌈old × bump_percent / 100⌉`, computed exactly for every `u128`. A `priority` is
+/// not bounded by the sender's balance, so the values can be too large to multiply by 100.
+fn is_bumped(new: u128, old: u128, bump_percent: u64) -> bool {
+    let Some(increase) = new.checked_sub(old).filter(|increase| *increase > 0) else {
+        return false;
+    };
+    let bump_percent = u128::from(bump_percent);
+    // old × bump / 100 = (old / 100) × bump + (old % 100) × bump / 100; the second term is
+    // below 100 × 2^64, and only it has a fraction to round up.
+    let whole = (old / 100).checked_mul(bump_percent);
+    let rounded_up_rest = (old % 100 * bump_percent).div_ceil(100);
+    // A required increase beyond a `u128` is one no `new` reaches.
+    whole
+        .and_then(|whole| whole.checked_add(rounded_up_rest))
+        .is_some_and(|required_increase| increase >= required_increase)
 }
 
 #[cfg(test)]

@@ -544,6 +544,69 @@ fn a_waiting_transaction_is_served_and_not_fetched_again() {
 }
 
 #[test]
+fn the_replacement_margin_is_exact_up_to_the_largest_values() {
+    // Strictly higher, and by at least the margin.
+    assert!(!is_bumped(100, 100, 10));
+    assert!(!is_bumped(99, 100, 10));
+    assert!(!is_bumped(109, 100, 10));
+    assert!(is_bumped(110, 100, 10));
+    // The required increase is rounded up: 10% of 101 is 10.1.
+    assert!(!is_bumped(111, 101, 10));
+    assert!(is_bumped(112, 101, 10));
+    // From zero, and at a margin of zero, any increase.
+    assert!(is_bumped(1, 0, 10));
+    assert!(!is_bumped(0, 0, 10));
+    assert!(is_bumped(101, 100, 0));
+    assert!(!is_bumped(100, 100, 0));
+
+    // Where `old × 100` no longer fits a `u128`, the margin still holds.
+    let old = u128::MAX / 100 + 1;
+    let required_increase = old.div_ceil(10);
+    assert!(!is_bumped(old + 1, old, 10));
+    assert!(!is_bumped(old + required_increase - 1, old, 10));
+    assert!(is_bumped(old + required_increase, old, 10));
+    let old = u128::MAX / 2;
+    assert!(!is_bumped(old + 1, old, 10));
+    assert!(!is_bumped(old + old / 10, old, 10));
+    assert!(is_bumped(old + old / 10 + 1, old, 10));
+    // An increase no `u128` reaches.
+    assert!(!is_bumped(u128::MAX, u128::MAX / 2, 200));
+    assert!(!is_bumped(u128::MAX, u128::MAX - 1, 10));
+    assert!(!is_bumped(u128::MAX, 1 << 100, u64::MAX));
+    assert!(is_bumped(u128::MAX, u128::MAX / 2, 100));
+}
+
+#[test]
+fn a_huge_priority_is_not_replaced_without_the_margin() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    // The priority is capped by the price when it is paid, so the balance does not bound it:
+    // it can be so large that a hundred times it does not fit a `u128`.
+    let huge = u128::MAX / 50;
+    let priced = |price: u128, priority: u128| {
+        signed_by(
+            1,
+            TxBody {
+                price: Amount(price),
+                priority: Amount(priority),
+                ..body(1, 0, 0, 2, 100)
+            },
+        )
+    };
+    let first = priced(10, huge);
+    deliver(&mut node, peer, &first);
+    assert!(node.pool().contains(first.tx_hash()));
+    // The price is up by the margin of 10%; the priority is up by one, far from it.
+    let barely = priced(11, huge + 1);
+    deliver(&mut node, peer, &barely);
+    assert_eq!(node.pool().of_sender(address(1)), Some(first.tx_hash()));
+    // Both up by the margin: it takes the pool slot.
+    let bumped = priced(11, huge + huge.div_ceil(10));
+    deliver(&mut node, peer, &bumped);
+    assert_eq!(node.pool().of_sender(address(1)), Some(bumped.tx_hash()));
+}
+
+#[test]
 fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
     let mut node = new_node();
     let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
