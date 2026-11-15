@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Fails (exit 1) if PR $PR_NUMBER has a review thread opened by cursor[bot] that is unresolved,
-# not outdated (GitHub marks a thread outdated once its anchored lines change), and Medium
-# severity or higher (Bugbot puts "**<Severity> Severity**" in every finding body).
+# Fails (exit 1) if PR $PR_NUMBER has a review thread that is unresolved, not outdated (GitHub
+# marks a thread outdated once its anchored lines change), and opened by either
+#   - cursor[bot] at Medium severity or higher (Bugbot puts "**<Severity> Severity**" in every
+#     finding body), or
+#   - starky-bot[bot], at any level: Starky findings carry no severity, so every one blocks.
 #
 # Requires env: GH_TOKEN, OWNER, REPO, PR_NUMBER.
 set -euo pipefail
@@ -49,22 +51,33 @@ done
 blocking=$(echo "$threads" | jq '
   [ .[]
     | select(.isResolved == false and .isOutdated == false)
-    # Exact GraphQL login of Cursor Bugbot. author can be null (deleted account), and a null
-    # passed to test() aborts jq, so default both fields to "".
-    | select((.comments.nodes[0].author.login // "") == "cursor")
-    | select((.comments.nodes[0].body // "") | test("\\*\\*(Critical|High|Medium) Severity\\*\\*"))
+    # Exact GraphQL logins of Cursor Bugbot and Starky. author can be null (deleted account), and
+    # a null passed to test() aborts jq, so default both fields to "".
+    | (.comments.nodes[0].author.login // "") as $login
+    | (.comments.nodes[0].body // "") as $body
+    | select(
+        ($login == "cursor" and ($body | test("\\*\\*(Critical|High|Medium) Severity\\*\\*")))
+        or $login == "starky-bot"
+      )
   ]')
 
 count=$(echo "$blocking" | jq 'length')
 if [ "$count" -gt 0 ]; then
-  echo "::error::$count unresolved Medium+ Cursor Bugbot finding(s) on PR #$PR_NUMBER."
+  echo "::error::$count unresolved blocking review finding(s) on PR #$PR_NUMBER (Medium+ Cursor Bugbot, or any Starky)."
   {
-    echo "PR #$PR_NUMBER: $count unresolved Medium+ Cursor Bugbot finding(s):"
-    echo "$blocking" | jq -r '.[] | "- " + ((.comments.nodes[0].body | try capture("### (?<title>.*)").title catch "finding") // "finding") + " — " + .comments.nodes[0].url'
+    echo "PR #$PR_NUMBER: $count unresolved blocking review finding(s):"
+    # Bugbot titles are "### <title>"; Starky's are a leading "**<title>**" line.
+    echo "$blocking" | jq -r '.[]
+      | .comments.nodes[0] as $comment
+      | (if ($comment.author.login // "") == "starky-bot" then "Starky" else "Bugbot" end) as $reviewer
+      | ($comment.body // "" | (try capture("### (?<title>.*)").title catch null)
+          // (try capture("^\\*\\*(?<title>[^\n]*)\\*\\*").title catch null)
+          // "finding") as $title
+      | "- [" + $reviewer + "] " + $title + " — " + $comment.url'
     echo "Fix and resolve each thread, or reply with a NOT-A-BUG rationale and resolve it."
     echo "Resolving a thread does not rerun this check; rerun it afterwards (see AGENTS.md)."
   } >> "$GITHUB_STEP_SUMMARY"
   exit 1
 fi
 
-echo "No unresolved Medium+ Cursor Bugbot findings on PR #$PR_NUMBER." >> "$GITHUB_STEP_SUMMARY"
+echo "No unresolved Medium+ Cursor Bugbot or Starky findings on PR #$PR_NUMBER." >> "$GITHUB_STEP_SUMMARY"
