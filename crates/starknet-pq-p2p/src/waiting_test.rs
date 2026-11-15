@@ -9,6 +9,31 @@ fn waiting(max_txs: usize) -> Waiting {
 }
 
 #[test]
+fn senders_are_listed_once_each_until_their_last_transaction_leaves() {
+    let mut waiting = waiting(8);
+    let (first, second, other) = (
+        transaction(1, 0, 3, 2, 10),
+        transaction(1, 0, 2, 2, 10),
+        transaction(4, 0, 1, 2, 10),
+    );
+    for tx in [&first, &second, &other] {
+        assert!(waiting.insert(tx.clone(), 1));
+    }
+    let listed = |waiting: &Waiting| {
+        let mut senders: Vec<Address> = waiting.senders().collect();
+        senders.sort();
+        senders
+    };
+    let mut both = vec![address(1), address(4)];
+    both.sort();
+    assert_eq!(listed(&waiting), both);
+    waiting.remove(first.tx_hash());
+    assert_eq!(listed(&waiting), both);
+    waiting.remove(second.tx_hash());
+    assert_eq!(listed(&waiting), vec![address(4)]);
+}
+
+#[test]
 fn several_transactions_may_share_a_nonce() {
     let mut waiting = waiting(8);
     let (cheap, cheaper, next) = (

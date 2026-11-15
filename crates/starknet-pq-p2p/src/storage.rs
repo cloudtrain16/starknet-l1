@@ -47,6 +47,17 @@ pub struct ChainTip {
     pub total_work: Work,
 }
 
+/// What a block of the current chain did to `accounts`, kept so that the block can be undone:
+/// table `block_undo` (design §4.2, §5.1). Reverting the block puts back every overwritten
+/// record and deletes every created one.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct BlockUndo {
+    /// The records the block overwrote, as they were before it, in address order.
+    pub overwritten: Vec<(Address, AccountRecord)>,
+    /// The addresses of the records the block created, in address order.
+    pub created: Vec<Address>,
+}
+
 /// One write to the tables. A [`Storage::write`] applies its operations in order, atomically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
@@ -93,6 +104,16 @@ pub enum WriteOp {
         address: Address,
         record: AccountRecord,
     },
+    /// `block_undo[block_hash] = undo`, in the write that connects the block (design §5.3 E4).
+    PutBlockUndo {
+        block_hash: BlockHash,
+        undo: BlockUndo,
+    },
+    /// Deletes `block_undo[block_hash]`, in the write that disconnects the block (design §5.3
+    /// E5).
+    DeleteBlockUndo {
+        block_hash: BlockHash,
+    },
     /// `bans[ip] = banned_at` (seconds since the Unix epoch).
     PutBan {
         ip: IpAddr,
@@ -137,6 +158,9 @@ pub trait Storage {
     /// The account's record after the tip; the empty record for an address with no row.
     fn account(&self, address: Address) -> AccountRecord;
 
+    /// The undo record of a block of the current chain; `None` for any other block.
+    fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo>;
+
     fn bans(&self) -> Vec<(IpAddr, u64)>;
 }
 
@@ -151,6 +175,7 @@ pub struct MemoryStorage {
     main_chain: BTreeMap<Height, BlockHash>,
     tip: Option<ChainTip>,
     accounts: HashMap<Address, AccountRecord>,
+    block_undo: HashMap<BlockHash, BlockUndo>,
     bans: HashMap<IpAddr, u64>,
 }
 
@@ -167,6 +192,11 @@ impl MemoryStorage {
     /// Number of rows in `accounts`.
     pub fn num_accounts(&self) -> usize {
         self.accounts.len()
+    }
+
+    /// Number of rows in `block_undo`.
+    pub fn num_block_undos(&self) -> usize {
+        self.block_undo.len()
     }
 }
 
@@ -216,6 +246,12 @@ impl Storage for MemoryStorage {
                     } else {
                         self.accounts.insert(address, record);
                     }
+                }
+                WriteOp::PutBlockUndo { block_hash, undo } => {
+                    self.block_undo.insert(block_hash, undo);
+                }
+                WriteOp::DeleteBlockUndo { block_hash } => {
+                    self.block_undo.remove(&block_hash);
                 }
                 WriteOp::PutBan { ip, banned_at } => {
                     self.bans.insert(ip, banned_at);
@@ -275,6 +311,10 @@ impl Storage for MemoryStorage {
 
     fn account(&self, address: Address) -> AccountRecord {
         self.accounts.get(&address).cloned().unwrap_or_default()
+    }
+
+    fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
+        self.block_undo.get(&block_hash).cloned()
     }
 
     fn bans(&self) -> Vec<(IpAddr, u64)> {

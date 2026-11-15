@@ -1,4 +1,4 @@
-use ledger_core::{Transfer, tx_gas};
+use ledger_core::{Transfer, tx_max_gas};
 
 use super::*;
 
@@ -28,7 +28,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
     }
 }
 
-/// A payment of `amount` to account 9 at a highest base price of 2 and a tip of 1.
+/// A payment of `amount` to account 9 at a price of 3 and a priority of 1.
 fn payment(amount: u128) -> Payment {
     Payment {
         transfers: Transfers::new(vec![Transfer {
@@ -36,8 +36,8 @@ fn payment(amount: u128) -> Payment {
             amount: Amount(amount),
         }])
         .unwrap(),
-        max_base_price: Amount(2),
-        tip: Amount(1),
+        price: Amount(3),
+        priority: Amount(1),
     }
 }
 
@@ -50,8 +50,8 @@ fn a_payment_is_signed_by_the_account_at_its_nonce() {
     let tx = wallet.pay(0, payment(100), 1_000).unwrap();
     assert_eq!(tx.body.sender, key(1).address());
     assert_eq!(tx.body.nonce, Nonce(7));
-    assert_eq!(tx.body.max_base_price, Amount(2));
-    assert_eq!(tx.body.tip, Amount(1));
+    assert_eq!(tx.body.price, Amount(3));
+    assert_eq!(tx.body.priority, Amount(1));
     assert_eq!(tx.body.definition, None);
     assert_eq!(tx.verify(), Ok(()));
     assert_eq!(wallet.record(0), &record(FUNDS, 7));
@@ -78,12 +78,13 @@ fn the_balance_must_cover_the_most_the_payment_can_cost() {
     let draft = TxBody {
         sender: wallet.address(0),
         nonce: Nonce(0),
-        max_base_price: Amount(2),
-        tip: Amount(1),
+        price: Amount(3),
+        priority: Amount(1),
         transfers: payment(100).transfers,
         definition: None,
     };
-    let max_cost = 100 + 3 * u128::from(tx_gas(&draft));
+    // The wallet budgets for the recipient being a new record.
+    let max_cost = 100 + 3 * u128::from(tx_max_gas(&draft));
     wallet.observe(0, record(max_cost - 1, 0));
     assert_eq!(
         wallet.pay(0, payment(100), 1_000),

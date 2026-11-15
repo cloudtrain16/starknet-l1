@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use crate::block::{BlockHeader, RelayedBlock};
 use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
-use crate::executor::{Executor, StateFailure, TxStateCheck};
+use crate::executor::{Executor, GasLimits, StateFailure, TxStateCheck};
 use crate::hash::{Address, AuthorizationDigest, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
 use crate::message::{
@@ -20,12 +20,16 @@ use crate::message::{
 };
 use crate::peer::{Direction, InFlightRequest, Peer};
 use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
-use crate::pool::{PoolEntry, TxPool};
-use crate::producer::{Template, TemplateCandidate, TemplateInputs, build_template};
+use crate::pool::{PoolEntry, TxPool, priority_fee};
+use crate::producer::{
+    Template, TemplateCandidate, TemplateInputs, build_template, select_transactions,
+};
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
 use crate::storage::{AccountRecord, BlockStatus, ChainTip, Storage, StoredHeader, WriteOp};
-use crate::transaction::{Amount, Nonce, Transaction, authorization_digest, size_bytes, tx_gas};
+use crate::transaction::{
+    Amount, Nonce, Transaction, TxBody, authorization_digest, size_bytes, tx_min_gas,
+};
 use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
 use crate::waiting::Waiting;
 
@@ -60,7 +64,9 @@ pub enum DisconnectReason {
     TooManyTxs {
         count: usize,
     },
-    /// A transaction with more gas than `gas_max` (design §4.4 step 4).
+    /// A transaction no block can ever include (design §4.4 step 2): another signature scheme,
+    /// a new definition, an amount that is not positive, or more gas than `gas_max` in every
+    /// state.
     NeverIncludableTx,
     /// No locator entry on our chain, genesis included: another network (design §3.3).
     UnknownLocator,
@@ -114,19 +120,19 @@ pub struct NodeMetrics {
     pub reorgs: u64,
 }
 
-/// Why a verified transaction is in neither the pool nor the waiting cache (design §4.4
-/// step 5). Never a violation: the peer may be on another tip.
+/// Why a transaction is in neither the pool nor the waiting cache (design §4.4 steps 4 and
+/// 5). Never a violation: the peer may be on another tip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The public key is not the key of the sender's account.
-    WrongKey,
     /// The nonce is below the account's: used on this chain.
     Expired,
     /// The nonce is above the account's. An account has a single live transaction, the one
     /// with its next nonce; its wallet sends the following one after that one is included.
     NonceAhead,
+    /// Its gas at the tip's state is above `gas_max`.
+    GasAboveMax,
     BalanceNotCovered,
-    /// The pool is full and the transaction does not beat its lowest tip.
+    /// The pool is full and the transaction would not pay more than its lowest-paying one.
     PoolFull,
     WaitingFull,
 }
@@ -147,8 +153,10 @@ pub enum SubmitOutcome {
     Placed(Placement),
     /// Already in a block of the current chain.
     AlreadyIncluded,
+    /// The authorization is not valid under the sender's definition: the key is not the
+    /// account's, or the signature does not verify.
     InvalidSignature,
-    /// More gas than `gas_max`.
+    /// No block can ever include it (design §4.4 step 2).
     NeverIncludable,
 }
 
@@ -184,10 +192,8 @@ enum BlockOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockRuleFailure {
     GasAboveLimit,
-    GasAboveMax,
-    GasMismatch,
     PriceBelowBase,
-    DuplicateSender,
+    NonPositiveAmount,
     MissingTx,
 }
 
@@ -249,6 +255,9 @@ pub struct Node<S, R> {
     returning: Vec<TxHash>,
     /// Accounts changed by blocks applied or reverted since the last tip change (design §5.2).
     touched: BTreeSet<Address>,
+    /// Whether a block was undone since the last tip change: the gas of any pool transaction
+    /// may have risen, so the whole pool is checked again (design §5.3 E6).
+    undone_since_tip_change: bool,
     producer: Option<ProducerState>,
     metrics: NodeMetrics,
     actions: Vec<Action>,
@@ -325,11 +334,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             bans,
             returning: Vec::new(),
             touched: BTreeSet::new(),
+            undone_since_tip_change: false,
             producer,
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
         };
-        // The pool: its members are checked against the state again; no proof is verified.
+        // The pool: its members are checked against the state again; no authorization is
+        // verified.
         let mut members = node.storage.pool_members();
         members.sort();
         for (tx_id, first_seen) in members {
@@ -564,7 +575,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if !self.is_includable(&transaction) {
             return SubmitOutcome::NeverIncludable;
         }
-        if !self.signature_verifies(&transaction) {
+        // The state checks come before the authorization (design §4.4 step 4), unless a pending
+        // block lists the transaction: the block needs it whatever the tip's state says.
+        if !self.pending.lists(tx_id)
+            && let Err(refusal) = self.check_state(&transaction)
+        {
+            self.metrics.txs_refused += 1;
+            return SubmitOutcome::Placed(Placement::Refused(refusal));
+        }
+        if !self.authorization_verifies(&transaction) {
             return SubmitOutcome::InvalidSignature;
         }
         SubmitOutcome::Placed(self.accept_verified(transaction, offer, now))
@@ -732,7 +751,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// Design §4.4 steps 1–4; step 5 on is [`Self::accept_verified`].
+    /// Design §4.4 steps 1–5, up to the authorization; the rest is [`Self::accept_verified`].
     fn on_tx_received(&mut self, peer: PeerId, transaction: Transaction, now: u64) {
         let tx_id = transaction.tx_hash();
         if !self
@@ -753,19 +772,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
             return;
         }
-        if !self.signature_verifies(&transaction) {
-            // E2. Banning forgets the peer, which moves its requests to their fallbacks.
-            self.metrics.invalid_signatures += 1;
-            self.ban(peer, now);
+        // Step 4: the state checks, which cost little, before the authorization. They are
+        // skipped for a transaction a pending block lists (step 3): the block needs it whatever
+        // the tip's state says of it. A refusal is no violation, and nothing is cached.
+        if !self.pending.lists(tx_id) && self.check_state(&transaction).is_err() {
+            self.in_flight.remove(&tx_id);
+            self.metrics.txs_refused += 1;
             return;
         }
-        // The Key rule, before anything is kept. The ID covers the body alone, so a payload
-        // signed under another key has the ID of the real transaction: held, it would stand in
-        // for it in every block that lists the ID, and those blocks would fail validation.
-        // No penalty (a state rule); the request moves to the next announcer.
-        if !Executor::key_matches(&transaction) {
-            self.metrics.txs_refused += 1;
-            self.retry_from_fallback(tx_id, now);
+        // Step 5 (and step 3): the authorization. An invalid one is never held: the ID covers
+        // the body alone, so it would stand in for the real transaction in every block that
+        // lists the ID.
+        if !self.authorization_verifies(&transaction) {
+            // E2. The ban is this node's policy (design §4.8). Banning forgets the peer, which
+            // moves its requests to their fallbacks.
+            self.metrics.invalid_signatures += 1;
+            self.ban(peer, now);
             return;
         }
         self.in_flight.remove(&tx_id);
@@ -777,46 +799,57 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.accept_verified(transaction, offer, now);
     }
 
-    /// The stateless limits a transaction must be within to ever be in a block: the network's
-    /// signature scheme, no account definition (not supported in the first version), and at
-    /// most `gas_max` of gas.
+    /// The stateless limits a transaction must be within to ever be in a block (design §4.4
+    /// step 2): the network's signature scheme, no account definition (not supported in the
+    /// first version), positive amounts (the Amount rule), and at most `gas_max` of gas where
+    /// every recipient has a record, which is the least its gas can be.
     fn is_includable(&self, transaction: &Transaction) -> bool {
+        let body = &transaction.body;
         transaction.authorization.scheme() == self.config.signature_scheme
-            && transaction.body.definition.is_none()
-            && tx_gas(&transaction.body) <= self.config.gas_max
+            && body.definition.is_none()
+            && body.has_positive_amounts()
+            && tx_min_gas(body) <= self.config.gas_max
     }
 
-    /// The Signature rule (design §4.1): the signature verifies on the transaction hash under
-    /// the public key it comes with. Stateless, so it is checked once, on arrival. That the
-    /// key is the sender's is the Key rule, a state rule the executor checks.
-    fn signature_verifies(&mut self, transaction: &Transaction) -> bool {
+    /// The state checks of admission (design §4.4 step 4) against the tip: the nonce, the gas
+    /// and the balance. They read a few records, so they come before the authorization.
+    /// Returns the transaction's gas at the tip's state.
+    fn check_state(&self, transaction: &Transaction) -> Result<u64, Refusal> {
+        match self
+            .executor
+            .check_transaction(&self.storage, transaction, self.config.gas_max)
+        {
+            TxStateCheck::Valid { gas } => Ok(gas),
+            TxStateCheck::Expired => Err(Refusal::Expired),
+            TxStateCheck::NonceAhead { .. } => Err(Refusal::NonceAhead),
+            TxStateCheck::GasAboveMax => Err(Refusal::GasAboveMax),
+            TxStateCheck::BalanceNotCovered => Err(Refusal::BalanceNotCovered),
+        }
+    }
+
+    /// The Authorization rule (design §4.1): the sender's definition accepts the body and the
+    /// authorization. Every account has the default definition, so the public key must hash to
+    /// the sender's address and the signature must verify on the transaction hash under it.
+    /// Checked once, on arrival; the verdict is kept (across a reorg: design §4.9, open).
+    fn authorization_verifies(&mut self, transaction: &Transaction) -> bool {
         let verdict_key = (transaction.tx_hash(), authorization_digest(transaction));
         if self.invalid_signatures.contains(&verdict_key) {
             return false;
         }
         self.metrics.signatures_verified += 1;
-        let authorization = &transaction.authorization;
-        let key_address = authorization.public_key().address();
-        let valid = authorization
-            .verify_tx(&key_address, &transaction.tx_hash())
-            .is_ok();
+        let valid = transaction.verify().is_ok();
         if !valid {
             self.invalid_signatures.insert(verdict_key);
         }
         valid
     }
 
-    /// E1 for a transaction whose signature verified: the hold for the pending blocks that list
-    /// it, those blocks' validation, and its place against the state.
+    /// E1 for a transaction whose authorization verified: the hold for the pending blocks that
+    /// list it, those blocks' validation, and its place against the state.
     fn accept_verified(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
         let tx_id = transaction.tx_hash();
-        // Never held for a block: see `on_tx_received`.
-        if !Executor::key_matches(&transaction) {
-            self.metrics.txs_refused += 1;
-            return Placement::Refused(Refusal::WrongKey);
-        }
         // A transaction a pending block lists is held for that block's validation whatever
-        // happens next (design §4.4 step 5): a competing branch may need it.
+        // happens next (design §4.4 step 3): a competing branch may need it.
         if self.pending.lists(tx_id) && !self.storage.has_tx(tx_id) {
             self.storage.write(vec![WriteOp::PutTx {
                 transaction: transaction.clone(),
@@ -833,10 +866,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.place(transaction, offer, now)
     }
 
-    /// Design §4.4 step 5: where a verified transaction goes, judged against the state at the
-    /// tip. An account has a single live transaction, the one with its next free nonce: the
-    /// pool holds it, and same-nonce transactions at a lower tip wait. A nonce ahead is
-    /// refused.
+    /// Design §4.4 steps 4 and 5: where a verified transaction goes, judged against the state
+    /// at the tip. An account has a single live transaction, the one with its next free nonce:
+    /// the pool holds it, and a same-nonce transaction that does not replace it waits. A nonce
+    /// ahead is refused.
     fn place(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
         let tx_id = transaction.tx_hash();
         if self.pool.contains(tx_id) {
@@ -844,28 +877,26 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         let body = &transaction.body;
         let sender = body.sender;
-        let placement = match self.executor.check_transaction(&self.storage, &transaction) {
-            TxStateCheck::WrongKey => Placement::Refused(Refusal::WrongKey),
-            TxStateCheck::Expired => Placement::Refused(Refusal::Expired),
-            TxStateCheck::BalanceNotCovered => Placement::Refused(Refusal::BalanceNotCovered),
-            TxStateCheck::NonceAhead { .. } => Placement::Refused(Refusal::NonceAhead),
-            TxStateCheck::Valid => {
-                let tip = *body.tip;
+        let placement = match self.check_state(&transaction) {
+            Err(refusal) => Placement::Refused(refusal),
+            Ok(gas) => {
                 let entry = PoolEntry {
                     sender,
                     nonce: *body.nonce,
-                    gas: tx_gas(body),
-                    max_base_price: *body.max_base_price,
-                    tip,
+                    gas,
+                    price: *body.price,
+                    priority: *body.priority,
                     size_bytes: size_bytes(&transaction),
                     first_seen: offer.seen,
                     announced_by: offer.from.into_iter().collect(),
                 };
                 if let Some(pool_tx) = self.pool.of_sender(sender) {
-                    let pool_tip = self.pool.get(pool_tx).expect("indexed").tip;
-                    let bumped =
-                        pool_tip.saturating_mul(100 + u128::from(self.config.replace_bump_percent));
-                    if tip > pool_tip && tip.saturating_mul(100) >= bumped {
+                    let pooled = self.pool.get(pool_tx).expect("indexed");
+                    // Both fields higher by the margin (original design §4.2): the fields themselves,
+                    // not what the two transactions would pay.
+                    let replaces = self.bumps(entry.price, pooled.price)
+                        && self.bumps(entry.priority, pooled.priority);
+                    if replaces {
                         // The replaced transaction is valid too: another producer may put
                         // it in a block, so it waits.
                         let replaced = self.storage.tx(pool_tx);
@@ -878,7 +909,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         self.wait(transaction, offer.seen)
                     }
                 } else {
-                    match self.pool.room_for(entry.size_bytes, tip) {
+                    let fee = self.pool.priority_fee(entry.price, entry.priority);
+                    match self.pool.room_for(entry.size_bytes, fee) {
                         None => Placement::Refused(Refusal::PoolFull),
                         Some(evicted) => {
                             // E7: an evicted transaction is dropped, not moved to `waiting`.
@@ -903,6 +935,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             Placement::Refused(_) => self.metrics.txs_refused += 1,
         }
         placement
+    }
+
+    /// Whether `new` is above `old` by at least the replacement margin (`replace_bump`).
+    fn bumps(&self, new: u128, old: u128) -> bool {
+        let bumped = old.saturating_mul(100 + u128::from(self.config.replace_bump_percent));
+        new > old && new.saturating_mul(100) >= bumped
     }
 
     /// Puts a transaction in the pool: memory, tables, the announcement and the template.
@@ -1003,7 +1041,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         for tx_id in &old {
             self.remove_from_pool(*tx_id);
         }
-        self.pool.release_eviction_tip_if_room();
+        self.pool.release_eviction_fee_if_room();
         !old.is_empty()
     }
 
@@ -1299,8 +1337,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// The Gas, Price and Sender rules (design §4.1) over the transactions held (`require_all`
-    /// false: §4.5 step 4) or over the whole block (`require_all` true: step 9).
+    /// The stateless rules that read a block's transactions (design §4.1): the second half of
+    /// the Price rule and the Amount rule, over the transactions held (`require_all` false:
+    /// §4.5 step 4) or over the whole block (`require_all` true: step 9). The Gas rule needs
+    /// the state, so it waits for state validation; only the header's `gas` against the limit
+    /// is checked here.
     fn check_block_rules(
         &self,
         header: &BlockHeader,
@@ -1310,8 +1351,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if header.gas > self.config.block_gas_limit {
             return Err(BlockRuleFailure::GasAboveLimit);
         }
-        let mut gas_sum: u128 = 0;
-        let mut senders: HashSet<Address> = HashSet::new();
         for tx_id in tx_ids {
             let Some(transaction) = self.held_tx(*tx_id) else {
                 if require_all {
@@ -1319,24 +1358,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 }
                 continue;
             };
-            let body = &transaction.body;
-            let gas = tx_gas(body);
-            if gas > self.config.gas_max {
-                return Err(BlockRuleFailure::GasAboveMax);
-            }
-            gas_sum += u128::from(gas);
-            if gas_sum > u128::from(header.gas) {
-                return Err(BlockRuleFailure::GasMismatch);
-            }
-            if *body.max_base_price < u128::from(header.base_price) {
+            let body: &TxBody = &transaction.body;
+            if *body.price < u128::from(header.base_price) {
                 return Err(BlockRuleFailure::PriceBelowBase);
             }
-            if !senders.insert(body.sender) {
-                return Err(BlockRuleFailure::DuplicateSender);
+            if !body.has_positive_amounts() {
+                return Err(BlockRuleFailure::NonPositiveAmount);
             }
-        }
-        if require_all && gas_sum != u128::from(header.gas) {
-            return Err(BlockRuleFailure::GasMismatch);
         }
         Ok(())
     }
@@ -1513,9 +1541,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .expect("the tip is stored")
             .header;
         let transactions = self.block_transactions(block_hash);
-        let mut ops = self
-            .executor
-            .revert(&self.storage, &self.rules, &header, &transactions);
+        let mut ops = self.executor.revert(&self.storage, &header);
+        self.undone_since_tip_change = true;
         self.chain.disconnect_tip();
         ops.push(WriteOp::DisconnectTip {
             new_tip: self.chain.tip(),
@@ -1532,9 +1559,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     fn connect_block(&mut self, block_hash: BlockHash, now: u64) -> bool {
         let header = self.chain.get(block_hash).expect("a stored block").header;
         let transactions = self.block_transactions(block_hash);
+        let limits = GasLimits {
+            gas_max: self.config.gas_max,
+            block_gas_limit: self.config.block_gas_limit,
+        };
         let applied: Result<Vec<WriteOp>, StateFailure> =
             self.executor
-                .apply(&self.storage, &self.rules, &header, &transactions);
+                .apply(&self.storage, &self.rules, limits, &header, &transactions);
         let Ok(mut ops) = applied else {
             self.state_invalid(block_hash, now);
             return false;
@@ -1599,8 +1630,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     .push(transaction);
             }
         }
+        // The pool's order is by the priority fee at the next block's base price.
+        let tip_header = self.chain.get(tip.hash).expect("tip is stored").header;
+        self.pool
+            .set_base_price(u128::from(self.rules.next_base_price(&tip_header)));
         let mut accounts = std::mem::take(&mut self.touched);
         accounts.extend(returning.keys().copied());
+        if std::mem::take(&mut self.undone_since_tip_change) {
+            // Undoing a block can remove a recipient's record, which raises the gas of a
+            // transaction that pays it: every pool and waiting transaction is checked again.
+            accounts.extend(self.pool.senders());
+            accounts.extend(self.waiting.senders());
+        }
         for account in accounts {
             let returned = returning.remove(&account).unwrap_or_default();
             self.place_again(account, returned, now);
@@ -1633,10 +1674,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let Some(pool_tx) = pool_tx else {
                 return;
             };
-            let still_valid = self.storage.tx(pool_tx).is_some_and(|transaction| {
-                self.executor.check_transaction(&self.storage, &transaction) == TxStateCheck::Valid
-            });
-            if still_valid {
+            let gas = self
+                .storage
+                .tx(pool_tx)
+                .and_then(|transaction| self.check_state(&transaction).ok());
+            if let Some(gas) = gas {
+                self.pool.set_gas(pool_tx, gas);
                 return;
             }
         }
@@ -1681,7 +1724,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let body = &transaction.body;
             (
                 body.nonce,
-                core::cmp::Reverse(body.tip),
+                core::cmp::Reverse(body.priority),
                 transaction.tx_hash(),
             )
         });
@@ -2063,24 +2106,46 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let target = self
                 .rules
                 .next_target(tip_header, &|hash| self.chain.get(hash).copied());
-            // Design §6.2: pool transactions that are mature and priced at or above the base
-            // price. Each is valid on the tip's state and the pool has one per sender, so any
-            // selection is a valid block.
+            // Design §6.2: pool transactions that are mature and eligible, their `price` at
+            // or above the base price. Each is valid on the tip's state and the pool has one
+            // per sender, so any selection passes the Nonce and Balance rules.
             let mature_before = now.saturating_sub(producer_config.maturity_secs);
             let candidates: Vec<TemplateCandidate> = self
                 .pool
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.max_base_price >= u128::from(base_price)
-                        && entry.first_seen <= mature_before
-                })
-                .map(|(tx_id, entry)| TemplateCandidate {
-                    tx_id: *tx_id,
-                    gas: entry.gas,
-                    tip: entry.tip,
-                    first_seen: entry.first_seen,
+                .filter(|(_, entry)| entry.first_seen <= mature_before)
+                .filter_map(|(tx_id, entry)| {
+                    let priority_fee =
+                        priority_fee(entry.price, entry.priority, u128::from(base_price))?;
+                    Some(TemplateCandidate {
+                        tx_id: *tx_id,
+                        gas: entry.gas,
+                        priority_fee,
+                        first_seen: entry.first_seen,
+                    })
                 })
                 .collect();
+            let (tx_ids, _) = select_transactions(
+                candidates,
+                self.config.block_gas_limit,
+                self.config.max_txs_per_block,
+            );
+            // The header's gas is exact: the selection executed in order, each transaction
+            // against the state after the previous one (two that pay one new address do not
+            // both create it). It is at most the sum the selection was bounded by.
+            let selected: Vec<Transaction> = tx_ids
+                .iter()
+                .map(|tx_id| {
+                    self.storage
+                        .tx(*tx_id)
+                        .expect("a pool transaction is stored")
+                })
+                .collect();
+            let bodies: Vec<&TxBody> = selected
+                .iter()
+                .map(|transaction| &transaction.body)
+                .collect();
+            let gas = self.executor.gas_in_order(&self.storage, &bodies);
             build_template(
                 TemplateInputs {
                     parent: tip,
@@ -2091,7 +2156,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     max_txs: self.config.max_txs_per_block,
                     reward_address: producer_config.reward_address,
                 },
-                candidates,
+                tx_ids,
+                gas,
             )
         });
         let changed = match (&previous, &template) {
@@ -2203,7 +2269,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.actions.push(Action::Disconnect { peer, reason });
     }
 
-    /// Design §4.8, ban: only for an invalid signature proof, and the peer that sent it.
+    /// Design §4.8, ban: only for an invalid authorization, and the peer that sent it. The
+    /// node's policy, not a protocol rule.
     fn ban(&mut self, peer: PeerId, now: u64) {
         let Some(state) = self.peers.get(&peer) else {
             return;

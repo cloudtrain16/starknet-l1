@@ -2,21 +2,21 @@
 
 use ledger_core::{
     AccountRecord, Address, Amount, Definition, Nonce, SignatureScheme, SigningError, Transaction,
-    Transfer, Transfers, TxBody, tx_max_cost,
+    Transfer, Transfers, TxBody, tx_max_cost, tx_max_gas,
 };
 
 use crate::fake_account::FakeAccount;
 use crate::rng::FakeRng;
 
-/// The lowest base price per unit of gas a generated body accepts. A block whose base price is
-/// at most this can include every generated body.
-pub const MIN_FAKE_MAX_BASE_PRICE: Amount = Amount(1);
-/// The highest base price per unit of gas a generated body accepts.
-pub const MAX_FAKE_MAX_BASE_PRICE: Amount = Amount(10);
-/// The highest tip per unit of gas [`FakeTxGenerator`] generates; the lowest is zero.
-pub const MAX_FAKE_TIP: Amount = Amount(9);
+/// The lowest `price` per unit of gas [`FakeTxGenerator`] generates. A block whose base price
+/// is at most this can include every generated body.
+pub const MIN_FAKE_PRICE: Amount = Amount(1);
+/// The highest `price` per unit of gas [`FakeTxGenerator`] generates.
+pub const MAX_FAKE_PRICE: Amount = Amount(10);
+/// The highest `priority` per unit of gas [`FakeTxGenerator`] generates; the lowest is zero.
+pub const MAX_FAKE_PRIORITY: Amount = Amount(9);
 
-/// A signed fake transaction, with the record that funds its sender exactly.
+/// A signed fake transaction, with the record that funds its sender in every state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakeTx {
     pub transaction: Transaction,
@@ -24,12 +24,12 @@ pub struct FakeTx {
     pub sender_record: AccountRecord,
 }
 
-/// The record that funds `body` exactly: the nonce is `body`'s, the balance is the most the
-/// transaction can cost, and the definition is the default. `None` if that cost overflows a
-/// `u128`.
+/// The record that funds `body` in every state: the nonce is `body`'s, the balance is the most
+/// the transaction can cost where every recipient is a new record, and the definition is the
+/// default. `None` if that cost overflows a `u128`.
 pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
     Some(AccountRecord {
-        balance: tx_max_cost(body)?,
+        balance: tx_max_cost(body, tx_max_gas(body))?,
         nonce: body.nonce,
         definition: None,
     })
@@ -37,9 +37,8 @@ pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
 
 /// Generates plausible fake accounts of one signature scheme, and transactions signed by them.
 ///
-/// The shape of a generated body: a nonce of 0 to 3, a highest accepted base price of
-/// [`MIN_FAKE_MAX_BASE_PRICE`] (1) to [`MAX_FAKE_MAX_BASE_PRICE`] (10), a tip of 0 to
-/// [`MAX_FAKE_TIP`] (9), zero to three transfers of 1 to 10,000 to random addresses, and, one time in eight, a new definition of
+/// The shape of a generated body: a nonce of 0 to 3, a price of [`MIN_FAKE_PRICE`] (1) to
+/// [`MAX_FAKE_PRICE`] (10), a priority of 0 to [`MAX_FAKE_PRIORITY`] (9), zero to three transfers of 1 to 10,000 to random addresses, and, one time in eight, a new definition of
 /// 16 to 128 random bytes. All bounds are inclusive.
 #[derive(Clone, Debug)]
 pub struct FakeTxGenerator {
@@ -87,14 +86,14 @@ impl FakeTxGenerator {
         TxBody {
             sender,
             nonce: Nonce(self.rng.below(4)),
-            max_base_price: Amount(*MIN_FAKE_MAX_BASE_PRICE + u128::from(self.rng.below(10))),
-            tip: Amount(u128::from(self.rng.below(10))),
+            price: Amount(*MIN_FAKE_PRICE + u128::from(self.rng.below(10))),
+            priority: Amount(u128::from(self.rng.below(10))),
             transfers: Transfers::new(transfers).expect("at most 3 transfers"),
             definition,
         }
     }
 
-    /// A transaction from a fresh account, signed by it, with the record that funds it exactly.
+    /// A transaction from a fresh account, signed by it, with the record that funds it.
     pub fn transaction(&mut self) -> Result<FakeTx, SigningError> {
         let account = self.account();
         let body = self.body(account.address());

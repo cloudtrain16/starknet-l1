@@ -12,8 +12,8 @@ fn transaction(sender: u8, nonce: u64) -> Transaction {
     let body = TxBody {
         sender: key.address(),
         nonce: Nonce(nonce),
-        max_base_price: Amount(3),
-        tip: Amount(1),
+        price: Amount(3),
+        priority: Amount(1),
         transfers: Transfers::new(vec![Transfer {
             recipient: Address::from([9; 32]),
             amount: Amount(5),
@@ -64,8 +64,9 @@ fn account(balance: u128, nonce: u64) -> AccountRecord {
     }
 }
 
-/// Writes that between them use every op: a chain of two blocks with transactions, a side
-/// block marked invalid, a reorg of one block, pool changes, accounts and bans.
+/// Writes that between them use every op: a chain of two blocks with transactions and their
+/// undo records, a side block marked invalid, a reorg of one block, pool changes, accounts and
+/// bans.
 fn writes() -> Vec<Vec<WriteOp>> {
     let (tx_a, tx_b, tx_c) = (transaction(1, 0), transaction(2, 0), transaction(3, 0));
     let (id_a, id_b, id_c) = (tx_a.tx_hash(), tx_b.tx_hash(), tx_c.tx_hash());
@@ -143,6 +144,16 @@ fn writes() -> Vec<Vec<WriteOp>> {
                 address: address_b,
                 record: AccountRecord::default(),
             },
+            WriteOp::PutBlockUndo {
+                block_hash: first_hash,
+                undo: BlockUndo {
+                    overwritten: vec![
+                        (address_a, account(1_000, 0)),
+                        (address_b, account(2_000, 0)),
+                    ],
+                    created: vec![Address::from([0xcc; 32])],
+                },
+            },
         ],
         vec![
             WriteOp::PutBlock {
@@ -153,10 +164,17 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::ConnectTip {
                 tip: tip_of(second_hash, &second),
             },
+            WriteOp::PutBlockUndo {
+                block_hash: second_hash,
+                undo: BlockUndo::default(),
+            },
         ],
         vec![
             WriteOp::DisconnectTip {
                 new_tip: tip_of(first_hash, &first),
+            },
+            WriteOp::DeleteBlockUndo {
+                block_hash: second_hash,
             },
             WriteOp::SetBlockStatus {
                 block_hash: side_hash,
@@ -178,6 +196,8 @@ struct Contents {
     txs: Vec<(TxHash, Option<Transaction>, bool, Vec<BlockHash>)>,
     pool_members: Vec<(TxHash, u64)>,
     headers: Vec<(BlockHash, Option<StoredHeader>, Option<Vec<TxHash>>)>,
+    /// The undo record of every stored block, `None` for a block that has none.
+    block_undos: Vec<Option<BlockUndo>>,
     main_chain: Vec<Option<BlockHash>>,
     tip: Option<ChainTip>,
     accounts: Vec<AccountRecord>,
@@ -214,12 +234,17 @@ fn contents(storage: &impl Storage) -> Contents {
         })
         .collect();
     headers.sort_by_key(|(block_hash, ..)| *block_hash);
+    let block_undos = headers
+        .iter()
+        .map(|(block_hash, ..)| storage.block_undo(*block_hash))
+        .collect();
     let mut bans = storage.bans();
     bans.sort();
     Contents {
         txs,
         pool_members,
         headers,
+        block_undos,
         main_chain: (0..4)
             .map(|height| storage.main_chain_at(Height(height)))
             .collect(),
@@ -317,13 +342,13 @@ fn a_file_of_another_format_version_is_refused() {
         transaction
             .open_table(CHAIN_META)
             .unwrap()
-            .insert(FORMAT_VERSION_KEY, 2_u64.to_be_bytes().as_slice())
+            .insert(FORMAT_VERSION_KEY, 1_u64.to_be_bytes().as_slice())
             .unwrap();
         transaction.commit().unwrap();
     }
     let error = RedbStorage::open(&path).unwrap_err();
     assert!(
-        matches!(&error, OpenError::FormatVersion { found } if *found == 2_u64.to_be_bytes()),
+        matches!(&error, OpenError::FormatVersion { found } if *found == 1_u64.to_be_bytes()),
         "{error}"
     );
 }

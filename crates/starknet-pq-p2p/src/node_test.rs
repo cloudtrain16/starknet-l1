@@ -11,7 +11,7 @@ use crate::rules::test_support::rules;
 use crate::storage::MemoryStorage;
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
-    address, body, forged, one_transfer_gas, signed_by, transaction,
+    address, body, forged, one_transfer_gas, one_transfer_gas_creating, signed_by, transaction,
 };
 use crate::units::Target;
 
@@ -25,11 +25,17 @@ const REWARD: u128 = 1_000_000;
 /// What the genesis state gives a funded test account.
 const FUNDS: u128 = 10_000_000;
 
-/// The gas of a test transaction (one transfer), as a `u128`. The test rules hold the base
-/// price at 1, so a transaction at tip `t` costs its sender `(1 + t) × gas()` on top of the
-/// amount it sends, of which `t × gas()` goes to the block's producer.
+/// The gas of a test transaction (one transfer) whose recipient has a record, as a `u128`.
+/// The test rules hold the base price at 1, so a transaction at priority `t` costs its sender
+/// `(1 + t) × gas()` on top of the amount it sends, of which `t × gas()` goes to the block's
+/// producer.
 fn gas() -> u128 {
     u128::from(one_transfer_gas())
+}
+
+/// The gas of a test transaction whose transfer creates the recipient's record, as a `u128`.
+fn gas_creating() -> u128 {
+    u128::from(one_transfer_gas_creating())
 }
 
 /// A config whose genesis state funds account `seed` with `balance`, for each pair.
@@ -166,14 +172,20 @@ fn deliver(node: &mut TestNode, peer: PeerId, tx: &Transaction) -> Vec<Action> {
     node.drain_actions()
 }
 
-/// A block on `parent` holding `txs`, valid by the stateless rules; `nonce` tells siblings
-/// apart.
+/// A block on `parent` holding `txs`, valid by the stateless rules, whose header carries the
+/// gas of transactions that create no record: every recipient has one already. `nonce` tells
+/// siblings apart.
 fn block_on(parent: BlockHash, txs: &[&Transaction], nonce: u64) -> RelayedBlock {
+    block_with_gas(parent, txs, nonce, gas() * txs.len() as u128)
+}
+
+/// A block on `parent` holding `txs` whose header carries `gas`.
+fn block_with_gas(parent: BlockHash, txs: &[&Transaction], nonce: u64, gas: u128) -> RelayedBlock {
     let tx_ids: Vec<TxHash> = txs.iter().map(|tx| tx.tx_hash()).collect();
     RelayedBlock {
         header: BlockHeader {
             tx_list_commitment: tx_list_root(&tx_ids),
-            gas: one_transfer_gas() * txs.len() as u64,
+            gas: u64::try_from(gas).unwrap(),
             reward_address: address(PRODUCER),
             timestamp: NOW,
             ..header(parent, nonce)
@@ -193,7 +205,7 @@ fn below_base_price(from: u8, to: u8) -> Transaction {
     signed_by(
         from,
         TxBody {
-            max_base_price: Amount(0),
+            price: Amount(0),
             ..body(from, 0, 0, to, 100)
         },
     )
@@ -453,9 +465,10 @@ fn transactions_not_valid_on_the_state_are_refused_without_penalty() {
     let nobody = transaction(50, 0, 2, 2, 1);
     // A nonce ahead of the account's.
     let hole = transaction(2, 2, 2, 3, 1);
-    // The wrong key: a valid proof under a key that is not the sender's.
-    let wrong_key = signed_by(77, body(3, 0, 2, 2, 1));
-    for tx in [&unfunded, &nobody, &hole, &wrong_key] {
+    // Refused by the state before its authorization is looked at: a forged signature on a
+    // transaction that cannot execute costs no verification and brings no ban.
+    let forged_hole = forged(3, body(3, 5, 2, 2, 1));
+    for tx in [&unfunded, &nobody, &hole, &forged_hole] {
         let actions = deliver(&mut node, peer, tx);
         assert!(actions.is_empty(), "no penalty, nothing forwarded");
         assert!(!node.pool().contains(tx.tx_hash()));
@@ -463,7 +476,23 @@ fn transactions_not_valid_on_the_state_are_refused_without_penalty() {
         assert!(!node.storage().has_tx(tx.tx_hash()));
     }
     assert_eq!(node.metrics().txs_refused, 4);
+    assert_eq!(node.metrics().signatures_verified, 0);
     assert_eq!(node.num_peers(), 1);
+}
+
+#[test]
+fn a_payload_under_a_key_that_is_not_the_senders_is_an_invalid_authorization() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    // A valid signature under a key that is not account 3's: the default definition does not
+    // accept it. The state checks pass, so the authorization is verified, and fails.
+    let wrong_key = signed_by(77, body(3, 0, 2, 2, 1));
+    let actions = deliver(&mut node, peer, &wrong_key);
+    assert_eq!(bans(&actions), vec![peer]);
+    assert!(!node.pool().contains(wrong_key.tx_hash()));
+    assert!(!node.storage().has_tx(wrong_key.tx_hash()));
+    assert_eq!(node.metrics().invalid_signatures, 1);
+    assert_eq!(node.metrics().signatures_verified, 1);
 }
 
 #[test]
@@ -525,12 +554,29 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
     deliver(&mut node, peer, &barely);
     assert!(node.pool().contains(cheap.tx_hash()));
     assert!(node.waiting().contains(barely.tx_hash()));
-    // A lower tip waits too.
+    // A lower priority waits too.
     let lower = transaction(1, 0, 5, 2, 100);
     deliver(&mut node, peer, &lower);
     assert!(node.waiting().contains(lower.tx_hash()));
-    // A higher tip takes the pool slot; the replaced one waits and leaves the tables.
-    let dear = transaction(1, 0, 11, 2, 100);
+    // A higher priority under the same price waits as well: both fields must rise by the
+    // margin.
+    let priority_only = signed_by(
+        1,
+        TxBody {
+            priority: Amount(20),
+            ..cheap.body.clone()
+        },
+    );
+    deliver(&mut node, peer, &priority_only);
+    assert!(node.pool().contains(cheap.tx_hash()));
+    assert!(node.waiting().contains(priority_only.tx_hash()));
+    // So does a priority up by the margin under a price that is not: 13 to 14 is under 10%.
+    let price_short = transaction(1, 0, 11, 2, 100);
+    deliver(&mut node, peer, &price_short);
+    assert!(node.waiting().contains(price_short.tx_hash()));
+    // Both up by the margin (the price 13 to 15, the priority 10 to 12): it takes the pool
+    // slot; the replaced one waits and leaves the tables.
+    let dear = transaction(1, 0, 12, 2, 100);
     let actions = deliver(&mut node, peer, &dear);
     assert_eq!(node.pool().of_sender(address(1)), Some(dear.tx_hash()));
     assert!(node.waiting().contains(cheap.tx_hash()));
@@ -541,7 +587,7 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
         vec![Message::TxAnnounce(vec![dear.tx_hash()])]
     );
     assert_eq!(node.pool().len(), 1);
-    assert_eq!(node.waiting().len(), 3);
+    assert_eq!(node.waiting().len(), 5);
 }
 
 #[test]
@@ -866,8 +912,9 @@ fn a_wrong_key_payload_is_not_held_for_a_block_and_the_real_transaction_validate
 
     node.handle_message(liar, txs_reply(&[&wrong_key]), NOW);
     let actions = node.drain_actions();
-    // No penalty, nothing kept, the block still waits, and the other announcer is asked.
-    assert!(disconnects(&actions).is_empty() && bans(&actions).is_empty());
+    // An invalid authorization: the sender is banned (this node's policy), nothing is kept,
+    // the block still waits, and the other announcer is asked.
+    assert_eq!(bans(&actions), vec![liar]);
     assert!(!node.storage().has_tx(tx.tx_hash()));
     assert!(node.pending().contains(block.hash()));
     assert_eq!(node.metrics().state_invalid_blocks, 0);
@@ -895,7 +942,7 @@ fn a_wrong_key_local_submission_is_refused_and_not_held() {
     announce(&mut node, peer, &block);
     assert_eq!(
         node.submit_transaction(wrong_key, NOW),
-        SubmitOutcome::Placed(Placement::Refused(Refusal::WrongKey))
+        SubmitOutcome::InvalidSignature
     );
     assert!(!node.storage().has_tx(tx.tx_hash()));
 }
@@ -984,50 +1031,99 @@ fn a_header_missing_its_target_disconnects_the_relayer() {
 
 #[test]
 fn blocks_breaking_a_rule_on_their_transactions_are_invalid_without_penalty() {
-    // Two transactions of one sender in a block.
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);
-    let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 2, 100));
+    let first = transaction(1, 0, 2, 2, 100);
     deliver(&mut node, peer, &first);
-    let block = block_on(node.tip().hash, &[&first, &second], 1);
-    announce(&mut node, peer, &block);
-    node.handle_message(peer, txs_reply(&[&second]), NOW);
-    assert!(disconnects(&node.drain_actions()).is_empty());
-    assert!(node.pending().is_empty());
+
+    // The header's gas is above the block gas limit.
+    let mut over_limit = block_on(node.tip().hash, &[&first], 1);
+    over_limit.header.gas = node.config().block_gas_limit + 1;
+    assert!(announce(&mut node, peer, &over_limit).is_empty());
     assert_eq!(node.metrics().invalid_blocks, 1);
-    assert_eq!(node.tip().height, Height::GENESIS);
 
-    // The header's gas is not the sum of its transactions' gas.
-    let mut wrong_gas = block_on(node.tip().hash, &[&first], 2);
-    wrong_gas.header.gas = 1;
-    assert!(announce(&mut node, peer, &wrong_gas).is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 2);
-
-    // A transaction that does not accept the block's base price.
+    // A transaction whose price is below the block's base price.
     let free = below_base_price(2, 3);
     deliver(&mut node, peer, &free);
     let block = block_on(node.tip().hash, &[&free], 3);
     assert!(announce(&mut node, peer, &block).is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 3);
+    assert_eq!(node.metrics().invalid_blocks, 2);
+    assert_eq!(node.tip().height, Height::GENESIS);
 
     // A child of a block that failed stateless validation is invalid too, without a header
     // request: the parent is not unknown, it is known to be invalid.
     let child = block_on(block.hash(), &[], 9);
     assert!(announce(&mut node, peer, &child).is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 4);
+    assert_eq!(node.metrics().invalid_blocks, 3);
 
-    // A rule that fails only once the missing transaction arrives.
-    let third = transaction(3, 0, 2, 2, 100);
-    let mut late = block_on(node.tip().hash, &[&third], 4);
-    late.header.gas = 99;
+    // A rule that fails only once the missing transaction arrives: its price is below the
+    // block's base price.
+    let late_free = below_base_price(3, 2);
+    let late = block_on(node.tip().hash, &[&late_free], 4);
     announce(&mut node, peer, &late);
     assert!(node.pending().contains(late.hash()));
-    node.handle_message(peer, txs_reply(&[&third]), NOW);
+    node.handle_message(peer, txs_reply(&[&late_free]), NOW);
     assert!(node.pending().is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 5);
+    assert_eq!(node.metrics().invalid_blocks, 4);
     assert_eq!(node.num_peers(), 1);
+    assert_eq!(node.metrics().state_invalid_blocks, 0);
     // The transaction itself is fine: it went to the pool.
-    assert!(node.pool().contains(third.tx_hash()));
+    assert!(node.pool().contains(late_free.tx_hash()));
+}
+
+#[test]
+fn the_gas_rule_is_a_state_rule_and_a_block_failing_it_is_marked_invalid() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &tx);
+    // The header's gas is not the sum of its transactions' gas in the state they execute
+    // against. Stateless validation cannot tell: the block is stored, and fails when applied.
+    let wrong_gas = block_with_gas(genesis, &[&tx], 1, gas() + 1);
+    let actions = announce(&mut node, peer, &wrong_gas);
+    assert!(disconnects(&actions).is_empty() && bans(&actions).is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 0);
+    assert_eq!(node.metrics().state_invalid_blocks, 1);
+    assert_eq!(
+        node.storage().header(wrong_gas.hash()).unwrap().status,
+        BlockStatus::StateInvalid
+    );
+    assert_eq!(node.tip().hash, genesis);
+    assert_eq!(node.storage().num_block_undos(), 0);
+
+    // The gas of a transfer depends on whether it creates the recipient's record: the same
+    // transfer to a new address needs the higher gas in the header.
+    let to_new = transaction(2, 0, 2, 9, 100);
+    deliver(&mut node, peer, &to_new);
+    let as_if_existing = block_on(genesis, &[&to_new], 2);
+    announce(&mut node, peer, &as_if_existing);
+    assert_eq!(node.metrics().state_invalid_blocks, 2);
+    let exact = block_with_gas(genesis, &[&to_new], 3, gas_creating());
+    announce(&mut node, peer, &exact);
+    assert_eq!(node.tip().hash, exact.hash());
+    assert_eq!(balance(&node, 9), 100);
+    assert_eq!(node.storage().num_block_undos(), 1);
+}
+
+#[test]
+fn a_block_may_hold_two_transactions_of_one_account() {
+    // One transaction per account is a rule of the pool, not of a block (original design §2.2).
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 2, 100));
+    deliver(&mut node, peer, &first);
+    // The pool refuses the second while the first is live: its nonce is ahead.
+    let block = block_on(node.tip().hash, &[&first, &second], 1);
+    announce(&mut node, peer, &block);
+    assert!(node.pending().contains(block.hash()));
+    node.handle_message(peer, txs_reply(&[&second]), NOW);
+    assert!(disconnects(&node.drain_actions()).is_empty());
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(nonce(&node, 1), 2);
+    assert_eq!(balance(&node, 2), FUNDS + 200);
+    assert_eq!(node.metrics().invalid_blocks, 0);
+    assert!(node.pool().is_empty());
 }
 
 #[test]
@@ -1261,7 +1357,7 @@ fn after_a_reorg_returning_transactions_are_placed_again_against_the_new_state()
     // Account 1 funds account 4 in block A; account 4 then spends, which is valid only there.
     let funding = transaction(1, 0, 2, 4, FUNDS / 2);
     deliver(&mut node, peer, &funding);
-    let block_a = block_on(genesis, &[&funding], 1);
+    let block_a = block_with_gas(genesis, &[&funding], 1, gas_creating());
     announce(&mut node, peer, &block_a);
     let spend = transaction(4, 0, 2, 1, 100);
     deliver(&mut node, peer, &spend);
@@ -1289,6 +1385,53 @@ fn after_a_reorg_returning_transactions_are_placed_again_against_the_new_state()
     assert!(
         !messages_to(&actions, other).contains(&Message::TxAnnounce(vec![funding.tx_hash()])),
         "propagation is one-shot"
+    );
+}
+
+#[test]
+fn after_a_revert_a_pool_transaction_whose_recipient_lost_its_record_is_checked_again() {
+    // Account 2 can pay a transfer to an existing record, to the unit: not one that creates
+    // the record. The body's price is 5 per unit of gas.
+    let amount = 100;
+    let to_nine = transaction(2, 0, 2, 9, amount);
+    let covers_existing = amount + gas() * *to_nine.body.price;
+    assert!(covers_existing < amount + gas_creating() * *to_nine.body.price);
+    let mut node = node_with(funded(&[(1, FUNDS), (2, covers_existing)]));
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+
+    // Account 9 has no record: the transaction's gas is more than account 2 can pay.
+    deliver(&mut node, peer, &to_nine);
+    assert!(!node.pool().contains(to_nine.tx_hash()));
+
+    // Block A creates account 9, and the transaction is admitted at the lower gas.
+    let creating = transaction(1, 0, 2, 9, 1);
+    deliver(&mut node, peer, &creating);
+    let block_a = block_with_gas(genesis, &[&creating], 1, gas_creating());
+    announce(&mut node, peer, &block_a);
+    assert_eq!(node.tip().hash, block_a.hash());
+    deliver(&mut node, peer, &to_nine);
+    assert_eq!(
+        node.pool().get(to_nine.tx_hash()).map(|entry| entry.gas),
+        Some(one_transfer_gas())
+    );
+
+    // A heavier empty branch replaces block A: account 9's record is gone, the gas of the
+    // transaction is up again, and account 2, which the reorg did not touch, cannot pay it.
+    let side_a = block_on(genesis, &[], 11);
+    let side_b = block_on(side_a.hash(), &[], 12);
+    announce(&mut node, peer, &side_a);
+    announce(&mut node, peer, &side_b);
+    assert_eq!(node.tip().hash, side_b.hash());
+    assert_eq!(node.account(address(9)), AccountRecord::default());
+    assert!(!node.pool().contains(to_nine.tx_hash()));
+    assert!(!node.storage().has_tx(to_nine.tx_hash()));
+    // The transaction of the reverted block is live again.
+    assert_eq!(node.pool().of_sender(address(1)), Some(creating.tx_hash()));
+    assert_eq!(
+        node.storage().num_block_undos(),
+        2,
+        "one per block of the current chain; block A's is gone"
     );
 }
 
@@ -1320,7 +1463,7 @@ fn tx_ids_reply(blocks: &[RelayedBlock]) -> Message {
 
 #[test]
 fn a_new_node_syncs_headers_then_id_lists_then_transactions() {
-    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS)])));
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)])));
     let bystander = pool_peer(&mut node, 2);
     let genesis = node.tip().hash;
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
@@ -1377,7 +1520,7 @@ fn a_new_node_syncs_headers_then_id_lists_then_transactions() {
     let actions = node.drain_actions();
     assert_eq!(node.tip().hash, hashes[2]);
     assert!(node.is_synced());
-    assert_eq!(balance(&node, 3), 50);
+    assert_eq!(balance(&node, 3), FUNDS + 50);
     assert_eq!(balance(&node, PRODUCER), 3 * REWARD + 4 * gas());
     // Historical blocks are not announced one by one: only the tip, once caught up.
     assert_eq!(
@@ -1603,12 +1746,13 @@ fn the_first_block_is_empty_and_its_reward_is_the_first_balance() {
     );
     let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
     assert_eq!(template.tx_ids, vec![spend.tx_hash()]);
-    assert_eq!(template.header.gas, one_transfer_gas());
+    // The genesis state is empty: the transfer creates account 1's record.
+    assert_eq!(template.header.gas, one_transfer_gas_creating());
     node.own_block_found(template.header, NOW + 3).unwrap();
     assert_eq!(balance(&node, 1), 400);
     assert_eq!(
         balance(&node, PRODUCER),
-        REWARD - 400 - 3 * gas() + REWARD + 2 * gas()
+        REWARD - 400 - 3 * gas_creating() + REWARD + 2 * gas_creating()
     );
     assert!(node.pool().is_empty());
 }
@@ -1628,10 +1772,15 @@ fn a_template_takes_pool_transactions_by_price_and_an_own_block_goes_to_all_peer
     }
     node.tick(NOW + 1);
     let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
-    // Highest tip first; the free one does not accept the base price; the waiting one is never a
+    // Highest priority fee first; the free one's price is below the base price; the waiting one is never a
     // candidate, whatever it pays.
     assert_eq!(template.tx_ids, vec![high.tx_hash(), low.tx_hash()]);
-    assert_eq!(template.header.gas, 2 * one_transfer_gas());
+    // Both pay account 9, which has no record: the first one in the block creates it, the
+    // second one finds it. The header's gas is the selection executed in order.
+    assert_eq!(
+        template.header.gas,
+        one_transfer_gas_creating() + one_transfer_gas()
+    );
     assert_eq!(
         template.header.tx_list_commitment,
         tx_list_root(&template.tx_ids)
@@ -1660,7 +1809,10 @@ fn a_template_takes_pool_transactions_by_price_and_an_own_block_goes_to_all_peer
     assert!(messages_to(&actions, observer).contains(&announced));
     assert_eq!(node.tip().hash, block_hash);
     assert_eq!(balance(&node, 9), 2);
-    assert_eq!(balance(&node, PRODUCER), REWARD + 7 * gas());
+    assert_eq!(
+        balance(&node, PRODUCER),
+        REWARD + 5 * gas_creating() + 2 * gas()
+    );
     // The next template is on the new tip. The waiting transaction's nonce was used by the
     // block, so it is gone; the free one stays in the pool, not accepting the base price.
     let next_template = templates(&actions).pop().unwrap().unwrap();

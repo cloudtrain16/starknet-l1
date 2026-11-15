@@ -1,6 +1,6 @@
 //! What the design leaves out of scope, as a trait the node is given: the PoW function and the
 //! difficulty adjustment (design §6 "a `pow_hash(header)` interface, compared against the
-//! target"), the base-price rule (original design §4.5) and the block reward (design §6.4). A
+//! target"), the base-price rule (original design §3.3) and the block reward (design §6.4). A
 //! transaction's signature and gas are the ledger crate's.
 
 use crate::block::BlockHeader;
@@ -36,11 +36,11 @@ pub trait ConsensusRules {
     fn next_base_price(&self, parent: &BlockHeader) -> u64;
 
     /// The reward minted into the header's reward address when the block is applied, on top of
-    /// the tips of its transactions (design §6.4).
+    /// the priority fees of its transactions (design §6.4).
     fn block_reward(&self, header: &BlockHeader) -> u128;
 }
 
-/// The base-price update of original design §4.5: the price follows the gas of the parent block, up by at most `step_up` when it exceeded `gas_target` and down by at most
+/// The base-price update of original design §3.3: the price follows the gas of the parent block, up by at most `step_up` when it exceeded `gas_target` and down by at most
 /// `step_down` when it fell short, both in [`PRICE_STEP_PER_MILLE`]-ths and scaled by how
 /// far the gas went into the room on each side of the target; never below `min_base_price`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

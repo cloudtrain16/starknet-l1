@@ -110,13 +110,14 @@ async fn spawn_node(relay_txs: bool, producer: bool) -> NodeHandle {
     handle
 }
 
-/// A body of the funded account paying `amount` to `to` at `tip` per unit of gas.
+/// A body of the funded account paying `amount` to `to` with a priority of `tip` per unit of
+/// gas, under a price that leaves room for all of it at a base price up to 2.
 fn payment_body(nonce: u64, tip: u128, to: Address, amount: u128) -> TxBody {
     TxBody {
         sender: PAYER.address(),
         nonce: Nonce(nonce),
-        max_base_price: Amount(2),
-        tip: Amount(tip),
+        price: Amount(2 + tip),
+        priority: Amount(tip),
         transfers: Transfers::new(vec![Transfer {
             recipient: to,
             amount: Amount(amount),
@@ -174,7 +175,8 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     // observer never hears of it.
     let payee = Address::from([9; 32]);
     let tx = payment(0, payee, 100);
-    let gas = u128::from(tx_gas(&tx.body));
+    // The payee has no record: the transfer creates it.
+    let gas = u128::from(tx_gas(&tx.body, 1));
     let tx_id = tx.tx_hash();
     assert_eq!(
         producer.submit_transaction(tx).await.unwrap(),

@@ -195,7 +195,7 @@ fn test_verify_accepts_the_senders_signature_and_names_each_failure() {
     let transaction = signed(SignatureScheme::MlDsa44, sample_body());
     // Another body under the same authorization: the signature is on another hash.
     let mut other_body = transaction.clone();
-    other_body.body.tip = Amount(9);
+    other_body.body.priority = Amount(9);
     assert_eq!(
         other_body.verify(),
         Err(AuthorizationError::InvalidSignature)
@@ -209,6 +209,27 @@ fn test_verify_accepts_the_senders_signature_and_names_each_failure() {
             key_address: transaction.body.sender
         })
     );
+}
+
+#[test]
+fn test_priority_fee_is_what_the_price_leaves_above_the_base_price_up_to_the_priority() {
+    // price 5, priority 3.
+    let body = sample_body();
+    assert_eq!(body.priority_fee(0), Some(Amount(3)));
+    assert_eq!(body.priority_fee(2), Some(Amount(3)));
+    assert_eq!(body.priority_fee(3), Some(Amount(2)));
+    assert_eq!(body.priority_fee(5), Some(Amount(0)));
+    assert_eq!(body.priority_fee(6), None);
+}
+
+#[test]
+fn test_positive_amounts_rejects_a_zero_transfer() {
+    let mut body = sample_body();
+    assert!(body.has_positive_amounts());
+    body.transfers = transfers(vec![(digest(0x33), Amount(1)), (digest(0x44), Amount(0))]);
+    assert!(!body.has_positive_amounts());
+    body.transfers = transfers(vec![]);
+    assert!(body.has_positive_amounts());
 }
 
 proptest! {
@@ -273,8 +294,8 @@ fn sample_body() -> TxBody {
     TxBody {
         sender: Address(digest(0x11)),
         nonce: Nonce(7),
-        max_base_price: Amount(5),
-        tip: Amount(3),
+        price: Amount(5),
+        priority: Amount(3),
         transfers: transfers(vec![
             (digest(0x33), Amount(1_000)),
             (digest(0x44), Amount(2)),
@@ -341,11 +362,11 @@ fn arb_body() -> impl Strategy<Value = TxBody> {
         prop::option::of(prop::collection::vec(any::<u8>(), 1..64)),
     )
         .prop_map(
-            |((sender, nonce), (max_base_price, tip), transfers, definition)| TxBody {
+            |((sender, nonce), (price, priority), transfers, definition)| TxBody {
                 sender: Address(sender),
                 nonce: Nonce(nonce),
-                max_base_price: Amount(max_base_price),
-                tip: Amount(tip),
+                price: Amount(price),
+                priority: Amount(priority),
                 transfers: Transfers::new(transfers).expect("< 4 transfers"),
                 definition: definition.map(|bytes| Definition::new(bytes).expect("1..64 bytes")),
             },

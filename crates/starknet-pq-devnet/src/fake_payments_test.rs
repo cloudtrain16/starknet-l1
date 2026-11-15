@@ -32,8 +32,9 @@ fn payments_are_within_the_fake_limits_and_go_to_another_funded_account() {
     for account in 0..accounts.len() {
         for nonce in 0..4 {
             let payment = payments.payment(account, nonce);
-            assert_eq!(*payment.max_base_price, FAKE_MAX_BASE_PRICE);
-            assert!((1..=u128::from(MAX_FAKE_TIP)).contains(&*payment.tip));
+            assert!((1..=u128::from(MAX_FAKE_PRIORITY)).contains(&*payment.priority));
+            // The price leaves room for the whole priority at the highest base price.
+            assert_eq!(*payment.price, FAKE_MAX_BASE_PRICE + *payment.priority);
             assert_eq!(payment.transfers.len(), 1);
             let transfer = payment.transfers.as_slice()[0];
             assert!((1..=u128::from(MAX_FAKE_AMOUNT)).contains(&*transfer.amount));

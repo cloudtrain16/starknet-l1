@@ -40,15 +40,17 @@ impl Template {
     }
 }
 
-/// A mature pool transaction that accepts the block's base price, offered to the template
-/// (design §6.2). The pool holds one transaction per sender, each valid on the tip's state, so
-/// any selection of candidates is a valid block.
+/// A mature pool transaction that is eligible for the block (its `price` is at least the
+/// block's base price), offered to the template (design §6.2). The pool holds one transaction
+/// per sender, each valid on the tip's state, so any selection of candidates passes the Nonce
+/// and Balance rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TemplateCandidate {
     pub tx_id: TxHash,
+    /// Its gas at the tip's state: at least its gas inside the block.
     pub gas: u64,
-    /// What it pays the producer per unit of gas.
-    pub tip: u128,
+    /// What it pays the producer per unit of gas in this block.
+    pub priority_fee: u128,
     /// Seconds since the Unix epoch.
     pub first_seen: u64,
 }
@@ -68,10 +70,11 @@ pub struct TemplateInputs {
     pub reward_address: Address,
 }
 
-/// Picks transactions for a block: highest tip first (the tips are the producer's income
-/// beyond the constant reward), then earliest `first_seen` (design §6.2, *policy*), each at
-/// most once, skipping any that would exceed `block_gas_limit` or `max_txs`. Returns the transactions in selection
-/// order and their total gas.
+/// Picks transactions for a block: highest priority fee first (the priority fees are the
+/// producer's income beyond the constant reward), then earliest `first_seen` (design §6.2,
+/// *policy*), each at most once, skipping any that would exceed `block_gas_limit` or `max_txs`.
+/// Returns the transactions in selection order and the sum of their gas at the tip's state,
+/// which bounds the block's gas: the block's own is found by executing them in this order.
 pub fn select_transactions(
     mut candidates: Vec<TemplateCandidate>,
     block_gas_limit: u64,
@@ -79,7 +82,7 @@ pub fn select_transactions(
 ) -> (Vec<TxHash>, u64) {
     candidates.sort_by_key(|candidate| {
         (
-            Reverse(candidate.tip),
+            Reverse(candidate.priority_fee),
             candidate.first_seen,
             candidate.tx_id,
         )
@@ -103,9 +106,9 @@ pub fn select_transactions(
     (selected, gas)
 }
 
-/// Builds the template for `inputs` from `candidates`.
-pub fn build_template(inputs: TemplateInputs, candidates: Vec<TemplateCandidate>) -> Template {
-    let (tx_ids, gas) = select_transactions(candidates, inputs.block_gas_limit, inputs.max_txs);
+/// Builds the template for `inputs` holding `tx_ids`, in this order, whose gas executed in
+/// this order from the parent's state is `gas`.
+pub fn build_template(inputs: TemplateInputs, tx_ids: Vec<TxHash>, gas: u64) -> Template {
     let header = BlockHeader {
         parent_hash: inputs.parent.hash,
         tx_list_commitment: tx_list_root(&tx_ids),

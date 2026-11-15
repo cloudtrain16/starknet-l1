@@ -13,7 +13,7 @@ fn a_transaction_the_node_holds_stays_the_accounts_live_transaction() {
     }
     for dropped in [
         SubmitOutcome::Placed(Placement::Refused(Refusal::BalanceNotCovered)),
-        SubmitOutcome::Placed(Placement::Refused(Refusal::WrongKey)),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::GasAboveMax)),
         SubmitOutcome::InvalidSignature,
         SubmitOutcome::NeverIncludable,
     ] {

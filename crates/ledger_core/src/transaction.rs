@@ -2,8 +2,10 @@
 //! what a wallet sends to the network and a block holds. Also the values a body is made of:
 //! addresses, amounts, nonces, transfers and account definitions.
 //!
-//! A body names what it pays for block space as two prices per unit of gas: the highest base
-//! price it accepts, which is burned, and a tip, which goes to the block's producer.
+//! A body names what it pays for block space as two values per unit of gas (original design §2.4): `price`,
+//! the most it pays in all, and `priority`, the most of that which goes to the block's producer.
+//! The block's base price is burned; the producer gets what `price` leaves above it, up to
+//! `priority`.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -284,11 +286,11 @@ pub struct TxBody {
     pub sender: Address,
     /// The sender's nonce this transaction expects.
     pub nonce: Nonce,
-    /// The highest base price per unit of gas the transaction accepts; a block includes it only
-    /// if its base price is at most this. The block's base price times the gas is burned.
-    pub max_base_price: Amount,
-    /// What the transaction pays the block's producer per unit of gas, on top of the base price.
-    pub tip: Amount,
+    /// The most the transaction pays per unit of gas; a block includes it only if its base
+    /// price is at most this. The block's base price times the gas is burned.
+    pub price: Amount,
+    /// The most of `price`, per unit of gas, that goes to the block's producer.
+    pub priority: Amount,
     /// The transfers, in order.
     pub transfers: Transfers,
     /// A new definition for the sender's account, or `None` to keep the current one.
@@ -317,14 +319,31 @@ impl TxBody {
             .try_fold(0u128, |total, transfer| total.checked_add(*transfer.amount))
             .map(Amount)
     }
+
+    /// Whether every transfer moves a positive amount (the Amount rule). A zero amount would
+    /// move nothing and create an empty record, which the state cannot tell from no record.
+    pub fn has_positive_amounts(&self) -> bool {
+        self.transfers
+            .as_slice()
+            .iter()
+            .all(|transfer| *transfer.amount > 0)
+    }
+
+    /// The priority fee per unit of gas in a block at `base_price` (original design §2.4): what `price`
+    /// leaves above the base price, up to `priority`. `None` if `price` is below `base_price`:
+    /// such a block cannot include the transaction.
+    pub fn priority_fee(&self, base_price: u128) -> Option<Amount> {
+        let above_base = self.price.checked_sub(base_price)?;
+        Some(Amount(above_base.min(*self.priority)))
+    }
 }
 
 impl Encode for TxBody {
     fn encode_to(&self, out: &mut Vec<u8>) {
         self.sender.encode_to(out);
         self.nonce.encode_to(out);
-        self.max_base_price.encode_to(out);
-        self.tip.encode_to(out);
+        self.price.encode_to(out);
+        self.priority.encode_to(out);
         self.transfers.encode_to(out);
         encode_definition(self.definition.as_ref(), out);
     }
@@ -335,8 +354,8 @@ impl Decode for TxBody {
         Ok(Self {
             sender: Address::decode_from(reader)?,
             nonce: Nonce::decode_from(reader)?,
-            max_base_price: Amount::decode_from(reader)?,
-            tip: Amount::decode_from(reader)?,
+            price: Amount::decode_from(reader)?,
+            priority: Amount::decode_from(reader)?,
             transfers: Transfers::decode_named(reader, "TxBody.transfers")?,
             definition: decode_definition(reader)?,
         })

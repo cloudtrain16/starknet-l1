@@ -42,12 +42,22 @@ fn the_id_covers_the_body_and_the_digest_covers_the_authorization() {
 }
 
 #[test]
-fn the_max_cost_is_the_amount_plus_the_gas_at_both_prices() {
+fn the_max_cost_is_the_amount_plus_the_gas_at_the_price() {
     let tx = transaction(1, 0, 5, 2, 100);
-    let gas = u128::from(one_transfer_gas());
-    assert_eq!(tx_gas(&tx.body), one_transfer_gas());
+    assert_eq!(tx_gas(&tx.body, 0), one_transfer_gas());
+    assert_eq!(tx_gas(&tx.body, 1), one_transfer_gas_creating());
+    assert_eq!(tx_min_gas(&tx.body), one_transfer_gas());
+    assert_eq!(tx_max_gas(&tx.body), one_transfer_gas_creating());
+    // The test body's price leaves room for its whole priority at the highest base price.
+    assert_eq!(*tx.body.price, MAX_BASE_PRICE + 5);
+    let gas = u128::from(one_transfer_gas_creating());
     assert_eq!(
-        tx_max_cost(&tx.body),
+        tx_max_cost(&tx.body, one_transfer_gas_creating()),
         Some(Amount(100 + gas * (MAX_BASE_PRICE + 5)))
+    );
+    // At the test rules' base price of 1: the base price and the whole priority.
+    assert_eq!(
+        tx_debit(&tx.body, one_transfer_gas_creating(), 1),
+        Some(Amount(100 + gas * (1 + 5)))
     );
 }

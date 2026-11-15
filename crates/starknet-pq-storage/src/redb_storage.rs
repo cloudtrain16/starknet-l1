@@ -23,13 +23,14 @@ use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
-use starknet_pq_p2p::storage::{ChainTip, Storage, StoredHeader, WriteOp};
+use starknet_pq_p2p::storage::{BlockUndo, ChainTip, Storage, StoredHeader, WriteOp};
 use starknet_pq_p2p::units::Height;
 use tracing::error;
 
 use crate::table_rows::{
-    ban_key, decode_account, decode_chain_tip, decode_stored_header, decode_tx_ids, encode_account,
-    encode_chain_tip, encode_stored_header, encode_tx_ids,
+    ban_key, decode_account, decode_block_undo, decode_chain_tip, decode_stored_header,
+    decode_tx_ids, encode_account, encode_block_undo, encode_chain_tip, encode_stored_header,
+    encode_tx_ids,
 };
 
 type HashKey = &'static [u8; 32];
@@ -42,6 +43,7 @@ const TX_BLOCKS: MultimapTableDefinition<HashKey, HashKey> =
     MultimapTableDefinition::new("tx_blocks");
 const MAIN_CHAIN: TableDefinition<u64, HashKey> = TableDefinition::new("main_chain");
 const ACCOUNTS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("accounts");
+const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
 
@@ -49,7 +51,7 @@ const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-pub const FORMAT_VERSION: u64 = 1;
+pub const FORMAT_VERSION: u64 = 2;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]
@@ -150,6 +152,7 @@ impl RedbStorage {
             transaction.open_multimap_table(TX_BLOCKS)?;
             transaction.open_table(MAIN_CHAIN)?;
             transaction.open_table(ACCOUNTS)?;
+            transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             let stored = chain_meta
@@ -184,6 +187,7 @@ impl RedbStorage {
             let mut tx_blocks = transaction.open_multimap_table(TX_BLOCKS)?;
             let mut main_chain = transaction.open_table(MAIN_CHAIN)?;
             let mut accounts = transaction.open_table(ACCOUNTS)?;
+            let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
             let mut bans = transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             for op in ops {
@@ -245,6 +249,13 @@ impl RedbStorage {
                             accounts
                                 .insert(address.as_bytes(), encode_account(&record).as_slice())?;
                         }
+                    }
+                    WriteOp::PutBlockUndo { block_hash, undo } => {
+                        block_undo
+                            .insert(block_hash.as_bytes(), encode_block_undo(&undo).as_slice())?;
+                    }
+                    WriteOp::DeleteBlockUndo { block_hash } => {
+                        block_undo.remove(block_hash.as_bytes())?;
                     }
                     WriteOp::PutBan { ip, banned_at } => {
                         bans.insert(ban_key(ip).as_str(), banned_at)?;
@@ -361,7 +372,9 @@ const fn changes_chain_or_state(op: &WriteOp) -> bool {
         | WriteOp::SetBlockStatus { .. }
         | WriteOp::ConnectTip { .. }
         | WriteOp::DisconnectTip { .. }
-        | WriteOp::PutAccount { .. } => true,
+        | WriteOp::PutAccount { .. }
+        | WriteOp::PutBlockUndo { .. }
+        | WriteOp::DeleteBlockUndo { .. } => true,
     }
 }
 
@@ -449,6 +462,15 @@ impl Storage for RedbStorage {
     fn account(&self, address: Address) -> AccountRecord {
         self.row(ACCOUNTS, "accounts", address.as_bytes(), decode_account)
             .unwrap_or_default()
+    }
+
+    fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
+        self.row(
+            BLOCK_UNDO,
+            "block_undo",
+            block_hash.as_bytes(),
+            decode_block_undo,
+        )
     }
 
     fn bans(&self) -> Vec<(IpAddr, u64)> {

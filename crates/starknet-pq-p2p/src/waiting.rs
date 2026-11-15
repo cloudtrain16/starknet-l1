@@ -1,6 +1,6 @@
 //! The `waiting` cache (design §5.2): verified transactions that are valid on the tip's state
-//! but are not the pool's choice for their sender: same-nonce transactions at a lower tip
-//! than the pool's, which another producer may include. Memory only, bounded, and short-lived;
+//! but are not the pool's choice for their sender: same-nonce transactions that did not
+//! replace the pool's, or that it replaced, which another producer may include. Memory only, bounded, and short-lived;
 //! never a source for the block the node builds.
 
 use std::collections::{BTreeMap, HashMap};
@@ -69,6 +69,11 @@ impl Waiting {
     /// Whether `sender` has any waiting transaction.
     pub fn has_sender(&self, sender: Address) -> bool {
         self.by_sender.contains_key(&sender)
+    }
+
+    /// Every sender with a waiting transaction, in no particular order.
+    pub fn senders(&self) -> impl Iterator<Item = Address> + '_ {
+        self.by_sender.keys().copied()
     }
 
     /// Adds a transaction received at `received`. Returns false if it is already here or the

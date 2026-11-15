@@ -6,7 +6,7 @@
 
 pub use ledger_core::{
     Amount, MAX_TRANSACTION_BYTES, Nonce, SignatureScheme, Transaction, Transfer, Transfers,
-    TxBody, tx_gas, tx_max_cost,
+    TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
 };
 
 use crate::hash::{AuthorizationDigest, DomainTag, ledger_hash};
@@ -38,7 +38,8 @@ pub(crate) mod test_support {
     use crate::hash::Address;
 
     pub const TEST_SCHEME: SignatureScheme = SignatureScheme::MlDsa44;
-    /// The highest base price test transactions accept; the test rules hold it at 1.
+    /// The highest base price at which a test transaction pays its whole priority: its price
+    /// is this plus its priority. The test rules hold the base price at 1.
     pub const MAX_BASE_PRICE: u128 = 3;
 
     /// The signing key of test account `seed`.
@@ -51,13 +52,15 @@ pub(crate) mod test_support {
         signing_key(seed).address()
     }
 
-    /// A body of account `from` paying `amount` to account `to` at `tip` per unit of gas.
+    /// A body of account `from` paying `amount` to account `to`, with a priority of `tip` per
+    /// unit of gas and a price that leaves room for all of it at any base price up to
+    /// [`MAX_BASE_PRICE`].
     pub fn body(from: u8, nonce: u64, tip: u128, to: u8, amount: u128) -> TxBody {
         TxBody {
             sender: address(from),
             nonce: Nonce(nonce),
-            max_base_price: Amount(MAX_BASE_PRICE),
-            tip: Amount(tip),
+            price: Amount(MAX_BASE_PRICE + tip),
+            priority: Amount(tip),
             transfers: Transfers::new(vec![Transfer {
                 recipient: address(to),
                 amount: Amount(amount),
@@ -95,9 +98,15 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The gas of a test transaction: one transfer, no definition.
+    /// The gas of a test transaction, one transfer and no definition, where the recipient has
+    /// a record already.
     pub fn one_transfer_gas() -> u64 {
-        tx_gas(&body(1, 0, 0, 2, 0))
+        tx_gas(&body(1, 0, 0, 2, 1), 0)
+    }
+
+    /// The gas of a test transaction whose transfer creates the recipient's record.
+    pub fn one_transfer_gas_creating() -> u64 {
+        tx_gas(&body(1, 0, 0, 2, 1), 1)
     }
 }
 

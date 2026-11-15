@@ -70,8 +70,8 @@ fn body(sender: Address) -> TxBody {
     TxBody {
         sender,
         nonce: Nonce(0),
-        max_base_price: Amount(1),
-        tip: Amount(0),
+        price: Amount(1),
+        priority: Amount(0),
         transfers: Transfers::new(Vec::new()).expect("empty"),
         definition: None,
     }

@@ -99,6 +99,43 @@ fn blocks_reverse_index_and_status() {
 }
 
 #[test]
+fn block_undo_records_are_kept_per_block() {
+    let mut storage = MemoryStorage::new();
+    let (first, second) = (BlockHash::from([1; 32]), BlockHash::from([2; 32]));
+    assert_eq!(storage.block_undo(first), None);
+    let undo = BlockUndo {
+        overwritten: vec![(
+            address(1),
+            AccountRecord {
+                balance: Amount(700),
+                nonce: Nonce(3),
+                definition: None,
+            },
+        )],
+        created: vec![address(2), address(9)],
+    };
+    storage.write(vec![
+        WriteOp::PutBlockUndo {
+            block_hash: first,
+            undo: undo.clone(),
+        },
+        WriteOp::PutBlockUndo {
+            block_hash: second,
+            undo: BlockUndo::default(),
+        },
+    ]);
+    assert_eq!(storage.block_undo(first), Some(undo));
+    assert_eq!(storage.block_undo(second), Some(BlockUndo::default()));
+    assert_eq!(storage.num_block_undos(), 2);
+    storage.write(vec![WriteOp::DeleteBlockUndo { block_hash: first }]);
+    assert_eq!(storage.block_undo(first), None);
+    assert_eq!(storage.num_block_undos(), 1);
+    // Deleting a record that is not there changes nothing.
+    storage.write(vec![WriteOp::DeleteBlockUndo { block_hash: first }]);
+    assert_eq!(storage.num_block_undos(), 1);
+}
+
+#[test]
 fn main_chain_tip_accounts_and_bans() {
     let mut storage = MemoryStorage::new();
     assert_eq!(storage.tip(), None);

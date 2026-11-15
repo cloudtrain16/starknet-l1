@@ -12,9 +12,10 @@ use crate::chain_params::{BASE_PRICE, FundedAccounts};
 
 /// Amounts are drawn from `1..=MAX_FAKE_AMOUNT`.
 pub const MAX_FAKE_AMOUNT: u64 = 100;
-/// Tips per unit of gas are drawn from `1..=MAX_FAKE_TIP`.
-pub const MAX_FAKE_TIP: u64 = 20;
-/// The highest base price a fabricated payment accepts: twice the devnet's constant one.
+/// Priorities per unit of gas are drawn from `1..=MAX_FAKE_PRIORITY`.
+pub const MAX_FAKE_PRIORITY: u64 = 20;
+/// The highest base price a fabricated payment can be included at with its whole priority
+/// paid: twice the devnet's constant one. Its `price` is this plus its priority.
 pub const FAKE_MAX_BASE_PRICE: u128 = 2 * BASE_PRICE as u128;
 /// Transactions per minute, at most: one every 10 ms.
 pub const MAX_TXS_PER_MINUTE: u64 = 6_000;
@@ -27,7 +28,7 @@ pub struct FakePayments {
 }
 
 impl FakePayments {
-    /// Payments between `accounts`; `seed` picks the amounts, tips and recipients.
+    /// Payments between `accounts`; `seed` picks the amounts, priorities and recipients.
     pub const fn new(accounts: Arc<FundedAccounts>, seed: u64) -> Self {
         Self { accounts, seed }
     }
@@ -43,21 +44,21 @@ impl FakePayments {
         );
         let recipient = (account as u64 + generator.in_range(1, num_accounts - 1)) % num_accounts;
         let recipient = usize::try_from(recipient).expect("below the account count");
-        let tip = Amount(u128::from(generator.in_range(1, MAX_FAKE_TIP)));
+        let priority = u128::from(generator.in_range(1, MAX_FAKE_PRIORITY));
         Payment {
             transfers: Transfers::new(vec![Transfer {
                 recipient: self.accounts.address(recipient),
                 amount: Amount(u128::from(generator.in_range(1, MAX_FAKE_AMOUNT))),
             }])
             .expect("one transfer is within the limit"),
-            max_base_price: Amount(FAKE_MAX_BASE_PRICE),
-            tip,
+            price: Amount(FAKE_MAX_BASE_PRICE + priority),
+            priority: Amount(priority),
         }
     }
 }
 
 /// SplitMix64, the generator of Steele, Lea and Flood (2014); its output is uniform enough
-/// for fabricated amounts and tips.
+/// for fabricated amounts and priorities.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SplitMix64(u64);
 

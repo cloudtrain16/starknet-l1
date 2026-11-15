@@ -3,12 +3,14 @@
 
 use std::net::IpAddr;
 
-use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_list, encode_list};
+use ledger_core::encoding::{
+    Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
+};
 use ledger_core::transaction::{Definition, DefinitionError, MAX_DEFINITION_BYTES};
 use ledger_core::{AccountRecord, Amount, Nonce};
 use starknet_pq_p2p::block::BlockHeader;
-use starknet_pq_p2p::hash::{BlockHash, TxHash};
-use starknet_pq_p2p::storage::{BlockStatus, ChainTip, StoredHeader};
+use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
+use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StoredHeader};
 use starknet_pq_p2p::units::{Height, Work};
 
 const STATUS_STORED: u8 = 0;
@@ -118,6 +120,38 @@ pub fn decode_account(reader: &mut Reader<'_>) -> Result<AccountRecord, DecodeEr
         balance,
         nonce,
         definition,
+    })
+}
+
+/// A `block_undo` row: a `u32` count of overwritten records, each as its address and its
+/// length-prefixed `accounts` row, then the list of created addresses.
+pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_len(undo.overwritten.len(), &mut out);
+    for (address, record) in &undo.overwritten {
+        address.encode_to(&mut out);
+        let row = encode_account(record);
+        encode_len(row.len(), &mut out);
+        out.extend_from_slice(&row);
+    }
+    encode_list(&undo.created, &mut out);
+    out
+}
+
+pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, DecodeError> {
+    // The row was written by this process from an applied block: the input bounds the counts.
+    let num_overwritten = reader.read_len("overwritten records", usize::MAX)?;
+    let mut overwritten = Vec::new();
+    for _ in 0..num_overwritten {
+        let address = Address::decode_from(reader)?;
+        let row_len = reader.read_len("AccountRecord row", usize::MAX)?;
+        let mut row = Reader::new(reader.take(row_len)?);
+        overwritten.push((address, decode_account(&mut row)?));
+    }
+    let created = decode_list(reader, "created addresses", usize::MAX)?;
+    Ok(BlockUndo {
+        overwritten,
+        created,
     })
 }
 

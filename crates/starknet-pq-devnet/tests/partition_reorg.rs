@@ -157,7 +157,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         );
         assert!(chain.height() > stale_height, "{}", chain.height());
     }
-    // The stale blocks were reverted, transaction by transaction in reverse order: every
+    // The stale blocks were reverted, each from its undo record: every
     // funded account is back at its genesis record, and the first producer's rewards are gone.
     // The new chain holds no transaction, and nothing announces returned ones, so it stays so.
     let genesis_record = AccountRecord {

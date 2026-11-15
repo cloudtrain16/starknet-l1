@@ -1,10 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 
-use ledger_core::{Address, Amount, Digest, Nonce, SignatureScheme, tx_max_cost};
+use ledger_core::{Address, Amount, Digest, Nonce, SignatureScheme, tx_max_cost, tx_max_gas};
 
-use crate::{
-    FakeTxGenerator, MAX_FAKE_MAX_BASE_PRICE, MAX_FAKE_TIP, MIN_FAKE_MAX_BASE_PRICE, funded_record,
-};
+use crate::{FakeTxGenerator, MAX_FAKE_PRICE, MAX_FAKE_PRIORITY, MIN_FAKE_PRICE, funded_record};
 
 #[test]
 fn test_generated_transactions_are_authorized_and_funded_exactly() {
@@ -23,7 +21,10 @@ fn test_generated_transactions_are_authorized_and_funded_exactly() {
             Ok(())
         );
         assert_eq!(fake.sender_record.nonce, body.nonce);
-        assert_eq!(Some(fake.sender_record.balance), tx_max_cost(body));
+        assert_eq!(
+            Some(fake.sender_record.balance),
+            tx_max_cost(body, tx_max_gas(body))
+        );
         assert_eq!(fake.transaction.verify(), Ok(()));
         assert_eq!(fake.sender_record.definition, None);
     }
@@ -54,11 +55,15 @@ fn test_generated_bodies_stay_within_the_documented_ranges() {
         let body = generator.body(Address(Digest([1; 32])));
         assert!(*body.nonce <= 3, "nonce {}", body.nonce);
         assert!(
-            (MIN_FAKE_MAX_BASE_PRICE..=MAX_FAKE_MAX_BASE_PRICE).contains(&body.max_base_price),
-            "highest base price {}",
-            body.max_base_price
+            (MIN_FAKE_PRICE..=MAX_FAKE_PRICE).contains(&body.price),
+            "price {}",
+            body.price
         );
-        assert!(body.tip <= MAX_FAKE_TIP, "tip {}", body.tip);
+        assert!(
+            body.priority <= MAX_FAKE_PRIORITY,
+            "priority {}",
+            body.priority
+        );
         assert!(
             body.transfers.len() <= 3,
             "{} transfers",
@@ -85,8 +90,8 @@ fn test_generator_produces_every_shape_it_documents() {
         let body = generator.body(Address(Digest([1; 32])));
         nonces.insert(*body.nonce);
         transfer_counts.insert(body.transfers.len());
-        prices.insert(*body.max_base_price);
-        tips.insert(*body.tip);
+        prices.insert(*body.price);
+        tips.insert(*body.priority);
         match body.definition {
             Some(_) => num_with_definition += 1,
             None => num_without_definition += 1,
@@ -143,7 +148,6 @@ fn test_funded_record_is_none_when_the_cost_overflows() {
     body.nonce = Nonce(5);
     let record = funded_record(&body).expect("small amounts");
     assert_eq!(record.nonce, Nonce(5));
-    body.max_base_price = Amount(u128::MAX);
-    body.tip = Amount(1);
+    body.price = Amount(u128::MAX);
     assert_eq!(funded_record(&body), None);
 }

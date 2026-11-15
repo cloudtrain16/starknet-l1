@@ -2,55 +2,76 @@
 //! that move it with the tip.
 //!
 //! The state lives in the `accounts` table; the executor keeps a cache of records in front of
-//! it. [`Executor::apply`] is a block's state validation: it checks the Key, Nonce and Balance
+//! it. [`Executor::apply`] is a block's state validation: it checks the Nonce, Balance and Gas
 //! rules transaction by transaction and either changes the state or reports the block invalid
-//! and leaves the state untouched. [`Executor::revert`] undoes the tip block by applying its
-//! transactions in reverse order: every change is invertible from the transaction and the
-//! header, so no undo data is kept. Both return the account writes, which the node puts in the
-//! same storage write as the tip move.
+//! and leaves the state untouched. It also returns the block's undo record: the records the
+//! block overwrote and the addresses of the records it created. [`Executor::revert`] undoes the
+//! tip block from that record. Both return the writes, which the node puts in the same storage
+//! write as the tip move.
+//!
+//! Gas is a function of a transaction's body and of the state it executes against (design
+//! §4.1): a transfer to an address with no record creates the record and pays for it. A record
+//! exists exactly when it is not the empty one, since amounts and the reward are positive.
 //!
 //! What a transaction pays (design §4.2, §6.4): its gas at the block's base price, which is
-//! burned, and its gas at its own tip, which goes to the block's producer.
+//! burned, and its gas at its priority fee, which goes to the block's producer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::block::BlockHeader;
 use crate::hash::Address;
 use crate::rules::ConsensusRules;
-use crate::storage::{AccountRecord, Storage, WriteOp};
-use crate::transaction::{Amount, Nonce, Transaction, tx_gas, tx_max_cost};
+use crate::storage::{AccountRecord, BlockUndo, Storage, WriteOp};
+use crate::transaction::{
+    Amount, Nonce, Transaction, TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost,
+};
+
+/// The gas limits of the Gas rule (design §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GasLimits {
+    /// The most gas one transaction may have, in the state it executes against.
+    pub gas_max: u64,
+    /// The most gas one block may hold.
+    pub block_gas_limit: u64,
+}
 
 /// Why a block failed state validation (design §4.1): the rule, and the index of the
 /// transaction that failed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateFailure {
-    /// The public key of the signature is not the key of the sender's account.
-    WrongKey { index: usize },
     /// The nonce is not the sender's nonce at that point of the block.
     Nonce {
         index: usize,
         expected: u64,
         found: u64,
     },
-    /// The sender's balance does not cover the amounts sent plus the gas at the highest base
-    /// price the transaction accepts and at its tip.
+    /// The sender's balance does not cover the transaction's debit: the amounts sent plus the
+    /// gas at the block's base price and at the priority fee.
     Balance { index: usize },
+    /// The transaction's `price` is below the block's base price.
+    PriceBelowBase { index: usize },
+    /// The transaction's gas, in the state it executes against, is above `gas_max`.
+    GasAboveMax { index: usize },
+    /// The header's `gas` is not the sum of the gas of its transactions, which is `found`.
+    GasMismatch { header_gas: u64, found: u128 },
+    /// The header's `gas` is above `block_gas_limit`.
+    GasAboveLimit,
     /// A balance or a nonce would overflow.
     Overflow { index: usize },
 }
 
-/// How a transaction stands against the state at the tip (design §4.4 step 5).
+/// How a transaction stands against the state at the tip (design §4.4 step 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStateCheck {
-    /// The Key, Nonce and Balance rules hold: it could be in the next block.
-    Valid,
-    WrongKey,
+    /// The right nonce and a balance that covers the most the transaction can cost: it could be
+    /// in the next block. `gas` is its gas at the tip's state.
+    Valid { gas: u64 },
     /// Its nonce is below the account's: used on this chain (design §5.4).
     Expired,
     /// Its nonce is above the account's, which is `account_nonce`.
-    NonceAhead {
-        account_nonce: u64,
-    },
+    NonceAhead { account_nonce: u64 },
+    /// Its gas at the tip's state is above `gas_max`.
+    GasAboveMax,
     /// The right nonce, but the balance does not cover it.
     BalanceNotCovered,
 }
@@ -79,21 +100,19 @@ impl Executor {
             .unwrap_or_else(|| storage.account(address))
     }
 
-    /// Whether the transaction's public key is the key of its sender's account. Every account
-    /// has the default definition, so the key is the one behind the address (the Key rule).
-    pub fn key_matches(transaction: &Transaction) -> bool {
-        transaction.authorization.public_key().address() == transaction.body.sender
+    /// The gas of the transaction with `body` at the tip's state.
+    pub fn gas_at_tip(&self, storage: &impl Storage, body: &TxBody) -> u64 {
+        self.gas_in(storage, &HashMap::new(), body)
     }
 
-    /// Checks one transaction against the state at the tip.
+    /// Checks one transaction against the state at the tip, in the order of admission (design
+    /// §4.4 step 4): the nonce, the gas, the balance. The authorization is not looked at.
     pub fn check_transaction(
         &self,
         storage: &impl Storage,
         transaction: &Transaction,
+        gas_max: u64,
     ) -> TxStateCheck {
-        if !Self::key_matches(transaction) {
-            return TxStateCheck::WrongKey;
-        }
         let body = &transaction.body;
         let record = self.view(storage, body.sender);
         if body.nonce < record.nonce {
@@ -104,48 +123,53 @@ impl Executor {
                 account_nonce: *record.nonce,
             };
         }
-        match tx_max_cost(body) {
-            Some(max_cost) if max_cost <= record.balance => TxStateCheck::Valid,
+        let gas = self.gas_at_tip(storage, body);
+        if gas > gas_max {
+            return TxStateCheck::GasAboveMax;
+        }
+        match tx_max_cost(body, gas) {
+            Some(max_cost) if max_cost <= record.balance => TxStateCheck::Valid { gas },
             _ => TxStateCheck::BalanceNotCovered,
         }
     }
 
-    /// The tips of a block's transactions: each one's gas at its tip.
-    fn tips(transactions: &[Transaction]) -> Option<u128> {
-        transactions.iter().try_fold(0u128, |sum, transaction| {
-            let body = &transaction.body;
-            let tip = u128::from(tx_gas(body)).checked_mul(*body.tip)?;
-            sum.checked_add(tip)
-        })
-    }
-
-    /// What a transaction takes from its sender in a block at `base_price`: the amounts sent,
-    /// and its gas at the base price and at its tip.
-    fn charge(transaction: &Transaction, base_price: u64) -> Option<u128> {
-        let body = &transaction.body;
-        let price_per_gas = u128::from(base_price).checked_add(*body.tip)?;
-        let fees = price_per_gas.checked_mul(u128::from(tx_gas(body)))?;
-        body.total_transferred()?.checked_add(fees)
+    /// The total gas of `bodies` executed in this order from the tip's state (design §6.2): a
+    /// record one of them creates exists for the ones after it. For a selection of pool
+    /// transactions, which pass Nonce and Balance in any order.
+    pub fn gas_in_order(&self, storage: &impl Storage, bodies: &[&TxBody]) -> u64 {
+        let mut created: HashSet<Address> = HashSet::new();
+        let mut total = 0u64;
+        for body in bodies {
+            let num_created = num_created_records(body, |address| {
+                created.contains(address) || self.exists(storage, &HashMap::new(), *address)
+            });
+            total = total.saturating_add(tx_gas(body, num_created));
+            created.extend(
+                body.transfers
+                    .as_slice()
+                    .iter()
+                    .map(|transfer| transfer.recipient),
+            );
+        }
+        total
     }
 
     /// Applies the block after the tip: its transactions in order, then the producer's income.
     /// On success the state is the one after the block, and the returned writes hold every
-    /// account row it changed. On failure the state is unchanged.
-    ///
-    /// The Price rule (the block's base price is at most what each transaction accepts) is
-    /// stateless and checked before this; given it, the charge is at most the checked maximum.
+    /// account row it changed and the block's undo record. On failure the state is unchanged.
     pub fn apply(
         &mut self,
         storage: &impl Storage,
         rules: &impl ConsensusRules,
+        limits: GasLimits,
         header: &BlockHeader,
         transactions: &[Transaction],
     ) -> Result<Vec<WriteOp>, StateFailure> {
+        let base_price = u128::from(header.base_price);
         let mut changes: HashMap<Address, AccountRecord> = HashMap::new();
+        let mut gas_sum = 0u128;
+        let mut priority_fees = 0u128;
         for (index, transaction) in transactions.iter().enumerate() {
-            if !Self::key_matches(transaction) {
-                return Err(StateFailure::WrongKey { index });
-            }
             let body = &transaction.body;
             let mut sender = self.read(storage, &changes, body.sender);
             if body.nonce != sender.nonce {
@@ -155,13 +179,23 @@ impl Executor {
                     found: *body.nonce,
                 });
             }
-            tx_max_cost(body)
-                .filter(|max_cost| *max_cost <= sender.balance)
+            // Before the transaction changes anything: the state it executes against.
+            let gas = self.gas_in(storage, &changes, body);
+            if gas > limits.gas_max {
+                return Err(StateFailure::GasAboveMax { index });
+            }
+            gas_sum += u128::from(gas);
+            let priority_fee = body
+                .priority_fee(base_price)
+                .ok_or(StateFailure::PriceBelowBase { index })?;
+            let debit = tx_debit(body, gas, base_price)
+                .filter(|debit| *debit <= sender.balance)
                 .ok_or(StateFailure::Balance { index })?;
-            let charge = Self::charge(transaction, header.base_price)
-                .filter(|charge| *charge <= *sender.balance)
-                .ok_or(StateFailure::Balance { index })?;
-            sender.balance = Amount(*sender.balance - charge);
+            priority_fees = u128::from(gas)
+                .checked_mul(*priority_fee)
+                .and_then(|fee| priority_fees.checked_add(fee))
+                .ok_or(StateFailure::Overflow { index })?;
+            sender.balance = Amount(*sender.balance - *debit);
             sender.nonce = Nonce(
                 sender
                     .nonce
@@ -169,7 +203,7 @@ impl Executor {
                     .ok_or(StateFailure::Overflow { index })?,
             );
             changes.insert(body.sender, sender);
-            // The base fee is burned: nobody is credited. The tip is credited below.
+            // The base fee is burned: nobody is credited. The priority fee is credited below.
             for transfer in body.transfers.as_slice() {
                 let mut recipient = self.read(storage, &changes, transfer.recipient);
                 recipient.balance = Amount(
@@ -181,60 +215,71 @@ impl Executor {
                 changes.insert(transfer.recipient, recipient);
             }
         }
-        // The reward and the tips are credited after the transactions: the producer cannot
-        // spend them in the same block.
+        // The Gas rule on the block: the header's gas is the sum, within the limit.
+        if gas_sum != u128::from(header.gas) {
+            return Err(StateFailure::GasMismatch {
+                header_gas: header.gas,
+                found: gas_sum,
+            });
+        }
+        if header.gas > limits.block_gas_limit {
+            return Err(StateFailure::GasAboveLimit);
+        }
+        // The reward and the priority fees are credited after the transactions: the producer
+        // cannot spend them in the same block.
         let overflow = StateFailure::Overflow {
             index: transactions.len(),
         };
-        let income = Self::tips(transactions)
-            .and_then(|tips| tips.checked_add(rules.block_reward(header)))
+        let income = priority_fees
+            .checked_add(rules.block_reward(header))
             .ok_or(overflow)?;
         let mut producer = self.read(storage, &changes, header.reward_address);
         producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
         changes.insert(header.reward_address, producer);
-        Ok(self.commit(changes))
+
+        let mut undo = BlockUndo::default();
+        for (address, record) in &changes {
+            let before = self.view(storage, *address);
+            if before == *record {
+                continue;
+            }
+            if before == AccountRecord::default() {
+                undo.created.push(*address);
+            } else {
+                undo.overwritten.push((*address, before));
+            }
+        }
+        undo.created.sort();
+        undo.overwritten.sort_by_key(|(address, _)| *address);
+        let mut ops = self.commit(changes);
+        ops.push(WriteOp::PutBlockUndo {
+            block_hash: header.hash(),
+            undo,
+        });
+        Ok(ops)
     }
 
-    /// Reverts the tip block: the producer's income, then its transactions in reverse order.
-    /// The state is then the one after the parent.
+    /// Reverts the tip block from its undo record: every record the block overwrote is put
+    /// back, and every record it created is deleted. The state is then the one after the
+    /// parent. The returned writes hold the account rows and delete the undo record.
     ///
     /// # Panics
     ///
-    /// If the block is not the one last applied: a balance or a nonce would go below zero.
-    pub fn revert(
-        &mut self,
-        storage: &impl Storage,
-        rules: &impl ConsensusRules,
-        header: &BlockHeader,
-        transactions: &[Transaction],
-    ) -> Vec<WriteOp> {
-        const NOT_THE_TIP: &str = "revert: the block is not the one last applied";
-        let mut changes: HashMap<Address, AccountRecord> = HashMap::new();
-        let income = Self::tips(transactions)
-            .and_then(|tips| tips.checked_add(rules.block_reward(header)))
-            .expect(NOT_THE_TIP);
-        let mut producer = self.read(storage, &changes, header.reward_address);
-        producer.balance = Amount(producer.balance.checked_sub(income).expect(NOT_THE_TIP));
-        changes.insert(header.reward_address, producer);
-        for transaction in transactions.iter().rev() {
-            let body = &transaction.body;
-            for transfer in body.transfers.as_slice().iter().rev() {
-                let mut recipient = self.read(storage, &changes, transfer.recipient);
-                recipient.balance = Amount(
-                    recipient
-                        .balance
-                        .checked_sub(*transfer.amount)
-                        .expect(NOT_THE_TIP),
-                );
-                changes.insert(transfer.recipient, recipient);
-            }
-            let charge = Self::charge(transaction, header.base_price).expect(NOT_THE_TIP);
-            let mut sender = self.read(storage, &changes, body.sender);
-            sender.balance = Amount(sender.balance.checked_add(charge).expect(NOT_THE_TIP));
-            sender.nonce = Nonce(sender.nonce.checked_sub(1).expect(NOT_THE_TIP));
-            changes.insert(body.sender, sender);
-        }
-        self.commit(changes)
+    /// If the block has no undo record: it is not a block of the current chain.
+    pub fn revert(&mut self, storage: &impl Storage, header: &BlockHeader) -> Vec<WriteOp> {
+        let block_hash = header.hash();
+        let undo = storage
+            .block_undo(block_hash)
+            .expect("revert: a block of the current chain has an undo record");
+        let mut changes: HashMap<Address, AccountRecord> = undo.overwritten.into_iter().collect();
+        changes.extend(
+            undo.created
+                .into_iter()
+                .map(|address| (address, AccountRecord::default())),
+        );
+        let mut ops = self.commit(changes);
+        ops.push(WriteOp::DeleteBlockUndo { block_hash });
+        ops
     }
 
     fn read(
@@ -247,6 +292,28 @@ impl Executor {
             .get(&address)
             .cloned()
             .unwrap_or_else(|| self.view(storage, address))
+    }
+
+    /// Whether `address` has a record in the state with `changes` on top of the tip's.
+    fn exists(
+        &self,
+        storage: &impl Storage,
+        changes: &HashMap<Address, AccountRecord>,
+        address: Address,
+    ) -> bool {
+        self.read(storage, changes, address) != AccountRecord::default()
+    }
+
+    /// The gas of `body` in the state with `changes` on top of the tip's.
+    fn gas_in(
+        &self,
+        storage: &impl Storage,
+        changes: &HashMap<Address, AccountRecord>,
+        body: &TxBody,
+    ) -> u64 {
+        let num_created =
+            num_created_records(body, |address| self.exists(storage, changes, *address));
+        tx_gas(body, num_created)
     }
 
     /// Moves `changes` into the cache and returns them as writes, in address order.

@@ -94,6 +94,62 @@ fn an_account_with_an_empty_written_definition_is_refused() {
 }
 
 #[test]
+fn a_block_undo_round_trips_with_and_without_records() {
+    let empty = BlockUndo::default();
+    let bytes = encode_block_undo(&empty);
+    assert_eq!(bytes, [0u8; 8]);
+    assert_eq!(decode_block_undo(&mut Reader::new(&bytes)), Ok(empty));
+
+    let undo = BlockUndo {
+        overwritten: vec![
+            (
+                Address(Digest([1; 32])),
+                AccountRecord {
+                    balance: Amount(700),
+                    nonce: Nonce(3),
+                    definition: None,
+                },
+            ),
+            (
+                Address(Digest([2; 32])),
+                AccountRecord {
+                    balance: Amount(u128::MAX),
+                    nonce: Nonce(u64::MAX),
+                    definition: Some(Definition::new(vec![9, 8, 7]).unwrap()),
+                },
+            ),
+        ],
+        created: vec![Address(Digest([3; 32])), Address(Digest([4; 32]))],
+    };
+    let bytes = encode_block_undo(&undo);
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(decode_block_undo(&mut reader), Ok(undo));
+    assert_eq!(reader.remaining_len(), 0);
+}
+
+#[test]
+fn a_truncated_block_undo_is_refused() {
+    let undo = BlockUndo {
+        overwritten: vec![(
+            Address(Digest([1; 32])),
+            AccountRecord {
+                balance: Amount(1),
+                nonce: Nonce(0),
+                definition: None,
+            },
+        )],
+        created: vec![Address(Digest([3; 32]))],
+    };
+    let bytes = encode_block_undo(&undo);
+    for len in 0..bytes.len() {
+        assert!(
+            decode_block_undo(&mut Reader::new(&bytes[..len])).is_err(),
+            "a prefix of {len} bytes decoded"
+        );
+    }
+}
+
+#[test]
 fn ban_keys_keep_the_two_address_families_apart() {
     let v4: IpAddr = "10.0.0.1".parse().unwrap();
     let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();

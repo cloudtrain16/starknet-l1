@@ -22,7 +22,7 @@ pub const FUNDED_KEY_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-ACCOUNT/v0");
 pub const GENESIS_ACCOUNTS_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-GENESIS-ACCOUNTS/v0");
 
 pub const BASE_PRICE: u64 = 1;
-/// The reward minted per block, on top of the tips of its transactions.
+/// The reward minted per block, on top of the priority fees of its transactions.
 pub const BLOCK_REWARD: u128 = 1_000_000;
 pub const MAX_TXS_PER_BLOCK: usize = 1_024;
 /// The block interval the timeouts assume, in seconds; the difficulty decides the real one.

@@ -186,7 +186,7 @@ impl NodeConfig {
 pub(crate) mod test_support {
     use super::*;
     use crate::block::test_support::header;
-    use crate::transaction::test_support::one_transfer_gas;
+    use crate::transaction::test_support::one_transfer_gas_creating;
 
     /// A config for tests: a pool peer, no producer, the easiest target, an empty genesis
     /// state.
@@ -199,8 +199,8 @@ pub(crate) mod test_support {
             genesis: header(Default::default(), 0),
             genesis_accounts: Vec::new(),
             signature_scheme: crate::transaction::test_support::TEST_SCHEME,
-            block_gas_limit: 8 * one_transfer_gas(),
-            gas_max: one_transfer_gas(),
+            block_gas_limit: 8 * one_transfer_gas_creating(),
+            gas_max: one_transfer_gas_creating(),
             max_txs_per_block: 8,
             max_headers_per_reply: 3,
             max_pending_headers_per_peer: 6,

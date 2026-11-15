@@ -23,7 +23,10 @@ pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,
     decode_list, encode_len, encode_list,
 };
-pub use gas::{BLOCK_GAS_LIMIT, GAS_MAX, tx_gas, tx_max_cost};
+pub use gas::{
+    BLOCK_GAS_LIMIT, GAS_MAX, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas,
+    tx_min_gas,
+};
 pub use hash::{
     Blake2s256, DIGEST_LEN, Digest, DomainTag, LedgerHash, LedgerHasher, MAX_DOMAIN_TAG_LEN,
 };

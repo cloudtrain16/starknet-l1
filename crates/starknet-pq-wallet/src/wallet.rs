@@ -10,17 +10,17 @@ use std::sync::Arc;
 
 use ledger_core::{
     AccountRecord, Address, Amount, Nonce, SigningError, SigningKey, Transaction, Transfers,
-    TxBody, tx_max_cost,
+    TxBody, tx_max_cost, tx_max_gas,
 };
 
 /// What a payment says besides who pays it and at which nonce.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payment {
     pub transfers: Transfers,
-    /// The highest base price per unit of gas the transaction accepts.
-    pub max_base_price: Amount,
-    /// What it pays the block's producer per unit of gas.
-    pub tip: Amount,
+    /// The most the transaction pays per unit of gas, base price and priority fee together.
+    pub price: Amount,
+    /// The most of `price` that goes to the block's producer.
+    pub priority: Amount,
 }
 
 /// Why the wallet did not send a payment.
@@ -255,12 +255,14 @@ impl Wallet {
         let body = TxBody {
             sender: entry.address,
             nonce: entry.record.nonce,
-            max_base_price: payment.max_base_price,
-            tip: payment.tip,
+            price: payment.price,
+            priority: payment.priority,
             transfers: payment.transfers,
             definition: None,
         };
-        match tx_max_cost(&body) {
+        // The wallet does not know which recipients have a record: it budgets for all of
+        // them being new, which is the most the gas can be.
+        match tx_max_cost(&body, tx_max_gas(&body)) {
             Some(max_cost) if max_cost <= entry.record.balance => {}
             _ => return Err(PayError::BalanceNotCovered),
         }

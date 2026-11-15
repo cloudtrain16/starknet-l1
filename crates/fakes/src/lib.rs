@@ -12,6 +12,5 @@ mod tx_generator;
 pub use fake_account::FakeAccount;
 pub use rng::FakeRng;
 pub use tx_generator::{
-    FakeTx, FakeTxGenerator, MAX_FAKE_MAX_BASE_PRICE, MAX_FAKE_TIP, MIN_FAKE_MAX_BASE_PRICE,
-    funded_record,
+    FakeTx, FakeTxGenerator, MAX_FAKE_PRICE, MAX_FAKE_PRIORITY, MIN_FAKE_PRICE, funded_record,
 };
