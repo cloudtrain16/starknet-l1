@@ -1,6 +1,7 @@
 //! A producer that followed one producer meets a heavier chain mined apart from it and switches:
 //! the switch is counted once, at the full depth of the abandoned chain; the abandoned
-//! blocks' batches return to its pool; and it follows the new chain from then on.
+//! blocks are reverted, which takes the account state back to genesis before the new chain is
+//! applied; their transactions return to its pool; and it follows the new chain from then on.
 //!
 //! The partition is made deterministic by shutting the first producer down before the
 //! second one is started, so the follower's chain stands still while the heavier one grows.
@@ -8,9 +9,13 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use starknet_pq_devnet::chain_params::{ChainParams, reward_address};
-use starknet_pq_devnet::devnet_producer::{DevnetConfig, launch};
-use starknet_pq_p2p::types::{Height, NetworkId};
+use starknet_pq_devnet::chain_params::{
+    BLOCK_REWARD, ChainParams, FUNDED_BALANCE, NUM_FUNDED_ACCOUNTS, reward_address,
+};
+use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch};
+use starknet_pq_p2p::storage::AccountRecord;
+use starknet_pq_p2p::transaction::{Amount, Nonce, SignatureScheme};
+use starknet_pq_p2p::units::{Height, NetworkId};
 
 /// Expected hashes per block per producer; see `three_producers.rs`.
 const TEST_DIFFICULTY: u64 = 100_000;
@@ -23,25 +28,38 @@ const FIRST_PRODUCER: u64 = 1;
 const SECOND_PRODUCER: u64 = 2;
 const WAIT: Duration = Duration::from_secs(120);
 
-fn config(
-    peers: Vec<SocketAddr>,
-    producer_id: Option<u64>,
-    batches_per_minute: u64,
-) -> DevnetConfig {
+const PARAMS: ChainParams = ChainParams {
+    network: NetworkId(43),
+    difficulty: TEST_DIFFICULTY,
+    // The fastest scheme to sign with.
+    scheme: SignatureScheme::MlDsa44,
+};
+
+/// A node that keeps a pool: a producer when `producer_id` is given, a relay otherwise.
+fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers,
-        params: ChainParams {
-            network: NetworkId(43),
-            difficulty: TEST_DIFFICULTY,
-        },
+        params: PARAMS,
+        relay_txs: true,
         producer_id,
-        batches_per_minute,
+        txs_per_minute: 0,
         seed: 2,
         status_interval: Duration::from_secs(1),
         run_for: None,
+        data_dir: None,
         verbose: false,
     }
+}
+
+/// The records of the accounts the genesis state funds, as `producer` holds them.
+async fn funded_accounts(producer: &DevnetProducer) -> Vec<AccountRecord> {
+    let mut accounts = Vec::new();
+    for index in 0..producer.accounts.len() {
+        let address = producer.accounts.address(index);
+        accounts.push(producer.handle().account(address).await.unwrap());
+    }
+    accounts
 }
 
 /// Polls `check` until it returns `true`, failing after [`WAIT`].
@@ -58,20 +76,28 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_its_batches_return_to_the_pool() {
-    // The first producer mines with batches; the follower relays and holds its chain.
-    let first_producer = launch(&config(vec![], Some(FIRST_PRODUCER), 600))
-        .await
-        .unwrap();
+async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_state() {
+    // The first producer mines the wallet's transactions; the follower relays and holds its
+    // chain.
+    let first_producer = launch(&config(vec![], Some(FIRST_PRODUCER))).await.unwrap();
     let first_addr = first_producer.handle().local_addr().unwrap();
-    let follower = launch(&config(vec![first_addr], None, 0)).await.unwrap();
-    wait_for("the follower holding batched blocks", || async {
+    let follower = launch(&config(vec![first_addr], None)).await.unwrap();
+    let wallet = launch(&DevnetConfig {
+        relay_txs: false,
+        txs_per_minute: 600,
+        ..config(vec![first_addr], None)
+    })
+    .await
+    .unwrap();
+    wait_for("the follower holding blocks with transactions", || async {
         let chain = follower.chain_watch().await;
-        chain.height() >= STALE_BLOCKS && chain.blocks_with_batches() >= 1
+        chain.height() >= STALE_BLOCKS && chain.blocks_with_txs() >= 1
     })
     .await;
 
-    // Partition: the first producer goes away and the follower's chain stands still.
+    // Partition: the wallet and the first producer go away and the follower's chain stands
+    // still.
+    wallet.shutdown().await;
     first_producer.shutdown().await;
     wait_for("the follower losing its peer", || async {
         follower.handle().num_peers().await.unwrap() == 0
@@ -89,15 +115,20 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_its_batches_retu
             .blocks_by(reward_address(FIRST_PRODUCER)),
         stale_height.0
     );
-    // Some of the batches the follower admitted sit in the stale blocks, not in its pool.
-    assert!(
-        stale_status.producer.pool_size
-            < usize::try_from(stale_status.producer.batches_admitted).unwrap(),
-        "{stale_status}"
-    );
+    // The follower applied the stale blocks: funded accounts spent, and the first producer was
+    // paid for every block.
+    let stale_accounts = funded_accounts(&follower).await;
+    assert!(stale_accounts.iter().any(|record| *record.nonce > 0));
+    let first_reward = follower
+        .handle()
+        .account(reward_address(FIRST_PRODUCER))
+        .await
+        .unwrap();
+    // The constant reward for every block, and the tips of the transactions on top.
+    assert!(*first_reward.balance > BLOCK_REWARD * u128::from(stale_height.0));
 
-    // The second producer mines a heavier chain on its own, without batches.
-    let second_producer = launch(&config(vec![], Some(SECOND_PRODUCER), 0))
+    // The second producer mines a heavier chain on its own, without transactions.
+    let second_producer = launch(&config(vec![], Some(SECOND_PRODUCER)))
         .await
         .unwrap();
     let second_addr = second_producer.handle().local_addr().unwrap();
@@ -105,7 +136,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_its_batches_retu
         second_producer.chain_watch().await.height() >= stale_height.plus(LEAD)
     })
     .await;
-    assert_eq!(second_producer.chain_watch().await.blocks_with_batches(), 0);
+    assert_eq!(second_producer.chain_watch().await.blocks_with_txs(), 0);
 
     // The follower meets the heavier chain and switches to it.
     follower.handle().add_candidate(second_addr).await.unwrap();
@@ -126,11 +157,33 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_its_batches_retu
         );
         assert!(chain.height() > stale_height, "{}", chain.height());
     }
-    // Every batch the follower holds came from the abandoned chain and is back in the pool;
-    // the new chain includes none of them, since nothing announces returned batches.
+    // The stale blocks were reverted, transaction by transaction in reverse order: every
+    // funded account is back at its genesis record, and the first producer's rewards are gone.
+    // The new chain holds no transaction, and nothing announces returned ones, so it stays so.
+    let genesis_record = AccountRecord {
+        balance: Amount(FUNDED_BALANCE),
+        nonce: Nonce(0),
+        definition: None,
+    };
+    assert!(
+        funded_accounts(&follower)
+            .await
+            .iter()
+            .all(|record| *record == genesis_record)
+    );
     assert_eq!(
-        switched_status.producer.pool_size,
-        usize::try_from(switched_status.producer.batches_admitted).unwrap(),
+        follower
+            .handle()
+            .account(reward_address(FIRST_PRODUCER))
+            .await
+            .unwrap(),
+        AccountRecord::default()
+    );
+    // The reverted blocks' transactions are live again: one per sender is back in the pool,
+    // a sender's later ones wait behind it.
+    assert!(switched_status.producer.pool_size >= 1, "{switched_status}");
+    assert!(
+        switched_status.producer.pool_size <= usize::try_from(NUM_FUNDED_ACCOUNTS).unwrap(),
         "{switched_status}"
     );
     assert_eq!(switched_status.producer.blocks_found, 0);

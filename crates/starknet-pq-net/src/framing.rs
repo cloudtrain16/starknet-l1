@@ -5,9 +5,9 @@
 use core::fmt;
 use std::io;
 
-use starknet_pq_p2p::encoding::{Decode, DecodeError, Encode, Reader};
+use ledger_core::{Decode, DecodeError, Encode, Reader, decode_exact};
 use starknet_pq_p2p::message::{Channel, MAX_MESSAGE_BYTES, Message};
-use starknet_pq_p2p::types::NetworkId;
+use starknet_pq_p2p::units::NetworkId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The first bytes of every connection: protocol name and framing version.
@@ -85,9 +85,11 @@ impl Encode for Preamble {
 
 impl Decode for Preamble {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        if reader.read_array::<4>()? != MAGIC {
-            return Err(DecodeError::Invalid {
-                what: "Preamble.magic",
+        let magic = reader.take_array::<4>()?;
+        if magic != MAGIC {
+            return Err(DecodeError::UnknownTag {
+                type_name: "Preamble.magic",
+                tag: magic[0],
             });
         }
         let network = NetworkId::decode_from(reader)?;
@@ -104,7 +106,7 @@ impl Decode for Preamble {
         Ok(Self {
             network,
             channel,
-            session_token: reader.read_array()?,
+            session_token: reader.take_array()?,
         })
     }
 }
@@ -134,7 +136,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) ->
 /// Reads one protocol message.
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, FrameError> {
     let bytes = read_frame(reader, MAX_MESSAGE_BYTES).await?;
-    Ok(Message::decode(&bytes)?)
+    Ok(decode_exact::<Message>(&bytes)?)
 }
 
 /// Writes one protocol message.
@@ -148,13 +150,11 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
 /// Reads the preamble frame.
 pub async fn read_preamble<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Preamble, FrameError> {
     let bytes = read_frame(reader, Preamble::ENCODED_BYTES).await?;
-    match Preamble::decode(&bytes) {
-        Ok(preamble) => Ok(preamble),
-        Err(DecodeError::Invalid {
-            what: "Preamble.magic",
-        }) => Err(FrameError::BadMagic),
-        Err(error) => Err(error.into()),
+    // Another protocol on the port is told apart from a malformed preamble of ours.
+    if bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] != MAGIC {
+        return Err(FrameError::BadMagic);
     }
+    Ok(decode_exact::<Preamble>(&bytes)?)
 }
 
 /// Writes the preamble frame.
@@ -172,7 +172,7 @@ impl Preamble {
 
 #[cfg(test)]
 mod tests {
-    use starknet_pq_p2p::hash::BatchHash;
+    use starknet_pq_p2p::hash::TxHash;
 
     use super::*;
 
@@ -189,19 +189,20 @@ mod tests {
         let bytes = preamble().encode();
         assert_eq!(bytes.len(), Preamble::ENCODED_BYTES);
         assert_eq!(&bytes[..4], &MAGIC);
-        assert_eq!(Preamble::decode(&bytes), Ok(preamble()));
+        assert_eq!(decode_exact::<Preamble>(&bytes), Ok(preamble()));
         let mut wrong_magic = bytes.clone();
         wrong_magic[0] = b'X';
         assert_eq!(
-            Preamble::decode(&wrong_magic),
-            Err(DecodeError::Invalid {
-                what: "Preamble.magic"
+            decode_exact::<Preamble>(&wrong_magic),
+            Err(DecodeError::UnknownTag {
+                type_name: "Preamble.magic",
+                tag: b'X'
             })
         );
         let mut wrong_channel = bytes;
         wrong_channel[12] = 2;
         assert_eq!(
-            Preamble::decode(&wrong_channel),
+            decode_exact::<Preamble>(&wrong_channel),
             Err(DecodeError::UnknownTag {
                 type_name: "Preamble.channel",
                 tag: 2
@@ -213,7 +214,7 @@ mod tests {
     async fn frames_and_messages_round_trip_over_a_duplex() {
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         write_preamble(&mut client, &preamble()).await.unwrap();
-        let message = Message::BatchAnnounce(BatchHash::from([3; 32]));
+        let message = Message::TxAnnounce(vec![TxHash::from([3; 32])]);
         write_message(&mut client, &message).await.unwrap();
         assert_eq!(read_preamble(&mut server).await.unwrap(), preamble());
         assert_eq!(read_message(&mut server).await.unwrap(), message);

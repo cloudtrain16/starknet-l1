@@ -9,14 +9,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use starknet_pq_p2p::hash::{BatchHash, BlockHash};
+use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::message::{Channel, Message};
-use starknet_pq_p2p::node::{Action, Node, NodeMetrics, OwnBlockError};
+use starknet_pq_p2p::node::{Action, Node, NodeMetrics, OwnBlockError, SubmitOutcome};
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
-use starknet_pq_p2p::rules::{ConsensusRules, ProofVerifier};
-use starknet_pq_p2p::store::{ChainTip, Store, StoredHeader};
-use starknet_pq_p2p::types::{Batch, BlockHeader, ExecutionResult, NetworkId, PeerId};
+use starknet_pq_p2p::rules::ConsensusRules;
+use starknet_pq_p2p::storage::{AccountRecord, ChainTip, Storage, StoredHeader};
+use starknet_pq_p2p::transaction::Transaction;
+use starknet_pq_p2p::units::{NetworkId, PeerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -72,6 +74,7 @@ pub enum NodeEvent {
     },
     PeerDisconnected {
         peer: PeerId,
+        addr: SocketAddr,
     },
 }
 
@@ -87,21 +90,28 @@ impl fmt::Display for ServiceStopped {
 
 impl std::error::Error for ServiceStopped {}
 
+/// A warning for an unreachable static peer is repeated every this many failed dials.
+const STATIC_PEER_WARN_EVERY: u32 = 12;
+
 enum Command {
-    SubmitBatch(Batch, oneshot::Sender<bool>),
+    SubmitTransaction(Box<Transaction>, oneshot::Sender<SubmitOutcome>),
+    RebroadcastTransaction(TxHash, oneshot::Sender<bool>),
     OwnBlockFound(
         BlockHeader,
         oneshot::Sender<Result<BlockHash, OwnBlockError>>,
     ),
-    BlockExecuted(BlockHash, ExecutionResult),
     AddCandidate(SocketAddr),
+    AddStaticPeer(SocketAddr),
     Tip(oneshot::Sender<ChainTip>),
     Metrics(oneshot::Sender<NodeMetrics>),
     NumPeers(oneshot::Sender<usize>),
-    HasBatch(BatchHash, oneshot::Sender<bool>),
+    HasTx(TxHash, oneshot::Sender<bool>),
+    Account(Address, oneshot::Sender<AccountRecord>),
     Template(oneshot::Sender<Option<Template>>),
     Header(BlockHash, oneshot::Sender<Option<StoredHeader>>),
+    NumBlockTxs(BlockHash, oneshot::Sender<Option<usize>>),
     PoolSize(oneshot::Sender<usize>),
+    WaitingSize(oneshot::Sender<usize>),
     Shutdown,
 }
 
@@ -143,9 +153,21 @@ impl NodeHandle {
             .map_err(|_| ServiceStopped)
     }
 
-    /// Hands the node a batch, e.g. from the aggregator role; `true` if it is now held.
-    pub async fn submit_batch(&self, batch: Batch) -> Result<bool, ServiceStopped> {
-        self.ask(|reply| Command::SubmitBatch(batch, reply)).await
+    /// Hands the node a transaction locally (a wallet's entry point): verified and placed
+    /// like one fetched from a peer, and announced if it enters the pool.
+    pub async fn submit_transaction(
+        &self,
+        transaction: Transaction,
+    ) -> Result<SubmitOutcome, ServiceStopped> {
+        self.ask(|reply| Command::SubmitTransaction(Box::new(transaction), reply))
+            .await
+    }
+
+    /// Announces a transaction of this node's pool to every pool peer again; `false` if it is
+    /// not in the pool. For the transaction's originator when it is not included after a while.
+    pub async fn rebroadcast_transaction(&self, tx_id: TxHash) -> Result<bool, ServiceStopped> {
+        self.ask(|reply| Command::RebroadcastTransaction(tx_id, reply))
+            .await
     }
 
     /// Reports a header the miner found for the current template.
@@ -157,18 +179,16 @@ impl NodeHandle {
             .await
     }
 
-    /// The executor's state root after `block_hash` and its paid gas.
-    pub async fn block_executed(
-        &self,
-        block_hash: BlockHash,
-        result: ExecutionResult,
-    ) -> Result<(), ServiceStopped> {
-        self.tell(Command::BlockExecuted(block_hash, result)).await
-    }
-
     /// Offers an address to dial, e.g. a bootnode or a discovered peer.
     pub async fn add_candidate(&self, addr: SocketAddr) -> Result<(), ServiceStopped> {
         self.tell(Command::AddCandidate(addr)).await
+    }
+
+    /// Names a peer the operator configured. Unlike a discovered address, it is dialed again
+    /// every few seconds for as long as it is not connected, so the order in which the
+    /// processes of a network start does not matter.
+    pub async fn add_static_peer(&self, addr: SocketAddr) -> Result<(), ServiceStopped> {
+        self.tell(Command::AddStaticPeer(addr)).await
     }
 
     pub async fn tip(&self) -> Result<ChainTip, ServiceStopped> {
@@ -183,15 +203,22 @@ impl NodeHandle {
         self.ask(Command::NumPeers).await
     }
 
-    pub async fn has_batch(&self, batch_hash: BatchHash) -> Result<bool, ServiceStopped> {
-        self.ask(|reply| Command::HasBatch(batch_hash, reply)).await
+    /// Whether the node's tables hold the transaction: in the pool, in a stored block, or held
+    /// for a pending block.
+    pub async fn has_tx(&self, tx_id: TxHash) -> Result<bool, ServiceStopped> {
+        self.ask(|reply| Command::HasTx(tx_id, reply)).await
+    }
+
+    /// The account's balance and nonce at the tip.
+    pub async fn account(&self, address: Address) -> Result<AccountRecord, ServiceStopped> {
+        self.ask(|reply| Command::Account(address, reply)).await
     }
 
     pub async fn template(&self) -> Result<Option<Template>, ServiceStopped> {
         self.ask(Command::Template).await
     }
 
-    /// A fully validated block's header; `None` for an unknown or still pending block.
+    /// A stored block's header; `None` for an unknown or still pending block.
     pub async fn header(
         &self,
         block_hash: BlockHash,
@@ -199,9 +226,23 @@ impl NodeHandle {
         self.ask(|reply| Command::Header(block_hash, reply)).await
     }
 
-    /// Batches in the pool: held, verified and not included by the current chain.
+    /// The number of transactions in a stored block.
+    pub async fn num_block_txs(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<usize>, ServiceStopped> {
+        self.ask(|reply| Command::NumBlockTxs(block_hash, reply))
+            .await
+    }
+
+    /// Transactions in the pool: valid on the tip's state, one per sender.
     pub async fn pool_size(&self) -> Result<usize, ServiceStopped> {
         self.ask(Command::PoolSize).await
+    }
+
+    /// Transactions in the waiting cache.
+    pub async fn waiting_size(&self) -> Result<usize, ServiceStopped> {
+        self.ask(Command::WaitingSize).await
     }
 
     /// Stops the service; peers are dropped.
@@ -251,14 +292,13 @@ fn now_secs() -> u64 {
 }
 
 /// Starts the service around `node`; returns its handle and the task running it.
-pub async fn start<S, V, R, A>(
-    node: Node<S, V, R>,
+pub async fn start<S, R, A>(
+    node: Node<S, R>,
     config: ServiceConfig,
     authenticator: A,
 ) -> io::Result<(NodeHandle, JoinHandle<()>)>
 where
-    S: Store + Send + 'static,
-    V: ProofVerifier + Send + 'static,
+    S: Storage + Send + 'static,
     R: ConsensusRules + Send + 'static,
     A: SessionAuthenticator,
 {
@@ -297,8 +337,8 @@ where
     ))
 }
 
-struct Service<S, V, R, A> {
-    node: Node<S, V, R>,
+struct Service<S, R, A> {
+    node: Node<S, R>,
     config: ServiceConfig,
     manager: PeerManager,
     authenticator: Arc<A>,
@@ -313,10 +353,9 @@ struct Service<S, V, R, A> {
     acceptor: Option<Acceptor>,
 }
 
-impl<S, V, R, A> Service<S, V, R, A>
+impl<S, R, A> Service<S, R, A>
 where
-    S: Store + Send + 'static,
-    V: ProofVerifier + Send + 'static,
+    S: Storage + Send + 'static,
     R: ConsensusRules + Send + 'static,
     A: SessionAuthenticator,
 {
@@ -356,17 +395,21 @@ where
     fn handle_command(&mut self, command: Command) -> bool {
         let now = now_secs();
         match command {
-            Command::SubmitBatch(batch, reply) => {
-                let _ = reply.send(self.node.submit_batch(batch, now));
+            Command::SubmitTransaction(transaction, reply) => {
+                let _ = reply.send(self.node.submit_transaction(*transaction, now));
+            }
+            Command::RebroadcastTransaction(tx_id, reply) => {
+                let _ = reply.send(self.node.rebroadcast_transaction(tx_id));
             }
             Command::OwnBlockFound(header, reply) => {
                 let _ = reply.send(self.node.own_block_found(header, now));
             }
-            Command::BlockExecuted(block_hash, result) => {
-                self.node.block_executed(block_hash, result, now)
-            }
             Command::AddCandidate(addr) => {
                 self.manager.add_candidate(addr, now);
+                self.refill_dials();
+            }
+            Command::AddStaticPeer(addr) => {
+                self.manager.add_static_peer(addr, now);
                 self.refill_dials();
             }
             Command::Tip(reply) => {
@@ -378,8 +421,11 @@ where
             Command::NumPeers(reply) => {
                 let _ = reply.send(self.node.num_peers());
             }
-            Command::HasBatch(batch_hash, reply) => {
-                let _ = reply.send(self.node.store().has_batch(batch_hash));
+            Command::HasTx(tx_id, reply) => {
+                let _ = reply.send(self.node.storage().has_tx(tx_id));
+            }
+            Command::Account(address, reply) => {
+                let _ = reply.send(self.node.account(address));
             }
             Command::Template(reply) => {
                 let _ = reply.send(self.node.template().cloned());
@@ -387,8 +433,15 @@ where
             Command::Header(block_hash, reply) => {
                 let _ = reply.send(self.node.chain().get(block_hash).copied());
             }
+            Command::NumBlockTxs(block_hash, reply) => {
+                let num_txs = self.node.storage().block_txs(block_hash);
+                let _ = reply.send(num_txs.map(|tx_ids| tx_ids.len()));
+            }
             Command::PoolSize(reply) => {
                 let _ = reply.send(self.node.pool().len());
+            }
+            Command::WaitingSize(reply) => {
+                let _ = reply.send(self.node.waiting().len());
             }
             Command::Shutdown => return false,
         }
@@ -467,6 +520,12 @@ where
                 self.register(link);
             }
             LinkEvent::DialFailed { addr, failures } => {
+                // Once at the first failure, then once a minute at the static interval.
+                if self.manager.is_static_peer(addr)
+                    && (failures == 1 || failures % STATIC_PEER_WARN_EVERY == 0)
+                {
+                    warn!(target: "net::service", %addr, attempts = failures, "configured peer unreachable");
+                }
                 self.manager.dial_failed(addr, now, failures)
             }
             LinkEvent::InboundFailed { addr } => self.manager.disconnected(addr, now),
@@ -506,7 +565,7 @@ where
                 tasks,
             },
         );
-        info!(target: "net::service", %peer, addr = %link.addr, direction = ?link.direction, "connected");
+        debug!(target: "net::service", %peer, addr = %link.addr, direction = ?link.direction, "connected");
         let _ = self.events.send(NodeEvent::PeerConnected {
             peer,
             addr: link.addr,
@@ -529,8 +588,9 @@ where
             return false;
         };
         self.manager.disconnected(connected.addr, now_secs());
+        let addr = connected.addr;
         connected.close();
-        let _ = self.events.send(NodeEvent::PeerDisconnected { peer });
+        let _ = self.events.send(NodeEvent::PeerDisconnected { peer, addr });
         true
     }
 

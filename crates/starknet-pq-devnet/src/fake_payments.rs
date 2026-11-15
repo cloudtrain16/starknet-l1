@@ -1,0 +1,82 @@
+//! Fabricated payments for a development network's wallet: small amounts between the accounts
+//! the devnet's genesis funds ([`crate::chain_params`]). They exercise relay, signature
+//! verification, the pool, templates and the executor. The `MAX_FAKE_*` bounds shape the
+//! fabricated payments; they are not protocol values.
+
+use std::sync::Arc;
+
+use starknet_pq_p2p::transaction::{Amount, Transfer, Transfers};
+use starknet_pq_wallet::wallet::Payment;
+
+use crate::chain_params::{BASE_PRICE, FundedAccounts};
+
+/// Amounts are drawn from `1..=MAX_FAKE_AMOUNT`.
+pub const MAX_FAKE_AMOUNT: u64 = 100;
+/// Tips per unit of gas are drawn from `1..=MAX_FAKE_TIP`.
+pub const MAX_FAKE_TIP: u64 = 20;
+/// The highest base price a fabricated payment accepts: twice the devnet's constant one.
+pub const FAKE_MAX_BASE_PRICE: u128 = 2 * BASE_PRICE as u128;
+/// Transactions per minute, at most: one every 10 ms.
+pub const MAX_TXS_PER_MINUTE: u64 = 6_000;
+
+/// A deterministic source of fabricated payments: the payment of an account at a nonce is a
+/// function of the seed, the account and the nonce.
+pub struct FakePayments {
+    accounts: Arc<FundedAccounts>,
+    seed: u64,
+}
+
+impl FakePayments {
+    /// Payments between `accounts`; `seed` picks the amounts, tips and recipients.
+    pub const fn new(accounts: Arc<FundedAccounts>, seed: u64) -> Self {
+        Self { accounts, seed }
+    }
+
+    /// The payment of funded account `account` at `nonce`: one transfer to another funded
+    /// account.
+    pub fn payment(&self, account: usize, nonce: u64) -> Payment {
+        let num_accounts = self.accounts.len() as u64;
+        let mut generator = SplitMix64(
+            self.seed
+                ^ (account as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ nonce.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+        );
+        let recipient = (account as u64 + generator.in_range(1, num_accounts - 1)) % num_accounts;
+        let recipient = usize::try_from(recipient).expect("below the account count");
+        let tip = Amount(u128::from(generator.in_range(1, MAX_FAKE_TIP)));
+        Payment {
+            transfers: Transfers::new(vec![Transfer {
+                recipient: self.accounts.address(recipient),
+                amount: Amount(u128::from(generator.in_range(1, MAX_FAKE_AMOUNT))),
+            }])
+            .expect("one transfer is within the limit"),
+            max_base_price: Amount(FAKE_MAX_BASE_PRICE),
+            tip,
+        }
+    }
+}
+
+/// SplitMix64, the generator of Steele, Lea and Flood (2014); its output is uniform enough
+/// for fabricated amounts and tips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// A value in `min..=max`, with a slight bias towards low values that does not matter
+    /// here.
+    const fn in_range(&mut self, min: u64, max: u64) -> u64 {
+        min + self.next_u64() % (max - min + 1)
+    }
+}
+
+#[cfg(test)]
+#[path = "fake_payments_test.rs"]
+mod fake_payments_test;

@@ -12,27 +12,27 @@ use circuits::wrappers::{U16Wrapper, U32Wrapper};
 use stwo::core::fields::qm31::QM31;
 
 /// Bytes per message word of the in-circuit BLAKE2s.
-pub(crate) const WORD_BYTES: usize = 4;
+pub const WORD_BYTES: usize = 4;
 
 /// A `u32` word wire.
-pub(crate) type Word = U32Wrapper<Var>;
+pub type Word = U32Wrapper<Var>;
 
 /// A byte of a hash preimage: a constant, or a wire whose value is range-checked to `0..256`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Byte {
+pub enum Byte {
     Constant(u8),
     Wire(Var),
 }
 
 /// `bytes` as constants.
-pub(crate) fn constant_bytes(bytes: &[u8]) -> Vec<Byte> {
+pub fn constant_bytes(bytes: &[u8]) -> Vec<Byte> {
     bytes.iter().copied().map(Byte::Constant).collect()
 }
 
 /// Guesses each of `bytes` as a wire range-checked to `0..256`. The byte and 255 minus the byte
 /// are each guessed as a 16-bit value, and their sum is constrained to 255: a byte of 256 or more
 /// would need a complement past `2^16`, which the 16-bit check rejects.
-pub(crate) fn guess_bytes<Value: IValue>(context: &mut Context<Value>, bytes: &[u8]) -> Vec<Byte> {
+pub fn guess_bytes<Value: IValue>(context: &mut Context<Value>, bytes: &[u8]) -> Vec<Byte> {
     let max_byte = context.constant(qm31_from_u32s(255, 0, 0, 0));
     bytes
         .iter()
@@ -53,10 +53,7 @@ fn guess_u16<Value: IValue>(context: &mut Context<Value>, value: u32) -> Var {
 }
 
 /// Guesses each of `values` as a word whose two limbs are range-checked to `0..2^16`.
-pub(crate) fn guess_words<Value: IValue>(
-    context: &mut Context<Value>,
-    values: &[u32],
-) -> Vec<Word> {
+pub fn guess_words<Value: IValue>(context: &mut Context<Value>, values: &[u32]) -> Vec<Word> {
     values
         .iter()
         .map(|value| {
@@ -66,12 +63,12 @@ pub(crate) fn guess_words<Value: IValue>(
 }
 
 /// The constant word `value`.
-pub(crate) fn constant_word<Value: IValue>(context: &mut Context<Value>, value: u32) -> Word {
+pub fn constant_word<Value: IValue>(context: &mut Context<Value>, value: u32) -> Word {
     U32Wrapper::const_u32(context, value)
 }
 
 /// The word with limbs `low` and `high`, each a field element below `2^16`: `low + high · i`.
-pub(crate) fn pack_limbs<Value: IValue>(context: &mut Context<Value>, low: Var, high: Var) -> Word {
+pub fn pack_limbs<Value: IValue>(context: &mut Context<Value>, low: Var, high: Var) -> Word {
     let i = context.constant(qm31_from_u32s(0, 1, 0, 0));
     let high_part = mul(context, high, i);
     U32Wrapper::new_unsafe(add(context, low, high_part))
@@ -79,13 +76,13 @@ pub(crate) fn pack_limbs<Value: IValue>(context: &mut Context<Value>, low: Var, 
 
 /// The word whose value is the field element `value`, below `2^16`: its low limb, with a zero
 /// high limb.
-pub(crate) fn small_word(value: Var) -> Word {
+pub fn small_word(value: Var) -> Word {
     U32Wrapper::new_unsafe(value)
 }
 
 /// The two limbs of `word`, low then high, guessed as range-checked 16-bit wires and constrained
 /// to pack back into `word`.
-pub(crate) fn word_limbs<Value: IValue>(context: &mut Context<Value>, word: Word) -> [Var; 2] {
+pub fn word_limbs<Value: IValue>(context: &mut Context<Value>, word: Word) -> [Var; 2] {
     let value = Value::unpack_u32(&context.get(*word.raw()));
     let low = guess_u16(context, value & 0xffff);
     let high = guess_u16(context, value >> 16);
@@ -95,23 +92,19 @@ pub(crate) fn word_limbs<Value: IValue>(context: &mut Context<Value>, word: Word
 }
 
 /// Constrains `bit` to 0 or 1: in a field, `b · b = b` has no other solution.
-pub(crate) fn assert_bit<Value: IValue>(context: &mut Context<Value>, bit: Var) {
+pub fn assert_bit<Value: IValue>(context: &mut Context<Value>, bit: Var) {
     let square = mul(context, bit, bit);
     eq(context, square, bit);
 }
 
 /// Most bits [`from_bits`] and [`bits`] take: 30. Thirty-one bits would sum to as much as
 /// `2^31 − 1`, the M31 modulus, which is 0, so zero would have two decompositions.
-pub(crate) const MAX_FIELD_BITS: usize = 30;
+pub const MAX_FIELD_BITS: usize = 30;
 
 /// The `num_bits` low bits of the field element `value`, least significant first, each
 /// constrained to 0 or 1, and constrained to sum to `value`: so `value` is below `2^num_bits`.
 /// `num_bits` is at most [`MAX_FIELD_BITS`].
-pub(crate) fn bits<Value: IValue>(
-    context: &mut Context<Value>,
-    value: Var,
-    num_bits: usize,
-) -> Vec<Var> {
+pub fn bits<Value: IValue>(context: &mut Context<Value>, value: Var, num_bits: usize) -> Vec<Var> {
     let number = Value::unpack_u32(&context.get(value));
     let bit_vars: Vec<Var> = (0..num_bits)
         .map(|position| {
@@ -129,7 +122,7 @@ pub(crate) fn bits<Value: IValue>(
 }
 
 /// The 32 bits of `word`, least significant first.
-pub(crate) fn word_bits<Value: IValue>(context: &mut Context<Value>, word: Word) -> Vec<Var> {
+pub fn word_bits<Value: IValue>(context: &mut Context<Value>, word: Word) -> Vec<Var> {
     let [low, high] = word_limbs(context, word);
     let mut word_bits = bits(context, low, 16);
     word_bits.extend(bits(context, high, 16));
@@ -137,7 +130,7 @@ pub(crate) fn word_bits<Value: IValue>(context: &mut Context<Value>, word: Word)
 }
 
 /// `Σ bits[t] · 2^t`, with `bits` least significant first and at most [`MAX_FIELD_BITS`] of them.
-pub(crate) fn from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var]) -> Var {
+pub fn from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var]) -> Var {
     assert!(
         bits.len() <= MAX_FIELD_BITS,
         "a field element holds at most MAX_FIELD_BITS bits here"
@@ -153,7 +146,7 @@ pub(crate) fn from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var
 
 /// The word whose value is `Σ bits[t] · 2^t`, with `bits` least significant first and at most 32
 /// of them.
-pub(crate) fn word_from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var]) -> Word {
+pub fn word_from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var]) -> Word {
     assert!(bits.len() <= 32, "a word holds 32 bits");
     let split = bits.len().min(16);
     let low = from_bits(context, &bits[..split]);
@@ -163,7 +156,7 @@ pub(crate) fn word_from_bits<Value: IValue>(context: &mut Context<Value>, bits: 
 
 /// The four bytes of `word`, little-endian, guessed as range-checked wires and constrained to pack
 /// back into `word`.
-pub(crate) fn word_bytes<Value: IValue>(context: &mut Context<Value>, word: Word) -> Vec<Byte> {
+pub fn word_bytes<Value: IValue>(context: &mut Context<Value>, word: Word) -> Vec<Byte> {
     let value = Value::unpack_u32(&context.get(*word.raw()));
     let bytes = guess_bytes(context, &value.to_le_bytes());
     let packed = word_from_bytes(context, bytes.clone().try_into().expect("four bytes"));
@@ -172,7 +165,7 @@ pub(crate) fn word_bytes<Value: IValue>(context: &mut Context<Value>, word: Word
 }
 
 /// The 32 bytes of a digest, little-endian word by word.
-pub(crate) fn digest_bytes<Value: IValue>(
+pub fn digest_bytes<Value: IValue>(
     context: &mut Context<Value>,
     digest: &HashValue<Var>,
 ) -> Vec<Byte> {
@@ -184,7 +177,7 @@ pub(crate) fn digest_bytes<Value: IValue>(
 }
 
 /// Packs `bytes` into little-endian 32-bit words, the last zero-padded.
-pub(crate) fn words<Value: IValue>(context: &mut Context<Value>, bytes: &[Byte]) -> Vec<Word> {
+pub fn words<Value: IValue>(context: &mut Context<Value>, bytes: &[Byte]) -> Vec<Word> {
     bytes
         .chunks(WORD_BYTES)
         .map(|chunk| {
@@ -196,7 +189,7 @@ pub(crate) fn words<Value: IValue>(context: &mut Context<Value>, bytes: &[Byte])
 }
 
 /// The word of four little-endian bytes.
-pub(crate) fn word_from_bytes<Value: IValue>(
+pub fn word_from_bytes<Value: IValue>(
     context: &mut Context<Value>,
     [byte_0, byte_1, byte_2, byte_3]: [Byte; WORD_BYTES],
 ) -> Word {
@@ -238,37 +231,27 @@ fn wire<Value: IValue>(context: &mut Context<Value>, byte: Byte) -> Var {
 }
 
 /// The in-circuit BLAKE2s of `bytes`.
-pub(crate) fn hash_bytes<Value: IValue>(
-    context: &mut Context<Value>,
-    bytes: &[Byte],
-) -> HashValue<Var> {
+pub fn hash_bytes<Value: IValue>(context: &mut Context<Value>, bytes: &[Byte]) -> HashValue<Var> {
     let message_words = words(context, bytes);
     blake2s_u32s(context, message_words, bytes.len())
 }
 
 /// A BLAKE2s message built from word-aligned runs of words and runs of bytes, so values already
 /// held as words are hashed without splitting them into bytes.
-pub(crate) struct Message {
+#[derive(Default)]
+pub struct Message {
     words: Vec<Word>,
     pending_bytes: Vec<Byte>,
     num_bytes: usize,
 }
 
 impl Message {
-    pub(crate) fn new() -> Self {
-        Self {
-            words: Vec::new(),
-            pending_bytes: Vec::new(),
-            num_bytes: 0,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Appends `bytes`, packing each word as it fills.
-    pub(crate) fn push_bytes<Value: IValue>(
-        &mut self,
-        context: &mut Context<Value>,
-        bytes: &[Byte],
-    ) {
+    pub fn push_bytes<Value: IValue>(&mut self, context: &mut Context<Value>, bytes: &[Byte]) {
         self.num_bytes += bytes.len();
         self.pending_bytes.extend_from_slice(bytes);
         let num_whole = self.pending_bytes.len() / WORD_BYTES * WORD_BYTES;
@@ -278,7 +261,7 @@ impl Message {
     }
 
     /// Appends `words`, which must start on a word boundary.
-    pub(crate) fn push_words(&mut self, words: &[Word]) {
+    pub fn push_words(&mut self, words: &[Word]) {
         assert!(
             self.pending_bytes.is_empty(),
             "words start on a word boundary"
@@ -288,7 +271,7 @@ impl Message {
     }
 
     /// The in-circuit BLAKE2s of the message.
-    pub(crate) fn hash<Value: IValue>(mut self, context: &mut Context<Value>) -> HashValue<Var> {
+    pub fn hash<Value: IValue>(mut self, context: &mut Context<Value>) -> HashValue<Var> {
         let tail = words(context, &self.pending_bytes);
         self.words.extend(tail);
         blake2s_u32s(context, self.words, self.num_bytes)
@@ -296,7 +279,7 @@ impl Message {
 }
 
 /// Constrains `left` and `right` to hold the same words.
-pub(crate) fn assert_equal_words<Value: IValue>(
+pub fn assert_equal_words<Value: IValue>(
     context: &mut Context<Value>,
     left: &[Word],
     right: &[Word],
@@ -309,7 +292,7 @@ pub(crate) fn assert_equal_words<Value: IValue>(
 
 /// Constrains `left` and `right`, words of equal length, to differ in at least one word: the
 /// prover guesses which, as a one-hot selector, and shows the difference there has an inverse.
-pub(crate) fn assert_distinct_words<Value: IValue>(
+pub fn assert_distinct_words<Value: IValue>(
     context: &mut Context<Value>,
     left: &[Word],
     right: &[Word],

@@ -1,7 +1,8 @@
-use starknet_pq_p2p::hash::{BlockHash, Digest, StateRoot};
+use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
-use starknet_pq_p2p::types::{BlockHeader, Height, Target};
+use starknet_pq_p2p::units::{Height, Target};
 
 use super::*;
 
@@ -10,17 +11,15 @@ fn template(target: Target) -> Template {
         height: Height(1),
         header: BlockHeader {
             parent_hash: BlockHash(Digest([1; 32])),
-            batch_list_commitment: Digest([2; 32]),
+            tx_list_commitment: Digest([2; 32]),
             gas: 5,
             base_price: 1,
-            lagged_state_root: StateRoot::from([3; 32]),
-            lagged_paid_gas: 0,
-            reward_address: Digest([4; 32]),
+            reward_address: Address::from([4; 32]),
             timestamp: 1_762_000_000,
             difficulty_target: target,
             nonce: 0,
         },
-        batch_ids: vec![],
+        tx_ids: vec![],
     }
 }
 
@@ -28,6 +27,7 @@ fn rules(target: Target) -> FixedTargetRules {
     FixedTargetRules {
         target,
         base_price: BasePriceRule::constant(1),
+        reward: 1,
     }
 }
 

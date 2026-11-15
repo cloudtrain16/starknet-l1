@@ -4,7 +4,7 @@
 //! `PRF_msg`, `H_msg`, `F`, `H` and `T_l`, and instantiates them with SHA2 or SHAKE (Section 11).
 //! This module implements the algorithms once, over any [`SlhHash`], so the same code runs under a
 //! standard instantiation, checked against the FIPS 205 known-answer vectors, and under the
-//! BLAKE2s instantiation of the `slh_blake2s` module, which a batch circuit can verify cheaply.
+//! BLAKE2s instantiation of the `slh_blake2s` module, which a circuit can verify cheaply.
 //!
 //! The parameters are those of the 128s sets (FIPS 205 Table 2): n = 16, h = 63, d = 7, h' = 9,
 //! a = 12, k = 14, lg_w = 4, m = 30. Function names and numbers follow FIPS 205.

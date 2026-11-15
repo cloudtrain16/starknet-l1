@@ -1,57 +1,60 @@
-//! End to end over localhost (design §2.8): an aggregated batch reaches the batch network but
-//! not a full node, a producer's block reaches every role, and a late joiner syncs the chain
-//! headers-first.
+//! End to end over localhost (design §2.8): a signed transaction reaches the nodes that keep a pool
+//! but not an observer, a producer's block reaches everyone and changes the state the same way
+//! everywhere, and a late joiner syncs the chain headers-first.
 
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use ledger_core::SigningKey;
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
+use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
-use starknet_pq_p2p::hash::{BlockHash, Digest, StateRoot};
-use starknet_pq_p2p::mock_proof_verifier::MockProofVerifier;
-use starknet_pq_p2p::node::Node;
-use starknet_pq_p2p::pool::{AnchorWindow, PoolLimits};
+use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
+use starknet_pq_p2p::merkle::tx_list_root;
+use starknet_pq_p2p::node::{Node, Placement, Refusal, SubmitOutcome};
+use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
-use starknet_pq_p2p::store::MemoryStore;
-use starknet_pq_p2p::types::{
-    Batch, BatchOutput, BlockHeader, Height, NetworkId, ProtocolVersion, Role, Target,
-    TransactionSummary,
+use starknet_pq_p2p::storage::MemoryStorage;
+use starknet_pq_p2p::transaction::{
+    Amount, Nonce, SignatureScheme, Transaction, Transfer, Transfers, TxBody, tx_gas,
 };
+use starknet_pq_p2p::units::{Height, NetworkId, ProtocolVersion, Target};
+use starknet_pq_p2p::waiting::WaitingLimits;
 
 const NETWORK: NetworkId = NetworkId(7);
 const WAIT: Duration = Duration::from_secs(20);
+/// The key of the account the genesis state funds.
+static PAYER: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::ml_dsa_44(&[1; 32]));
+const PAYER_FUNDS: u128 = 1_000_000_000;
+const REWARD: u128 = 1_000_000;
 
 fn genesis() -> BlockHeader {
     BlockHeader {
         parent_hash: BlockHash::default(),
-        batch_list_commitment: Digest::default(),
+        tx_list_commitment: tx_list_root(&[]),
         gas: 0,
         base_price: 1,
-        lagged_state_root: StateRoot::from([0; 32]),
-        lagged_paid_gas: 0,
-        reward_address: Digest::default(),
+        reward_address: Address::default(),
         timestamp: 1_700_000_000,
         difficulty_target: Target::EASIEST,
         nonce: 0,
     }
 }
 
-fn node_config(role: Role, producer: bool) -> NodeConfig {
+fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
     NodeConfig {
         network: NETWORK,
-        role,
+        relay_txs,
         min_version: ProtocolVersion::V1,
         max_version: ProtocolVersion::V1,
         genesis: genesis(),
-        lag: 1_000,
-        anchor_window: AnchorWindow {
-            d_min: 0,
-            d_max: 100,
-        },
-        block_gas_limit: 10_000,
-        gas_max: 10_000,
-        max_batches_per_block: 16,
+        genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
+        signature_scheme: SignatureScheme::MlDsa44,
+        block_gas_limit: 10_000_000,
+        gas_max: 1_000_000,
+        max_txs_per_block: 64,
         max_headers_per_reply: 100,
         max_pending_headers_per_peer: 200,
         max_blocks_in_flight_per_peer: 4,
@@ -59,15 +62,22 @@ fn node_config(role: Role, producer: bool) -> NodeConfig {
         block_interval_secs: 10,
         pending_forget_intervals: 6,
         pool_limits: PoolLimits {
-            max_batches: 100,
+            max_txs: 100,
             max_bytes: 1 << 24,
         },
+        pool_tx_ttl_secs: 3_600,
+        replace_bump_percent: 10,
+        waiting_limits: WaitingLimits {
+            max_txs: 100,
+            ttl_secs: 60,
+        },
+        account_cache_size: 1_024,
         ban_duration_secs: 3_600,
         request_timeout_secs: 5,
         invalid_cache_size: 64,
         known_inventory_size: 256,
         producer: producer.then_some(ProducerConfig {
-            reward_address: Digest([1; 32]),
+            reward_address: Address::from([1; 32]),
             maturity_secs: 0,
             rebuild_interval_secs: 1,
         }),
@@ -78,18 +88,18 @@ fn rules() -> FixedTargetRules {
     FixedTargetRules {
         target: Target::EASIEST,
         base_price: BasePriceRule::constant(1),
+        reward: REWARD,
     }
 }
 
-async fn spawn_node(role: Role, producer: bool) -> NodeHandle {
+async fn spawn_node(relay_txs: bool, producer: bool) -> NodeHandle {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let node = Node::new(
-        node_config(role, producer),
-        MemoryStore::new(),
-        MockProofVerifier,
+        node_config(relay_txs, producer),
+        MemoryStorage::new(),
         rules(),
         now,
     );
@@ -100,15 +110,34 @@ async fn spawn_node(role: Role, producer: bool) -> NodeHandle {
     handle
 }
 
-fn valid_batch(seed: u8, gas: u64, price: u64) -> Batch {
-    let output = BatchOutput::new(
-        Digest([seed; 32]),
-        StateRoot::from([0; 32]),
-        vec![TransactionSummary { gas, price }],
-    )
-    .unwrap();
-    let proof = MockProofVerifier::prove(&output);
-    Batch::new(output, proof).unwrap()
+/// A body of the funded account paying `amount` to `to` at `tip` per unit of gas.
+fn payment_body(nonce: u64, tip: u128, to: Address, amount: u128) -> TxBody {
+    TxBody {
+        sender: PAYER.address(),
+        nonce: Nonce(nonce),
+        max_base_price: Amount(2),
+        tip: Amount(tip),
+        transfers: Transfers::new(vec![Transfer {
+            recipient: to,
+            amount: Amount(amount),
+        }])
+        .unwrap(),
+        definition: None,
+    }
+}
+
+/// `body` signed by the funded account.
+fn signed(body: TxBody) -> Transaction {
+    let authorization = PAYER.authorize_tx(&body.tx_hash()).unwrap();
+    Transaction {
+        body,
+        authorization,
+    }
+}
+
+/// The funded account pays `amount` to `to` at a tip of 2 per unit of gas.
+fn payment(nonce: u64, to: Address, amount: u128) -> Transaction {
+    signed(payment_body(nonce, 2, to, amount))
 }
 
 /// Polls `check` until it returns `true`, failing after [`WAIT`].
@@ -125,40 +154,60 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batches_and_blocks_relay_by_role_and_a_late_joiner_syncs() {
-    let producer = spawn_node(Role::BatchNode, true).await;
-    let batch_node = spawn_node(Role::BatchNode, false).await;
-    let full_node = spawn_node(Role::FullNode, false).await;
+async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
+    let producer = spawn_node(true, true).await;
+    let pool_node = spawn_node(true, false).await;
+    let observer = spawn_node(false, false).await;
     let producer_addr = producer.local_addr().unwrap();
     let mut producer_events = producer.subscribe();
 
-    batch_node.add_candidate(producer_addr).await.unwrap();
-    full_node.add_candidate(producer_addr).await.unwrap();
+    pool_node.add_candidate(producer_addr).await.unwrap();
+    observer.add_candidate(producer_addr).await.unwrap();
     wait_for("connections", || async {
         producer.num_peers().await.unwrap() == 2
-            && batch_node.num_peers().await.unwrap() == 1
-            && full_node.num_peers().await.unwrap() == 1
+            && pool_node.num_peers().await.unwrap() == 1
+            && observer.num_peers().await.unwrap() == 1
     })
     .await;
 
-    // An aggregated batch: announced to the batch node, which fetches and verifies it; the
-    // full node never hears of it.
-    let batch = valid_batch(1, 100, 100);
-    let batch_hash = batch.hash();
-    assert!(producer.submit_batch(batch).await.unwrap());
-    wait_for("batch relay", || async {
-        batch_node.has_batch(batch_hash).await.unwrap()
+    // A transaction: announced to the node with a pool, which fetches and verifies it; the
+    // observer never hears of it.
+    let payee = Address::from([9; 32]);
+    let tx = payment(0, payee, 100);
+    let gas = u128::from(tx_gas(&tx.body));
+    let tx_id = tx.tx_hash();
+    assert_eq!(
+        producer.submit_transaction(tx).await.unwrap(),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    wait_for("transaction relay", || async {
+        pool_node.has_tx(tx_id).await.unwrap()
     })
     .await;
-    assert_eq!(batch_node.pool_size().await.unwrap(), 1);
+    assert_eq!(pool_node.pool_size().await.unwrap(), 1);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!full_node.has_batch(batch_hash).await.unwrap());
+    assert!(!observer.has_tx(tx_id).await.unwrap());
 
-    // The producer's template picks the batch up; mining it (every nonce meets the easiest
-    // target) yields a block announced to both peers, which validate it.
+    // An account has a single live transaction: the sender's next one is refused until the
+    // first is included, and a cheaper one with the same nonce waits aside.
+    let next = payment(1, payee, 5);
+    let next_id = next.tx_hash();
+    assert_eq!(
+        producer.submit_transaction(next.clone()).await.unwrap(),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::NonceAhead))
+    );
+    let cheaper = signed(payment_body(0, 1, payee, 7));
+    assert_eq!(
+        producer.submit_transaction(cheaper).await.unwrap(),
+        SubmitOutcome::Placed(Placement::Waiting)
+    );
+    assert_eq!(producer.waiting_size().await.unwrap(), 1);
+
+    // The producer's template picks the transaction up; mining it (every nonce meets the
+    // easiest target) yields a block announced to both peers, which validate and apply it.
     let template = loop {
         match producer_events.recv().await.unwrap() {
-            NodeEvent::Template(Some(template)) if template.batch_ids == vec![batch_hash] => {
+            NodeEvent::Template(Some(template)) if template.tx_ids == vec![tx_id] => {
                 break template;
             }
             _ => {}
@@ -178,48 +227,67 @@ async fn batches_and_blocks_relay_by_role_and_a_late_joiner_syncs() {
         None
     );
     wait_for("block relay", || async {
-        batch_node.tip().await.unwrap().hash == block_hash
-            && full_node.tip().await.unwrap().hash == block_hash
+        pool_node.tip().await.unwrap().hash == block_hash
+            && observer.tip().await.unwrap().hash == block_hash
     })
     .await;
-    // The full node fetched the batch to validate the block (design §2.8, "a node outside the
-    // batch network"). The block took the batch out of the pools.
-    assert!(full_node.has_batch(batch_hash).await.unwrap());
+    // The observer fetched the transaction to validate the block (design §2.8, "a node
+    // without a pool"). Every node reached the same state by applying the block.
+    assert!(observer.has_tx(tx_id).await.unwrap());
+    for node in [&producer, &pool_node, &observer] {
+        assert_eq!(*node.account(payee).await.unwrap().balance, 100);
+        let payer = node.account(PAYER.address()).await.unwrap();
+        // The gas at the base price of 1 is burned; the gas at the tip of 2 goes to the
+        // producer, with the block reward.
+        assert_eq!(*payer.balance, PAYER_FUNDS - 100 - 3 * gas);
+        assert_eq!(*payer.nonce, 1);
+        let producer_account = node.account(Address::from([1; 32])).await.unwrap();
+        assert_eq!(*producer_account.balance, REWARD + 2 * gas);
+    }
+    // The block took the transaction out of the pools and used its nonce, so the cheaper one
+    // is gone too. Now the wallet sends the next nonce, which is relayed like the first.
     assert_eq!(producer.pool_size().await.unwrap(), 0);
-    assert_eq!(batch_node.pool_size().await.unwrap(), 0);
+    assert_eq!(producer.waiting_size().await.unwrap(), 0);
+    assert_eq!(
+        producer.submit_transaction(next).await.unwrap(),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    wait_for("the next nonce in the pools", || async {
+        pool_node.has_tx(next_id).await.unwrap()
+    })
+    .await;
+    assert_eq!(producer.pool_size().await.unwrap(), 1);
+    assert_eq!(producer.waiting_size().await.unwrap(), 0);
+    assert_eq!(pool_node.pool_size().await.unwrap(), 1);
 
-    // A node joining later learns the chain from the producer: headers first, then the batch.
-    let late = spawn_node(Role::BatchNode, false).await;
+    // A node joining later learns the chain from the producer: headers first, then the
+    // transaction-ID lists, then the transactions.
+    let late = spawn_node(true, false).await;
     late.add_candidate(producer_addr).await.unwrap();
     wait_for("late sync", || async {
         late.tip().await.unwrap().hash == block_hash
     })
     .await;
-    assert!(late.has_batch(batch_hash).await.unwrap());
+    assert!(late.has_tx(tx_id).await.unwrap());
+    assert_eq!(*late.account(payee).await.unwrap().balance, 100);
 
     let metrics = producer.metrics().await.unwrap();
-    assert_eq!(metrics.batches_admitted, 1);
-    assert_eq!(metrics.invalid_proofs, 0);
-    assert_eq!(batch_node.metrics().await.unwrap().proofs_verified, 1);
+    assert_eq!(metrics.txs_pooled, 2);
+    assert_eq!(metrics.invalid_signatures, 0);
+    assert_eq!(pool_node.metrics().await.unwrap().signatures_verified, 2);
     assert_eq!(producer.num_peers().await.unwrap(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn other_network_peers_are_dropped_after_the_handshake() {
-    let node = spawn_node(Role::BatchNode, false).await;
+    let node = spawn_node(true, false).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let mut stranger_config = node_config(Role::BatchNode, false);
+    let mut stranger_config = node_config(true, false);
     stranger_config.network = NetworkId(8);
-    let stranger = Node::new(
-        stranger_config,
-        MemoryStore::new(),
-        MockProofVerifier,
-        rules(),
-        now,
-    );
+    let stranger = Node::new(stranger_config, MemoryStorage::new(), rules(), now);
     // The stranger speaks on our transport network id but claims another in its handshake.
     let (stranger_handle, _task) =
         start(stranger, ServiceConfig::new(NETWORK, None), NoSessionAuth)

@@ -4,31 +4,36 @@
 //! The transport feeds [`Node`] events and carries out the [`Action`]s it emits. Time is passed
 //! in as seconds since the Unix epoch, so the machine is deterministic and testable.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
-use crate::chain::{ChainIndex, Reorg, anchor_heights_along};
+use crate::block::{BlockHeader, RelayedBlock};
+use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
-use crate::hash::{BatchHash, BlockHash, Digest, ProofDigest, StateRoot};
-use crate::merkle::batch_list_root;
-use crate::message::{BatchesReply, GetHeaders, Handshake, MAX_BATCH_IDS_PER_REQUEST, Message};
+use crate::executor::{Executor, StateFailure, TxStateCheck};
+use crate::hash::{Address, AuthorizationDigest, BlockHash, Digest, TxHash};
+use crate::merkle::tx_list_root;
+use crate::message::{
+    BlockTxIds, BlockTxIdsReply, GetHeaders, Handshake, MAX_BLOCKS_PER_TX_IDS_REQUEST,
+    MAX_TX_IDS_PER_ANNOUNCE, MAX_TX_IDS_PER_REQUEST, Message, TxsReply,
+};
 use crate::peer::{Direction, InFlightRequest, Peer};
-use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks, PendingWaits};
-use crate::pool::{BatchPool, PoolEntry};
+use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
+use crate::pool::{PoolEntry, TxPool};
 use crate::producer::{Template, TemplateCandidate, TemplateInputs, build_template};
 use crate::recent::RecentSet;
-use crate::rules::{ConsensusRules, ProofVerifier};
-use crate::store::{ChainTip, Store, StoredHeader, WriteOp};
-use crate::types::{
-    Batch, BlockHeader, ExecutionResult, Height, NetworkId, PeerId, ProtocolVersion, RelayedBlock,
-    Role, Work,
-};
+use crate::rules::ConsensusRules;
+use crate::storage::{AccountRecord, BlockStatus, ChainTip, Storage, StoredHeader, WriteOp};
+use crate::transaction::{Amount, Nonce, Transaction, authorization_digest, size_bytes, tx_gas};
+use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
+use crate::waiting::Waiting;
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
 const FIRST_SEEN_RETENTION: u64 = 64;
 
-/// Why the node closed a connection (design §4.7).
+/// Why the node closed a connection (design §4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisconnectReason {
     WrongNetwork {
@@ -41,22 +46,22 @@ pub enum DisconnectReason {
     DuplicateHandshake,
     /// The peer's IP is banned.
     Banned,
-    /// A header failing its target (design §4.7).
+    /// A header failing its target.
     InvalidProofOfWork,
     /// A header carrying a target other than the one the difficulty rule prescribes.
     WrongTarget,
-    /// The announced batch list does not match the header's commitment.
+    /// A header carrying a base price other than the one computed from its parent.
+    WrongBasePrice,
+    /// The announced transaction list does not match the header's commitment.
     CommitmentMismatch,
-    /// More batches than `max_batches_per_block`.
-    TooManyBatches {
+    /// A transaction ID twice in a block's list.
+    DuplicateTxId,
+    /// More transactions than `max_txs_per_block`.
+    TooManyTxs {
         count: usize,
     },
-    /// A batch hash twice in the block, or one an ancestor within the preceding
-    /// `d_max − d_min` blocks commits to (original design §5.1, the Uniqueness rule; design §4.3 step 3).
-    DuplicateBatch,
-    /// A batch with no transactions, a transaction over `gas_max`, or more gas than a block
-    /// holds (design §4.2 step 4).
-    NeverIncludableBatch,
+    /// A transaction with more gas than `gas_max` (design §4.4 step 4).
+    NeverIncludableTx,
     /// No locator entry on our chain, genesis included: another network (design §3.3).
     UnknownLocator,
     /// A `Headers` reply whose first header has an unknown parent or whose headers do not
@@ -70,7 +75,7 @@ pub enum DisconnectReason {
     },
 }
 
-/// What the transport must do (design §2: what a node sends; §4.7: penalties; §6.5: mining).
+/// What the transport must do (design §2: what a node sends; §4.8: penalties; §6.5: mining).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Send {
@@ -96,50 +101,115 @@ pub enum Action {
 /// Counters the design asks for or that tests read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeMetrics {
-    pub invalid_proofs: u64,
+    pub signatures_verified: u64,
+    pub invalid_signatures: u64,
+    /// Blocks that failed stateless validation.
     pub invalid_blocks: u64,
-    pub batches_admitted: u64,
-    pub batches_refused: u64,
-    pub proofs_verified: u64,
+    /// Blocks that failed state validation, descendants not counted.
+    pub state_invalid_blocks: u64,
+    pub txs_pooled: u64,
+    pub txs_waiting: u64,
+    pub txs_refused: u64,
+    /// Tip changes that disconnected at least one block.
+    pub reorgs: u64,
+}
+
+/// Why a verified transaction is in neither the pool nor the waiting cache (design §4.4
+/// step 5). Never a violation: the peer may be on another tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The public key is not the key of the sender's account.
+    WrongKey,
+    /// The nonce is below the account's: used on this chain.
+    Expired,
+    /// The nonce is above the account's. An account has a single live transaction, the one
+    /// with its next nonce; its wallet sends the following one after that one is included.
+    NonceAhead,
+    BalanceNotCovered,
+    /// The pool is full and the transaction does not beat its lowest tip.
+    PoolFull,
+    WaitingFull,
+}
+
+/// Where a verified transaction ended up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Valid on the tip's state: a candidate for the next block.
+    Pool,
+    /// Not in the pool, but may be valid in another block or on another branch.
+    Waiting,
+    Refused(Refusal),
+}
+
+/// What became of a transaction handed to the node locally ([`Node::submit_transaction`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Placed(Placement),
+    /// Already in a block of the current chain.
+    AlreadyIncluded,
+    InvalidSignature,
+    /// More gas than `gas_max`.
+    NeverIncludable,
 }
 
 /// Why a header reported by the miner was not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnBlockError {
-    /// The node has no template: it is not a producer, is syncing, or lacks a lagged root.
+    /// The node has no template: it is not a producer, or is syncing.
     NoTemplate,
     /// The header is not the current template with a nonce and timestamp.
     NotTheTemplate,
     ProofOfWorkNotMet,
+    /// The block did not join the chain: its state validation failed, which a template built
+    /// from the pool rules out.
+    NotConnected,
 }
 
-/// The outcome of handling a block (an announcement or a synced header).
+/// The outcome of handling a block (an announcement or a synced header with its ID list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockOutcome {
-    /// Already validated, pending or known invalid.
+    /// Already stored, pending or known invalid.
     Known,
-    /// The parent is neither validated nor pending.
+    /// The parent is neither stored nor pending.
     UnknownParent,
     /// Failed a check; the peer was disconnected if the check was a protocol violation.
     Rejected,
-    /// A synced block that the peer's pending cap has no room for: the page stops here and
-    /// resumes once the peer's pending blocks drain (design §3.5, §3.8).
+    /// A synced block that the peer's pending cap has no room for.
     PendingCapReached,
-    /// Pending or validated.
+    /// Pending or stored.
     Accepted,
 }
 
-/// A block fails one of the Gas, Price, Anchor or Lag rules (original design §5.1).
+/// A block fails one of the stateless rules that read its transactions (design §4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockRuleFailure {
-    BasePrice,
     GasAboveLimit,
     GasAboveMax,
     GasMismatch,
     PriceBelowBase,
-    AnchorOutsideWindow,
-    Lag,
-    MissingBatch,
+    DuplicateSender,
+    MissingTx,
+}
+
+/// How far an announced block was relayed (design §2.5 steps 6–7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relay {
+    /// Forwarded to pool peers on arrival: non-pool peers get it once it joins the chain.
+    ForwardedToPoolPeers,
+    /// Not forwarded on arrival: every peer gets it once it joins the chain.
+    NotForwarded,
+}
+
+/// Where a transaction offered to the pool comes from.
+#[derive(Clone, Copy, Debug)]
+struct Offer {
+    /// The peer it came from, which is not announced to.
+    from: Option<PeerId>,
+    /// Whether peers are told if it enters the pool. Not for a transaction returning from a
+    /// reverted block (propagation is one-shot) or one that was in the pool already.
+    announce: bool,
+    /// Its `first_seen` if it enters the pool, and its `received` if it waits.
+    seen: u64,
 }
 
 #[derive(Debug)]
@@ -147,71 +217,82 @@ struct ProducerState {
     template: Option<Template>,
     /// When the last template was emitted.
     last_rebuild: u64,
-    /// A new batch may belong in the template; rebuild at the next allowed time.
+    /// The pool changed; rebuild at the next allowed time.
     dirty: bool,
 }
 
-/// The node state machine. `S` is the store, `V` verifies batch proofs, `R` holds the
-/// consensus rules the protocol defers to.
-pub struct Node<S, V, R> {
+/// The node state machine. `S` is the storage, `R` holds the consensus rules the protocol
+/// defers to.
+pub struct Node<S, R> {
     config: NodeConfig,
-    store: S,
-    verifier: V,
+    storage: S,
     rules: R,
     chain: ChainIndex,
-    pool: BatchPool,
-    /// State root → height of the earliest block it is the state after, on the current chain
-    /// (design §5.2).
-    anchor_heights: HashMap<StateRoot, Height>,
-    /// Block hash → (state root after it, its paid gas), from the executor (design §5.2, E8).
-    lagged_results: HashMap<BlockHash, ExecutionResult>,
+    executor: Executor,
+    pool: TxPool,
+    waiting: Waiting,
     pending: PendingBlocks,
     first_seen_at_height: HashMap<Height, BlockHash>,
+    /// Blocks that failed stateless validation (design §5.2).
     invalid_blocks: RecentSet<BlockHash>,
-    invalid_proofs: RecentSet<(BatchHash, ProofDigest)>,
-    /// Validated side-chain blocks never announced: announced if fork choice switches to them
-    /// (design §2.5 step 8).
-    unannounced: HashSet<BlockHash>,
+    invalid_signatures: RecentSet<(TxHash, AuthorizationDigest)>,
+    /// Announced blocks not yet relayed to everyone (design §2.5 steps 6–7).
+    relay: HashMap<BlockHash, Relay>,
     /// Blocks announced to at least one peer, so that a tip reached by sync is announced once
     /// the node is caught up (design §3.6) and never twice.
     announced: RecentSet<BlockHash>,
-    in_flight: HashMap<BatchHash, InFlightRequest>,
+    in_flight: HashMap<TxHash, InFlightRequest>,
     peers: HashMap<PeerId, Peer>,
     /// IP → `banned_at` (design §5.1, `bans`).
     bans: HashMap<IpAddr, u64>,
-    /// Batches of blocks disconnected in the reorg under way (design §5.2, `returning`).
-    returning: Vec<BatchHash>,
+    /// Transactions of blocks disconnected since the last tip change (design §5.2).
+    returning: Vec<TxHash>,
+    /// Accounts changed by blocks applied or reverted since the last tip change (design §5.2).
+    touched: BTreeSet<Address>,
     producer: Option<ProducerState>,
     metrics: NodeMetrics,
     actions: Vec<Action>,
 }
 
-impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
-    /// Starts a node from `store`, rebuilding every cache (design §5.3 E9), or writes genesis
-    /// on an empty store. `now` is seconds since the Unix epoch.
+impl<S: Storage, R: ConsensusRules> Node<S, R> {
+    /// Starts a node from `storage`, rebuilding every cache (design §5.3 E9), or writes genesis
+    /// and the genesis accounts on an empty storage (design §6.6). `now` is seconds since the
+    /// Unix epoch.
     ///
     /// # Panics
     ///
     /// If `config` fails [`NodeConfig::validate`].
-    pub fn new(config: NodeConfig, mut store: S, verifier: V, rules: R, now: u64) -> Self {
+    pub fn new(config: NodeConfig, mut storage: S, rules: R, now: u64) -> Self {
         config.validate().expect("invalid node config");
-        let chain = match ChainIndex::from_store(&store) {
+        let chain = match ChainIndex::from_storage(&storage) {
             Some(chain) => chain,
             None => {
                 let chain = ChainIndex::new(config.genesis);
                 let tip = chain.tip();
-                store.write(vec![
+                let mut ops = vec![
                     WriteOp::PutBlock {
                         block_hash: tip.hash,
                         stored: StoredHeader {
                             header: config.genesis,
                             height: Height::GENESIS,
                             total_work: tip.total_work,
+                            status: BlockStatus::Stored,
                         },
-                        batch_ids: vec![],
+                        tx_ids: vec![],
                     },
                     WriteOp::ConnectTip { tip },
-                ]);
+                ];
+                ops.extend(config.genesis_accounts.iter().map(|(address, balance)| {
+                    WriteOp::PutAccount {
+                        address: *address,
+                        record: AccountRecord {
+                            balance: Amount(*balance),
+                            nonce: Nonce(0),
+                            definition: None,
+                        },
+                    }
+                }));
+                storage.write(ops);
                 chain
             }
         };
@@ -220,61 +301,66 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             last_rebuild: 0,
             dirty: false,
         });
-        let bans = store
+        let bans = storage
             .bans()
             .into_iter()
             .filter(|(_, banned_at)| banned_at.saturating_add(config.ban_duration_secs) > now)
             .collect();
         let mut node = Self {
-            pool: BatchPool::new(config.pool_limits, config.anchor_window),
+            executor: Executor::new(config.account_cache_size),
+            pool: TxPool::new(config.pool_limits),
+            waiting: Waiting::new(config.waiting_limits),
             invalid_blocks: RecentSet::new(config.invalid_cache_size),
-            invalid_proofs: RecentSet::new(config.invalid_cache_size),
+            invalid_signatures: RecentSet::new(config.invalid_cache_size),
             config,
-            store,
-            verifier,
+            storage,
             rules,
             chain,
-            anchor_heights: HashMap::new(),
-            lagged_results: HashMap::new(),
             pending: PendingBlocks::new(),
             first_seen_at_height: HashMap::new(),
-            unannounced: HashSet::new(),
+            relay: HashMap::new(),
             announced: RecentSet::new(FIRST_SEEN_RETENTION as usize),
             in_flight: HashMap::new(),
             peers: HashMap::new(),
             bans,
             returning: Vec::new(),
+            touched: BTreeSet::new(),
             producer,
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
         };
-        node.anchor_heights = node.main_chain_anchor_heights();
-        for (batch_hash, first_seen) in node.store.pool_members() {
-            let Some(batch) = node.store.batch(batch_hash) else {
-                continue;
-            };
-            let window = node.config.anchor_window;
-            if let Some(entry) =
-                PoolEntry::compute(&batch, &node.anchor_heights, window, first_seen)
-            {
-                node.pool.insert(batch_hash, entry);
+        // The pool: its members are checked against the state again; no proof is verified.
+        let mut members = node.storage.pool_members();
+        members.sort();
+        for (tx_id, first_seen) in members {
+            node.storage
+                .write(vec![WriteOp::DeletePoolMember { tx_id }]);
+            if let Some(transaction) = node.storage.tx(tx_id) {
+                node.place(
+                    transaction,
+                    Offer {
+                        from: None,
+                        announce: false,
+                        seen: first_seen,
+                    },
+                    now,
+                );
             }
         }
-        // Batches held only for pending blocks, which the restart forgot (design §5.3 E9).
+        // Transactions held only for pending blocks, which the restart forgot.
         let orphaned: Vec<WriteOp> = node
-            .store
-            .batch_hashes()
+            .storage
+            .tx_ids()
             .into_iter()
-            .filter(|batch_hash| {
-                !node.pool.contains(*batch_hash)
-                    && node.store.blocks_including(*batch_hash).is_empty()
+            .filter(|tx_id| {
+                !node.pool.contains(*tx_id) && node.storage.blocks_including(*tx_id).is_empty()
             })
-            .map(|batch_hash| WriteOp::DeleteBatch { batch_hash })
+            .map(|tx_id| WriteOp::DeleteTx { tx_id })
             .collect();
         if !orphaned.is_empty() {
-            node.store.write(orphaned);
+            node.storage.write(orphaned);
         }
-        node.tip_changed(false, now);
+        node.tip_changed(true, now);
         node
     }
 
@@ -282,21 +368,25 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         &self.config
     }
 
-    pub const fn store(&self) -> &S {
-        &self.store
+    pub const fn storage(&self) -> &S {
+        &self.storage
     }
 
-    /// Gives the store back, e.g. to restart a node on it (design §5.3 E9).
-    pub fn into_store(self) -> S {
-        self.store
+    /// Gives the storage back, e.g. to restart a node on it (design §5.3 E9).
+    pub fn into_storage(self) -> S {
+        self.storage
     }
 
     pub const fn chain(&self) -> &ChainIndex {
         &self.chain
     }
 
-    pub const fn pool(&self) -> &BatchPool {
+    pub const fn pool(&self) -> &TxPool {
         &self.pool
+    }
+
+    pub const fn waiting(&self) -> &Waiting {
+        &self.waiting
     }
 
     pub const fn pending(&self) -> &PendingBlocks {
@@ -309,6 +399,11 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
 
     pub fn tip(&self) -> ChainTip {
         self.chain.tip()
+    }
+
+    /// The account's record at the tip (design §4.2, `view`).
+    pub fn account(&self, address: Address) -> AccountRecord {
+        self.executor.view(&self.storage, address)
     }
 
     pub fn peer(&self, peer: PeerId) -> Option<&Peer> {
@@ -326,7 +421,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             .and_then(|producer| producer.template.as_ref())
     }
 
-    /// Whether `ip` is banned at `now` (design §4.7).
+    /// Whether `ip` is banned at `now` (design §4.8).
     pub fn is_banned(&self, ip: IpAddr, now: u64) -> bool {
         self.bans
             .get(&ip)
@@ -366,7 +461,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             Message::Handshake(Handshake {
                 version: self.config.max_version,
                 network: self.config.network,
-                role: self.config.role,
+                relay_txs: self.config.relay_txs,
                 tip: tip.hash,
                 work: tip.total_work,
             }),
@@ -393,28 +488,31 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         }
         match message {
             Message::Handshake(_) => unreachable!("handled above"),
-            Message::BatchAnnounce(batch_hash) => self.on_batch_announce(peer, batch_hash, now),
-            Message::GetBatches(batch_ids) => self.on_get_batches(peer, &batch_ids),
-            Message::Batches(reply) => self.on_batches(peer, reply, now),
+            Message::TxAnnounce(tx_ids) => self.on_tx_announce(peer, &tx_ids, now),
+            Message::GetTxs(tx_ids) => self.on_get_txs(peer, &tx_ids),
+            Message::Txs(reply) => self.on_txs(peer, reply, now),
             Message::BlockAnnounce(block) => {
                 self.known(peer, block.hash().0);
                 self.on_block(peer, block, BlockOrigin::Announce, now);
             }
             Message::GetHeaders(request) => self.on_get_headers(peer, &request, now),
-            Message::Headers(blocks) => self.on_headers(peer, blocks, now),
+            Message::Headers(headers) => self.on_headers(peer, headers, now),
+            Message::GetBlockTxIds(block_hashes) => self.on_get_block_tx_ids(peer, &block_hashes),
+            Message::BlockTxIds(reply) => self.on_block_tx_ids(peer, reply, now),
         }
     }
 
-    /// The clock: request timeouts, forgetting pending blocks, template refresh.
+    /// The clock: request timeouts, forgetting pending blocks, the pool's and the waiting
+    /// cache's time limits, template refresh.
     pub fn tick(&mut self, now: u64) {
-        let timed_out: Vec<BatchHash> = self
+        let timed_out: Vec<TxHash> = self
             .in_flight
             .iter()
             .filter(|(_, request)| request.deadline <= now)
-            .map(|(batch_hash, _)| *batch_hash)
+            .map(|(tx_id, _)| *tx_id)
             .collect();
-        for batch_hash in timed_out {
-            self.retry_from_fallback(batch_hash, now);
+        for tx_id in timed_out {
+            self.retry_from_fallback(tx_id, now);
         }
 
         let cutoff = now.saturating_sub(
@@ -428,6 +526,10 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             }
         }
 
+        if self.age_out(now) {
+            self.template_may_change(now);
+        }
+
         if let Some(producer) = &self.producer
             && let Some(producer_config) = self.config.producer
             && now.saturating_sub(producer.last_rebuild) >= producer_config.rebuild_interval_secs
@@ -437,40 +539,56 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         }
     }
 
-    /// The executor reports the state root after `block_hash` and its paid gas (design §5.3
-    /// E8): what a header `L` blocks later commits to.
-    pub fn block_executed(&mut self, block_hash: BlockHash, result: ExecutionResult, now: u64) {
-        self.lagged_results.insert(block_hash, result);
-        let next_height = self.chain.tip().height + 1;
-        if next_height
-            .minus(self.config.lag)
-            .and_then(|height| self.chain.main_chain_at(height))
-            == Some(block_hash)
-        {
-            self.rebuild_template(now, true);
+    /// A transaction handed to the node locally (a wallet's entry point, a test): verified and
+    /// placed like one fetched from a peer, and announced if it enters the pool.
+    pub fn submit_transaction(&mut self, transaction: Transaction, now: u64) -> SubmitOutcome {
+        let tx_id = transaction.tx_hash();
+        if self.pool.contains(tx_id) {
+            return SubmitOutcome::Placed(Placement::Pool);
         }
-        for pending_hash in self.pending.take_waiting_on_root(block_hash) {
-            self.try_validate(pending_hash, now);
+        if self.waiting.contains(tx_id) {
+            return SubmitOutcome::Placed(Placement::Waiting);
         }
+        let offer = Offer {
+            from: None,
+            announce: true,
+            seen: now,
+        };
+        if self.storage.has_tx(tx_id) {
+            return match self.held_only(tx_id) {
+                Some(held) => SubmitOutcome::Placed(self.place(held, offer, now)),
+                None => SubmitOutcome::AlreadyIncluded,
+            };
+        }
+        self.in_flight.remove(&tx_id);
+        if !self.is_includable(&transaction) {
+            return SubmitOutcome::NeverIncludable;
+        }
+        if !self.signature_verifies(&transaction) {
+            return SubmitOutcome::InvalidSignature;
+        }
+        SubmitOutcome::Placed(self.accept_verified(transaction, offer, now))
     }
 
-    /// A batch handed to the node locally, e.g. by the aggregator role: verified and admitted
-    /// like one fetched from a peer, then announced (design §2.2 step 4). Returns whether it
-    /// is now held.
-    pub fn submit_batch(&mut self, batch: Batch, now: u64) -> bool {
-        let batch_hash = batch.hash();
-        if self.store.has_batch(batch_hash) {
-            if let Some(held) = self.held_only(batch_hash) {
-                return self.admit_batch(None, held, now);
-            }
-            return true;
-        }
-        self.in_flight.remove(&batch_hash);
-        self.metrics.proofs_verified += 1;
-        if !self.verifier.verify(&batch) {
+    /// Announces a transaction of this node's pool again, to every pool peer, whether or not
+    /// they were told before. For the transaction's originator (a wallet) when it is not
+    /// included after a while: a peer that holds it ignores the announcement, one that lost it
+    /// fetches it again. Returns whether the transaction is in the pool.
+    pub fn rebroadcast_transaction(&mut self, tx_id: TxHash) -> bool {
+        if !self.pool.contains(tx_id) {
             return false;
         }
-        self.admit_batch(None, batch, now)
+        let mut peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.is_pool_peer())
+            .map(|(id, _)| *id)
+            .collect();
+        peers.sort();
+        for peer in peers {
+            self.send(peer, Message::TxAnnounce(vec![tx_id]));
+        }
+        true
     }
 
     /// The miner found `header` meeting the template's target (design §6.5, "own block found").
@@ -495,28 +613,25 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             header,
             height: template.height,
             total_work: tip.total_work.plus(header.difficulty_target.work()),
+            status: BlockStatus::Stored,
         };
-        self.store.write(vec![WriteOp::PutBlock {
+        self.storage.write(vec![WriteOp::PutBlock {
             block_hash,
             stored,
-            batch_ids: template.batch_ids.clone(),
+            tx_ids: template.tx_ids,
         }]);
         self.chain.insert(block_hash, stored);
         self.first_seen_at_height
             .entry(template.height)
             .or_insert(block_hash);
-        self.announced.insert(block_hash);
-        let block = RelayedBlock {
-            header,
-            batch_ids: template.batch_ids,
-        };
-        for peer in self.handshaken_peers(None) {
-            self.send(peer, Message::BlockAnnounce(block.clone()));
+        // We validated it ourselves: it goes to all peers once it is connected.
+        self.relay.insert(block_hash, Relay::NotForwarded);
+        self.activate_best_chain(now);
+        if self.chain.is_on_main_chain(block_hash) {
+            Ok(block_hash)
+        } else {
+            Err(OwnBlockError::NotConnected)
         }
-        if let Some(reorg) = self.chain.plan_switch(block_hash) {
-            self.apply_reorg(reorg, now);
-        }
-        Ok(block_hash)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -550,7 +665,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             return;
         }
         let state = self.peers.get_mut(&peer).expect("checked above");
-        state.role = Some(handshake.role);
+        state.relay_txs = Some(handshake.relay_txs);
         state.version = Some(agreed);
         state.claimed_tip = Some(handshake.tip);
         state.claimed_work = handshake.work;
@@ -562,213 +677,379 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Batches (design §2.2–2.4, §4.1–4.2, §5.3 E1, E2, E10)
+    // Transactions (design §2.2–2.3, §4.3–4.4, §5.3 E1, E2, E7, E10)
     // ---------------------------------------------------------------------------------------
 
-    fn on_batch_announce(&mut self, peer: PeerId, batch_hash: BatchHash, now: u64) {
-        self.known(peer, batch_hash.0);
-        if self.peers[&peer].role != Some(Role::BatchNode) {
-            return;
-        }
-        if self.store.has_batch(batch_hash) {
-            if let Some(held) = self.held_only(batch_hash) {
-                self.admit_batch(Some(peer), held, now);
-            } else if let Some(announced_by) = self.pool.announced_by_mut(batch_hash) {
-                announced_by.insert(peer);
+    /// Design §4.3. Any peer may announce transactions. An announcement carries transaction
+    /// IDs and nothing else: this only decides which ones to fetch. A transaction's data is
+    /// validated when it arrives ([`Self::on_tx_received`]).
+    fn on_tx_announce(&mut self, peer: PeerId, tx_ids: &[TxHash], now: u64) {
+        let mut wanted = Vec::new();
+        for tx_id in tx_ids {
+            let tx_id = *tx_id;
+            self.known(peer, tx_id.0);
+            if self.is_held(tx_id) {
+                if let Some(announced_by) = self.pool.announced_by_mut(tx_id) {
+                    announced_by.insert(peer);
+                }
+                continue;
             }
-            return;
+            if let Some(request) = self.in_flight.get_mut(&tx_id) {
+                request.add_fallback(peer);
+                continue;
+            }
+            wanted.push(tx_id);
         }
-        if let Some(request) = self.in_flight.get_mut(&batch_hash) {
-            request.add_fallback(peer);
-            return;
-        }
-        self.request_batches(peer, vec![batch_hash], now);
+        self.request_txs(peer, wanted, now);
     }
 
-    fn on_get_batches(&mut self, peer: PeerId, batch_ids: &[BatchHash]) {
-        let mut reply = BatchesReply::default();
-        for batch_hash in batch_ids {
-            match self.store.batch(*batch_hash) {
-                Some(batch) => reply.batches.push(batch),
-                None => reply.not_found.push(*batch_hash),
+    /// Design §2.3: every verified transaction the node holds, from `txs` or from `waiting`.
+    fn on_get_txs(&mut self, peer: PeerId, tx_ids: &[TxHash]) {
+        let mut reply = TxsReply::default();
+        for tx_id in tx_ids {
+            match self.held_tx(*tx_id) {
+                Some(transaction) => reply.txs.push(transaction),
+                None => reply.not_found.push(*tx_id),
             }
         }
-        self.send(peer, Message::Batches(reply));
+        self.send(peer, Message::Txs(reply));
     }
 
-    fn on_batches(&mut self, peer: PeerId, reply: BatchesReply, now: u64) {
-        for batch in reply.batches {
-            if !self.peers.contains_key(&peer) {
-                return;
-            }
-            self.on_batch_received(peer, batch, now);
+    fn on_txs(&mut self, peer: PeerId, reply: TxsReply, now: u64) {
+        // If a transaction gets the peer banned or disconnected, its other requests move to
+        // their fallbacks, and the rest of the reply no longer matches a request to this peer.
+        for transaction in reply.txs {
+            self.on_tx_received(peer, transaction, now);
         }
-        for batch_hash in reply.not_found {
+        for tx_id in reply.not_found {
             if self
                 .in_flight
-                .get(&batch_hash)
+                .get(&tx_id)
                 .is_some_and(|request| request.asked == peer)
             {
-                self.retry_from_fallback(batch_hash, now);
+                self.retry_from_fallback(tx_id, now);
             }
         }
     }
 
-    /// Design §4.2.
-    fn on_batch_received(&mut self, peer: PeerId, batch: Batch, now: u64) {
-        let batch_hash = batch.hash();
+    /// Design §4.4 steps 1–4; step 5 on is [`Self::accept_verified`].
+    fn on_tx_received(&mut self, peer: PeerId, transaction: Transaction, now: u64) {
+        let tx_id = transaction.tx_hash();
         if !self
             .in_flight
-            .get(&batch_hash)
+            .get(&tx_id)
             .is_some_and(|request| request.asked == peer)
         {
             return;
         }
-        self.known(peer, batch_hash.0);
-        if self.store.has_batch(batch_hash) {
-            self.in_flight.remove(&batch_hash);
+        self.known(peer, tx_id.0);
+        if self.storage.has_tx(tx_id) || self.waiting.contains(tx_id) {
+            self.in_flight.remove(&tx_id);
             return;
         }
-        let verdict_key = (batch_hash, batch.proof_digest());
-        let valid = if self.invalid_proofs.contains(&verdict_key) {
-            false
-        } else {
-            self.metrics.proofs_verified += 1;
-            self.verifier.verify(&batch)
-        };
-        if !valid {
+        // Never includable: an honest node never forwards such a transaction.
+        if !self.is_includable(&transaction) {
+            self.in_flight.remove(&tx_id);
+            self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
+            return;
+        }
+        if !self.signature_verifies(&transaction) {
             // E2. Banning forgets the peer, which moves its requests to their fallbacks.
-            self.invalid_proofs.insert(verdict_key);
-            self.metrics.invalid_proofs += 1;
+            self.metrics.invalid_signatures += 1;
             self.ban(peer, now);
             return;
         }
-        self.admit_batch(Some(peer), batch, now);
-    }
-
-    /// A batch stored only for a pending block's validation (design §4.1 step 1): verified,
-    /// but neither in the pool nor in a stored block. Offered to the pool again when it is
-    /// announced, submitted, or its pending block is dropped.
-    fn held_only(&self, batch_hash: BatchHash) -> Option<Batch> {
-        if self.pool.contains(batch_hash) || !self.store.blocks_including(batch_hash).is_empty() {
-            return None;
+        // The Key rule, before anything is kept. The ID covers the body alone, so a payload
+        // signed under another key has the ID of the real transaction: held, it would stand in
+        // for it in every block that lists the ID, and those blocks would fail validation.
+        // No penalty (a state rule); the request moves to the next announcer.
+        if !Executor::key_matches(&transaction) {
+            self.metrics.txs_refused += 1;
+            self.retry_from_fallback(tx_id, now);
+            return;
         }
-        self.store.batch(batch_hash)
-    }
-
-    /// E1 for a batch whose proof verified: the never-includable checks, the hold for the
-    /// pending blocks that list it, pool admission, forwarding and the template. Returns
-    /// whether the batch is now held. A held-only batch offered again starts here with its
-    /// stored copy; the proof is never verified twice.
-    fn admit_batch(&mut self, from: Option<PeerId>, batch: Batch, now: u64) -> bool {
-        let batch_hash = batch.hash();
-        let window = self.config.anchor_window;
-        let entry = PoolEntry::compute(&batch, &self.anchor_heights, window, now)
-            .filter(|entry| entry.gas <= self.config.block_gas_limit)
-            .filter(|_| {
-                batch
-                    .output()
-                    .max_transaction_gas()
-                    .is_none_or(|gas| gas <= self.config.gas_max)
-            });
-        let Some(mut entry) = entry else {
-            if let Some(peer) = from {
-                self.disconnect(peer, DisconnectReason::NeverIncludableBatch, now);
-            }
-            self.in_flight.remove(&batch_hash);
-            return false;
+        self.in_flight.remove(&tx_id);
+        let offer = Offer {
+            from: Some(peer),
+            announce: true,
+            seen: now,
         };
-        self.in_flight.remove(&batch_hash);
-        // A batch a pending block lists is held for that block's validation whatever the pool
-        // rules say (design §4.2 step 6): they judge the current chain, the block its own branch.
-        let held_for_validation = self.pending.lists(batch_hash);
-        let admitted = self
-            .pool
-            .check_admission(&entry, self.chain.tip().height)
-            .is_ok();
-        if !admitted {
-            self.metrics.batches_refused += 1;
-            if !held_for_validation {
-                return false;
-            }
-        }
-        let mut ops = Vec::new();
-        if admitted {
-            for (evicted_hash, _) in self.pool.make_room_for(entry.size_bytes) {
-                self.push_pool_deletion_ops(evicted_hash, &mut ops);
-            }
-            ops.push(WriteOp::PutPoolMember {
-                batch_hash,
-                first_seen: now,
-            });
-        }
-        ops.push(WriteOp::PutBatch { batch });
-        self.store.write(ops);
-        if admitted {
-            if let Some(peer) = from {
-                entry.announced_by.insert(peer);
-            }
-            self.pool.insert(batch_hash, entry);
-            self.metrics.batches_admitted += 1;
-        }
+        self.accept_verified(transaction, offer, now);
+    }
 
-        for block_hash in self.pending.batch_arrived(batch_hash) {
+    /// The stateless limits a transaction must be within to ever be in a block: the network's
+    /// signature scheme, no account definition (not supported in the first version), and at
+    /// most `gas_max` of gas.
+    fn is_includable(&self, transaction: &Transaction) -> bool {
+        transaction.authorization.scheme() == self.config.signature_scheme
+            && transaction.body.definition.is_none()
+            && tx_gas(&transaction.body) <= self.config.gas_max
+    }
+
+    /// The Signature rule (design §4.1): the signature verifies on the transaction hash under
+    /// the public key it comes with. Stateless, so it is checked once, on arrival. That the
+    /// key is the sender's is the Key rule, a state rule the executor checks.
+    fn signature_verifies(&mut self, transaction: &Transaction) -> bool {
+        let verdict_key = (transaction.tx_hash(), authorization_digest(transaction));
+        if self.invalid_signatures.contains(&verdict_key) {
+            return false;
+        }
+        self.metrics.signatures_verified += 1;
+        let authorization = &transaction.authorization;
+        let key_address = authorization.public_key().address();
+        let valid = authorization
+            .verify_tx(&key_address, &transaction.tx_hash())
+            .is_ok();
+        if !valid {
+            self.invalid_signatures.insert(verdict_key);
+        }
+        valid
+    }
+
+    /// E1 for a transaction whose signature verified: the hold for the pending blocks that list
+    /// it, those blocks' validation, and its place against the state.
+    fn accept_verified(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
+        let tx_id = transaction.tx_hash();
+        // Never held for a block: see `on_tx_received`.
+        if !Executor::key_matches(&transaction) {
+            self.metrics.txs_refused += 1;
+            return Placement::Refused(Refusal::WrongKey);
+        }
+        // A transaction a pending block lists is held for that block's validation whatever
+        // happens next (design §4.4 step 5): a competing branch may need it.
+        if self.pending.lists(tx_id) && !self.storage.has_tx(tx_id) {
+            self.storage.write(vec![WriteOp::PutTx {
+                transaction: transaction.clone(),
+            }]);
+        }
+        // The blocks that waited for it go first: if one of them joins the chain, the
+        // transaction is included, and is neither pooled nor announced on its own.
+        for block_hash in self.pending.tx_arrived(tx_id) {
             self.try_validate(block_hash, now);
         }
-
-        // A batch held only for validation reaches peers through the block that lists it.
-        if admitted {
-            for peer in self.batch_node_peers(from, batch_hash.0) {
-                self.send(peer, Message::BatchAnnounce(batch_hash));
-            }
-            self.template_may_change(now);
+        if self.is_included(tx_id) {
+            return Placement::Refused(Refusal::Expired);
         }
-        true
+        self.place(transaction, offer, now)
     }
 
-    /// Sends `GetBatches` for `batch_ids` to `peer`, registering each in `in_flight`; a batch
+    /// Design §4.4 step 5: where a verified transaction goes, judged against the state at the
+    /// tip. An account has a single live transaction, the one with its next free nonce: the
+    /// pool holds it, and same-nonce transactions at a lower tip wait. A nonce ahead is
+    /// refused.
+    fn place(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
+        let tx_id = transaction.tx_hash();
+        if self.pool.contains(tx_id) {
+            return Placement::Pool;
+        }
+        let body = &transaction.body;
+        let sender = body.sender;
+        let placement = match self.executor.check_transaction(&self.storage, &transaction) {
+            TxStateCheck::WrongKey => Placement::Refused(Refusal::WrongKey),
+            TxStateCheck::Expired => Placement::Refused(Refusal::Expired),
+            TxStateCheck::BalanceNotCovered => Placement::Refused(Refusal::BalanceNotCovered),
+            TxStateCheck::NonceAhead { .. } => Placement::Refused(Refusal::NonceAhead),
+            TxStateCheck::Valid => {
+                let tip = *body.tip;
+                let entry = PoolEntry {
+                    sender,
+                    nonce: *body.nonce,
+                    gas: tx_gas(body),
+                    max_base_price: *body.max_base_price,
+                    tip,
+                    size_bytes: size_bytes(&transaction),
+                    first_seen: offer.seen,
+                    announced_by: offer.from.into_iter().collect(),
+                };
+                if let Some(pool_tx) = self.pool.of_sender(sender) {
+                    let pool_tip = self.pool.get(pool_tx).expect("indexed").tip;
+                    let bumped =
+                        pool_tip.saturating_mul(100 + u128::from(self.config.replace_bump_percent));
+                    if tip > pool_tip && tip.saturating_mul(100) >= bumped {
+                        // The replaced transaction is valid too: another producer may put
+                        // it in a block, so it waits.
+                        let replaced = self.storage.tx(pool_tx);
+                        let replaced_entry = self.remove_from_pool(pool_tx);
+                        if let (Some(replaced), Some(replaced_entry)) = (replaced, replaced_entry) {
+                            self.waiting.insert(replaced, replaced_entry.first_seen);
+                        }
+                        self.enter_pool(transaction, entry, offer, now)
+                    } else {
+                        self.wait(transaction, offer.seen)
+                    }
+                } else {
+                    match self.pool.room_for(entry.size_bytes, tip) {
+                        None => Placement::Refused(Refusal::PoolFull),
+                        Some(evicted) => {
+                            // E7: an evicted transaction is dropped, not moved to `waiting`.
+                            let mut ops = Vec::new();
+                            for evicted_tx in evicted {
+                                if self.pool.evict(evicted_tx).is_some() {
+                                    self.push_pool_deletion_ops(evicted_tx, &mut ops);
+                                }
+                            }
+                            if !ops.is_empty() {
+                                self.storage.write(ops);
+                            }
+                            self.enter_pool(transaction, entry, offer, now)
+                        }
+                    }
+                }
+            }
+        };
+        match placement {
+            Placement::Pool => self.metrics.txs_pooled += 1,
+            Placement::Waiting => self.metrics.txs_waiting += 1,
+            Placement::Refused(_) => self.metrics.txs_refused += 1,
+        }
+        placement
+    }
+
+    /// Puts a transaction in the pool: memory, tables, the announcement and the template.
+    fn enter_pool(
+        &mut self,
+        transaction: Transaction,
+        entry: PoolEntry,
+        offer: Offer,
+        now: u64,
+    ) -> Placement {
+        let tx_id = transaction.tx_hash();
+        // In the pool, the copy in `txs` is the one that counts.
+        self.waiting.remove(tx_id);
+        self.storage.write(vec![
+            WriteOp::PutTx { transaction },
+            WriteOp::PutPoolMember {
+                tx_id,
+                first_seen: entry.first_seen,
+            },
+        ]);
+        self.pool.insert(tx_id, entry);
+        if offer.announce {
+            for peer in self.pool_peers(offer.from, tx_id.0) {
+                self.send(peer, Message::TxAnnounce(vec![tx_id]));
+            }
+        }
+        self.template_may_change(now);
+        Placement::Pool
+    }
+
+    fn wait(&mut self, transaction: Transaction, received: u64) -> Placement {
+        if self.waiting.contains(transaction.tx_hash())
+            || self.waiting.insert(transaction, received)
+        {
+            Placement::Waiting
+        } else {
+            Placement::Refused(Refusal::WaitingFull)
+        }
+    }
+
+    /// A verified transaction the node holds: in `txs` or in `waiting`.
+    fn held_tx(&self, tx_id: TxHash) -> Option<Transaction> {
+        self.storage
+            .tx(tx_id)
+            .or_else(|| self.waiting.get(tx_id).cloned())
+    }
+
+    fn is_held(&self, tx_id: TxHash) -> bool {
+        self.storage.has_tx(tx_id) || self.waiting.contains(tx_id)
+    }
+
+    /// A transaction stored only for a pending block or a side-chain block: verified, but
+    /// neither in the pool nor in a block of the current chain. Offered to the pool when it is
+    /// submitted locally.
+    fn held_only(&self, tx_id: TxHash) -> Option<Transaction> {
+        if self.pool.contains(tx_id) || self.is_included(tx_id) {
+            return None;
+        }
+        self.storage.tx(tx_id)
+    }
+
+    /// Whether a block of the current chain includes the transaction.
+    fn is_included(&self, tx_id: TxHash) -> bool {
+        self.storage
+            .blocks_including(tx_id)
+            .into_iter()
+            .any(|block| self.chain.is_on_main_chain(block))
+    }
+
+    /// Removes a transaction from the pool and its rows from the tables.
+    fn remove_from_pool(&mut self, tx_id: TxHash) -> Option<PoolEntry> {
+        let entry = self.pool.remove(tx_id)?;
+        let mut ops = Vec::new();
+        self.push_pool_deletion_ops(tx_id, &mut ops);
+        self.storage.write(ops);
+        Some(entry)
+    }
+
+    /// The writes that take a transaction already removed from the pool off the tables: its
+    /// pool membership, and its data unless a stored block or a pending block references it
+    /// (design §5.1).
+    fn push_pool_deletion_ops(&self, tx_id: TxHash, ops: &mut Vec<WriteOp>) {
+        ops.push(WriteOp::DeletePoolMember { tx_id });
+        if self.storage.blocks_including(tx_id).is_empty() && !self.pending.lists(tx_id) {
+            ops.push(WriteOp::DeleteTx { tx_id });
+        }
+    }
+
+    /// The time limits (design §5.3 E6, Age): `waiting_ttl` and `pool_tx_ttl`. Housekeeping,
+    /// not expiry: a dropped transaction is still valid if another producer includes it.
+    /// Returns whether the pool changed.
+    fn age_out(&mut self, now: u64) -> bool {
+        self.waiting
+            .drop_received_before(now.saturating_sub(self.waiting.limits().ttl_secs));
+        let old = self
+            .pool
+            .first_seen_before(now.saturating_sub(self.config.pool_tx_ttl_secs));
+        for tx_id in &old {
+            self.remove_from_pool(*tx_id);
+        }
+        self.pool.release_eviction_tip_if_room();
+        !old.is_empty()
+    }
+
+    /// Sends `GetTxs` for `tx_ids` to `peer`, registering each in `in_flight`; a transaction
     /// already in flight gets `peer` as a fallback instead.
-    fn request_batches(&mut self, peer: PeerId, batch_ids: Vec<BatchHash>, now: u64) {
-        let mut fresh: Vec<BatchHash> = Vec::new();
-        for batch_hash in batch_ids {
-            if self.store.has_batch(batch_hash) || fresh.contains(&batch_hash) {
+    fn request_txs(&mut self, peer: PeerId, tx_ids: Vec<TxHash>, now: u64) {
+        let mut fresh: Vec<TxHash> = Vec::new();
+        for tx_id in tx_ids {
+            if self.is_held(tx_id) || fresh.contains(&tx_id) {
                 continue;
             }
-            if let Some(request) = self.in_flight.get_mut(&batch_hash) {
+            if let Some(request) = self.in_flight.get_mut(&tx_id) {
                 request.add_fallback(peer);
                 continue;
             }
-            fresh.push(batch_hash);
+            fresh.push(tx_id);
         }
         let deadline = now.saturating_add(self.config.request_timeout_secs);
-        for chunk in fresh.chunks(MAX_BATCH_IDS_PER_REQUEST) {
-            for batch_hash in chunk {
+        for chunk in fresh.chunks(MAX_TX_IDS_PER_REQUEST) {
+            for tx_id in chunk {
                 self.in_flight
-                    .insert(*batch_hash, InFlightRequest::new(peer, deadline));
+                    .insert(*tx_id, InFlightRequest::new(peer, deadline));
             }
-            self.send(peer, Message::GetBatches(chunk.to_vec()));
+            self.send(peer, Message::GetTxs(chunk.to_vec()));
         }
     }
 
     /// Moves a request to its next connected fallback announcer, or drops it (design §5.3
     /// E10).
-    fn retry_from_fallback(&mut self, batch_hash: BatchHash, now: u64) {
-        let Some(request) = self.in_flight.get_mut(&batch_hash) else {
+    fn retry_from_fallback(&mut self, tx_id: TxHash, now: u64) {
+        let Some(request) = self.in_flight.get_mut(&tx_id) else {
             return;
         };
         while let Some(next) = request.fallbacks.pop_front() {
             if self.peers.contains_key(&next) {
                 request.asked = next;
                 request.deadline = now.saturating_add(self.config.request_timeout_secs);
-                self.send(next, Message::GetBatches(vec![batch_hash]));
+                self.send(next, Message::GetTxs(vec![tx_id]));
                 return;
             }
         }
-        self.in_flight.remove(&batch_hash);
+        self.in_flight.remove(&tx_id);
     }
 
     // ---------------------------------------------------------------------------------------
-    // Blocks (design §2.5, §4.3)
+    // Blocks (design §2.5, §4.5)
     // ---------------------------------------------------------------------------------------
 
     fn on_block(
@@ -789,17 +1070,22 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             if !pending.announcers.contains(&peer) {
                 pending.announcers.push(peer);
             }
-            let missing: Vec<BatchHash> = pending.missing.iter().copied().collect();
-            for batch_hash in missing {
-                if let Some(request) = self.in_flight.get_mut(&batch_hash) {
+            let missing: Vec<TxHash> = pending.missing.iter().copied().collect();
+            for tx_id in missing {
+                if let Some(request) = self.in_flight.get_mut(&tx_id) {
                     request.add_fallback(peer);
                 }
             }
             return BlockOutcome::Known;
         }
 
-        // Step 2: unknown parent.
+        // Step 2: unknown parent. A parent that failed stateless validation was never
+        // stored: its child is invalid too, with no penalty.
         let Some(parent) = self.block_view(header.parent_hash) else {
+            if self.invalid_blocks.contains(&header.parent_hash) {
+                self.mark_invalid(block_hash);
+                return BlockOutcome::Rejected;
+            }
             if origin == BlockOrigin::Announce {
                 self.request_headers(peer);
             }
@@ -807,23 +1093,29 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         };
         let height = parent.height + 1;
 
-        // Step 3: cheap header checks; any failure is a protocol violation.
-        if block.batch_ids.len() > self.config.max_batches_per_block {
+        // Step 3: a parent marked invalid makes the block invalid too; no penalty.
+        if parent.status == BlockStatus::StateInvalid {
+            self.mark_invalid(block_hash);
+            return BlockOutcome::Rejected;
+        }
+        // Cheap header checks; any failure is a protocol violation.
+        if block.tx_ids.len() > self.config.max_txs_per_block {
             self.disconnect(
                 peer,
-                DisconnectReason::TooManyBatches {
-                    count: block.batch_ids.len(),
+                DisconnectReason::TooManyTxs {
+                    count: block.tx_ids.len(),
                 },
                 now,
             );
             return BlockOutcome::Rejected;
         }
-        if batch_list_root(&block.batch_ids) != header.batch_list_commitment {
+        if tx_list_root(&block.tx_ids) != header.tx_list_commitment {
             self.disconnect(peer, DisconnectReason::CommitmentMismatch, now);
             return BlockOutcome::Rejected;
         }
-        if self.violates_uniqueness(&block.batch_ids, header.parent_hash) {
-            self.disconnect(peer, DisconnectReason::DuplicateBatch, now);
+        let mut listed: HashSet<TxHash> = HashSet::new();
+        if !block.tx_ids.iter().all(|tx_id| listed.insert(*tx_id)) {
+            self.disconnect(peer, DisconnectReason::DuplicateTxId, now);
             return BlockOutcome::Rejected;
         }
         let expected_target = self
@@ -840,6 +1132,10 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             self.disconnect(peer, DisconnectReason::InvalidProofOfWork, now);
             return BlockOutcome::Rejected;
         }
+        if header.base_price != self.rules.next_base_price(&parent.header) {
+            self.disconnect(peer, DisconnectReason::WrongBasePrice, now);
+            return BlockOutcome::Rejected;
+        }
         let (pending_cap, cap_outcome) = match origin {
             BlockOrigin::Announce => (
                 self.config.max_pending_blocks_per_peer,
@@ -854,57 +1150,66 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             return cap_outcome;
         }
 
-        // Step 4: checks with the batches already held; a failure is invalid, no penalty.
-        let anchor_heights = self.anchor_heights_for(header.parent_hash);
-        if let Err(failure) = self.check_block_rules(
-            &header,
-            &block.batch_ids,
-            height,
-            &anchor_heights,
-            false,
-            &parent.header,
-        ) {
-            debug_assert_ne!(failure, BlockRuleFailure::MissingBatch);
+        // Step 4: checks with the transactions already held; a failure is invalid, no penalty.
+        if let Err(failure) = self.check_block_rules(&header, &block.tx_ids, false) {
+            debug_assert_ne!(failure, BlockRuleFailure::MissingTx);
             self.mark_invalid(block_hash);
             return BlockOutcome::Rejected;
         }
 
-        // Step 5: missing batches.
-        let mut missing: Vec<BatchHash> = Vec::new();
-        for batch_hash in &block.batch_ids {
-            if !self.store.has_batch(*batch_hash) && !missing.contains(batch_hash) {
-                missing.push(*batch_hash);
+        // Step 5: missing transactions. One held only in `waiting` counts as held, and is
+        // written to `txs` now so that it outlives `waiting_ttl` while the block is around.
+        let mut missing: Vec<TxHash> = Vec::new();
+        let mut hold = Vec::new();
+        for tx_id in &block.tx_ids {
+            if self.storage.has_tx(*tx_id) {
+                continue;
             }
+            match self.waiting.get(*tx_id) {
+                Some(transaction) => hold.push(WriteOp::PutTx {
+                    transaction: transaction.clone(),
+                }),
+                None => missing.push(*tx_id),
+            }
+        }
+        if !hold.is_empty() {
+            self.storage.write(hold);
         }
         if origin == BlockOrigin::Announce && !missing.is_empty() {
-            self.request_batches(peer, missing.clone(), now);
+            self.request_txs(peer, missing.clone(), now);
         }
 
-        // Step 6: forward to batch-network peers if first at its height.
+        // Step 6: forward to pool peers if first at its height.
         let mut forwarded = false;
-        if origin == BlockOrigin::Announce && !self.first_seen_at_height.contains_key(&height) {
-            self.first_seen_at_height.insert(height, block_hash);
-            self.announced.insert(block_hash);
-            for other in self.batch_node_peers(Some(peer), block_hash.0) {
-                self.send(other, Message::BlockAnnounce(block.clone()));
+        if origin == BlockOrigin::Announce {
+            if let Entry::Vacant(first_seen) = self.first_seen_at_height.entry(height) {
+                first_seen.insert(block_hash);
+                forwarded = true;
             }
-            forwarded = true;
+            if forwarded {
+                self.announced.insert(block_hash);
+                for other in self.pool_peers(Some(peer), block_hash.0) {
+                    self.send(other, Message::BlockAnnounce(block.clone()));
+                }
+            }
+            self.relay.insert(
+                block_hash,
+                if forwarded {
+                    Relay::ForwardedToPoolPeers
+                } else {
+                    Relay::NotForwarded
+                },
+            );
         }
 
         // Step 7: pending.
         let total_work = parent.total_work.plus(header.difficulty_target.work());
-        let root_of = self
-            .root_ancestor(header.parent_hash, height)
-            .filter(|ancestor| !self.lagged_results.contains_key(ancestor));
-        let waits = PendingWaits {
-            parent_pending: self.pending.contains(header.parent_hash),
-            root_of,
-        };
+        let parent_pending = self.pending.contains(header.parent_hash);
         self.pending.insert(
             block_hash,
             PendingBlock {
                 header,
-                batch_ids: block.batch_ids,
+                tx_ids: block.tx_ids,
                 height,
                 total_work,
                 missing: missing.iter().copied().collect(),
@@ -913,7 +1218,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
                 origin,
                 forwarded,
             },
-            waits,
+            parent_pending,
         );
         if origin == BlockOrigin::Sync
             && let Some(state) = self.peers.get_mut(&peer)
@@ -921,80 +1226,50 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             state.best_header_work = state.best_header_work.max(total_work);
             state.sync_queue.push_back(block_hash);
         }
-        if missing.is_empty() && !waits.parent_pending && waits.root_of.is_none() {
+        if missing.is_empty() && !parent_pending {
             self.try_validate(block_hash, now);
         }
         BlockOutcome::Accepted
     }
 
-    /// Step 9: full validation once nothing is missing; then E3, forwarding to full nodes,
-    /// releasing children and fork choice.
+    /// Step 9: stateless validation completes once nothing is missing; then E3, releasing
+    /// the children, and fork choice with state validation (step 10).
     fn try_validate(&mut self, block_hash: BlockHash, now: u64) {
         let Some(pending) = self.pending.get(block_hash) else {
             return;
         };
-        if !pending.missing.is_empty() || !self.chain.contains(pending.header.parent_hash) {
+        if !pending.missing.is_empty() {
             return;
         }
-        let header = pending.header;
-        let height = pending.height;
-        let batch_ids = pending.batch_ids.clone();
-        let parent = *self.chain.get(header.parent_hash).expect("checked above");
-        let Some(expected) = self.expected_lagged_result(header.parent_hash, height) else {
+        let Some(parent) = self.chain.get(pending.header.parent_hash) else {
             return;
         };
-        let anchor_heights = self.anchor_heights_for(header.parent_hash);
-        let result = self
-            .check_block_rules(
-                &header,
-                &batch_ids,
-                height,
-                &anchor_heights,
-                true,
-                &parent.header,
-            )
-            .and_then(|()| {
-                if header.lagged_result() == expected {
-                    Ok(())
-                } else {
-                    Err(BlockRuleFailure::Lag)
-                }
-            });
-        if result.is_err() {
+        let header = pending.header;
+        let height = pending.height;
+        let tx_ids = pending.tx_ids.clone();
+        let valid = parent.status != BlockStatus::StateInvalid
+            && self.check_block_rules(&header, &tx_ids, true).is_ok();
+        if !valid {
             self.drop_pending_subtree(block_hash, true, now);
             return;
         }
 
-        // E3.
+        // E3: the block reaches the tables. Its state is not validated yet.
         let pending = self.pending.remove(block_hash).expect("present");
         let stored = StoredHeader {
             header,
             height,
             total_work: pending.total_work,
+            status: BlockStatus::Stored,
         };
-        self.store.write(vec![WriteOp::PutBlock {
+        self.storage.write(vec![WriteOp::PutBlock {
             block_hash,
             stored,
-            batch_ids: batch_ids.clone(),
+            tx_ids,
         }]);
         self.chain.insert(block_hash, stored);
 
-        // Forwarded to full nodes only after validation, and only if it was the first block at
-        // its height (design §4.3, the forwarding table); otherwise only after a switch.
-        if pending.origin == BlockOrigin::Announce {
-            if pending.forwarded {
-                let block = RelayedBlock { header, batch_ids };
-                for peer in self.full_node_peers(block_hash.0) {
-                    self.send(peer, Message::BlockAnnounce(block.clone()));
-                }
-            } else {
-                self.unannounced.insert(block_hash);
-            }
-        }
-
-        if let Some(reorg) = self.chain.plan_switch(block_hash) {
-            self.apply_reorg(reorg, now);
-        }
+        self.activate_best_chain(now);
         self.pending_resolved(block_hash, now);
 
         for child in self.pending.take_children(block_hash) {
@@ -1010,60 +1285,54 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             return;
         }
         self.announced.insert(tip.hash);
-        let block = RelayedBlock {
-            header: self.chain.get(tip.hash).expect("tip is stored").header,
-            batch_ids: self.store.block_batches(tip.hash).unwrap_or_default(),
-        };
+        let block = self.relayed(tip.hash);
         for peer in self.handshaken_peers(Some(tip.hash.0)) {
             self.send(peer, Message::BlockAnnounce(block.clone()));
         }
     }
 
-    /// The Gas, Price and Anchor rules of original design §5.1 over the batches held (`require_all`
-    /// false: design §4.3 step 4) or over the whole block (`require_all` true: step 9),
-    /// including the base price the Price rule prescribes.
+    /// A stored block as relayed.
+    fn relayed(&self, block_hash: BlockHash) -> RelayedBlock {
+        RelayedBlock {
+            header: self.chain.get(block_hash).expect("a stored block").header,
+            tx_ids: self.storage.block_txs(block_hash).unwrap_or_default(),
+        }
+    }
+
+    /// The Gas, Price and Sender rules (design §4.1) over the transactions held (`require_all`
+    /// false: §4.5 step 4) or over the whole block (`require_all` true: step 9).
     fn check_block_rules(
         &self,
         header: &BlockHeader,
-        batch_ids: &[BatchHash],
-        height: Height,
-        anchor_heights: &HashMap<StateRoot, Height>,
+        tx_ids: &[TxHash],
         require_all: bool,
-        parent: &BlockHeader,
     ) -> Result<(), BlockRuleFailure> {
-        if header.base_price != self.rules.next_base_price(parent) {
-            return Err(BlockRuleFailure::BasePrice);
-        }
         if header.gas > self.config.block_gas_limit {
             return Err(BlockRuleFailure::GasAboveLimit);
         }
-        let window = self.config.anchor_window;
         let mut gas_sum: u128 = 0;
-        for batch_hash in batch_ids {
-            let Some(batch) = self.store.batch(*batch_hash) else {
+        let mut senders: HashSet<Address> = HashSet::new();
+        for tx_id in tx_ids {
+            let Some(transaction) = self.held_tx(*tx_id) else {
                 if require_all {
-                    return Err(BlockRuleFailure::MissingBatch);
+                    return Err(BlockRuleFailure::MissingTx);
                 }
                 continue;
             };
-            let output = batch.output();
-            gas_sum += output.total_gas();
+            let body = &transaction.body;
+            let gas = tx_gas(body);
+            if gas > self.config.gas_max {
+                return Err(BlockRuleFailure::GasAboveMax);
+            }
+            gas_sum += u128::from(gas);
             if gas_sum > u128::from(header.gas) {
                 return Err(BlockRuleFailure::GasMismatch);
             }
-            for transaction in output.transactions() {
-                if transaction.gas > self.config.gas_max {
-                    return Err(BlockRuleFailure::GasAboveMax);
-                }
-                if transaction.price < header.base_price {
-                    return Err(BlockRuleFailure::PriceBelowBase);
-                }
+            if *body.max_base_price < u128::from(header.base_price) {
+                return Err(BlockRuleFailure::PriceBelowBase);
             }
-            let Some(anchor_height) = anchor_heights.get(&output.anchor()) else {
-                return Err(BlockRuleFailure::AnchorOutsideWindow);
-            };
-            if *anchor_height + window.d_min > height || height >= *anchor_height + window.d_max {
-                return Err(BlockRuleFailure::AnchorOutsideWindow);
+            if !senders.insert(body.sender) {
+                return Err(BlockRuleFailure::DuplicateSender);
             }
         }
         if require_all && gas_sum != u128::from(header.gas) {
@@ -1072,83 +1341,57 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         Ok(())
     }
 
-    /// The Uniqueness rule (original design §5.1): a batch hash twice in `batch_ids`, or one that an
-    /// ancestor within the preceding `d_max − d_min` blocks commits to. Read from the batch-ID
-    /// lists of validated and pending ancestors, so it needs no batch payload (design §4.3
-    /// step 3).
-    fn violates_uniqueness(&self, batch_ids: &[BatchHash], parent_hash: BlockHash) -> bool {
-        let mut seen: HashSet<BatchHash> = HashSet::new();
-        if !batch_ids.iter().all(|batch_hash| seen.insert(*batch_hash)) {
-            return true;
-        }
-        let window = self
-            .config
-            .anchor_window
-            .d_max
-            .saturating_sub(self.config.anchor_window.d_min);
-        let mut current = parent_hash;
-        for _ in 0..window {
-            let Some(view) = self.block_view(current) else {
-                break;
-            };
-            let ancestor_ids = match self.pending.get(current) {
-                Some(pending) => pending.batch_ids.clone(),
-                None => self.store.block_batches(current).unwrap_or_default(),
-            };
-            if ancestor_ids
-                .iter()
-                .any(|batch_hash| seen.contains(batch_hash))
-            {
-                return true;
-            }
-            if view.height == Height::GENESIS {
-                break;
-            }
-            current = view.header.parent_hash;
-        }
-        false
-    }
-
-    /// Records `block_hash` invalid (design §4.3 step 9, invalid branch).
+    /// Records that `block_hash` failed stateless validation (design §4.5 steps 4 and 9).
     fn mark_invalid(&mut self, block_hash: BlockHash) {
+        self.relay.remove(&block_hash);
         if self.invalid_blocks.insert(block_hash) {
             self.metrics.invalid_blocks += 1;
         }
     }
 
     /// Removes a pending block and its pending descendants, marking them invalid if
-    /// `invalid`; otherwise they are merely forgotten (design §4.3 step 8).
+    /// `invalid`; otherwise they are merely forgotten (design §4.5 step 8).
     fn drop_pending_subtree(&mut self, block_hash: BlockHash, invalid: bool, now: u64) {
         let mut released = BTreeSet::new();
         for hash in self.pending.with_descendants(block_hash) {
             if let Some(dropped) = self.pending.remove(hash) {
                 if invalid {
                     self.mark_invalid(hash);
+                } else {
+                    self.relay.remove(&hash);
                 }
-                released.extend(dropped.batch_ids);
+                released.extend(dropped.tx_ids);
                 self.pending_resolved(hash, now);
             }
         }
-        // Design §4.3 step 8: a batch the dropped blocks alone held is offered to the pool
-        // once; refused, its data goes too.
+        // Design §4.5 step 8: a transaction the dropped blocks alone held is offered to the
+        // pool once; refused, its data goes too.
         let mut ops = Vec::new();
-        for batch_hash in released {
-            if self.pending.lists(batch_hash) {
+        for tx_id in released {
+            if self.pending.lists(tx_id)
+                || self.pool.contains(tx_id)
+                || !self.storage.blocks_including(tx_id).is_empty()
+            {
                 continue;
             }
-            let Some(held) = self.held_only(batch_hash) else {
+            let Some(held) = self.storage.tx(tx_id) else {
                 continue;
             };
-            if !self.admit_batch(None, held, now) {
-                ops.push(WriteOp::DeleteBatch { batch_hash });
+            let offer = Offer {
+                from: None,
+                announce: true,
+                seen: now,
+            };
+            if self.place(held, offer, now) != Placement::Pool {
+                ops.push(WriteOp::DeleteTx { tx_id });
             }
         }
         if !ops.is_empty() {
-            self.store.write(ops);
+            self.storage.write(ops);
         }
     }
 
-    /// A pending block was validated or dropped: unblock the sync windows that held it.
+    /// A pending block was stored or dropped: unblock the sync windows that held it.
     fn pending_resolved(&mut self, block_hash: BlockHash, now: u64) {
         let peers: Vec<PeerId> = self
             .peers
@@ -1165,128 +1408,285 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Fork choice and the chain events (design §4.3 step 10, §5.3 E4–E6)
+    // Fork choice, state validation and the chain events (design §4.5 step 10, §4.6,
+    // §5.3 E4–E6, E8)
     // ---------------------------------------------------------------------------------------
 
-    fn apply_reorg(&mut self, reorg: Reorg, now: u64) {
-        let reorged = !reorg.disconnect.is_empty();
-        for block_hash in reorg.disconnect {
-            self.disconnect_block(block_hash);
-        }
-        for block_hash in reorg.connect {
-            self.connect_block(block_hash);
-        }
-        self.tip_changed(reorged, now);
-    }
-
-    /// E5.
-    fn disconnect_block(&mut self, block_hash: BlockHash) {
-        let tip = self.chain.tip();
-        assert_eq!(tip.hash, block_hash, "disconnect: not the tip");
-        self.chain.disconnect_tip();
-        self.store.write(vec![WriteOp::DisconnectTip {
-            new_tip: self.chain.tip(),
-        }]);
-        self.returning
-            .extend(self.store.block_batches(block_hash).unwrap_or_default());
-    }
-
-    /// E4.
-    fn connect_block(&mut self, block_hash: BlockHash) {
-        let batch_ids = self.store.block_batches(block_hash).unwrap_or_default();
-        self.chain.connect(block_hash);
-        let tip = self.chain.tip();
-        let mut ops = vec![WriteOp::ConnectTip { tip }];
-        for batch_hash in batch_ids {
-            if self.pool.remove(batch_hash).is_some() {
-                ops.push(WriteOp::DeletePoolMember { batch_hash });
+    /// Moves the node to the stored chain with the most work that holds no invalid block,
+    /// validating the state of every block it connects (design §4.6). A block that fails is
+    /// marked invalid with its descendants and fork choice runs again over all stored chains;
+    /// it ends because every round marks at least one block.
+    fn activate_best_chain(&mut self, now: u64) {
+        let start = self.chain.tip().hash;
+        let mut moved = false;
+        let mut reorged = false;
+        let mut connected = Vec::new();
+        loop {
+            let best = self.chain.best_block(Some(start));
+            let Some(path) = self.chain.path_to(best) else {
+                break;
+            };
+            reorged |= !path.disconnect.is_empty();
+            moved |= !path.disconnect.is_empty();
+            for block_hash in path.disconnect {
+                self.disconnect_block(block_hash);
+            }
+            let mut failed = false;
+            for block_hash in path.connect {
+                if self.connect_block(block_hash, now) {
+                    connected.push(block_hash);
+                    moved = true;
+                } else {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                break;
             }
         }
-        self.store.write(ops);
-        if self.unannounced.remove(&block_hash) {
-            self.announced.insert(block_hash);
-            let block = RelayedBlock {
-                header: self.chain.get(block_hash).expect("connected").header,
-                batch_ids: self.store.block_batches(block_hash).unwrap_or_default(),
+        if !moved {
+            return;
+        }
+        let new_tip = self.chain.tip().hash != start;
+        if reorged && new_tip {
+            self.metrics.reorgs += 1;
+        }
+        // Design §2.5 step 7, once for the whole switch: a block that joined the chain goes to
+        // non-pool peers if it was forwarded on arrival, to all peers if it was not.
+        for block_hash in connected {
+            if !self.chain.is_on_main_chain(block_hash) {
+                continue;
+            }
+            let Some(relay) = self.relay.remove(&block_hash) else {
+                continue;
             };
-            for peer in self.handshaken_peers(Some(block_hash.0)) {
+            self.announced.insert(block_hash);
+            let block = self.relayed(block_hash);
+            let peers = match relay {
+                Relay::ForwardedToPoolPeers => self.non_pool_peers(block_hash.0),
+                Relay::NotForwarded => self.handshaken_peers(Some(block_hash.0)),
+            };
+            for peer in peers {
                 self.send(peer, Message::BlockAnnounce(block.clone()));
             }
         }
+        self.tip_changed(new_tip, now);
     }
 
-    /// E6.
-    fn tip_changed(&mut self, reorged: bool, now: u64) {
+    /// The transactions of a stored block, in block order.
+    fn block_transactions(&self, block_hash: BlockHash) -> Vec<Transaction> {
+        self.storage
+            .block_txs(block_hash)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tx_id| {
+                self.storage
+                    .tx(tx_id)
+                    .expect("a stored block's transactions are stored")
+            })
+            .collect()
+    }
+
+    /// The accounts a block's application or reversal changes.
+    fn touch(&mut self, header: &BlockHeader, transactions: &[Transaction]) {
+        self.touched.insert(header.reward_address);
+        for transaction in transactions {
+            let body = &transaction.body;
+            self.touched.insert(body.sender);
+            self.touched.extend(
+                body.transfers
+                    .as_slice()
+                    .iter()
+                    .map(|transfer| transfer.recipient),
+            );
+        }
+    }
+
+    /// E5: reverts the tip block and takes it off the current chain.
+    fn disconnect_block(&mut self, block_hash: BlockHash) {
         let tip = self.chain.tip();
-        self.anchor_heights = self.main_chain_anchor_heights();
-        let mut ops = Vec::new();
-        if reorged {
-            let returning = std::mem::take(&mut self.returning);
-            for batch_hash in returning {
-                let included = self
-                    .store
-                    .blocks_including(batch_hash)
-                    .into_iter()
-                    .any(|block| self.chain.is_on_main_chain(block));
-                if included || self.pool.contains(batch_hash) {
-                    continue;
-                }
-                let Some(batch) = self.store.batch(batch_hash) else {
-                    continue;
-                };
-                if let Some(entry) =
-                    PoolEntry::compute(&batch, &self.anchor_heights, self.config.anchor_window, now)
-                {
-                    self.pool.insert(batch_hash, entry);
-                    ops.push(WriteOp::PutPoolMember {
-                        batch_hash,
-                        first_seen: now,
-                    });
-                }
+        assert_eq!(tip.hash, block_hash, "disconnect: not the tip");
+        let header = self
+            .chain
+            .get(block_hash)
+            .expect("the tip is stored")
+            .header;
+        let transactions = self.block_transactions(block_hash);
+        let mut ops = self
+            .executor
+            .revert(&self.storage, &self.rules, &header, &transactions);
+        self.chain.disconnect_tip();
+        ops.push(WriteOp::DisconnectTip {
+            new_tip: self.chain.tip(),
+        });
+        self.storage.write(ops);
+        self.returning
+            .extend(transactions.iter().map(Transaction::tx_hash));
+        self.touch(&header, &transactions);
+    }
+
+    /// E4: applies a stored child of the tip, which is its state validation, and makes it the
+    /// tip. Returns false if the block fails (E8): it is marked invalid with its descendants
+    /// and the state is unchanged.
+    fn connect_block(&mut self, block_hash: BlockHash, now: u64) -> bool {
+        let header = self.chain.get(block_hash).expect("a stored block").header;
+        let transactions = self.block_transactions(block_hash);
+        let applied: Result<Vec<WriteOp>, StateFailure> =
+            self.executor
+                .apply(&self.storage, &self.rules, &header, &transactions);
+        let Ok(mut ops) = applied else {
+            self.state_invalid(block_hash, now);
+            return false;
+        };
+        self.chain.connect(block_hash);
+        ops.push(WriteOp::ConnectTip {
+            tip: self.chain.tip(),
+        });
+        for transaction in &transactions {
+            let tx_id = transaction.tx_hash();
+            if self.pool.remove(tx_id).is_some() {
+                ops.push(WriteOp::DeletePoolMember { tx_id });
+            }
+            self.waiting.remove(tx_id);
+        }
+        self.storage.write(ops);
+        self.touch(&header, &transactions);
+        true
+    }
+
+    /// E8: a block failed state validation. The verdict is permanent: it depends only on the
+    /// block and its ancestors.
+    fn state_invalid(&mut self, block_hash: BlockHash, now: u64) {
+        self.metrics.state_invalid_blocks += 1;
+        let marked = self.chain.mark_invalid(block_hash);
+        self.storage.write(
+            marked
+                .iter()
+                .map(|hash| WriteOp::SetBlockStatus {
+                    block_hash: *hash,
+                    status: BlockStatus::StateInvalid,
+                })
+                .collect(),
+        );
+        for hash in marked {
+            self.relay.remove(&hash);
+            for child in self.pending.take_children(hash) {
+                self.drop_pending_subtree(child, true, now);
             }
         }
-        self.pool.rekey_anchors(&self.anchor_heights);
-        for batch_hash in self.pool.expired(tip.height) {
-            self.delete_pool_batch(batch_hash, &mut ops);
+    }
+
+    /// E6: the chain moved, by one block or by a whole switch. `new_tip` is false when a
+    /// failed switch brought the node back to the tip it started from: the pool is settled
+    /// all the same, but nobody is told of a tip change.
+    fn tip_changed(&mut self, new_tip: bool, now: u64) {
+        let tip = self.chain.tip();
+
+        // Step 1: place again the transactions of every changed account, against the new
+        // state: its pool transaction, its waiting transactions, and its returning
+        // transactions that no block of the new chain includes; together, in nonce order.
+        let mut returning: BTreeMap<Address, Vec<Transaction>> = BTreeMap::new();
+        let mut seen: HashSet<TxHash> = HashSet::new();
+        for tx_id in std::mem::take(&mut self.returning) {
+            if !seen.insert(tx_id) || self.pool.contains(tx_id) || self.is_included(tx_id) {
+                continue;
+            }
+            if let Some(transaction) = self.storage.tx(tx_id) {
+                returning
+                    .entry(transaction.body.sender)
+                    .or_default()
+                    .push(transaction);
+            }
         }
-        let stale_cutoff = now.saturating_sub(
-            self.config
-                .anchor_window
-                .d_max
-                .saturating_mul(self.config.block_interval_secs),
-        );
-        for batch_hash in self.pool.stale_unknown_expiry(stale_cutoff) {
-            self.delete_pool_batch(batch_hash, &mut ops);
+        let mut accounts = std::mem::take(&mut self.touched);
+        accounts.extend(returning.keys().copied());
+        for account in accounts {
+            let returned = returning.remove(&account).unwrap_or_default();
+            self.place_again(account, returned, now);
         }
-        if !ops.is_empty() {
-            self.store.write(ops);
-        }
-        self.pool.release_eviction_price_if_room();
+
+        // Steps 3–4: the time limits.
+        self.age_out(now);
+
         self.first_seen_at_height
             .retain(|height, _| height.plus(FIRST_SEEN_RETENTION) >= tip.height);
-        self.unannounced.retain(|hash| {
-            self.chain
+        let (chain, pending) = (&self.chain, &self.pending);
+        self.relay.retain(|hash, _| {
+            let height = chain
                 .get(*hash)
-                .is_some_and(|stored| stored.height.plus(FIRST_SEEN_RETENTION) >= tip.height)
+                .map(|stored| stored.height)
+                .or_else(|| pending.get(*hash).map(|block| block.height));
+            height.is_some_and(|height| height.plus(FIRST_SEEN_RETENTION) >= tip.height)
         });
-        self.actions.push(Action::TipChanged(tip));
+        if new_tip {
+            self.actions.push(Action::TipChanged(tip));
+        }
         self.rebuild_template(now, true);
     }
 
-    /// Removes a batch from the pool, and its data if no stored block references it.
-    fn delete_pool_batch(&mut self, batch_hash: BatchHash, ops: &mut Vec<WriteOp>) {
-        if self.pool.remove(batch_hash).is_some() {
-            self.push_pool_deletion_ops(batch_hash, ops);
+    /// E6 step 1 for one account.
+    fn place_again(&mut self, account: Address, returned: Vec<Transaction>, now: u64) {
+        let pool_tx = self.pool.of_sender(account);
+        if returned.is_empty() && !self.waiting.has_sender(account) {
+            // The common case: nothing but, at most, a pool transaction.
+            let Some(pool_tx) = pool_tx else {
+                return;
+            };
+            let still_valid = self.storage.tx(pool_tx).is_some_and(|transaction| {
+                self.executor.check_transaction(&self.storage, &transaction) == TxStateCheck::Valid
+            });
+            if still_valid {
+                return;
+            }
         }
-    }
-
-    /// The writes that take a batch already removed from the pool off the disk: its pool
-    /// membership, and its data unless a stored block or a pending block references it
-    /// (design §5.1).
-    fn push_pool_deletion_ops(&self, batch_hash: BatchHash, ops: &mut Vec<WriteOp>) {
-        ops.push(WriteOp::DeletePoolMember { batch_hash });
-        if self.store.blocks_including(batch_hash).is_empty() && !self.pending.lists(batch_hash) {
-            ops.push(WriteOp::DeleteBatch { batch_hash });
+        // (transaction, offer): the pool's own is not announced again, a waiting one is
+        // announced when it enters the pool, a returning one is not (one-shot propagation).
+        let mut offers: Vec<(Transaction, Offer)> = Vec::new();
+        if let Some(pool_tx) = pool_tx {
+            let transaction = self.storage.tx(pool_tx);
+            let entry = self.remove_from_pool(pool_tx);
+            if let (Some(transaction), Some(entry)) = (transaction, entry) {
+                offers.push((
+                    transaction,
+                    Offer {
+                        from: None,
+                        announce: false,
+                        seen: entry.first_seen,
+                    },
+                ));
+            }
+        }
+        for waiting in self.waiting.take_sender(account) {
+            offers.push((
+                waiting.transaction,
+                Offer {
+                    from: None,
+                    announce: true,
+                    seen: waiting.received,
+                },
+            ));
+        }
+        for transaction in returned {
+            offers.push((
+                transaction,
+                Offer {
+                    from: None,
+                    announce: false,
+                    seen: now,
+                },
+            ));
+        }
+        offers.sort_by_key(|(transaction, _)| {
+            let body = &transaction.body;
+            (
+                body.nonce,
+                core::cmp::Reverse(body.tip),
+                transaction.tx_hash(),
+            )
+        });
+        for (transaction, offer) in offers {
+            self.place(transaction, offer, now);
         }
     }
 
@@ -1319,7 +1719,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             self.disconnect(peer, DisconnectReason::UnknownLocator, now);
             return;
         };
-        let blocks: Vec<RelayedBlock> = self
+        let headers: Vec<BlockHeader> = self
             .chain
             .main_chain_after(
                 fork_point,
@@ -1327,73 +1727,131 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
                 self.config.max_headers_per_reply,
             )
             .into_iter()
-            .map(|hash| RelayedBlock {
-                header: self.chain.get(hash).expect("on main chain").header,
-                batch_ids: self.store.block_batches(hash).unwrap_or_default(),
-            })
+            .map(|hash| self.chain.get(hash).expect("on main chain").header)
             .collect();
-        self.send(peer, Message::Headers(blocks));
+        self.send(peer, Message::Headers(headers));
     }
 
-    /// Design §3.5.
-    fn on_headers(&mut self, peer: PeerId, blocks: Vec<RelayedBlock>, now: u64) {
-        {
+    /// Design §2.4: the ID list of every requested block the node stores or holds as pending.
+    fn on_get_block_tx_ids(&mut self, peer: PeerId, block_hashes: &[BlockHash]) {
+        let mut reply = BlockTxIdsReply::default();
+        for block_hash in block_hashes {
+            let tx_ids = self.storage.block_txs(*block_hash).or_else(|| {
+                self.pending
+                    .get(*block_hash)
+                    .map(|pending| pending.tx_ids.clone())
+            });
+            match tx_ids {
+                Some(tx_ids) => reply.blocks.push(BlockTxIds {
+                    block_hash: *block_hash,
+                    tx_ids,
+                }),
+                None => reply.not_found.push(*block_hash),
+            }
+        }
+        self.send(peer, Message::BlockTxIds(reply));
+    }
+
+    /// Headers a peer's sync holds: queued, awaiting their ID lists, or pending blocks.
+    fn sync_backlog(&self, peer: PeerId) -> usize {
+        let queued = self.peers.get(&peer).map_or(0, |state| {
+            state.header_queue.len() + state.tx_ids_in_flight.len()
+        });
+        queued + self.pending.count_from(peer)
+    }
+
+    /// Design §3.5 steps 1–3: the headers must chain from a block we know, and each must
+    /// carry the prescribed target and meet it. They are queued until their transaction-ID
+    /// lists are fetched (step 4).
+    fn on_headers(&mut self, peer: PeerId, headers: Vec<BlockHeader>, now: u64) {
+        // The peer's headers not yet turned into blocks, for the first link and for the
+        // ancestor lookups of the difficulty rule.
+        let mut views: HashMap<BlockHash, StoredHeader> = {
             let state = self.peers.get_mut(&peer).expect("checked by caller");
             if !state.headers_in_flight {
                 return;
             }
             state.headers_in_flight = false;
-        }
-        let full = blocks.len() >= self.config.max_headers_per_reply;
-        let mut previous: Option<BlockHash> = None;
-        let mut last_received: Option<BlockHash> = None;
+            state
+                .header_queue
+                .iter()
+                .chain(&state.tx_ids_in_flight)
+                .chain(&state.last_header)
+                .map(|stored| (stored.header.hash(), *stored))
+                .collect()
+        };
+        let full = headers.len() >= self.config.max_headers_per_reply;
+        let cap = self.config.max_pending_headers_per_peer;
+        let mut previous: Option<StoredHeader> = None;
+        let mut last_received: Option<StoredHeader> = None;
         let mut cap_reached = false;
-        for block in blocks {
-            let linked = match previous {
-                Some(previous_hash) => block.header.parent_hash == previous_hash,
-                None => self.block_view(block.header.parent_hash).is_some(),
+        for header in headers {
+            let parent = match previous {
+                Some(previous) => {
+                    (header.parent_hash == previous.header.hash()).then_some(previous)
+                }
+                None => views
+                    .get(&header.parent_hash)
+                    .copied()
+                    .or_else(|| self.block_view(header.parent_hash)),
             };
-            if !linked {
+            let Some(parent) = parent else {
                 self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
                 return;
-            }
-            previous = Some(block.hash());
-            self.known(peer, block.hash().0);
-            match self.on_block(peer, block, BlockOrigin::Sync, now) {
-                BlockOutcome::Rejected => break,
-                BlockOutcome::PendingCapReached => {
-                    cap_reached = true;
-                    break;
-                }
-                BlockOutcome::UnknownParent => {
-                    self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
-                    return;
-                }
-                BlockOutcome::Known | BlockOutcome::Accepted => {}
-            }
-            if !self.peers.contains_key(&peer) {
+            };
+            let expected_target = self.rules.next_target(&parent, &|hash| {
+                views.get(&hash).copied().or_else(|| self.block_view(hash))
+            });
+            if header.difficulty_target != expected_target {
+                self.disconnect(peer, DisconnectReason::WrongTarget, now);
                 return;
             }
-            last_received = previous;
+            if !header
+                .difficulty_target
+                .is_met_by(&self.rules.pow_hash(&header))
+            {
+                self.disconnect(peer, DisconnectReason::InvalidProofOfWork, now);
+                return;
+            }
+            let block_hash = header.hash();
+            let view = StoredHeader {
+                header,
+                height: parent.height + 1,
+                total_work: parent.total_work.plus(header.difficulty_target.work()),
+                status: BlockStatus::Stored,
+            };
+            views.insert(block_hash, view);
+            previous = Some(view);
+            self.known(peer, block_hash.0);
+            let known = self.chain.contains(block_hash)
+                || self.pending.contains(block_hash)
+                || self.invalid_blocks.contains(&block_hash);
+            if !known && self.sync_backlog(peer) >= cap {
+                cap_reached = true;
+                break;
+            }
+            let state = self.peers.get_mut(&peer).expect("still connected");
+            state.best_header_work = state.best_header_work.max(view.total_work);
+            if !known {
+                state.header_queue.push_back(view);
+            }
+            last_received = Some(view);
         }
-        if let Some(last) = last_received {
-            self.peers
-                .get_mut(&peer)
-                .expect("still connected")
-                .last_header = Some(last);
+        let state = self.peers.get_mut(&peer).expect("still connected");
+        if last_received.is_some() {
+            state.last_header = last_received;
         }
         if cap_reached {
-            // The rest of the page is asked for again from the last accepted header once the
-            // pending blocks drain (`schedule_sync`); the peer is not synced yet.
-            self.peers
-                .get_mut(&peer)
-                .expect("still connected")
-                .headers_paused = true;
+            // The rest is asked for again from the last accepted header once the backlog
+            // drains (`schedule_sync`); the peer is not synced yet.
+            state.headers_paused = true;
         } else if full && let Some(last) = last_received {
-            if self.pending.count_from(peer) < self.config.max_pending_headers_per_peer {
-                let state = self.peers.get_mut(&peer).expect("still connected");
-                state.headers_in_flight = true;
-                let locator = self.chain.locator_from(last);
+            if self.sync_backlog(peer) < cap {
+                let locator = self.chain.locator_from(last.header.hash());
+                self.peers
+                    .get_mut(&peer)
+                    .expect("still connected")
+                    .headers_in_flight = true;
                 self.send(
                     peer,
                     Message::GetHeaders(GetHeaders {
@@ -1408,7 +1866,8 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
                     .headers_paused = true;
             }
         } else {
-            let state = self.peers.get_mut(&peer).expect("still connected");
+            // The peer's tip is reached: its header chain must hold the work it claimed
+            // (design §3.8).
             state.headers_synced = true;
             let best = state.best_header_work.max(self.chain.tip().total_work);
             if state.claimed_work > best {
@@ -1424,13 +1883,97 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         self.schedule_sync(peer, now);
     }
 
-    /// Requests batches block by block for the peer's synced headers (design §3.5 step 4),
-    /// and resumes a paused header sync once pending blocks drained.
+    /// Design §3.5 step 4, first half: the transaction-ID lists of synced headers. Each block
+    /// is then handled like an announced one, in chain order.
+    fn on_block_tx_ids(&mut self, peer: PeerId, reply: BlockTxIdsReply, now: u64) {
+        let mut expected = {
+            let state = self.peers.get_mut(&peer).expect("checked by caller");
+            std::mem::take(&mut state.tx_ids_in_flight)
+        };
+        if expected.is_empty() {
+            return;
+        }
+        let mut lists: HashMap<BlockHash, Vec<TxHash>> = reply
+            .blocks
+            .into_iter()
+            .map(|block| (block.block_hash, block.tx_ids))
+            .collect();
+        while let Some(queued) = expected.pop_front() {
+            let header = queued.header;
+            let Some(tx_ids) = lists.remove(&header.hash()) else {
+                // The peer no longer holds the block: its chain changed. Start over from our
+                // locator.
+                self.abandon_header_queue(peer);
+                self.request_headers(peer);
+                break;
+            };
+            match self.on_block(
+                peer,
+                RelayedBlock { header, tx_ids },
+                BlockOrigin::Sync,
+                now,
+            ) {
+                BlockOutcome::Known | BlockOutcome::Accepted => {}
+                BlockOutcome::Rejected => {
+                    // Its descendants cannot be valid either.
+                    self.abandon_header_queue(peer);
+                    break;
+                }
+                BlockOutcome::PendingCapReached => {
+                    if let Some(state) = self.peers.get_mut(&peer) {
+                        expected.push_front(queued);
+                        while let Some(queued) = expected.pop_back() {
+                            state.header_queue.push_front(queued);
+                        }
+                    }
+                    break;
+                }
+                BlockOutcome::UnknownParent => {
+                    self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
+                    return;
+                }
+            }
+            if !self.peers.contains_key(&peer) {
+                return;
+            }
+        }
+        self.schedule_sync(peer, now);
+    }
+
+    /// Forgets the headers queued from a peer's sync.
+    fn abandon_header_queue(&mut self, peer: PeerId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.header_queue.clear();
+            state.tx_ids_in_flight.clear();
+            state.headers_paused = false;
+            state.last_header = None;
+        }
+    }
+
+    /// Drives a peer's sync: requests the ID lists of queued headers, then transactions block
+    /// by block (design §3.5 step 4), and resumes a paused header sync once the backlog
+    /// drained. Every caller is a step of the peer's sync, so a peer found idle here has just
+    /// finished it.
     fn schedule_sync(&mut self, peer: PeerId, now: u64) {
         let Some(state) = self.peers.get(&peer) else {
             return;
         };
-        let was_syncing = state.is_syncing();
+        let cap = self.config.max_pending_headers_per_peer;
+
+        // Transaction-ID lists, one request at a time.
+        if state.tx_ids_in_flight.is_empty()
+            && !state.header_queue.is_empty()
+            && self.pending.count_from(peer) < cap
+        {
+            let state = self.peers.get_mut(&peer).expect("checked above");
+            let count = state.header_queue.len().min(MAX_BLOCKS_PER_TX_IDS_REQUEST);
+            let batch: Vec<StoredHeader> = state.header_queue.drain(..count).collect();
+            let block_hashes = batch.iter().map(|queued| queued.header.hash()).collect();
+            state.tx_ids_in_flight.extend(batch);
+            self.send(peer, Message::GetBlockTxIds(block_hashes));
+        }
+
+        // Transactions, block by block.
         loop {
             let state = self.peers.get_mut(&peer).expect("checked above");
             if state.sync_in_flight.len() >= self.config.max_blocks_in_flight_per_peer {
@@ -1442,24 +1985,25 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             let Some(pending) = self.pending.get(block_hash) else {
                 continue;
             };
-            let missing: Vec<BatchHash> = pending.missing.iter().copied().collect();
+            let missing: Vec<TxHash> = pending.missing.iter().copied().collect();
             if missing.is_empty() {
                 continue;
             }
             state.sync_in_flight.insert(block_hash);
-            self.request_batches(peer, missing, now);
+            self.request_txs(peer, missing, now);
         }
+
         if self
             .peers
             .get(&peer)
             .is_some_and(|state| state.headers_paused)
-            && self.pending.count_from(peer) < self.config.max_pending_headers_per_peer
+            && self.sync_backlog(peer) < cap
         {
             let state = self.peers.get_mut(&peer).expect("checked above");
             state.headers_paused = false;
             let locator = state.last_header.map_or_else(
                 || self.chain.locator(),
-                |last| self.chain.locator_from(last),
+                |last| self.chain.locator_from(last.header.hash()),
             );
             state.headers_in_flight = true;
             self.send(
@@ -1470,12 +2014,11 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
                 }),
             );
         }
-        if was_syncing
-            && self
-                .peers
-                .get(&peer)
-                .is_some_and(|state| !state.is_syncing())
-        {
+
+        let Some(state) = self.peers.get(&peer) else {
+            return;
+        };
+        if !state.is_syncing() {
             if self.is_synced() {
                 self.announce_tip_once();
             }
@@ -1484,11 +2027,11 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Block production (design §6.5)
+    // Block production (design §6)
     // ---------------------------------------------------------------------------------------
 
-    /// A batch arrived or left: rebuild now if allowed, else at the next tick (design §6.5,
-    /// at most once per rebuild interval).
+    /// The pool changed: rebuild now if allowed, else at the next tick (design §6.5, at most
+    /// once per rebuild interval).
     fn template_may_change(&mut self, now: u64) {
         let Some(producer_config) = self.config.producer else {
             return;
@@ -1503,7 +2046,7 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         }
     }
 
-    /// Builds the next template and emits it if it changed, or if `force` (a new tip, root or
+    /// Builds the next template and emits it if it changed, or if `force` (a new tip or
     /// timestamp). Emits `Template(None)` when mining must stop.
     fn rebuild_template(&mut self, now: u64, force: bool) {
         let Some(producer_config) = self.config.producer else {
@@ -1514,48 +2057,43 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         };
         let previous = producer.template.clone();
         let tip = self.chain.tip();
-        let next_height = tip.height + 1;
-        let lagged = self
-            .expected_lagged_result(tip.hash, next_height)
-            .filter(|_| self.is_synced());
-        let template = if let Some(lagged) = lagged {
+        let template = self.is_synced().then(|| {
             let tip_header = self.chain.get(tip.hash).expect("tip is stored");
             let base_price = self.rules.next_base_price(&tip_header.header);
             let target = self
                 .rules
                 .next_target(tip_header, &|hash| self.chain.get(hash).copied());
+            // Design §6.2: pool transactions that are mature and priced at or above the base
+            // price. Each is valid on the tip's state and the pool has one per sender, so any
+            // selection is a valid block.
             let mature_before = now.saturating_sub(producer_config.maturity_secs);
             let candidates: Vec<TemplateCandidate> = self
                 .pool
-                .eligible(next_height, base_price)
-                .into_iter()
-                .filter_map(|batch_hash| {
-                    let entry = self.pool.get(batch_hash)?;
-                    (entry.first_seen <= mature_before).then_some(TemplateCandidate {
-                        batch_hash,
-                        gas: entry.gas,
-                        pool_price: entry.pool_price,
-                        expires_at: entry.expires_at?,
-                    })
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.max_base_price >= u128::from(base_price)
+                        && entry.first_seen <= mature_before
+                })
+                .map(|(tx_id, entry)| TemplateCandidate {
+                    tx_id: *tx_id,
+                    gas: entry.gas,
+                    tip: entry.tip,
+                    first_seen: entry.first_seen,
                 })
                 .collect();
-            Some(build_template(
+            build_template(
                 TemplateInputs {
                     parent: tip,
                     base_price,
                     target,
-                    lagged_state_root: lagged.state_root,
-                    lagged_paid_gas: lagged.paid_gas,
                     timestamp: now,
                     block_gas_limit: self.config.block_gas_limit,
-                    max_batches: self.config.max_batches_per_block,
+                    max_txs: self.config.max_txs_per_block,
                     reward_address: producer_config.reward_address,
                 },
                 candidates,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         let changed = match (&previous, &template) {
             (None, None) => false,
             (Some(old), Some(new)) => !old.same_block(new),
@@ -1571,10 +2109,10 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Branch lookups
+    // Lookups
     // ---------------------------------------------------------------------------------------
 
-    /// A validated or pending block as a header with height and work.
+    /// A stored or pending block as a header with height and work.
     fn block_view(&self, block_hash: BlockHash) -> Option<StoredHeader> {
         if let Some(stored) = self.chain.get(block_hash) {
             return Some(*stored);
@@ -1583,81 +2121,8 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             header: pending.header,
             height: pending.height,
             total_work: pending.total_work,
+            status: BlockStatus::Stored,
         })
-    }
-
-    /// The ancestor at `height` of the branch ending at `from`, through pending blocks.
-    fn branch_ancestor_at(&self, from: BlockHash, height: Height) -> Option<BlockHash> {
-        let mut current = from;
-        loop {
-            if self.chain.contains(current) {
-                return self.chain.ancestor_at(current, height);
-            }
-            let pending = self.pending.get(current)?;
-            if pending.height < height {
-                return None;
-            }
-            if pending.height == height {
-                return Some(current);
-            }
-            current = pending.header.parent_hash;
-        }
-    }
-
-    /// The block whose state root a block at `height` with parent `parent_hash` commits to;
-    /// `None` when `height <= lag`, where the genesis state is prescribed.
-    fn root_ancestor(&self, parent_hash: BlockHash, height: Height) -> Option<BlockHash> {
-        let ancestor_height = height
-            .minus(self.config.lag)
-            .filter(|ancestor| *ancestor > Height::GENESIS)?;
-        self.branch_ancestor_at(parent_hash, ancestor_height)
-    }
-
-    /// The lagged state root and paid gas a block at `height` on `parent_hash` must carry
-    /// (original design §5.1, the Lag rule): the genesis state and no paid gas for `height <= lag`,
-    /// else the executor's result for the ancestor `lag` back, `None` while not reported.
-    fn expected_lagged_result(
-        &self,
-        parent_hash: BlockHash,
-        height: Height,
-    ) -> Option<ExecutionResult> {
-        match self.root_ancestor(parent_hash, height) {
-            None => Some(ExecutionResult {
-                state_root: self.config.genesis.lagged_state_root,
-                paid_gas: 0,
-            }),
-            Some(ancestor) => self.lagged_results.get(&ancestor).copied(),
-        }
-    }
-
-    fn main_chain_anchor_heights(&self) -> HashMap<StateRoot, Height> {
-        anchor_heights_along(
-            self.chain.tip().hash,
-            self.config.anchor_heights_window(),
-            self.config.lag,
-            |hash| {
-                self.chain
-                    .get(hash)
-                    .map(|stored| (stored.header, stored.height))
-            },
-        )
-    }
-
-    /// Anchor heights for a block whose parent is `parent_hash`: the current chain's for a
-    /// block extending the tip, else those of the branch's own ancestors (design §4.3 step 4).
-    fn anchor_heights_for(&self, parent_hash: BlockHash) -> HashMap<StateRoot, Height> {
-        if parent_hash == self.chain.tip().hash {
-            return self.anchor_heights.clone();
-        }
-        anchor_heights_along(
-            parent_hash,
-            self.config.anchor_heights_window(),
-            self.config.lag,
-            |hash| {
-                self.block_view(hash)
-                    .map(|stored| (stored.header, stored.height))
-            },
-        )
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1666,11 +2131,14 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
 
     fn send(&mut self, peer: PeerId, message: Message) {
         let hashes: Vec<Digest> = match &message {
-            Message::BatchAnnounce(batch_hash) => vec![batch_hash.0],
+            Message::TxAnnounce(tx_ids) => tx_ids.iter().map(|tx_id| tx_id.0).collect(),
             Message::BlockAnnounce(block) => vec![block.hash().0],
-            Message::Batches(reply) => reply.batches.iter().map(|batch| batch.hash().0).collect(),
+            Message::Txs(reply) => reply.txs.iter().map(|tx| tx.tx_hash().0).collect(),
             _ => Vec::new(),
         };
+        debug_assert!(
+            !matches!(&message, Message::TxAnnounce(tx_ids) if tx_ids.len() > MAX_TX_IDS_PER_ANNOUNCE)
+        );
         if let Some(state) = self.peers.get_mut(&peer) {
             for hash in hashes {
                 state.known_inventory.insert(hash);
@@ -1701,12 +2169,12 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         peers
     }
 
-    /// Batch-network peers other than `except` not known to have `hash`, in id order.
-    fn batch_node_peers(&self, except: Option<PeerId>, hash: Digest) -> Vec<PeerId> {
+    /// Pool peers other than `except` not known to have `hash`, in id order.
+    fn pool_peers(&self, except: Option<PeerId>, hash: Digest) -> Vec<PeerId> {
         let mut peers: Vec<PeerId> = self
             .peers
             .iter()
-            .filter(|(id, peer)| Some(**id) != except && peer.role == Some(Role::BatchNode))
+            .filter(|(id, peer)| Some(**id) != except && peer.is_pool_peer())
             .filter(|(_, peer)| !peer.known_inventory.contains(&hash))
             .map(|(id, _)| *id)
             .collect();
@@ -1714,13 +2182,15 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         peers
     }
 
-    /// Full-node peers not known to have `hash`, in id order.
-    fn full_node_peers(&self, hash: Digest) -> Vec<PeerId> {
+    /// Handshaken peers without a pool not known to have `hash`, in id order.
+    fn non_pool_peers(&self, hash: Digest) -> Vec<PeerId> {
         let mut peers: Vec<PeerId> = self
             .peers
             .iter()
             .filter(|(_, peer)| {
-                peer.role == Some(Role::FullNode) && !peer.known_inventory.contains(&hash)
+                peer.is_handshaken()
+                    && !peer.is_pool_peer()
+                    && !peer.known_inventory.contains(&hash)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1733,14 +2203,14 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
         self.actions.push(Action::Disconnect { peer, reason });
     }
 
-    /// Design §4.7, ban: only for an invalid batch proof.
+    /// Design §4.8, ban: only for an invalid signature proof, and the peer that sent it.
     fn ban(&mut self, peer: PeerId, now: u64) {
         let Some(state) = self.peers.get(&peer) else {
             return;
         };
         let ip = state.ip;
         self.bans.insert(ip, now);
-        self.store
+        self.storage
             .write(vec![WriteOp::PutBan { ip, banned_at: now }]);
         self.actions.push(Action::Ban {
             peer,
@@ -1756,14 +2226,14 @@ impl<S: Store, V: ProofVerifier, R: ConsensusRules> Node<S, V, R> {
             return;
         }
         let mut to_retry = Vec::new();
-        for (batch_hash, request) in &mut self.in_flight {
+        for (tx_id, request) in &mut self.in_flight {
             request.forget(peer);
             if request.asked == peer {
-                to_retry.push(*batch_hash);
+                to_retry.push(*tx_id);
             }
         }
-        for batch_hash in to_retry {
-            self.retry_from_fallback(batch_hash, now);
+        for tx_id in to_retry {
+            self.retry_from_fallback(tx_id, now);
         }
         if self.producer.is_some() && self.is_synced() {
             self.rebuild_template(now, false);

@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Runs a development network of block producers on localhost: N producers (default 3), the
-# first of which injects fabricated batches, and after a minute a late joiner that only relays.
-# Each producer logs to devnet-logs/producer-<i>.log (status lines and logs together).
+# Runs a development network of block producers on localhost: N producers (default 3), a
+# wallet that sends signed payments to the first WALLET_PEERS of them (the others learn the
+# transactions from those), and after a minute a late joiner that only relays.
+# Each producer logs to devnet-logs/producer-<i>.log and the wallet to devnet-logs/wallet.log
+# (status lines and logs together).
 #
 #   scripts/devnet.sh [N]
 #
 # Environment: DIFFICULTY (expected hashes per block, default 75000000), BASE_PORT (default
 # 9000), RUN_SECS (0 = until this script is interrupted, default 0), LATE_JOINER_AFTER_SECS
-# (default 60, 0 for none).
+# (default 60, 0 for none), TXS_PER_MINUTE (payments the wallet sends, default 30, 0 for no
+# wallet), WALLET_PEERS (producers the wallet connects to, default 1), DATA_DIR (a directory
+# where every process keeps its chain and state, in a subdirectory of its own, and continues
+# from them on the next run; unset = in memory, every run starts from genesis).
 set -euo pipefail
 
 count=${1:-3}
@@ -15,6 +20,13 @@ difficulty=${DIFFICULTY:-75000000}
 base_port=${BASE_PORT:-9000}
 run_secs=${RUN_SECS:-0}
 late_joiner_after=${LATE_JOINER_AFTER_SECS:-60}
+txs_per_minute=${TXS_PER_MINUTE:-30}
+data_dir=${DATA_DIR:-}
+wallet_peer_count=${WALLET_PEERS:-1}
+if [ "$wallet_peer_count" -lt 1 ] || [ "$wallet_peer_count" -gt "$count" ]; then
+    echo "WALLET_PEERS must be between 1 and $count" >&2
+    exit 1
+fi
 network=1
 
 cd "$(dirname "$0")/.."
@@ -37,6 +49,9 @@ start_node() {
     if [ "$producer" -gt 0 ]; then
         args+=(--producer "$producer")
     fi
+    if [ -n "$data_dir" ]; then
+        args+=(--data-dir "$data_dir/producer-$index")
+    fi
     "$node_bin" "${args[@]}" "$@" >"devnet-logs/producer-$index.log" 2>&1 &
     pids+=($!)
     echo "producer-$index: pid ${pids[-1]} on 127.0.0.1:$((base_port + index)) (producer $producer)"
@@ -50,17 +65,29 @@ for ((i = 0; i < count; i++)); do
     if [ "$i" -gt 1 ]; then
         peers+=(--peer "127.0.0.1:$((base_port + i - 1))")
     fi
-    inject=()
-    if [ "$i" -eq 0 ]; then
-        inject=(--inject-batches 30)
-    fi
-    start_node "$i" "$((i + 1))" "${peers[@]}" "${inject[@]}"
+    start_node "$i" "$((i + 1))" "${peers[@]}"
 done
+
+if [ "$txs_per_minute" -gt 0 ]; then
+    wallet_peers=()
+    for ((i = 0; i < wallet_peer_count; i++)); do
+        wallet_peers+=(--peer "127.0.0.1:$((base_port + i))")
+    done
+    if [ -n "$data_dir" ]; then
+        wallet_peers+=(--data-dir "$data_dir/wallet")
+    fi
+    "$node_bin" wallet --listen "127.0.0.1:$((base_port + 99))" --network "$network" \
+        --difficulty "$difficulty" --run-secs "$run_secs" --txs-per-minute "$txs_per_minute" \
+        "${wallet_peers[@]}" >devnet-logs/wallet.log 2>&1 &
+    pids+=($!)
+    echo "wallet: pid ${pids[-1]} on 127.0.0.1:$((base_port + 99)), $txs_per_minute payments a minute" \
+        "to the first $wallet_peer_count producer(s)"
+fi
 
 if [ "$late_joiner_after" -gt 0 ]; then
     sleep "$late_joiner_after"
     start_node "$count" 0 --peer "127.0.0.1:$base_port"
 fi
 
-echo "logs in devnet-logs/; Ctrl-C stops every producer"
+echo "logs in devnet-logs/; Ctrl-C stops every process"
 wait

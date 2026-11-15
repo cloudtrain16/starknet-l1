@@ -9,8 +9,8 @@
 //! - [`runner`]: launching the service, the miner and the chain watch together, and the
 //!   status they report.
 //!
-//! What the design leaves open comes from the caller: the proof verifier, the consensus rules
-//! (PoW function, difficulty, base price), the genesis and the `NodeConfig`. This crate
+//! What the design leaves open comes from the caller: the consensus rules (PoW function,
+//! difficulty, base price, reward), the genesis and the `NodeConfig`. This crate
 //! links no mock or fake; a development network composes it with those in
 //! `starknet-pq-devnet`, and a real network will compose it with the real ones.
 

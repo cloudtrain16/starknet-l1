@@ -1,0 +1,22 @@
+[package]
+name = "starknet-pq-storage"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "StarknetPQ block producer storage on disk: the peer protocol's tables in a redb database file"
+
+[lints]
+workspace = true
+
+[dependencies]
+ledger_core = { path = "../ledger_core" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p" }
+# A pure-Rust embedded database: one file, atomic write transactions, no native build. Enough for
+# the demo's load; a production network may want another engine (for example RocksDB) behind the
+# same `Storage` trait.
+redb = { version = "4.5.0", default-features = false, features = ["std"] }
+tracing = { version = "0.1.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,5 +1,5 @@
 //! Two TCP connections per peer (design §1.2, decided 2026-11-03): a control connection for
-//! handshakes, announcements, headers and requests, and a bulk connection for batch
+//! handshakes, announcements, headers and requests, and a bulk connection for transaction
 //! transfers, so a large proof never delays a block announcement.
 //!
 //! The dialer opens both, sending a [`Preamble`] with one random session token on each; the
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use starknet_pq_p2p::message::Channel;
 use starknet_pq_p2p::peer::Direction;
-use starknet_pq_p2p::types::NetworkId;
+use starknet_pq_p2p::units::NetworkId;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -255,7 +255,7 @@ impl Drop for Acceptor {
 
 #[cfg(test)]
 mod tests {
-    use starknet_pq_p2p::encoding::Encode;
+    use ledger_core::Encode;
     use tokio::io::AsyncWriteExt;
 
     use super::*;

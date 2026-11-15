@@ -1,13 +1,16 @@
 //! Three producers on localhost mine one chain: their tips converge, every main-chain block
-//! was mined by one of them, more than one producer's blocks survive, and the fabricated
-//! batches one of them injects end up in blocks on all of them.
+//! was mined by one of them, more than one producer's blocks survive, the fabricated
+//! transactions a wallet node sends end up in blocks on all of them, and applying those blocks
+//! leaves all of them with the same account state.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use starknet_pq_devnet::chain_params::{ChainParams, reward_address};
 use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch};
-use starknet_pq_p2p::types::{Height, NetworkId};
+use starknet_pq_p2p::storage::{AccountRecord, ChainTip};
+use starknet_pq_p2p::transaction::SignatureScheme;
+use starknet_pq_p2p::units::{Height, NetworkId};
 
 /// Expected hashes per block per producer. Tests run unoptimized, where a thread hashes
 /// a few hundred thousand headers per second, so three producers find a block every few
@@ -18,19 +21,27 @@ const TEST_DIFFICULTY: u64 = 100_000;
 const TARGET_HEIGHT: Height = Height(20);
 const WAIT: Duration = Duration::from_secs(120);
 
-fn config(peers: Vec<SocketAddr>, producer_id: u64, batches_per_minute: u64) -> DevnetConfig {
+const PARAMS: ChainParams = ChainParams {
+    network: NetworkId(42),
+    difficulty: TEST_DIFFICULTY,
+    // The fastest scheme to sign with.
+    scheme: SignatureScheme::MlDsa44,
+};
+
+/// A producer when `producer_id` is given; otherwise the network's wallet, a node that does not
+/// mine or keep a pool and sends 600 payments a minute.
+fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers,
-        params: ChainParams {
-            network: NetworkId(42),
-            difficulty: TEST_DIFFICULTY,
-        },
-        producer_id: Some(producer_id),
-        batches_per_minute,
+        params: PARAMS,
+        relay_txs: producer_id.is_some(),
+        producer_id,
+        txs_per_minute: if producer_id.is_some() { 0 } else { 600 },
         seed: 1,
         status_interval: Duration::from_secs(1),
         run_for: None,
+        data_dir: None,
         verbose: false,
     }
 }
@@ -48,6 +59,26 @@ where
     }
 }
 
+/// A producer's tip and the records of the funded accounts and the three reward accounts,
+/// read before and after to make sure the tip did not move in between.
+async fn snapshot(producer: &DevnetProducer) -> (ChainTip, Vec<AccountRecord>) {
+    loop {
+        let tip = producer.handle().tip().await.unwrap();
+        let mut accounts = Vec::new();
+        for index in 0..producer.accounts.len() {
+            let address = producer.accounts.address(index);
+            accounts.push(producer.handle().account(address).await.unwrap());
+        }
+        for producer_id in 1..=3 {
+            let address = reward_address(producer_id);
+            accounts.push(producer.handle().account(address).await.unwrap());
+        }
+        if producer.handle().tip().await.unwrap() == tip {
+            return (tip, accounts);
+        }
+    }
+}
+
 async fn all_tips_agree_at(producers: &[DevnetProducer], height: Height) -> bool {
     let mut tips = Vec::with_capacity(producers.len());
     for producer in producers {
@@ -57,30 +88,60 @@ async fn all_tips_agree_at(producers: &[DevnetProducer], height: Height) -> bool
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn three_producers_converge_on_one_chain_that_carries_their_blocks_and_batches() {
-    let producer_0 = launch(&config(vec![], 1, 120)).await.unwrap();
+async fn three_producers_converge_on_one_chain_and_one_state() {
+    let producer_0 = launch(&config(vec![], Some(1))).await.unwrap();
     let addr_0 = producer_0.handle().local_addr().unwrap();
-    let producer_1 = launch(&config(vec![addr_0], 2, 0)).await.unwrap();
+    let producer_1 = launch(&config(vec![addr_0], Some(2))).await.unwrap();
     let addr_1 = producer_1.handle().local_addr().unwrap();
-    let producer_2 = launch(&config(vec![addr_0, addr_1], 3, 0)).await.unwrap();
+    let producer_2 = launch(&config(vec![addr_0, addr_1], Some(3)))
+        .await
+        .unwrap();
     let producers = [producer_0, producer_1, producer_2];
+    // The wallet reaches the network through two of the producers; the third learns the
+    // transactions from them.
+    let wallet = launch(&config(vec![addr_0, addr_1], None)).await.unwrap();
 
     wait_for("full mesh", || async {
-        producers[0].handle().num_peers().await.unwrap() == 2
-            && producers[1].handle().num_peers().await.unwrap() == 2
+        producers[0].handle().num_peers().await.unwrap() == 3
+            && producers[1].handle().num_peers().await.unwrap() == 3
             && producers[2].handle().num_peers().await.unwrap() == 2
+            && wallet.handle().num_peers().await.unwrap() == 2
     })
     .await;
     wait_for("tips agreeing at the target height", || {
         all_tips_agree_at(&producers, TARGET_HEIGHT)
     })
     .await;
-    wait_for("a block with batches on every producer", || async {
+    wait_for("a block with transactions on every producer", || async {
         let mut all = true;
         for producer in &producers {
-            all &= producer.chain_watch().await.blocks_with_batches() > 0;
+            all &= producer.chain_watch().await.blocks_with_txs() > 0;
         }
         all
+    })
+    .await;
+    // No header says anything about the state: the producers agree on it because they applied
+    // the same blocks. Read each one's tip and accounts; at a moment when the tips agree, the
+    // accounts must too.
+    wait_for("the same state at the same tip", || async {
+        let mut snapshots = Vec::with_capacity(producers.len());
+        for producer in &producers {
+            snapshots.push(snapshot(producer).await);
+        }
+        let same_tip = snapshots
+            .iter()
+            .all(|(tip, _)| tip.hash == snapshots[0].0.hash);
+        if same_tip {
+            assert!(
+                snapshots
+                    .iter()
+                    .all(|(_, accounts)| *accounts == snapshots[0].1),
+                "one tip, different states"
+            );
+            let spent = snapshots[0].1.iter().any(|record| *record.nonce > 0);
+            assert!(spent, "transactions were applied");
+        }
+        same_tip
     })
     .await;
 
@@ -102,12 +163,35 @@ async fn three_producers_converge_on_one_chain_that_carries_their_blocks_and_bat
             "{per_producer:?}"
         );
     }
-    let status_0 = producers[0].status().await.unwrap();
-    assert!(status_0.batches_injected > 0);
-    assert_eq!(
-        status_0.producer.batches_admitted,
-        status_0.batches_injected
+    // The wallet: its payments were included, and what it tracks is the chain's state.
+    wait_for("the wallet seeing its payments confirmed", || async {
+        wallet
+            .status()
+            .await
+            .unwrap()
+            .wallet
+            .is_some_and(|stats| stats.confirmed >= 3)
+    })
+    .await;
+    let wallet_status = wallet.status().await.unwrap();
+    let wallet_stats = wallet_status.wallet.expect("the process runs a wallet");
+    assert_eq!(wallet_stats.num_accounts, wallet.accounts.len());
+    assert!(
+        wallet_stats.sent >= wallet_stats.confirmed,
+        "{wallet_status}"
     );
+    assert!(wallet_stats.balance > 0, "{wallet_status}");
+    assert_eq!(
+        wallet_status.producer.blocks_found, 0,
+        "a wallet does not mine"
+    );
+    assert!(wallet_status.to_string().contains("| wallet: accounts="));
+    // Every producer pooled the wallet's transactions, the one it is not connected to included.
+    for producer in &producers {
+        let status = producer.status().await.unwrap();
+        assert_eq!(status.wallet, None);
+        assert!(status.producer.txs_pooled > 0, "{status}");
+    }
     for producer in &producers {
         let status = producer.status().await.unwrap();
         assert!(
@@ -119,6 +203,7 @@ async fn three_producers_converge_on_one_chain_that_carries_their_blocks_and_bat
             "{status}"
         );
     }
+    wallet.shutdown().await;
     for producer in producers {
         producer.shutdown().await;
     }

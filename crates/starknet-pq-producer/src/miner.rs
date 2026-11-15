@@ -8,13 +8,13 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::{io, thread};
 
 use starknet_pq_net::service::{NodeEvent, NodeHandle};
+use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::ConsensusRules;
-use starknet_pq_p2p::types::BlockHeader;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Nonces tried before the search checks for a newer template.
 pub const NONCES_PER_CHUNK: u64 = 4_096;
@@ -110,7 +110,8 @@ where
                     match handle.own_block_found(header).await {
                         Ok(Ok(block_hash)) => {
                             stats.blocks_found.fetch_add(1, Ordering::Relaxed);
-                            info!(target: "producer::miner", %block_hash, nonce = header.nonce, "mined block");
+                            // The tip line that follows says the block is this producer's.
+                            debug!(target: "producer::miner", %block_hash, nonce = header.nonce, "mined block");
                         }
                         Ok(Err(error)) => {
                             stats.blocks_stale.fetch_add(1, Ordering::Relaxed);
@@ -121,7 +122,7 @@ where
                 }
             }
         }
-        warn!(target: "producer::miner", "miner stopped");
+        info!(target: "producer::miner", "miner stopped");
     }))
 }
 

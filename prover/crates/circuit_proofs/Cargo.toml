@@ -1,27 +1,19 @@
 [package]
 name = "circuit_proofs"
-description = "The StarknetPQ circuit proof system: the batch circuit, which verifies SLH-BLAKE2s signatures and distinct senders, its prover and its verifier, on the stwo circuit prover."
+description = "StarknetPQ circuit gadgets on the stwo circuit library: bytes, words and BLAKE2s hashing, and SLH-BLAKE2s-128s signature verification."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-aggregator.workspace = true
 circuit-common.workspace = true
-circuit-prover.workspace = true
-circuit-serialize.workspace = true
-circuit-verifier.workspace = true
 circuits.workspace = true
-circuits-stark-verifier.workspace = true
 ledger_core.workspace = true
 stwo.workspace = true
-stwo-constraint-framework.workspace = true
 
 [dev-dependencies]
 blake2.workspace = true
-fakes.workspace = true
-mocks.workspace = true
 
 [lints]
 workspace = true

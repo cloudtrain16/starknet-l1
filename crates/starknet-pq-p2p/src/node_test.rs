@@ -3,40 +3,59 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
+use crate::block::test_support::header;
 use crate::config::ProducerConfig;
 use crate::config::test_support::config;
-use crate::mock_proof_verifier::MockProofVerifier;
-use crate::rules::{BasePriceRule, FixedTargetRules};
-use crate::store::MemoryStore;
-use crate::types::test_support::{root, transaction};
-use crate::types::{BatchOutput, Target};
+use crate::rules::FixedTargetRules;
+use crate::rules::test_support::rules;
+use crate::storage::MemoryStorage;
+use crate::transaction::TxBody;
+use crate::transaction::test_support::{
+    address, body, forged, one_transfer_gas, signed_by, transaction,
+};
+use crate::units::Target;
 
-type TestNode = Node<MemoryStore, MockProofVerifier, FixedTargetRules>;
+type TestNode = Node<MemoryStorage, FixedTargetRules>;
 
 const NOW: u64 = 1_700_000_000;
+/// The account test blocks pay their reward to.
+const PRODUCER: u8 = 200;
+/// The constant block reward of the test rules.
+const REWARD: u128 = 1_000_000;
+/// What the genesis state gives a funded test account.
+const FUNDS: u128 = 10_000_000;
 
-/// Constant difficulty and a constant base price of 1.
-fn rules() -> FixedTargetRules {
-    FixedTargetRules {
-        target: Target::EASIEST,
-        base_price: BasePriceRule::constant(1),
-    }
+/// The gas of a test transaction (one transfer), as a `u128`. The test rules hold the base
+/// price at 1, so a transaction at tip `t` costs its sender `(1 + t) × gas()` on top of the
+/// amount it sends, of which `t × gas()` goes to the block's producer.
+fn gas() -> u128 {
+    u128::from(one_transfer_gas())
+}
+
+/// A config whose genesis state funds account `seed` with `balance`, for each pair.
+fn funded(accounts: &[(u8, u128)]) -> NodeConfig {
+    let mut config = config();
+    config.genesis_accounts = accounts
+        .iter()
+        .map(|(seed, balance)| (address(*seed), *balance))
+        .collect();
+    config
 }
 
 fn node_with(config: NodeConfig) -> TestNode {
-    let mut node = Node::new(config, MemoryStore::new(), MockProofVerifier, rules(), NOW);
+    let mut node = Node::new(config, MemoryStorage::new(), rules(), NOW);
     node.drain_actions();
     node
 }
 
+/// A node where accounts 1, 2 and 3 hold [`FUNDS`] each.
 fn new_node() -> TestNode {
-    node_with(config())
+    node_with(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]))
 }
 
-fn producer_config() -> NodeConfig {
-    let mut config = config();
+fn with_producer(mut config: NodeConfig) -> NodeConfig {
     config.producer = Some(ProducerConfig {
-        reward_address: Digest([7; 32]),
+        reward_address: address(PRODUCER),
         maturity_secs: 0,
         rebuild_interval_secs: 1,
     });
@@ -47,41 +66,34 @@ fn ip(id: u64) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, u8::try_from(id).unwrap()))
 }
 
-fn handshake(node: &TestNode, role: Role, work: Work) -> Message {
+fn handshake(node: &TestNode, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
         version: ProtocolVersion::V1,
         network: node.config().network,
-        role,
+        relay_txs,
         tip: node.tip().hash,
         work,
     })
 }
 
-/// Connects peer `id` with `role` claiming `work`, draining the resulting actions.
-fn connect_with_work(node: &mut TestNode, id: u64, role: Role, work: Work) -> PeerId {
+/// Connects peer `id` claiming `work`, returning the resulting actions.
+fn connect_with_work(node: &mut TestNode, id: u64, relay_txs: bool, work: Work) -> Vec<Action> {
     let peer = PeerId(id);
     node.peer_connected(peer, ip(id), Direction::Outbound, NOW);
-    node.handle_message(peer, handshake(node, role, work), NOW);
-    node.drain_actions();
-    peer
+    node.handle_message(peer, handshake(node, relay_txs, work), NOW);
+    node.drain_actions()
 }
 
-/// Connects peer `id` with `role` claiming genesis work.
-fn connect(node: &mut TestNode, id: u64, role: Role) -> PeerId {
-    connect_with_work(node, id, role, Work(1))
+/// Connects a pool peer claiming genesis work.
+fn pool_peer(node: &mut TestNode, id: u64) -> PeerId {
+    connect_with_work(node, id, true, Work(1));
+    PeerId(id)
 }
 
-/// A batch of `num_txs` transactions of `gas` at `price`, anchored at the genesis state, with
-/// a valid mock proof.
-fn valid_batch(seed: u8, num_txs: usize, gas: u64, price: u64) -> Batch {
-    let output = BatchOutput::new(
-        Digest([seed; 32]),
-        root(0),
-        (0..num_txs).map(|_| transaction(gas, price)).collect(),
-    )
-    .unwrap();
-    let proof = MockProofVerifier::prove(&output);
-    Batch::new(output, proof).unwrap()
+/// Connects a peer without a pool (a wallet, an observer) claiming genesis work.
+fn plain_peer(node: &mut TestNode, id: u64) -> PeerId {
+    connect_with_work(node, id, false, Work(1));
+    PeerId(id)
 }
 
 fn messages_to(actions: &[Action], peer: PeerId) -> Vec<Message> {
@@ -99,6 +111,16 @@ fn disconnects(actions: &[Action]) -> Vec<(PeerId, DisconnectReason)> {
         .iter()
         .filter_map(|action| match action {
             Action::Disconnect { peer, reason } => Some((*peer, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bans(actions: &[Action]) -> Vec<PeerId> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Ban { peer, .. } => Some(*peer),
             _ => None,
         })
         .collect()
@@ -124,35 +146,65 @@ fn tip_changes(actions: &[Action]) -> Vec<ChainTip> {
         .collect()
 }
 
-/// A block on `parent` including `batches`, valid under the test rules for a chain whose
-/// height stays below the lag (lagged root = genesis state).
-fn block_on(parent: BlockHash, batches: &[&Batch]) -> RelayedBlock {
-    let batch_ids: Vec<BatchHash> = batches.iter().map(|batch| batch.hash()).collect();
-    let gas = batches
-        .iter()
-        .map(|batch| u64::try_from(batch.output().total_gas()).unwrap())
-        .sum();
+fn txs_reply(txs: &[&Transaction]) -> Message {
+    Message::Txs(TxsReply {
+        txs: txs.iter().map(|tx| (*tx).clone()).collect(),
+        not_found: vec![],
+    })
+}
+
+/// `peer` announces `tx` and serves it when asked. Returns the actions of the delivery.
+fn deliver(node: &mut TestNode, peer: PeerId, tx: &Transaction) -> Vec<Action> {
+    node.handle_message(peer, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    let asked = node.drain_actions();
+    assert_eq!(
+        messages_to(&asked, peer),
+        vec![Message::GetTxs(vec![tx.tx_hash()])],
+        "the node asks the announcer"
+    );
+    node.handle_message(peer, txs_reply(&[tx]), NOW);
+    node.drain_actions()
+}
+
+/// A block on `parent` holding `txs`, valid by the stateless rules; `nonce` tells siblings
+/// apart.
+fn block_on(parent: BlockHash, txs: &[&Transaction], nonce: u64) -> RelayedBlock {
+    let tx_ids: Vec<TxHash> = txs.iter().map(|tx| tx.tx_hash()).collect();
     RelayedBlock {
         header: BlockHeader {
-            parent_hash: parent,
-            batch_list_commitment: batch_list_root(&batch_ids),
-            gas,
-            base_price: 1,
-            lagged_state_root: root(0),
-            lagged_paid_gas: 0,
-            reward_address: Digest::default(),
+            tx_list_commitment: tx_list_root(&tx_ids),
+            gas: one_transfer_gas() * txs.len() as u64,
+            reward_address: address(PRODUCER),
             timestamp: NOW,
-            difficulty_target: Target::EASIEST,
-            nonce: 0,
+            ..header(parent, nonce)
         },
-        batch_ids,
+        tx_ids,
     }
 }
 
-fn empty_block(parent: BlockHash, nonce: u64) -> RelayedBlock {
-    let mut block = block_on(parent, &[]);
-    block.header.nonce = nonce;
-    block
+fn announce(node: &mut TestNode, peer: PeerId, block: &RelayedBlock) -> Vec<Action> {
+    node.handle_message(peer, Message::BlockAnnounce(block.clone()), NOW);
+    node.drain_actions()
+}
+
+/// A transaction of account `from` to account `to` whose highest accepted base price is 0,
+/// below the test rules' base price of 1.
+fn below_base_price(from: u8, to: u8) -> Transaction {
+    signed_by(
+        from,
+        TxBody {
+            max_base_price: Amount(0),
+            ..body(from, 0, 0, to, 100)
+        },
+    )
+}
+
+fn balance(node: &TestNode, seed: u8) -> u128 {
+    *node.account(address(seed)).balance
+}
+
+fn nonce(node: &TestNode, seed: u8) -> u64 {
+    *node.account(address(seed)).nonce
 }
 
 // -------------------------------------------------------------------------------------------
@@ -160,1158 +212,1356 @@ fn empty_block(parent: BlockHash, nonce: u64) -> RelayedBlock {
 // -------------------------------------------------------------------------------------------
 
 #[test]
-fn connecting_sends_our_handshake() {
+fn handshake_is_sent_first_and_mismatches_disconnect() {
     let mut node = new_node();
     node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
-    let expected = handshake(&node, Role::BatchNode, Work(1));
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: PeerId(1),
-            message: expected
-        }]
-    );
-    assert!(!node.peer(PeerId(1)).unwrap().is_handshaken());
-}
+    let sent = messages_to(&node.drain_actions(), PeerId(1));
+    assert_eq!(sent, vec![handshake(&node, true, Work(1))]);
 
-#[test]
-fn wrong_network_or_version_disconnects() {
-    let mut node = new_node();
-    node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
-    node.drain_actions();
-    let mut wrong_network = match handshake(&node, Role::BatchNode, Work(1)) {
-        Message::Handshake(handshake) => handshake,
-        _ => unreachable!(),
-    };
-    wrong_network.network = NetworkId(99);
-    node.handle_message(PeerId(1), Message::Handshake(wrong_network), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(
-            PeerId(1),
-            DisconnectReason::WrongNetwork {
-                theirs: NetworkId(99)
-            }
-        )]
-    );
-    assert_eq!(node.num_peers(), 0);
-
-    let mut config = config();
-    config.min_version = ProtocolVersion(2);
-    config.max_version = ProtocolVersion(3);
-    let mut node = node_with(config);
-    node.peer_connected(PeerId(2), ip(2), Direction::Inbound, NOW);
-    node.drain_actions();
-    node.handle_message(PeerId(2), handshake(&node, Role::BatchNode, Work(1)), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(
-            PeerId(2),
-            DisconnectReason::NoCommonVersion {
-                theirs: ProtocolVersion::V1
-            }
-        )]
-    );
-}
-
-#[test]
-fn message_before_handshake_and_duplicate_handshake_disconnect() {
-    let mut node = new_node();
-    node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
-    node.drain_actions();
-    node.handle_message(PeerId(1), Message::BatchAnnounce(BatchHash::default()), NOW);
+    // A message before the handshake.
+    node.handle_message(PeerId(1), Message::GetTxs(vec![]), NOW);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(PeerId(1), DisconnectReason::MessageBeforeHandshake)]
     );
 
-    let peer = connect(&mut node, 2, Role::BatchNode);
-    node.handle_message(peer, handshake(&node, Role::BatchNode, Work(1)), NOW);
+    node.peer_connected(PeerId(2), ip(2), Direction::Inbound, NOW);
+    let wrong_network = Message::Handshake(Handshake {
+        version: ProtocolVersion::V1,
+        network: NetworkId(99),
+        relay_txs: true,
+        tip: node.tip().hash,
+        work: Work(1),
+    });
+    node.handle_message(PeerId(2), wrong_network, NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            PeerId(2),
+            DisconnectReason::WrongNetwork {
+                theirs: NetworkId(99)
+            }
+        )]
+    );
+
+    let peer = pool_peer(&mut node, 3);
+    node.handle_message(peer, handshake(&node, true, Work(1)), NOW);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(peer, DisconnectReason::DuplicateHandshake)]
     );
+    assert_eq!(node.num_peers(), 0);
 }
 
-#[test]
-fn handshake_records_role_and_a_better_chain_starts_a_sync() {
-    let mut node = new_node();
-    node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
-    node.drain_actions();
-    node.handle_message(PeerId(1), handshake(&node, Role::FullNode, Work(5)), NOW);
-    let actions = node.drain_actions();
-    let expected = Message::GetHeaders(GetHeaders {
-        locator: vec![node.tip().hash],
-        stop_hash: None,
-    });
-    assert_eq!(messages_to(&actions, PeerId(1)), vec![expected]);
-    let peer = node.peer(PeerId(1)).unwrap();
-    assert_eq!(peer.role, Some(Role::FullNode));
-    assert_eq!(peer.version, Some(ProtocolVersion::V1));
-    assert_eq!(peer.claimed_work, Work(5));
-    assert!(peer.headers_in_flight);
-    assert!(!node.is_synced());
-}
+// -------------------------------------------------------------------------------------------
+// Transactions (design §2.2, §4.3, §4.4)
+// -------------------------------------------------------------------------------------------
 
 #[test]
-fn banned_ip_is_refused_on_connect() {
+fn a_transaction_is_fetched_verified_pooled_and_announced_to_pool_peers() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let batch = valid_batch(1, 1, 10, 10);
-    node.handle_message(announcer, Message::BatchAnnounce(batch.hash()), NOW);
-    node.drain_actions();
-    let bad = Batch::new(batch.output().clone(), vec![0; 4]).unwrap();
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![bad],
-            not_found: vec![],
-        }),
-        NOW,
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
     );
-    node.drain_actions();
-    assert!(node.is_banned(ip(1), NOW));
-    assert!(!node.is_banned(ip(1), NOW + 3_600));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let actions = deliver(&mut node, first, &tx);
+    assert!(node.pool().contains(tx.tx_hash()));
+    assert!(node.storage().has_tx(tx.tx_hash()));
+    assert_eq!(node.pool().of_sender(address(1)), Some(tx.tx_hash()));
+    // Announced to the other pool peer; not back to the announcer, not to the peer without a
+    // pool.
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::TxAnnounce(vec![tx.tx_hash()])]
+    );
+    assert!(messages_to(&actions, first).is_empty());
+    assert!(messages_to(&actions, observer).is_empty());
+    assert_eq!(node.metrics().signatures_verified, 1);
 
-    node.peer_connected(PeerId(9), ip(1), Direction::Inbound, NOW + 10);
+    // A second announcement of a held transaction asks for nothing.
+    node.handle_message(second, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    assert!(node.drain_actions().is_empty());
+}
+
+#[test]
+fn anyone_can_send_a_transaction() {
+    let mut node = new_node();
+    let wallet = plain_peer(&mut node, 1);
+    let relay = pool_peer(&mut node, 2);
+    let tx = transaction(1, 0, 2, 2, 100);
+    let actions = deliver(&mut node, wallet, &tx);
+    assert!(node.pool().contains(tx.tx_hash()));
+    assert_eq!(
+        messages_to(&actions, relay),
+        vec![Message::TxAnnounce(vec![tx.tx_hash()])]
+    );
+}
+
+#[test]
+fn an_unrequested_transaction_is_ignored() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let tx = transaction(1, 0, 2, 2, 100);
+    node.handle_message(peer, txs_reply(&[&tx]), NOW);
+    assert!(node.drain_actions().is_empty());
+    assert!(!node.pool().contains(tx.tx_hash()));
+    assert_eq!(node.metrics().signatures_verified, 0);
+}
+
+#[test]
+fn an_invalid_proof_bans_the_peer_and_the_next_announcer_is_asked() {
+    let mut node = new_node();
+    let (liar, honest) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let forged = forged(1, tx.body.clone());
+    node.handle_message(liar, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    node.handle_message(honest, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    node.drain_actions();
+    node.handle_message(liar, txs_reply(&[&forged]), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(bans(&actions), vec![liar]);
+    assert!(node.is_banned(ip(1), NOW));
+    assert!(!node.is_banned(ip(1), NOW + node.config().ban_duration_secs));
+    assert_eq!(node.metrics().invalid_signatures, 1);
+    // The fallback announcer is asked, and its valid proof of the same body is accepted.
+    assert_eq!(
+        messages_to(&actions, honest),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
+    node.handle_message(honest, txs_reply(&[&tx]), NOW);
+    assert!(node.pool().contains(tx.tx_hash()));
+
+    // A banned address is refused at connection.
+    node.peer_connected(PeerId(9), ip(1), Direction::Inbound, NOW);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(PeerId(9), DisconnectReason::Banned)]
     );
-    assert_eq!(node.store().bans(), vec![(ip(1), NOW)]);
 }
 
-// -------------------------------------------------------------------------------------------
-// Batches (design §2.2–2.4, §4.1–4.2)
-// -------------------------------------------------------------------------------------------
-
 #[test]
-fn announced_batch_is_fetched_verified_stored_and_forwarded() {
+fn the_rest_of_a_reply_from_a_banned_peer_is_ignored() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let second_announcer = connect(&mut node, 2, Role::BatchNode);
-    let other = connect(&mut node, 3, Role::BatchNode);
-    let full = connect(&mut node, 4, Role::FullNode);
-    let batch = valid_batch(1, 2, 10, 50);
-    let batch_hash = batch.hash();
-
-    node.handle_message(announcer, Message::BatchAnnounce(batch_hash), NOW);
-    let actions = node.drain_actions();
-    assert_eq!(
-        actions,
-        vec![Action::Send {
-            peer: announcer,
-            message: Message::GetBatches(vec![batch_hash])
-        }]
-    );
-
-    // A second announcer while the fetch is in flight becomes a fallback, nothing is sent.
-    node.handle_message(second_announcer, Message::BatchAnnounce(batch_hash), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-
+    let (liar, honest) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 3, 100));
+    let forged = forged(1, first.body.clone());
     node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![batch.clone()],
-            not_found: vec![],
-        }),
+        liar,
+        Message::TxAnnounce(vec![first.tx_hash(), second.tx_hash()]),
         NOW,
     );
+    node.handle_message(honest, Message::TxAnnounce(vec![second.tx_hash()]), NOW);
+    node.drain_actions();
+    // The forged proof bans the peer; the valid transaction after it in the same reply is
+    // not taken from it, and is asked for from the other announcer.
+    node.handle_message(liar, txs_reply(&[&forged, &second]), NOW);
     let actions = node.drain_actions();
-    assert!(node.store().has_batch(batch_hash));
-    assert!(node.pool().contains(batch_hash));
+    assert_eq!(bans(&actions), vec![liar]);
+    assert!(node.pool().is_empty());
+    assert_eq!(node.metrics().signatures_verified, 1);
     assert_eq!(
-        node.pool().get(batch_hash).unwrap().announced_by,
-        [announcer].into()
+        messages_to(&actions, honest),
+        vec![Message::GetTxs(vec![second.tx_hash()])]
     );
+}
+
+#[test]
+fn the_same_failed_proof_is_not_verified_twice() {
+    let mut node = new_node();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let forged = forged(1, tx.body.clone());
+    node.handle_message(first, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    node.handle_message(second, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    node.handle_message(first, txs_reply(&[&forged]), NOW);
+    node.handle_message(second, txs_reply(&[&forged]), NOW);
+    assert_eq!(bans(&node.drain_actions()), vec![first, second]);
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert_eq!(node.metrics().invalid_signatures, 2);
+}
+
+#[test]
+fn a_transaction_over_gas_max_disconnects_its_sender() {
+    let mut config = funded(&[(1, FUNDS)]);
+    config.gas_max = one_transfer_gas() - 1;
+    let mut node = node_with(config);
+    let peer = pool_peer(&mut node, 1);
+    let actions = deliver(&mut node, peer, &transaction(1, 0, 2, 2, 100));
+    assert_eq!(
+        disconnects(&actions),
+        vec![(peer, DisconnectReason::NeverIncludableTx)]
+    );
+    assert!(node.pool().is_empty());
+}
+
+#[test]
+fn a_transaction_outside_the_networks_limits_disconnects_its_sender() {
+    use ledger_core::{Definition, SigningKey};
+
+    // Signed under a scheme that is not the network's.
+    let key = SigningKey::slh_blake2s_128s(&[5; 48]);
+    let other_scheme_body = TxBody {
+        sender: key.address(),
+        ..body(1, 0, 2, 2, 100)
+    };
+    let authorization = key.authorize_tx(&other_scheme_body.tx_hash()).unwrap();
+    let other_scheme = Transaction {
+        body: other_scheme_body,
+        authorization,
+    };
+    assert!(
+        other_scheme.verify().is_ok(),
+        "a valid signature all the same"
+    );
+    // Changing the account's definition: not supported in the first version.
+    let with_definition = signed_by(
+        1,
+        TxBody {
+            definition: Some(Definition::new(vec![1]).unwrap()),
+            ..body(1, 0, 2, 2, 100)
+        },
+    );
+    for tx in [other_scheme, with_definition] {
+        let mut config = funded(&[(1, FUNDS)]);
+        config.genesis_accounts.push((tx.body.sender, FUNDS));
+        config.gas_max = 2 * one_transfer_gas();
+        let mut node = node_with(config);
+        let peer = pool_peer(&mut node, 1);
+        let actions = deliver(&mut node, peer, &tx);
+        assert_eq!(
+            disconnects(&actions),
+            vec![(peer, DisconnectReason::NeverIncludableTx)]
+        );
+        assert!(node.pool().is_empty());
+        assert_eq!(node.metrics().signatures_verified, 0);
+        assert_eq!(
+            node.submit_transaction(tx, NOW),
+            SubmitOutcome::NeverIncludable
+        );
+    }
+}
+
+#[test]
+fn transactions_not_valid_on_the_state_are_refused_without_penalty() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    // Balance not covered: 10,000 does not pay 10,000 plus the fee. Not kept at all.
+    let unfunded = transaction(1, 0, 2, 2, FUNDS);
+    // An account that does not exist.
+    let nobody = transaction(50, 0, 2, 2, 1);
+    // A nonce ahead of the account's.
+    let hole = transaction(2, 2, 2, 3, 1);
+    // The wrong key: a valid proof under a key that is not the sender's.
+    let wrong_key = signed_by(77, body(3, 0, 2, 2, 1));
+    for tx in [&unfunded, &nobody, &hole, &wrong_key] {
+        let actions = deliver(&mut node, peer, tx);
+        assert!(actions.is_empty(), "no penalty, nothing forwarded");
+        assert!(!node.pool().contains(tx.tx_hash()));
+        assert!(!node.waiting().contains(tx.tx_hash()));
+        assert!(!node.storage().has_tx(tx.tx_hash()));
+    }
+    assert_eq!(node.metrics().txs_refused, 4);
+    assert_eq!(node.num_peers(), 1);
+}
+
+#[test]
+fn an_account_has_a_single_live_transaction() {
+    let mut node = new_node();
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 2, 100));
+    deliver(&mut node, peer, &first);
+    // The following nonce is not valid on the state yet: refused, not kept, no penalty.
+    let actions = deliver(&mut node, peer, &second);
+    assert!(actions.is_empty());
+    assert!(!node.pool().contains(second.tx_hash()));
+    assert!(!node.waiting().contains(second.tx_hash()));
+    assert!(!node.storage().has_tx(second.tx_hash()));
+    assert_eq!(node.num_peers(), 2);
+
+    // Once a block includes the first one, the wallet sends the second, which is now the
+    // account's live transaction.
+    let block = block_on(node.tip().hash, &[&first], 1);
+    announce(&mut node, peer, &block);
+    assert!(node.pool().is_empty());
+    let actions = deliver(&mut node, peer, &second);
+    assert!(node.pool().contains(second.tx_hash()));
     assert_eq!(
         messages_to(&actions, other),
-        vec![Message::BatchAnnounce(batch_hash)]
-    );
-    assert_eq!(messages_to(&actions, announcer), vec![]);
-    assert_eq!(messages_to(&actions, second_announcer), vec![]);
-    assert_eq!(messages_to(&actions, full), vec![]);
-    assert_eq!(node.metrics().batches_admitted, 1);
-    assert_eq!(node.metrics().proofs_verified, 1);
-
-    // Announcing a held batch is ignored, apart from remembering the announcer.
-    node.handle_message(other, Message::BatchAnnounce(batch_hash), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    assert_eq!(
-        node.pool().get(batch_hash).unwrap().announced_by,
-        [announcer, other].into()
-    );
-
-    // Served from the store; unknown hashes come back as not found.
-    let unknown = BatchHash::from([9; 32]);
-    node.handle_message(full, Message::GetBatches(vec![batch_hash, unknown]), NOW);
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: full,
-            message: Message::Batches(BatchesReply {
-                batches: vec![batch],
-                not_found: vec![unknown]
-            })
-        }]
+        vec![Message::TxAnnounce(vec![second.tx_hash()])]
     );
 }
 
 #[test]
-fn batch_announce_from_a_full_node_is_ignored() {
+fn a_waiting_transaction_is_served_and_not_fetched_again() {
     let mut node = new_node();
-    let full = connect(&mut node, 1, Role::FullNode);
-    node.handle_message(full, Message::BatchAnnounce(BatchHash::from([1; 32])), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let (dear, cheap) = (transaction(1, 0, 5, 2, 100), transaction(1, 0, 2, 2, 100));
+    deliver(&mut node, peer, &dear);
+    let actions = deliver(&mut node, peer, &cheap);
+    assert!(node.waiting().contains(cheap.tx_hash()));
+    assert!(
+        messages_to(&actions, other).is_empty(),
+        "announced only from the pool"
+    );
+    node.handle_message(other, Message::GetTxs(vec![cheap.tx_hash()]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), other),
+        vec![txs_reply(&[&cheap])]
+    );
+    node.handle_message(other, Message::TxAnnounce(vec![cheap.tx_hash()]), NOW);
+    assert!(node.drain_actions().is_empty());
 }
 
 #[test]
-fn not_found_and_timeout_move_to_the_next_announcer() {
+fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
     let mut node = new_node();
-    let first = connect(&mut node, 1, Role::BatchNode);
-    let second = connect(&mut node, 2, Role::BatchNode);
-    let third = connect(&mut node, 3, Role::BatchNode);
-    let batch_hash = valid_batch(1, 1, 10, 10).hash();
-    for peer in [first, second, third] {
-        node.handle_message(peer, Message::BatchAnnounce(batch_hash), NOW);
-    }
-    node.drain_actions();
-
-    node.handle_message(
-        first,
-        Message::Batches(BatchesReply {
-            batches: vec![],
-            not_found: vec![batch_hash],
-        }),
-        NOW,
-    );
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let cheap = transaction(1, 0, 10, 2, 100);
+    deliver(&mut node, peer, &cheap);
+    // Not enough of a bump (10% is required): it waits, since another producer may include it.
+    let barely = transaction(1, 0, 10, 3, 100);
+    deliver(&mut node, peer, &barely);
+    assert!(node.pool().contains(cheap.tx_hash()));
+    assert!(node.waiting().contains(barely.tx_hash()));
+    // A lower tip waits too.
+    let lower = transaction(1, 0, 5, 2, 100);
+    deliver(&mut node, peer, &lower);
+    assert!(node.waiting().contains(lower.tx_hash()));
+    // A higher tip takes the pool slot; the replaced one waits and leaves the tables.
+    let dear = transaction(1, 0, 11, 2, 100);
+    let actions = deliver(&mut node, peer, &dear);
+    assert_eq!(node.pool().of_sender(address(1)), Some(dear.tx_hash()));
+    assert!(node.waiting().contains(cheap.tx_hash()));
+    assert!(!node.storage().has_tx(cheap.tx_hash()));
+    assert_eq!(node.storage().pool_members().len(), 1);
     assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: second,
-            message: Message::GetBatches(vec![batch_hash])
-        }]
+        messages_to(&actions, other),
+        vec![Message::TxAnnounce(vec![dear.tx_hash()])]
     );
-    // A not-found from a peer that was not asked changes nothing.
-    node.handle_message(
-        first,
-        Message::Batches(BatchesReply {
-            batches: vec![],
-            not_found: vec![batch_hash],
-        }),
-        NOW,
-    );
-    assert_eq!(node.drain_actions(), vec![]);
-
-    node.tick(NOW + 4);
-    assert_eq!(node.drain_actions(), vec![]);
-    node.tick(NOW + 5);
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: third,
-            message: Message::GetBatches(vec![batch_hash])
-        }]
-    );
-    node.tick(NOW + 11);
-    assert_eq!(node.drain_actions(), vec![]);
-    // No announcer left: a fresh announcement starts over.
-    node.handle_message(first, Message::BatchAnnounce(batch_hash), NOW + 12);
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: first,
-            message: Message::GetBatches(vec![batch_hash])
-        }]
-    );
+    assert_eq!(node.pool().len(), 1);
+    assert_eq!(node.waiting().len(), 3);
 }
 
 #[test]
-fn disconnected_announcer_hands_over_to_the_fallback() {
-    let mut node = new_node();
-    let first = connect(&mut node, 1, Role::BatchNode);
-    let second = connect(&mut node, 2, Role::BatchNode);
-    let batch_hash = valid_batch(1, 1, 10, 10).hash();
-    node.handle_message(first, Message::BatchAnnounce(batch_hash), NOW);
-    node.handle_message(second, Message::BatchAnnounce(batch_hash), NOW);
-    node.drain_actions();
-    node.peer_disconnected(first, NOW);
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: second,
-            message: Message::GetBatches(vec![batch_hash])
-        }]
-    );
-}
-
-#[test]
-fn invalid_proof_bans_the_sender_and_is_not_verified_twice() {
-    let mut node = new_node();
-    let first = connect(&mut node, 1, Role::BatchNode);
-    let second = connect(&mut node, 2, Role::BatchNode);
-    let batch = valid_batch(1, 1, 10, 10);
-    let batch_hash = batch.hash();
-    let bad = Batch::new(batch.output().clone(), vec![1, 2, 3]).unwrap();
-    node.handle_message(first, Message::BatchAnnounce(batch_hash), NOW);
-    node.handle_message(second, Message::BatchAnnounce(batch_hash), NOW);
-    node.drain_actions();
-
-    node.handle_message(
-        first,
-        Message::Batches(BatchesReply {
-            batches: vec![bad.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(
-        node.drain_actions(),
-        vec![
-            Action::Ban {
-                peer: first,
-                ip: ip(1),
-                until: NOW + 3_600
-            },
-            Action::Send {
-                peer: second,
-                message: Message::GetBatches(vec![batch_hash])
-            },
-        ]
-    );
-    assert_eq!(node.num_peers(), 1);
-    assert!(!node.store().has_batch(batch_hash));
-    assert_eq!(node.metrics().invalid_proofs, 1);
-    assert_eq!(node.metrics().proofs_verified, 1);
-
-    // The same (output, proof) pair from the fallback: banned from the cache, no verification.
-    node.handle_message(
-        second,
-        Message::Batches(BatchesReply {
-            batches: vec![bad],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(
-        node.drain_actions(),
-        vec![Action::Ban {
-            peer: second,
-            ip: ip(2),
-            until: NOW + 3_600
-        }]
-    );
-    assert_eq!(node.metrics().proofs_verified, 1);
-    assert_eq!(node.metrics().invalid_proofs, 2);
-
-    // A valid proof of the same output is still accepted later.
-    let third = connect(&mut node, 3, Role::BatchNode);
-    node.handle_message(third, Message::BatchAnnounce(batch_hash), NOW);
-    node.drain_actions();
-    node.handle_message(
-        third,
-        Message::Batches(BatchesReply {
-            batches: vec![batch],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    assert!(node.store().has_batch(batch_hash));
-}
-
-#[test]
-fn never_includable_batch_disconnects_and_unsolicited_batches_are_ignored() {
-    let mut node = new_node();
-    let peer = connect(&mut node, 1, Role::BatchNode);
-    let empty = valid_batch(1, 0, 10, 10);
-    node.handle_message(peer, Message::BatchAnnounce(empty.hash()), NOW);
-    node.drain_actions();
-    node.handle_message(
-        peer,
-        Message::Batches(BatchesReply {
-            batches: vec![empty],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::NeverIncludableBatch)]
-    );
-
-    let mut node = new_node();
-    let peer = connect(&mut node, 1, Role::BatchNode);
-    let unsolicited = valid_batch(2, 1, 10, 10);
-    node.handle_message(
-        peer,
-        Message::Batches(BatchesReply {
-            batches: vec![unsolicited.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(node.drain_actions(), vec![]);
-    assert!(!node.store().has_batch(unsolicited.hash()));
-    assert_eq!(node.metrics().proofs_verified, 0);
-
-    // A transaction over `gas_max` though under the block limit: never includable, so a
-    // producer never mines a block its peers reject under the Gas rule.
-    let mut config = config();
-    config.gas_max = 500;
+fn a_full_pool_admits_only_a_price_above_its_lowest() {
+    let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS), (4, FUNDS)]);
+    config.pool_limits.max_txs = 2;
     let mut node = node_with(config);
-    let peer = connect(&mut node, 1, Role::BatchNode);
-    let over_gas_max = valid_batch(4, 1, 600, 1);
-    assert!(!node.submit_batch(over_gas_max.clone(), NOW));
-    assert!(!node.store().has_batch(over_gas_max.hash()));
-    node.handle_message(peer, Message::BatchAnnounce(over_gas_max.hash()), NOW);
-    node.drain_actions();
-    node.handle_message(
-        peer,
-        Message::Batches(BatchesReply {
-            batches: vec![over_gas_max],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::NeverIncludableBatch)]
-    );
-
-    // Over the block limit: never includable.
-    let mut node = new_node();
-    let peer = connect(&mut node, 1, Role::BatchNode);
-    let over_limit = valid_batch(3, 1, 1_001, 1);
-    node.handle_message(peer, Message::BatchAnnounce(over_limit.hash()), NOW);
-    node.drain_actions();
-    node.handle_message(
-        peer,
-        Message::Batches(BatchesReply {
-            batches: vec![over_limit],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::NeverIncludableBatch)]
-    );
-}
-
-#[test]
-fn submitted_batch_is_verified_admitted_and_announced() {
-    let mut node = new_node();
-    let batch_peer = connect(&mut node, 1, Role::BatchNode);
-    let full = connect(&mut node, 2, Role::FullNode);
-    let batch = valid_batch(1, 1, 10, 10);
-    assert!(node.submit_batch(batch.clone(), NOW));
-    let actions = node.drain_actions();
-    assert_eq!(
-        messages_to(&actions, batch_peer),
-        vec![Message::BatchAnnounce(batch.hash())]
-    );
-    assert_eq!(messages_to(&actions, full), vec![]);
-    assert!(node.submit_batch(batch.clone(), NOW));
-    assert_eq!(node.drain_actions(), vec![]);
-    let bad = Batch::new(valid_batch(2, 1, 10, 10).output().clone(), vec![]).unwrap();
-    assert!(!node.submit_batch(bad.clone(), NOW));
-    assert!(!node.store().has_batch(bad.hash()));
-}
-
-#[test]
-fn pool_eviction_and_refusal_by_price() {
-    let mut config = config();
-    config.pool_limits.max_batches = 2;
-    let mut node = node_with(config);
-    let cheap = valid_batch(1, 1, 10, 20);
-    let mid = valid_batch(2, 1, 10, 30);
-    let dear = valid_batch(3, 1, 10, 40);
-    assert!(node.submit_batch(cheap.clone(), NOW));
-    assert!(node.submit_batch(mid.clone(), NOW));
-    assert!(node.submit_batch(dear.clone(), NOW));
-    assert!(!node.pool().contains(cheap.hash()));
-    assert!(!node.store().has_batch(cheap.hash()));
-    assert_eq!(node.pool().last_evicted_price(), Some(20));
-    let cheaper = valid_batch(4, 1, 10, 10);
-    assert!(!node.submit_batch(cheaper.clone(), NOW));
-    assert!(!node.store().has_batch(cheaper.hash()));
-    assert_eq!(node.metrics().batches_refused, 1);
+    let peer = pool_peer(&mut node, 1);
+    let (low, mid) = (transaction(1, 0, 5, 9, 1), transaction(2, 0, 7, 9, 1));
+    deliver(&mut node, peer, &low);
+    deliver(&mut node, peer, &mid);
+    // Not above the lowest: refused, and nothing is evicted.
+    let equal = transaction(3, 0, 5, 9, 1);
+    deliver(&mut node, peer, &equal);
+    assert!(!node.pool().contains(equal.tx_hash()));
+    assert!(node.pool().contains(low.tx_hash()));
+    // Above the lowest: the lowest is evicted and dropped, not moved to `waiting`.
+    let high = transaction(3, 0, 6, 9, 1);
+    deliver(&mut node, peer, &high);
+    assert!(node.pool().contains(high.tx_hash()));
+    assert!(!node.pool().contains(low.tx_hash()));
+    assert!(!node.waiting().contains(low.tx_hash()));
+    assert!(!node.storage().has_tx(low.tx_hash()));
+    // Below the last evicted tip: refused.
+    let cheap = transaction(4, 0, 4, 9, 1);
+    deliver(&mut node, peer, &cheap);
+    assert!(!node.pool().contains(cheap.tx_hash()));
     assert_eq!(node.pool().len(), 2);
 }
 
-// -------------------------------------------------------------------------------------------
-// Blocks (design §2.5, §4.3)
-// -------------------------------------------------------------------------------------------
-
 #[test]
-fn block_with_held_batches_is_validated_and_relayed_by_role() {
+fn requests_fall_back_on_not_found_timeout_and_disconnect() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let batch_peer = connect(&mut node, 2, Role::BatchNode);
-    let full = connect(&mut node, 3, Role::FullNode);
-    let batch = valid_batch(1, 2, 10, 10);
-    assert!(node.submit_batch(batch.clone(), NOW));
+    let (first, second, third) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        pool_peer(&mut node, 3),
+    );
+    let tx = transaction(1, 0, 2, 2, 100);
+    for peer in [first, second, third] {
+        node.handle_message(peer, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    }
     node.drain_actions();
-
-    let genesis = node.tip().hash;
-    let block = block_on(genesis, &[&batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
-    let actions = node.drain_actions();
-    assert_eq!(messages_to(&actions, announcer), vec![]);
-    assert_eq!(
-        messages_to(&actions, batch_peer),
-        vec![Message::BlockAnnounce(block.clone())]
+    // NotFound: the next announcer is asked.
+    node.handle_message(
+        first,
+        Message::Txs(TxsReply {
+            txs: vec![],
+            not_found: vec![tx.tx_hash()],
+        }),
+        NOW,
     );
     assert_eq!(
-        messages_to(&actions, full),
-        vec![Message::BlockAnnounce(block.clone())]
+        messages_to(&node.drain_actions(), second),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
     );
-    let tip = node.tip();
-    assert_eq!(tip.hash, block.hash());
-    assert_eq!(tip.height, Height(1));
-    assert_eq!(tip.total_work, Work(2));
-    assert_eq!(tip_changes(&actions), vec![tip]);
-    assert!(node.pending().is_empty());
-    // Included: out of the pool, still stored.
-    assert!(!node.pool().contains(batch.hash()));
-    assert!(node.store().has_batch(batch.hash()));
-    assert_eq!(node.store().pool_members(), vec![]);
+    // Timeout: the next one.
+    node.tick(NOW + node.config().request_timeout_secs);
     assert_eq!(
-        node.store().block_batches(block.hash()),
-        Some(vec![batch.hash()])
+        messages_to(&node.drain_actions(), third),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
     );
-    assert_eq!(node.store().main_chain_at(Height(1)), Some(block.hash()));
-
-    // The same block again is ignored; a competitor at the same height is stored, not
-    // forwarded and not the tip.
-    node.handle_message(batch_peer, Message::BlockAnnounce(block.clone()), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    let competitor = empty_block(genesis, 1);
-    node.handle_message(batch_peer, Message::BlockAnnounce(competitor.clone()), NOW);
-    let actions = node.drain_actions();
-    assert_eq!(messages_to(&actions, announcer), vec![]);
-    assert_eq!(messages_to(&actions, full), vec![]);
-    assert!(node.chain().contains(competitor.hash()));
-    assert!(!node.chain().is_on_main_chain(competitor.hash()));
-    assert_eq!(node.tip().hash, block.hash());
+    // The last source disconnects: the request is dropped, and a new announcement starts over.
+    node.peer_disconnected(third, NOW);
+    node.drain_actions();
+    node.handle_message(first, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), first),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
 }
 
 #[test]
-fn block_with_missing_batch_is_forwarded_fetched_then_validated() {
+fn a_local_submission_is_placed_and_announced() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let batch_peer = connect(&mut node, 2, Role::BatchNode);
-    let full = connect(&mut node, 3, Role::FullNode);
-    let held = valid_batch(1, 1, 10, 10);
-    let missing = valid_batch(2, 1, 20, 20);
-    assert!(node.submit_batch(held.clone(), NOW));
-    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    let tx = transaction(1, 0, 2, 2, 100);
+    assert_eq!(
+        node.submit_transaction(tx.clone(), NOW),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![Message::TxAnnounce(vec![tx.tx_hash()])]
+    );
+    assert_eq!(
+        node.submit_transaction(tx, NOW),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    assert_eq!(
+        node.submit_transaction(transaction(1, 0, 1, 2, 100), NOW),
+        SubmitOutcome::Placed(Placement::Waiting)
+    );
+    assert_eq!(
+        node.submit_transaction(transaction(1, 1, 2, 2, 100), NOW),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::NonceAhead))
+    );
+    assert_eq!(
+        node.submit_transaction(transaction(1, 0, 2, 2, FUNDS), NOW),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::BalanceNotCovered))
+    );
+    let forged = forged(3, body(3, 0, 2, 2, 100));
+    assert_eq!(
+        node.submit_transaction(forged, NOW),
+        SubmitOutcome::InvalidSignature
+    );
+}
 
-    let block = block_on(node.tip().hash, &[&held, &missing]);
-    node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
+#[test]
+fn the_originator_can_announce_its_pool_transaction_again() {
+    let mut node = new_node();
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    let tx = transaction(1, 0, 2, 2, 100);
+    node.submit_transaction(tx.clone(), NOW);
+    node.drain_actions();
+    // Both pool peers were told already; a rebroadcast tells them again, and nobody else.
+    assert!(node.rebroadcast_transaction(tx.tx_hash()));
     let actions = node.drain_actions();
+    let announce = Message::TxAnnounce(vec![tx.tx_hash()]);
+    assert_eq!(messages_to(&actions, first), vec![announce.clone()]);
+    assert_eq!(messages_to(&actions, second), vec![announce]);
+    assert!(messages_to(&actions, observer).is_empty());
+    // A transaction that is not in the pool is not announced.
+    assert!(!node.rebroadcast_transaction(transaction(2, 0, 2, 3, 1).tx_hash()));
+    assert!(node.drain_actions().is_empty());
+}
+
+#[test]
+fn the_time_limits_drop_waiting_and_pool_transactions() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let (pooled, waiting) = (transaction(1, 0, 2, 2, 100), transaction(1, 0, 1, 2, 100));
+    deliver(&mut node, peer, &pooled);
+    deliver(&mut node, peer, &waiting);
+    let waiting_ttl = node.config().waiting_limits.ttl_secs;
+    node.tick(NOW + waiting_ttl);
+    assert!(
+        node.waiting().contains(waiting.tx_hash()),
+        "not older than the limit yet"
+    );
+    node.tick(NOW + waiting_ttl + 1);
+    assert!(!node.waiting().contains(waiting.tx_hash()));
+    assert!(node.pool().contains(pooled.tx_hash()));
+    node.tick(NOW + node.config().pool_tx_ttl_secs + 1);
+    assert!(!node.pool().contains(pooled.tx_hash()));
+    assert!(!node.storage().has_tx(pooled.tx_hash()));
+    assert!(node.storage().pool_members().is_empty());
+}
+
+// -------------------------------------------------------------------------------------------
+// Blocks (design §2.5, §4.5)
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn a_block_whose_transactions_are_held_is_forwarded_validated_and_applied() {
+    let mut node = new_node();
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, first, &tx);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let actions = announce(&mut node, second, &block);
+
+    // To the other pool peer on arrival, to the peer without a pool after validation, and
+    // not back to the announcer. No transaction traffic at all.
+    let relayed = Message::BlockAnnounce(block.clone());
+    assert_eq!(messages_to(&actions, first), vec![relayed.clone()]);
+    assert_eq!(messages_to(&actions, observer), vec![relayed]);
+    assert!(messages_to(&actions, second).is_empty());
+    assert_eq!(tip_changes(&actions).len(), 1);
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(node.tip().height, Height(1));
+
+    // The state: the amount moved; the base fee (the gas at the base price of 1) burned; the
+    // tip (the gas at 2) and the reward credited to the producer.
+    assert_eq!(balance(&node, 1), FUNDS - 100 - 3 * gas());
+    assert_eq!(nonce(&node, 1), 1);
+    assert_eq!(balance(&node, 2), FUNDS + 100);
+    assert_eq!(balance(&node, PRODUCER), REWARD + 2 * gas());
+    // The pool: the transaction left it; its data stays with the block.
+    assert!(node.pool().is_empty());
+    assert!(node.storage().pool_members().is_empty());
+    assert!(node.storage().has_tx(tx.tx_hash()));
+}
+
+#[test]
+fn a_block_with_a_missing_transaction_is_pending_until_it_arrives() {
+    let mut node = new_node();
+    let (announcer, other, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let actions = announce(&mut node, announcer, &block);
+    // Fetched from the announcer; forwarded to pool peers before validation.
     assert_eq!(
         messages_to(&actions, announcer),
-        vec![Message::GetBatches(vec![missing.hash()])]
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
     );
     assert_eq!(
-        messages_to(&actions, batch_peer),
+        messages_to(&actions, other),
         vec![Message::BlockAnnounce(block.clone())]
     );
-    assert_eq!(messages_to(&actions, full), vec![]);
-    let pending = node.pending().get(block.hash()).unwrap();
-    assert_eq!(pending.missing, [missing.hash()].into());
-    assert!(pending.forwarded);
-    assert_eq!(node.tip().height, Height(0));
+    assert!(messages_to(&actions, observer).is_empty());
+    assert!(node.pending().contains(block.hash()));
+    assert_eq!(node.tip().height, Height::GENESIS);
 
-    // A second announcer of the pending block is a fallback for its batches.
-    node.handle_message(batch_peer, Message::BlockAnnounce(block.clone()), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
+    // Another announcer becomes a fallback source; the ID list is served while pending.
+    node.handle_message(other, Message::BlockAnnounce(block.clone()), NOW);
+    node.handle_message(other, Message::GetBlockTxIds(vec![block.hash()]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), other),
+        vec![Message::BlockTxIds(BlockTxIdsReply {
+            blocks: vec![BlockTxIds {
+                block_hash: block.hash(),
+                tx_ids: block.tx_ids.clone()
+            }],
+            not_found: vec![]
+        })]
+    );
     node.handle_message(
         announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![],
-            not_found: vec![missing.hash()],
+        Message::Txs(TxsReply {
+            txs: vec![],
+            not_found: vec![tx.tx_hash()],
         }),
         NOW,
     );
     assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: batch_peer,
-            message: Message::GetBatches(vec![missing.hash()])
-        }]
+        messages_to(&node.drain_actions(), other),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
     );
 
-    node.handle_message(
-        batch_peer,
-        Message::Batches(BatchesReply {
-            batches: vec![missing.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
+    node.handle_message(other, txs_reply(&[&tx]), NOW);
     let actions = node.drain_actions();
     assert_eq!(node.tip().hash, block.hash());
-    assert_eq!(
-        messages_to(&actions, full),
-        vec![Message::BlockAnnounce(block.clone())]
-    );
-    // The batch itself is not announced to peers that announced the block that includes it.
-    assert_eq!(
-        messages_to(&actions, announcer),
-        vec![Message::BatchAnnounce(missing.hash())]
-    );
-    assert_eq!(messages_to(&actions, batch_peer), vec![]);
     assert!(node.pending().is_empty());
-    assert!(!node.pool().contains(missing.hash()));
-    assert!(node.store().has_batch(missing.hash()));
+    assert_eq!(
+        messages_to(&actions, observer),
+        vec![Message::BlockAnnounce(block)]
+    );
+    assert!(node.pool().is_empty(), "included, so not in the pool");
+    assert_eq!(balance(&node, 2), FUNDS + 100);
 }
 
 #[test]
-fn cheap_header_failures_disconnect_but_rule_failures_only_ignore() {
+fn a_waiting_transaction_counts_as_held_for_a_block() {
     let mut node = new_node();
-    let genesis = node.tip().hash;
+    let peer = pool_peer(&mut node, 1);
+    let (dear, cheap) = (transaction(1, 0, 11, 2, 100), transaction(1, 0, 5, 2, 100));
+    deliver(&mut node, peer, &dear);
+    deliver(&mut node, peer, &cheap);
+    assert!(node.waiting().contains(cheap.tx_hash()));
+    assert!(!node.storage().has_tx(cheap.tx_hash()));
+    // Another producer included the cheaper one: nothing is fetched, the block is applied,
+    // and the pool's transaction with the same nonce is expired.
+    let block = block_on(node.tip().hash, &[&cheap], 1);
+    let actions = announce(&mut node, peer, &block);
+    assert!(messages_to(&actions, peer).is_empty());
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.storage().has_tx(cheap.tx_hash()));
+    assert!(node.pool().is_empty());
+    assert!(node.waiting().is_empty());
+    assert!(!node.storage().has_tx(dear.tx_hash()));
+}
 
-    let peer = connect(&mut node, 1, Role::BatchNode);
-    let mut wrong_target = empty_block(genesis, 0);
-    wrong_target.header.difficulty_target = Target(5);
-    node.handle_message(peer, Message::BlockAnnounce(wrong_target), NOW);
+#[test]
+fn a_block_failing_state_validation_is_marked_invalid_without_penalty() {
+    let mut node = new_node();
+    let (announcer, observer) = (pool_peer(&mut node, 1), plain_peer(&mut node, 2));
+    // Nonce 5 on an account at nonce 0.
+    let bad = transaction(1, 5, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&bad], 1);
+    announce(&mut node, announcer, &block);
+    node.handle_message(announcer, txs_reply(&[&bad]), NOW);
+    let actions = node.drain_actions();
+    assert!(disconnects(&actions).is_empty() && bans(&actions).is_empty());
+    assert!(messages_to(&actions, observer).is_empty());
+    assert!(tip_changes(&actions).is_empty());
+    assert_eq!(node.tip().height, Height::GENESIS);
+    assert_eq!(balance(&node, 1), FUNDS);
+    assert_eq!(balance(&node, PRODUCER), 0);
+    assert_eq!(node.metrics().state_invalid_blocks, 1);
+    assert!(node.chain().is_invalid(block.hash()));
     assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::WrongTarget)]
+        node.storage().header(block.hash()).unwrap().status,
+        BlockStatus::StateInvalid
     );
 
-    let peer = connect(&mut node, 2, Role::BatchNode);
-    let mut wrong_commitment = empty_block(genesis, 0);
-    wrong_commitment.batch_ids = vec![BatchHash::from([1; 32])];
-    node.handle_message(peer, Message::BlockAnnounce(wrong_commitment), NOW);
+    // A child of the invalid block is invalid too, again without penalty.
+    let child = block_on(block.hash(), &[], 2);
+    let actions = announce(&mut node, announcer, &child);
+    assert!(actions.is_empty());
+    assert!(!node.pending().contains(child.hash()));
+    assert!(!node.chain().contains(child.hash()));
+    assert_eq!(node.metrics().invalid_blocks, 1);
+    assert_eq!(node.num_peers(), 2);
+}
+
+#[test]
+fn a_wrong_key_payload_is_not_held_for_a_block_and_the_real_transaction_validates_it() {
+    let mut node = new_node();
+    let (liar, honest) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    // A valid signature under a key that is not account 1's, on the same body: the same
+    // transaction ID, so the block lists it either way.
+    let wrong_key = signed_by(77, tx.body.clone());
+    assert_eq!(wrong_key.tx_hash(), tx.tx_hash());
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    announce(&mut node, liar, &block);
+    announce(&mut node, honest, &block);
+    node.drain_actions();
+
+    node.handle_message(liar, txs_reply(&[&wrong_key]), NOW);
+    let actions = node.drain_actions();
+    // No penalty, nothing kept, the block still waits, and the other announcer is asked.
+    assert!(disconnects(&actions).is_empty() && bans(&actions).is_empty());
+    assert!(!node.storage().has_tx(tx.tx_hash()));
+    assert!(node.pending().contains(block.hash()));
+    assert_eq!(node.metrics().state_invalid_blocks, 0);
     assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::CommitmentMismatch)]
+        messages_to(&actions, honest),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
     );
 
-    let peer = connect(&mut node, 3, Role::BatchNode);
-    let ids: Vec<BatchHash> = (0..5).map(|byte| BatchHash::from([byte; 32])).collect();
-    let mut too_many = empty_block(genesis, 0);
-    too_many.header.batch_list_commitment = batch_list_root(&ids);
-    too_many.batch_ids = ids;
-    node.handle_message(peer, Message::BlockAnnounce(too_many), NOW);
+    node.handle_message(honest, txs_reply(&[&tx]), NOW);
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(nonce(&node, 1), 1);
     assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::TooManyBatches { count: 5 })]
+        node.storage().header(block.hash()).unwrap().status,
+        BlockStatus::Stored
     );
+}
 
-    // A target no hash meets: the header carries the prescribed target but fails it.
-    let mut hard_config = config();
-    hard_config.genesis.difficulty_target = Target(0);
-    let hard_rules = FixedTargetRules {
-        target: Target(0),
-        ..rules()
+#[test]
+fn a_wrong_key_local_submission_is_refused_and_not_held() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let tx = transaction(1, 0, 2, 2, 100);
+    let wrong_key = signed_by(77, tx.body.clone());
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    announce(&mut node, peer, &block);
+    assert_eq!(
+        node.submit_transaction(wrong_key, NOW),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::WrongKey))
+    );
+    assert!(!node.storage().has_tx(tx.tx_hash()));
+}
+
+#[test]
+fn header_violations_disconnect_the_relayer() {
+    let genesis = new_node().tip().hash;
+    let tx = transaction(1, 0, 2, 2, 100);
+    let good = block_on(genesis, &[&tx], 1);
+    let rebuilt = |header: BlockHeader, tx_ids: Vec<TxHash>| RelayedBlock {
+        header: BlockHeader {
+            tx_list_commitment: tx_list_root(&tx_ids),
+            ..header
+        },
+        tx_ids,
     };
-    let mut hard: TestNode = Node::new(
-        hard_config,
-        MemoryStore::new(),
-        MockProofVerifier,
-        hard_rules,
+    let cases = [
+        (
+            RelayedBlock {
+                tx_ids: vec![],
+                ..good.clone()
+            },
+            DisconnectReason::CommitmentMismatch,
+        ),
+        (
+            rebuilt(good.header, vec![tx.tx_hash(), tx.tx_hash()]),
+            DisconnectReason::DuplicateTxId,
+        ),
+        (
+            rebuilt(
+                good.header,
+                (0..9u8).map(|byte| TxHash::from([byte; 32])).collect(),
+            ),
+            DisconnectReason::TooManyTxs { count: 9 },
+        ),
+        (
+            RelayedBlock {
+                header: BlockHeader {
+                    base_price: 2,
+                    ..good.header
+                },
+                ..good.clone()
+            },
+            DisconnectReason::WrongBasePrice,
+        ),
+        (
+            RelayedBlock {
+                header: BlockHeader {
+                    difficulty_target: Target(5),
+                    ..good.header
+                },
+                ..good.clone()
+            },
+            DisconnectReason::WrongTarget,
+        ),
+    ];
+    for (block, reason) in cases {
+        let mut node = new_node();
+        let peer = pool_peer(&mut node, 1);
+        let actions = announce(&mut node, peer, &block);
+        assert_eq!(disconnects(&actions), vec![(peer, reason)]);
+        assert!(node.pending().is_empty());
+    }
+}
+
+#[test]
+fn a_header_missing_its_target_disconnects_the_relayer() {
+    let mut node = Node::new(
+        funded(&[(1, FUNDS)]),
+        MemoryStorage::new(),
+        FixedTargetRules {
+            target: Target(0),
+            ..rules()
+        },
         NOW,
     );
-    hard.drain_actions();
-    let hard_rules_peer = PeerId(4);
-    hard.peer_connected(hard_rules_peer, ip(4), Direction::Inbound, NOW);
-    hard.handle_message(
-        hard_rules_peer,
-        handshake(&hard, Role::BatchNode, Work(1)),
-        NOW,
-    );
-    hard.drain_actions();
-    let mut no_pow = empty_block(hard.tip().hash, 0);
-    no_pow.header.difficulty_target = Target(0);
-    hard.handle_message(hard_rules_peer, Message::BlockAnnounce(no_pow), NOW);
+    let peer = pool_peer(&mut node, 1);
+    let mut block = block_on(node.tip().hash, &[], 1);
+    block.header.difficulty_target = Target(0);
+    let actions = announce(&mut node, peer, &block);
     assert_eq!(
-        disconnects(&hard.drain_actions()),
-        vec![(hard_rules_peer, DisconnectReason::InvalidProofOfWork)]
+        disconnects(&actions),
+        vec![(peer, DisconnectReason::InvalidProofOfWork)]
     );
-
-    // Rule failures on held batches: invalid, not forwarded, no penalty.
-    let peer = connect(&mut node, 5, Role::BatchNode);
-    let other = connect(&mut node, 6, Role::BatchNode);
-    let mut wrong_base_price = empty_block(genesis, 0);
-    wrong_base_price.header.base_price = 2;
-    node.handle_message(peer, Message::BlockAnnounce(wrong_base_price.clone()), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    assert_eq!(node.metrics().invalid_blocks, 1);
-    assert_eq!(node.num_peers(), 2);
-    node.handle_message(other, Message::BlockAnnounce(wrong_base_price), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-
-    let batch = valid_batch(1, 1, 10, 5);
-    assert!(node.submit_batch(batch.clone(), NOW));
-    node.drain_actions();
-    let mut gas_too_low = block_on(genesis, &[&batch]);
-    gas_too_low.header.gas = 5;
-    node.handle_message(peer, Message::BlockAnnounce(gas_too_low), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    assert_eq!(node.metrics().invalid_blocks, 2);
-    assert_eq!(node.num_peers(), 2);
 }
 
 #[test]
-fn full_validation_failure_drops_the_block_and_its_descendants_without_penalty() {
+fn blocks_breaking_a_rule_on_their_transactions_are_invalid_without_penalty() {
+    // Two transactions of one sender in a block.
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let full = connect(&mut node, 2, Role::FullNode);
-    let underpaid = valid_batch(1, 1, 10, 0); // price 0 < base price 1: the Price rule
-    let genesis = node.tip().hash;
-    let bad = block_on(genesis, &[&underpaid]);
-    let child = empty_block(bad.hash(), 0);
-    node.handle_message(announcer, Message::BlockAnnounce(bad.clone()), NOW);
-    node.handle_message(announcer, Message::BlockAnnounce(child.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.pending().len(), 2);
+    let peer = pool_peer(&mut node, 1);
+    let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 2, 100));
+    deliver(&mut node, peer, &first);
+    let block = block_on(node.tip().hash, &[&first, &second], 1);
+    announce(&mut node, peer, &block);
+    node.handle_message(peer, txs_reply(&[&second]), NOW);
+    assert!(disconnects(&node.drain_actions()).is_empty());
+    assert!(node.pending().is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 1);
+    assert_eq!(node.tip().height, Height::GENESIS);
 
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![underpaid],
-            not_found: vec![],
-        }),
-        NOW,
+    // The header's gas is not the sum of its transactions' gas.
+    let mut wrong_gas = block_on(node.tip().hash, &[&first], 2);
+    wrong_gas.header.gas = 1;
+    assert!(announce(&mut node, peer, &wrong_gas).is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 2);
+
+    // A transaction that does not accept the block's base price.
+    let free = below_base_price(2, 3);
+    deliver(&mut node, peer, &free);
+    let block = block_on(node.tip().hash, &[&free], 3);
+    assert!(announce(&mut node, peer, &block).is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 3);
+
+    // A child of a block that failed stateless validation is invalid too, without a header
+    // request: the parent is not unknown, it is known to be invalid.
+    let child = block_on(block.hash(), &[], 9);
+    assert!(announce(&mut node, peer, &child).is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 4);
+
+    // A rule that fails only once the missing transaction arrives.
+    let third = transaction(3, 0, 2, 2, 100);
+    let mut late = block_on(node.tip().hash, &[&third], 4);
+    late.header.gas = 99;
+    announce(&mut node, peer, &late);
+    assert!(node.pending().contains(late.hash()));
+    node.handle_message(peer, txs_reply(&[&third]), NOW);
+    assert!(node.pending().is_empty());
+    assert_eq!(node.metrics().invalid_blocks, 5);
+    assert_eq!(node.num_peers(), 1);
+    // The transaction itself is fine: it went to the pool.
+    assert!(node.pool().contains(third.tx_hash()));
+}
+
+#[test]
+fn an_announced_block_with_an_unknown_parent_starts_a_header_request() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let orphan = block_on(BlockHash::from([9; 32]), &[], 1);
+    let actions = announce(&mut node, peer, &orphan);
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetHeaders(GetHeaders {
+            locator: vec![node.tip().hash],
+            stop_hash: None
+        })]
     );
+    assert!(node.pending().is_empty());
+}
+
+#[test]
+fn a_pending_block_is_forgotten_and_its_held_transactions_released() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    // One transaction that the pool refuses (a hole), one that never arrives.
+    let (unplaceable, missing) = (transaction(1, 3, 2, 2, 100), transaction(2, 0, 2, 2, 100));
+    let block = block_on(node.tip().hash, &[&unplaceable, &missing], 1);
+    announce(&mut node, peer, &block);
+    node.handle_message(peer, txs_reply(&[&unplaceable]), NOW);
+    node.drain_actions();
+    assert!(
+        node.storage().has_tx(unplaceable.tx_hash()),
+        "held for the pending block"
+    );
+    assert!(node.pending().contains(block.hash()));
+
+    let forget = node.config().pending_forget_intervals * node.config().block_interval_secs;
+    node.tick(NOW + forget);
+    assert!(node.pending().contains(block.hash()));
+    node.tick(NOW + forget + 1);
+    assert!(node.pending().is_empty());
+    assert!(!node.storage().has_tx(unplaceable.tx_hash()));
+    // The block is handled as new if it comes back.
+    announce(&mut node, peer, &block);
+    assert!(node.pending().contains(block.hash()));
+}
+
+// -------------------------------------------------------------------------------------------
+// Fork choice and state validation (design §4.5 step 10, §4.6, §5.4)
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn a_competing_block_is_stored_unvalidated_and_adopted_when_its_branch_is_heavier() {
+    let mut node = new_node();
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    let genesis = node.tip().hash;
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, first, &tx);
+    let block_a = block_on(genesis, &[&tx], 1);
+    announce(&mut node, first, &block_a);
+    assert_eq!(node.tip().hash, block_a.hash());
+
+    // A competitor at the same height spends the same nonce differently.
+    let rival_tx = transaction(1, 0, 2, 3, 500);
+    let rival = block_on(genesis, &[&rival_tx], 2);
+    announce(&mut node, second, &rival);
+    node.handle_message(second, txs_reply(&[&rival_tx]), NOW);
     let actions = node.drain_actions();
-    assert_eq!(messages_to(&actions, full), vec![]);
-    assert!(node.pending().is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 2);
-    assert_eq!(node.num_peers(), 2);
-    assert_eq!(node.tip().hash, genesis);
-    node.handle_message(announcer, Message::BlockAnnounce(child), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
+    // Stored, not forwarded, and its state not looked at: the tip and the state stay.
+    assert!(node.chain().contains(rival.hash()));
+    assert!(messages_to(&actions, first).is_empty());
+    assert!(messages_to(&actions, observer).is_empty());
+    assert_eq!(node.tip().hash, block_a.hash());
+    assert_eq!(balance(&node, 3), FUNDS);
+    assert!(
+        node.storage().has_tx(rival_tx.tx_hash()),
+        "kept with its block"
+    );
+    assert!(
+        !node.pool().contains(rival_tx.tx_hash()),
+        "expired on our chain"
+    );
+
+    // A block on the competitor makes its branch heavier: revert, apply, validate.
+    let child = block_on(rival.hash(), &[], 3);
+    let actions = announce(&mut node, second, &child);
+    assert_eq!(node.tip().hash, child.hash());
+    assert_eq!(tip_changes(&actions).len(), 1);
+    assert_eq!(node.metrics().reorgs, 1);
+    assert_eq!(balance(&node, 1), FUNDS - 500 - 3 * gas());
+    assert_eq!(balance(&node, 2), FUNDS, "the reverted payment is gone");
+    assert_eq!(balance(&node, 3), FUNDS + 500);
+    assert_eq!(balance(&node, PRODUCER), 2 * REWARD + 2 * gas());
+    // The competitor, never forwarded, now goes to every peer that lacks it; the child was
+    // forwarded to pool peers on arrival and reaches the observer after the switch.
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![
+            Message::BlockAnnounce(child.clone()),
+            Message::BlockAnnounce(rival.clone())
+        ]
+    );
+    assert_eq!(
+        messages_to(&actions, observer),
+        vec![Message::BlockAnnounce(rival), Message::BlockAnnounce(child)]
+    );
+    // The reverted block's transaction is expired on the new chain: not in the pool, but
+    // kept with its block, so a switch back needs nothing.
+    assert!(node.pool().is_empty());
+    assert!(node.storage().has_tx(tx.tx_hash()));
 }
 
 #[test]
-fn pending_blocks_are_forgotten_after_n_intervals() {
+fn a_fork_that_fails_state_validation_is_abandoned_for_the_old_chain() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let missing = valid_batch(1, 1, 10, 10);
-    let block = block_on(node.tip().hash, &[&missing]);
-    node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &tx);
+    let block_a = block_on(genesis, &[&tx], 1);
+    let block_b = block_on(block_a.hash(), &[], 2);
+    announce(&mut node, peer, &block_a);
+    announce(&mut node, peer, &block_b);
+    let state_before = (
+        balance(&node, 1),
+        balance(&node, 2),
+        balance(&node, PRODUCER),
+    );
+
+    // A side branch of three blocks whose second holds a transaction with a wrong nonce.
+    let bad = transaction(3, 7, 2, 2, 100);
+    let side_a = block_on(genesis, &[], 11);
+    let side_b = block_on(side_a.hash(), &[&bad], 12);
+    let side_c = block_on(side_b.hash(), &[], 13);
+    announce(&mut node, peer, &side_a);
+    announce(&mut node, peer, &side_b);
+    node.handle_message(peer, txs_reply(&[&bad]), NOW);
     node.drain_actions();
-    node.tick(NOW + 30);
-    assert_eq!(node.pending().len(), 1);
-    node.tick(NOW + 31);
-    assert!(node.pending().is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 0);
-    // Comes back as new.
-    node.handle_message(announcer, Message::BlockAnnounce(block), NOW + 40);
-    assert_eq!(node.pending().len(), 1);
+    assert_eq!(node.tip().hash, block_b.hash(), "a tie stays");
+    assert!(!node.chain().is_invalid(side_b.hash()), "not validated yet");
+
+    let actions = announce(&mut node, peer, &side_c);
+    // Reverted to genesis, applied the first side block, failed on the second, came back.
+    assert_eq!(node.tip().hash, block_b.hash());
+    assert_eq!(
+        (
+            balance(&node, 1),
+            balance(&node, 2),
+            balance(&node, PRODUCER)
+        ),
+        state_before
+    );
+    assert!(node.chain().is_invalid(side_b.hash()));
+    assert!(node.chain().is_invalid(side_c.hash()));
+    assert!(!node.chain().is_invalid(side_a.hash()));
+    assert_eq!(node.metrics().state_invalid_blocks, 1);
+    assert_eq!(node.metrics().reorgs, 0);
+    assert!(disconnects(&actions).is_empty() && bans(&actions).is_empty());
+    assert!(node.chain().is_on_main_chain(block_a.hash()));
+    assert!(
+        node.pool().is_empty(),
+        "the old chain's transaction is included again"
+    );
+
+    // The invalid branch is never tried again: a fourth block on it is refused.
+    let side_d = block_on(side_c.hash(), &[], 14);
+    assert!(announce(&mut node, peer, &side_d).is_empty());
+    assert_eq!(node.tip().hash, block_b.hash());
 }
 
 #[test]
-fn per_peer_pending_cap_ignores_further_blocks() {
-    let mut config = config();
-    config.max_pending_blocks_per_peer = 1;
-    let mut node = node_with(config);
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let first = block_on(genesis, &[&valid_batch(1, 1, 10, 10)]);
-    let second = block_on(genesis, &[&valid_batch(2, 1, 10, 10)]);
-    node.handle_message(announcer, Message::BlockAnnounce(first), NOW);
-    node.handle_message(announcer, Message::BlockAnnounce(second.clone()), NOW);
-    assert_eq!(node.pending().len(), 1);
-    assert!(!node.pending().contains(second.hash()));
-    assert_eq!(node.num_peers(), 1);
-}
+fn a_valid_block_reaches_pool_peers_even_if_an_invalid_one_was_first_at_its_height() {
+    let mut node = new_node();
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    let bad = transaction(1, 9, 2, 2, 100);
+    let invalid = block_on(node.tip().hash, &[&bad], 1);
+    let actions = announce(&mut node, first, &invalid);
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::BlockAnnounce(invalid.clone())],
+        "first at its height: forwarded before validation"
+    );
+    node.handle_message(first, txs_reply(&[&bad]), NOW);
+    node.drain_actions();
+    assert!(node.chain().is_invalid(invalid.hash()));
 
-// -------------------------------------------------------------------------------------------
-// Lagged roots (original design §4.1 rule 6; design §5.3 E8)
-// -------------------------------------------------------------------------------------------
+    // The valid competitor was not first at its height, so it was not forwarded on arrival;
+    // once it joins the chain it goes to every peer.
+    let valid = block_on(node.tip().hash, &[], 2);
+    let actions = announce(&mut node, second, &valid);
+    assert_eq!(node.tip().hash, valid.hash());
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![Message::BlockAnnounce(valid.clone())]
+    );
+    assert_eq!(
+        messages_to(&actions, observer),
+        vec![Message::BlockAnnounce(valid)]
+    );
+}
 
 #[test]
-fn block_waits_for_the_executor_root_then_validates_or_fails() {
-    let mut config = config();
-    config.lag = 1;
-    let mut node = node_with(config);
-    let announcer = connect(&mut node, 1, Role::BatchNode);
+fn a_pool_transaction_expires_when_a_block_uses_its_nonce() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let (ours, theirs) = (transaction(1, 0, 2, 2, 100), transaction(1, 0, 2, 3, 100));
+    deliver(&mut node, peer, &ours);
+    let block = block_on(node.tip().hash, &[&theirs], 1);
+    announce(&mut node, peer, &block);
+    node.handle_message(peer, txs_reply(&[&theirs]), NOW);
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.pool().is_empty());
+    assert!(
+        !node.storage().has_tx(ours.tx_hash()),
+        "deleted when it expired"
+    );
+    assert!(node.storage().pool_members().is_empty());
+}
+
+#[test]
+fn after_a_reorg_returning_transactions_are_placed_again_against_the_new_state() {
+    let mut node = node_with(funded(&[(1, FUNDS)]));
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
     let genesis = node.tip().hash;
-    // Height 1 commits to the genesis state (height <= lag); height 2 to the root after 1.
-    let block_1 = empty_block(genesis, 0);
-    node.handle_message(announcer, Message::BlockAnnounce(block_1.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block_1.hash());
+    // Account 1 funds account 4 in block A; account 4 then spends, which is valid only there.
+    let funding = transaction(1, 0, 2, 4, FUNDS / 2);
+    deliver(&mut node, peer, &funding);
+    let block_a = block_on(genesis, &[&funding], 1);
+    announce(&mut node, peer, &block_a);
+    let spend = transaction(4, 0, 2, 1, 100);
+    deliver(&mut node, peer, &spend);
+    assert!(node.pool().contains(spend.tx_hash()));
+    let next = transaction(1, 1, 2, 4, 1);
+    deliver(&mut node, peer, &next);
+    assert!(node.pool().contains(next.tx_hash()));
 
-    let mut block_2 = empty_block(block_1.hash(), 0);
-    block_2.header.lagged_state_root = root(1);
-    node.handle_message(announcer, Message::BlockAnnounce(block_2.clone()), NOW);
-    node.drain_actions();
-    assert!(node.pending().contains(block_2.hash()));
-
-    node.block_executed(
-        block_1.hash(),
-        ExecutionResult {
-            state_root: root(1),
-            paid_gas: 0,
-        },
-        NOW,
+    // A heavier empty branch replaces block A.
+    let side_a = block_on(genesis, &[], 11);
+    let side_b = block_on(side_a.hash(), &[], 12);
+    announce(&mut node, peer, &side_a);
+    let actions = announce(&mut node, peer, &side_b);
+    assert_eq!(node.tip().hash, side_b.hash());
+    assert_eq!(balance(&node, 4), 0);
+    // The funding transaction is live again and returns to the pool, without a second
+    // announcement; its successor is ahead of the account's nonce again and is dropped, as is
+    // the spend, which has no funds.
+    assert_eq!(node.pool().of_sender(address(1)), Some(funding.tx_hash()));
+    assert!(!node.waiting().contains(next.tx_hash()));
+    assert!(!node.storage().has_tx(next.tx_hash()));
+    assert!(!node.pool().contains(spend.tx_hash()));
+    assert!(!node.waiting().contains(spend.tx_hash()));
+    assert!(!node.storage().has_tx(spend.tx_hash()));
+    assert!(
+        !messages_to(&actions, other).contains(&Message::TxAnnounce(vec![funding.tx_hash()])),
+        "propagation is one-shot"
     );
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block_2.hash());
-
-    // Right root, wrong paid gas: the Lag rule covers both.
-    let mut block_3 = empty_block(block_2.hash(), 0);
-    block_3.header.lagged_state_root = root(2);
-    block_3.header.lagged_paid_gas = 7;
-    node.handle_message(announcer, Message::BlockAnnounce(block_3.clone()), NOW);
-    node.block_executed(
-        block_2.hash(),
-        ExecutionResult {
-            state_root: root(2),
-            paid_gas: 0,
-        },
-        NOW,
-    );
-    node.drain_actions();
-    assert!(node.pending().is_empty());
-    assert_eq!(node.metrics().invalid_blocks, 1);
-    assert_eq!(node.tip().hash, block_2.hash());
-    assert_eq!(node.num_peers(), 1);
 }
 
 // -------------------------------------------------------------------------------------------
-// Header sync (design §3)
+// Header sync (design §3) and serving
 // -------------------------------------------------------------------------------------------
 
-/// `count` empty blocks on `parent`, each the previous one's child.
-fn chain_from(parent: BlockHash, count: usize) -> Vec<RelayedBlock> {
+/// Three blocks on genesis: the first and the third hold one transaction each.
+fn three_blocks(genesis: BlockHash) -> (Vec<RelayedBlock>, Transaction, Transaction) {
+    let (first_tx, third_tx) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 3, 50));
+    let first = block_on(genesis, &[&first_tx], 1);
+    let second = block_on(first.hash(), &[], 2);
+    let third = block_on(second.hash(), &[&third_tx], 3);
+    (vec![first, second, third], first_tx, third_tx)
+}
+
+fn tx_ids_reply(blocks: &[RelayedBlock]) -> Message {
+    Message::BlockTxIds(BlockTxIdsReply {
+        blocks: blocks
+            .iter()
+            .map(|block| BlockTxIds {
+                block_hash: block.hash(),
+                tx_ids: block.tx_ids.clone(),
+            })
+            .collect(),
+        not_found: vec![],
+    })
+}
+
+#[test]
+fn a_new_node_syncs_headers_then_id_lists_then_transactions() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS)])));
+    let bystander = pool_peer(&mut node, 2);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let headers: Vec<BlockHeader> = blocks.iter().map(|block| block.header).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+
+    // A peer with more work: ask for its headers, and stop mining.
+    let actions = connect_with_work(&mut node, 1, true, Work(4));
+    let source = PeerId(1);
+    assert_eq!(
+        messages_to(&actions, source)[1..],
+        [Message::GetHeaders(GetHeaders {
+            locator: vec![genesis],
+            stop_hash: None
+        })]
+    );
+    assert_eq!(templates(&actions), vec![None]);
+    assert!(!node.is_synced());
+
+    // A full page (three headers): the next page is asked for, and the ID lists of this one.
+    node.handle_message(source, Message::Headers(headers), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetHeaders(GetHeaders {
+                locator: vec![hashes[2], genesis],
+                stop_hash: None
+            }),
+            Message::GetBlockTxIds(hashes.clone()),
+        ]
+    );
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    assert!(node.drain_actions().is_empty());
+
+    // The ID lists: every block is pending, and the transactions are asked for block by block.
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetTxs(vec![first_tx.tx_hash()]),
+            Message::GetTxs(vec![third_tx.tx_hash()]),
+        ]
+    );
+    assert_eq!(node.pending().len(), 3);
+
+    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    assert_eq!(
+        node.tip().hash,
+        hashes[1],
+        "the second block needed nothing"
+    );
+    assert!(!node.is_synced());
+    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(node.tip().hash, hashes[2]);
+    assert!(node.is_synced());
+    assert_eq!(balance(&node, 3), 50);
+    assert_eq!(balance(&node, PRODUCER), 3 * REWARD + 4 * gas());
+    // Historical blocks are not announced one by one: only the tip, once caught up.
+    assert_eq!(
+        messages_to(&actions, bystander),
+        vec![Message::BlockAnnounce(blocks[2].clone())]
+    );
+    // Mining resumes on the synced tip.
+    let last = templates(&actions).pop().unwrap().unwrap();
+    assert_eq!(last.header.parent_hash, hashes[2]);
+}
+
+#[test]
+fn a_peer_that_claimed_more_work_than_its_headers_hold_is_disconnected() {
+    let mut node = new_node();
+    let genesis = node.tip().hash;
+    let block = block_on(genesis, &[], 1);
+    connect_with_work(&mut node, 1, true, Work(10));
+    let source = PeerId(1);
+    // A short page ends the header sync: the chain it showed has work 2, not 10.
+    node.handle_message(source, Message::Headers(vec![block.header]), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            source,
+            DisconnectReason::WorkClaimUnmet {
+                claimed: Work(10),
+                best: Work(2)
+            }
+        )]
+    );
+    assert_eq!(node.tip().hash, genesis);
+}
+
+#[test]
+fn synced_headers_are_checked_for_their_target_before_anything_is_fetched() {
+    let mut node = new_node();
+    connect_with_work(&mut node, 1, true, Work(4));
+    let mut block = block_on(node.tip().hash, &[], 1);
+    block.header.difficulty_target = Target(5);
+    node.handle_message(PeerId(1), Message::Headers(vec![block.header]), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(PeerId(1), DisconnectReason::WrongTarget)]
+    );
+}
+
+#[test]
+fn headers_that_do_not_chain_disconnect_the_peer() {
+    let mut node = new_node();
+    connect_with_work(&mut node, 1, true, Work(4));
+    let stray = block_on(BlockHash::from([9; 32]), &[], 1);
+    node.handle_message(PeerId(1), Message::Headers(vec![stray.header]), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(PeerId(1), DisconnectReason::HeadersNotLinked)]
+    );
+}
+
+#[test]
+fn the_header_backlog_of_a_peer_is_capped_and_resumes() {
+    let mut config = funded(&[(1, FUNDS)]);
+    config.max_headers_per_reply = 4;
+    config.max_pending_headers_per_peer = 2;
+    let mut node = node_with(config);
+    let genesis = node.tip().hash;
     let mut blocks = Vec::new();
-    let mut parent = parent;
-    for nonce in 0..count {
-        let block = empty_block(parent, nonce as u64);
+    let mut parent = genesis;
+    for nonce in 1..=3u64 {
+        let block = block_on(parent, &[], nonce);
         parent = block.hash();
         blocks.push(block);
     }
-    blocks
+    connect_with_work(&mut node, 1, true, Work(4));
+    let source = PeerId(1);
+    let headers: Vec<BlockHeader> = blocks.iter().map(|block| block.header).collect();
+    node.handle_message(source, Message::Headers(headers), NOW);
+    // Only two headers fit: their ID lists are asked for, the page is paused.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(vec![
+            blocks[0].hash(),
+            blocks[1].hash()
+        ])]
+    );
+    assert!(node.peer(source).unwrap().headers_paused);
+    // Once they are stored, the header sync resumes from the last accepted header.
+    node.handle_message(source, tx_ids_reply(&blocks[..2]), NOW);
+    assert_eq!(node.tip().hash, blocks[1].hash());
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetHeaders(GetHeaders {
+            locator: vec![blocks[1].hash(), blocks[0].hash(), genesis],
+            stop_hash: None
+        })]
+    );
+    node.handle_message(source, Message::Headers(vec![blocks[2].header]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks[2..]), NOW);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    assert!(node.is_synced());
 }
 
 #[test]
-fn unknown_parent_requests_headers_and_the_gap_is_filled_in_pages() {
+fn a_missing_id_list_restarts_the_header_sync() {
     let mut node = new_node();
-    let syncer = connect(&mut node, 1, Role::BatchNode);
-    let observer = connect(&mut node, 2, Role::BatchNode);
     let genesis = node.tip().hash;
-    let blocks = chain_from(genesis, 4);
-
-    node.handle_message(syncer, Message::BlockAnnounce(blocks[3].clone()), NOW);
-    let actions = node.drain_actions();
+    let block = block_on(genesis, &[], 1);
+    connect_with_work(&mut node, 1, true, Work(2));
+    let source = PeerId(1);
+    node.handle_message(source, Message::Headers(vec![block.header]), NOW);
+    node.drain_actions();
+    node.handle_message(
+        source,
+        Message::BlockTxIds(BlockTxIdsReply {
+            blocks: vec![],
+            not_found: vec![block.hash()],
+        }),
+        NOW,
+    );
     assert_eq!(
-        messages_to(&actions, syncer),
+        messages_to(&node.drain_actions(), source),
         vec![Message::GetHeaders(GetHeaders {
             locator: vec![genesis],
             stop_hash: None
         })]
     );
-    assert_eq!(messages_to(&actions, observer), vec![]);
-    assert!(node.pending().is_empty());
-
-    // A full page (max 3): the blocks validate in order, nothing is announced, the next page
-    // is requested from the last header received.
-    node.handle_message(syncer, Message::Headers(blocks[..3].to_vec()), NOW);
-    let actions = node.drain_actions();
-    assert_eq!(node.tip().hash, blocks[2].hash());
-    assert_eq!(messages_to(&actions, observer), vec![]);
-    let mut expected_locator = vec![blocks[2].hash()];
-    expected_locator.extend([blocks[1].hash(), blocks[0].hash(), genesis]);
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![Message::GetHeaders(GetHeaders {
-            locator: expected_locator,
-            stop_hash: None
-        })]
-    );
-    assert!(!node.is_synced());
-
-    // The short last page: caught up, so the new tip is announced to peers.
-    node.handle_message(syncer, Message::Headers(blocks[3..].to_vec()), NOW);
-    let actions = node.drain_actions();
-    assert_eq!(node.tip().hash, blocks[3].hash());
-    assert_eq!(node.tip().height, Height(4));
-    assert_eq!(
-        messages_to(&actions, observer),
-        vec![Message::BlockAnnounce(blocks[3].clone())]
-    );
-    assert_eq!(messages_to(&actions, syncer), vec![]);
-    assert!(node.is_synced());
-    assert!(node.peer(syncer).unwrap().headers_synced);
-
-    // The peer's chain is now ours: a repeated announcement is known.
-    node.handle_message(syncer, Message::BlockAnnounce(blocks[3].clone()), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
 }
 
 #[test]
-fn sync_downloads_batches_block_by_block_within_the_window() {
+fn headers_id_lists_and_transactions_are_served_from_the_chain() {
     let mut node = new_node();
-    let syncer = connect_with_work(&mut node, 1, Role::BatchNode, Work(4));
+    let peer = pool_peer(&mut node, 1);
     let genesis = node.tip().hash;
-    let batches: Vec<Batch> = (1..=3).map(|seed| valid_batch(seed, 1, 10, 10)).collect();
-    let block_1 = block_on(genesis, &[&batches[0]]);
-    let block_2 = block_on(block_1.hash(), &[&batches[1]]);
-    let block_3 = block_on(block_2.hash(), &[&batches[2]]);
-    node.handle_message(
-        syncer,
-        Message::Headers(vec![block_1.clone(), block_2.clone(), block_3.clone()]),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    // Two blocks in flight at once (the configured window), the third waits.
-    // The next page is requested first (design §3.5 step 3), then batches for two blocks (the
-    // configured window); the third block waits.
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![
-            Message::GetHeaders(GetHeaders {
-                locator: node.chain().locator_from(block_3.hash()),
-                stop_hash: None
-            }),
-            Message::GetBatches(vec![batches[0].hash()]),
-            Message::GetBatches(vec![batches[1].hash()]),
-        ]
-    );
-    assert_eq!(node.pending().len(), 3);
-
-    node.handle_message(
-        syncer,
-        Message::Batches(BatchesReply {
-            batches: vec![batches[0].clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    assert_eq!(node.tip().hash, block_1.hash());
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![Message::GetBatches(vec![batches[2].hash()])]
-    );
-
-    node.handle_message(syncer, Message::Headers(vec![]), NOW);
-    node.handle_message(
-        syncer,
-        Message::Batches(BatchesReply {
-            batches: vec![batches[2].clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    // Block 3 holds everything but waits for its parent.
-    assert_eq!(node.tip().hash, block_1.hash());
-    assert!(node.pending().contains(block_3.hash()));
-    node.handle_message(
-        syncer,
-        Message::Batches(BatchesReply {
-            batches: vec![batches[1].clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block_3.hash());
-    assert!(node.pending().is_empty());
-    assert!(node.is_synced());
-}
-
-#[test]
-fn header_sync_pauses_at_the_pending_cap_and_resumes_as_blocks_validate() {
-    let mut config = config();
-    config.max_headers_per_reply = 2;
-    config.max_pending_headers_per_peer = 2;
-    config.max_blocks_in_flight_per_peer = 1;
-    let mut node = node_with(config);
-    let syncer = connect_with_work(&mut node, 1, Role::BatchNode, Work(9));
-    let genesis = node.tip().hash;
-    let batches: Vec<Batch> = (1..=2).map(|seed| valid_batch(seed, 1, 10, 10)).collect();
-    let block_1 = block_on(genesis, &[&batches[0]]);
-    let block_2 = block_on(block_1.hash(), &[&batches[1]]);
-    node.handle_message(
-        syncer,
-        Message::Headers(vec![block_1.clone(), block_2.clone()]),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![Message::GetBatches(vec![batches[0].hash()])]
-    );
-    assert!(node.peer(syncer).unwrap().headers_paused);
-
-    node.handle_message(
-        syncer,
-        Message::Batches(BatchesReply {
-            batches: vec![batches[0].clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![
-            Message::GetBatches(vec![batches[1].hash()]),
-            Message::GetHeaders(GetHeaders {
-                locator: node.chain().locator_from(block_2.hash()),
-                stop_hash: None
-            }),
-        ]
-    );
-    assert!(!node.peer(syncer).unwrap().headers_paused);
-}
-
-#[test]
-fn header_sync_is_capped_by_the_headers_cap_and_pauses_mid_page() {
-    // The announce cap is below the headers cap: sync must not be cut by it, and a page cut
-    // by the headers cap pauses instead of looping or counting the peer as synced.
-    let mut config = config();
-    config.max_headers_per_reply = 3;
-    config.max_pending_headers_per_peer = 2;
-    config.max_pending_blocks_per_peer = 1;
-    config.max_blocks_in_flight_per_peer = 1;
-    let mut node = node_with(config);
-    let syncer = connect_with_work(&mut node, 1, Role::BatchNode, Work(9));
-    let genesis = node.tip().hash;
-    let batches: Vec<Batch> = (1..=3).map(|seed| valid_batch(seed, 1, 10, 10)).collect();
-    let block_1 = block_on(genesis, &[&batches[0]]);
-    let block_2 = block_on(block_1.hash(), &[&batches[1]]);
-    let block_3 = block_on(block_2.hash(), &[&batches[2]]);
-    node.handle_message(
-        syncer,
-        Message::Headers(vec![block_1.clone(), block_2.clone(), block_3.clone()]),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![Message::GetBatches(vec![batches[0].hash()])]
-    );
-    assert_eq!(disconnects(&actions), vec![]);
-    assert_eq!(node.pending().len(), 2);
-    assert!(node.pending().contains(block_2.hash()));
-    assert!(!node.pending().contains(block_3.hash()));
-    let state = node.peer(syncer).unwrap();
-    assert!(state.headers_paused);
-    assert!(!state.headers_synced);
-    assert_eq!(state.last_header, Some(block_2.hash()));
-
-    // The first block validates: room for one more, so the page resumes after block 2.
-    node.handle_message(
-        syncer,
-        Message::Batches(BatchesReply {
-            batches: vec![batches[0].clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    let actions = node.drain_actions();
-    assert_eq!(node.tip().hash, block_1.hash());
-    assert_eq!(
-        messages_to(&actions, syncer),
-        vec![
-            Message::GetBatches(vec![batches[1].hash()]),
-            Message::GetHeaders(GetHeaders {
-                locator: node.chain().locator_from(block_2.hash()),
-                stop_hash: None
-            }),
-        ]
-    );
-    assert!(!node.peer(syncer).unwrap().headers_paused);
-}
-
-#[test]
-fn unlinked_headers_and_unmet_work_claims_disconnect() {
-    let mut node = new_node();
-    let genesis = node.tip().hash;
-
-    let peer = connect_with_work(&mut node, 1, Role::BatchNode, Work(9));
-    let orphan = empty_block(BlockHash::from([9; 32]), 0);
-    node.handle_message(peer, Message::Headers(vec![orphan]), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::HeadersNotLinked)]
-    );
-
-    let peer = connect_with_work(&mut node, 2, Role::BatchNode, Work(9));
-    let block_1 = empty_block(genesis, 0);
-    let not_a_child = empty_block(genesis, 1);
-    node.handle_message(peer, Message::Headers(vec![block_1, not_a_child]), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(peer, DisconnectReason::HeadersNotLinked)]
-    );
-
-    let peer = connect_with_work(&mut node, 3, Role::BatchNode, Work(9));
-    node.handle_message(peer, Message::Headers(vec![]), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(
-            peer,
-            DisconnectReason::WorkClaimUnmet {
-                claimed: Work(9),
-                best: Work(2)
-            }
-        )]
-    );
-
-    // Unsolicited headers are ignored.
-    let peer = connect(&mut node, 4, Role::BatchNode);
-    node.handle_message(peer, Message::Headers(vec![empty_block(genesis, 5)]), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    assert!(node.pending().is_empty());
-}
-
-#[test]
-fn get_headers_is_served_from_the_fork_point() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let asker = connect(&mut node, 2, Role::FullNode);
-    let genesis = node.tip().hash;
-    let blocks = chain_from(genesis, 5);
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
     for block in &blocks {
-        node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
+        announce(&mut node, peer, block);
     }
+    node.handle_message(peer, txs_reply(&[&first_tx]), NOW);
+    node.handle_message(peer, txs_reply(&[&third_tx]), NOW);
     node.drain_actions();
-    assert_eq!(node.tip().height, Height(5));
+    assert_eq!(node.tip().hash, blocks[2].hash());
 
-    let unknown = BlockHash::from([9; 32]);
+    let asker = pool_peer(&mut node, 2);
     node.handle_message(
         asker,
         Message::GetHeaders(GetHeaders {
-            locator: vec![unknown, blocks[1].hash(), genesis],
+            locator: vec![blocks[0].hash(), genesis],
             stop_hash: None,
         }),
         NOW,
     );
     assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: asker,
-            message: Message::Headers(blocks[2..5].to_vec())
-        }]
+        messages_to(&node.drain_actions(), asker),
+        vec![Message::Headers(vec![blocks[1].header, blocks[2].header])]
     );
+    let unknown = BlockHash::from([9; 32]);
     node.handle_message(
         asker,
-        Message::GetHeaders(GetHeaders {
-            locator: vec![genesis],
-            stop_hash: Some(blocks[1].hash()),
-        }),
+        Message::GetBlockTxIds(vec![blocks[2].hash(), unknown]),
         NOW,
     );
     assert_eq!(
-        node.drain_actions(),
-        vec![Action::Send {
-            peer: asker,
-            message: Message::Headers(blocks[..2].to_vec())
-        }]
+        messages_to(&node.drain_actions(), asker),
+        vec![Message::BlockTxIds(BlockTxIdsReply {
+            blocks: vec![BlockTxIds {
+                block_hash: blocks[2].hash(),
+                tx_ids: vec![third_tx.tx_hash()]
+            }],
+            not_found: vec![unknown]
+        })]
     );
+    let missing = TxHash::from([8; 32]);
+    node.handle_message(
+        asker,
+        Message::GetTxs(vec![third_tx.tx_hash(), missing]),
+        NOW,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![Message::Txs(TxsReply {
+            txs: vec![third_tx],
+            not_found: vec![missing]
+        })]
+    );
+    // A locator with nothing on our chain is another network.
     node.handle_message(
         asker,
         Message::GetHeaders(GetHeaders {
@@ -1327,364 +1577,122 @@ fn get_headers_is_served_from_the_fork_point() {
 }
 
 // -------------------------------------------------------------------------------------------
-// Fork choice and reorg (design §2.8, §4.3 step 10, §5.3 E4–E6)
+// Block production (design §6)
 // -------------------------------------------------------------------------------------------
 
 #[test]
-fn reorg_returns_batches_to_the_pool_and_announces_the_switched_to_blocks() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let other = connect(&mut node, 2, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let batch = valid_batch(1, 1, 10, 10);
-    assert!(node.submit_batch(batch.clone(), NOW));
-    node.drain_actions();
+fn the_first_block_is_empty_and_its_reward_is_the_first_balance() {
+    // An empty genesis state: nobody can pay, so block 1 holds no transaction.
+    let mut node = Node::new(with_producer(config()), MemoryStorage::new(), rules(), NOW);
+    let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
+    assert_eq!(template.height, Height(1));
+    assert!(template.tx_ids.is_empty());
+    assert_eq!(template.header.gas, 0);
+    assert_eq!(template.header.reward_address, address(PRODUCER));
+    assert_eq!(balance(&node, PRODUCER), 0);
 
-    let block_a = block_on(genesis, &[&batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(block_a.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block_a.hash());
-    assert!(!node.pool().contains(batch.hash()));
+    let found = node.own_block_found(template.header, NOW + 1).unwrap();
+    assert_eq!(node.tip().hash, found);
+    assert_eq!(balance(&node, PRODUCER), REWARD);
 
-    // A competitor at height 1 (not forwarded), then its child: more work, so a switch.
-    let block_b = empty_block(genesis, 1);
-    let block_c = empty_block(block_b.hash(), 0);
-    node.handle_message(other, Message::BlockAnnounce(block_b.clone()), NOW);
-    assert_eq!(messages_to(&node.drain_actions(), announcer), vec![]);
-    node.handle_message(other, Message::BlockAnnounce(block_c.clone()), NOW);
+    // The producer can spend its reward from the next block on: no waiting period.
+    let spend = transaction(PRODUCER, 0, 2, 1, 400);
+    assert_eq!(
+        node.submit_transaction(spend.clone(), NOW + 2),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
+    assert_eq!(template.tx_ids, vec![spend.tx_hash()]);
+    assert_eq!(template.header.gas, one_transfer_gas());
+    node.own_block_found(template.header, NOW + 3).unwrap();
+    assert_eq!(balance(&node, 1), 400);
+    assert_eq!(
+        balance(&node, PRODUCER),
+        REWARD - 400 - 3 * gas() + REWARD + 2 * gas()
+    );
+    assert!(node.pool().is_empty());
+}
+
+#[test]
+fn a_template_takes_pool_transactions_by_price_and_an_own_block_goes_to_all_peers() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)])));
+    let (pool, observer) = (pool_peer(&mut node, 1), plain_peer(&mut node, 2));
+    let (low, high, free, cheaper) = (
+        transaction(1, 0, 2, 9, 1),
+        transaction(2, 0, 5, 9, 1),
+        below_base_price(3, 9),
+        transaction(2, 0, 4, 9, 2),
+    );
+    for tx in [&low, &high, &free, &cheaper] {
+        node.submit_transaction((*tx).clone(), NOW);
+    }
+    node.tick(NOW + 1);
+    let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
+    // Highest tip first; the free one does not accept the base price; the waiting one is never a
+    // candidate, whatever it pays.
+    assert_eq!(template.tx_ids, vec![high.tx_hash(), low.tx_hash()]);
+    assert_eq!(template.header.gas, 2 * one_transfer_gas());
+    assert_eq!(
+        template.header.tx_list_commitment,
+        tx_list_root(&template.tx_ids)
+    );
+
+    // A header that is not the template is refused.
+    let mut other = template.header;
+    other.gas += 1;
+    assert_eq!(
+        node.own_block_found(other, NOW + 1),
+        Err(OwnBlockError::NotTheTemplate)
+    );
+
+    let mined = BlockHeader {
+        nonce: 77,
+        timestamp: NOW + 2,
+        ..template.header
+    };
+    let block_hash = node.own_block_found(mined, NOW + 2).unwrap();
     let actions = node.drain_actions();
-    assert_eq!(node.tip().hash, block_c.hash());
-    assert_eq!(node.tip().total_work, Work(3));
-    assert_eq!(
-        messages_to(&actions, announcer),
-        vec![
-            Message::BlockAnnounce(block_c.clone()),
-            Message::BlockAnnounce(block_b.clone())
-        ]
-    );
-    assert_eq!(messages_to(&actions, other), vec![]);
-    assert!(node.pool().contains(batch.hash()));
-    assert_eq!(node.store().pool_members().len(), 1);
-    assert!(node.store().has_batch(batch.hash()));
-    assert_eq!(node.store().main_chain_at(Height(1)), Some(block_b.hash()));
-    assert_eq!(node.store().main_chain_at(Height(2)), Some(block_c.hash()));
-    assert!(node.chain().contains(block_a.hash()));
-    assert!(!node.chain().is_on_main_chain(block_a.hash()));
-    assert_eq!(node.store().tip(), Some(node.tip()));
+    let announced = Message::BlockAnnounce(RelayedBlock {
+        header: mined,
+        tx_ids: template.tx_ids.clone(),
+    });
+    assert!(messages_to(&actions, pool).contains(&announced));
+    assert!(messages_to(&actions, observer).contains(&announced));
+    assert_eq!(node.tip().hash, block_hash);
+    assert_eq!(balance(&node, 9), 2);
+    assert_eq!(balance(&node, PRODUCER), REWARD + 7 * gas());
+    // The next template is on the new tip. The waiting transaction's nonce was used by the
+    // block, so it is gone; the free one stays in the pool, not accepting the base price.
+    let next_template = templates(&actions).pop().unwrap().unwrap();
+    assert_eq!(next_template.header.parent_hash, block_hash);
+    assert!(next_template.tx_ids.is_empty());
+    assert!(node.pool().contains(free.tx_hash()));
+    assert!(node.waiting().is_empty());
 }
 
 #[test]
-fn a_batch_included_twice_violates_uniqueness() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let batch = valid_batch(1, 1, 10, 10);
-    assert!(node.submit_batch(batch.clone(), NOW));
-    let block_1 = block_on(genesis, &[&batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(block_1.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block_1.hash());
-
-    // Twice within one block: the commitment matches the list, Uniqueness fails.
-    let twice = block_on(block_1.hash(), &[&batch, &batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(twice), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(announcer, DisconnectReason::DuplicateBatch)]
-    );
-
-    // Included by an ancestor within the preceding d_max - d_min blocks (a pending one too).
-    let announcer = connect(&mut node, 2, Role::BatchNode);
-    let other = valid_batch(2, 1, 10, 10);
-    let pending_parent = block_on(block_1.hash(), &[&other]);
-    node.handle_message(
-        announcer,
-        Message::BlockAnnounce(pending_parent.clone()),
-        NOW,
-    );
-    node.drain_actions();
-    assert!(node.pending().contains(pending_parent.hash()));
-    let again = block_on(pending_parent.hash(), &[&batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(again), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(announcer, DisconnectReason::DuplicateBatch)]
-    );
-    let announcer = connect(&mut node, 3, Role::BatchNode);
-    let other_again = block_on(pending_parent.hash(), &[&other]);
-    node.handle_message(announcer, Message::BlockAnnounce(other_again), NOW);
-    assert_eq!(
-        disconnects(&node.drain_actions()),
-        vec![(announcer, DisconnectReason::DuplicateBatch)]
-    );
-    assert_eq!(node.tip().hash, block_1.hash());
-}
-
-#[test]
-fn expired_batches_leave_the_pool_and_the_store() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let batch = valid_batch(1, 1, 10, 10); // anchored at genesis: expires at height 10
-    assert!(node.submit_batch(batch.clone(), NOW));
-    let blocks = chain_from(node.tip().hash, 10);
-    for block in &blocks[..9] {
-        node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
-    }
-    node.drain_actions();
-    assert!(node.pool().contains(batch.hash()));
-    node.handle_message(announcer, Message::BlockAnnounce(blocks[9].clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().height, Height(10));
-    assert!(!node.pool().contains(batch.hash()));
-    assert!(!node.store().has_batch(batch.hash()));
-    assert_eq!(node.store().pool_members(), vec![]);
-}
-
-// -------------------------------------------------------------------------------------------
-// Batches held for pending blocks (design §4.2 step 6, §5.1)
-// -------------------------------------------------------------------------------------------
-
-#[test]
-fn batch_a_competing_block_needs_is_held_though_expired_on_the_current_chain() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    // The current chain reaches height 10, where a batch anchored at genesis is expired for
-    // the pool; its last includable height is 9.
-    let main_blocks = chain_from(genesis, 10);
-    for block in &main_blocks {
-        node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
-    }
-    node.drain_actions();
-    assert_eq!(node.tip().height, Height(10));
-
-    // A competing block at height 9 includes that batch, validly on its own branch.
-    let batch = valid_batch(1, 1, 10, 10);
-    let side = block_on(main_blocks[7].hash(), &[&batch]);
-    node.handle_message(announcer, Message::BlockAnnounce(side.clone()), NOW);
-    assert_eq!(
-        messages_to(&node.drain_actions(), announcer),
-        vec![Message::GetBatches(vec![batch.hash()])]
-    );
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![batch.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    // Held for the block, refused by the pool, not announced: the block validates.
-    let actions = node.drain_actions();
-    assert_eq!(messages_to(&actions, announcer), vec![]);
-    assert!(node.store().has_batch(batch.hash()));
-    assert!(!node.pool().contains(batch.hash()));
-    assert_eq!(node.store().pool_members(), vec![]);
-    assert_eq!(node.metrics().batches_refused, 1);
-    assert_eq!(node.metrics().batches_admitted, 0);
-    assert!(node.pending().is_empty());
-    assert!(node.chain().contains(side.hash()));
-    assert_eq!(node.tip().height, Height(10));
-
-    // The branch grows heavier and the node switches to it.
-    let side_10 = empty_block(side.hash(), 100);
-    let side_11 = empty_block(side_10.hash(), 101);
-    node.handle_message(announcer, Message::BlockAnnounce(side_10.clone()), NOW);
-    node.handle_message(announcer, Message::BlockAnnounce(side_11.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().hash, side_11.hash());
-    assert_eq!(node.tip().height, Height(11));
-    assert!(node.store().has_batch(batch.hash()));
-    assert_eq!(
-        node.store().blocks_including(batch.hash()),
-        vec![side.hash()]
-    );
-}
-
-#[test]
-fn batches_a_pending_block_lists_survive_expiry_until_the_block_is_dropped() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let held = valid_batch(1, 1, 10, 10);
-    let never_delivered = valid_batch(2, 1, 10, 10);
-    assert!(node.submit_batch(held.clone(), NOW));
-    // A block missing a batch stays pending; its child lists the held batch.
-    let parent = block_on(genesis, &[&never_delivered]);
-    let child = block_on(parent.hash(), &[&held]);
-    node.handle_message(announcer, Message::BlockAnnounce(parent.clone()), NOW);
-    node.handle_message(announcer, Message::BlockAnnounce(child.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.pending().len(), 2);
-
-    // The current chain passes the batch's expiry: it leaves the pool but not the store.
-    for block in chain_from(genesis, 10) {
-        node.handle_message(announcer, Message::BlockAnnounce(block), NOW);
-    }
-    node.drain_actions();
-    assert_eq!(node.tip().height, Height(10));
-    assert!(!node.pool().contains(held.hash()));
-    assert_eq!(node.store().pool_members(), vec![]);
-    assert!(node.store().has_batch(held.hash()));
-
-    // Forgetting the pending blocks releases the batch only they held.
-    node.tick(NOW + 40);
-    node.drain_actions();
-    assert!(node.pending().is_empty());
-    assert!(!node.store().has_batch(held.hash()));
-    assert!(!node.store().has_batch(never_delivered.hash()));
-    assert_eq!(node.store().batch_hashes(), vec![]);
-}
-
-#[test]
-fn restart_deletes_batches_held_only_for_forgotten_pending_blocks() {
-    let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let pooled = valid_batch(1, 1, 10, 10);
-    let held_only = valid_batch(2, 1, 10, 10);
-    let never_delivered = valid_batch(3, 1, 10, 10);
-    assert!(node.submit_batch(pooled.clone(), NOW));
-    for block in chain_from(genesis, 11) {
-        node.handle_message(announcer, Message::BlockAnnounce(block), NOW);
-    }
-    node.drain_actions();
-    // `pooled` expired with the chain at 11; the pending block keeps `held_only` on disk.
-    let side = block_on(genesis, &[&held_only, &never_delivered]);
-    node.handle_message(announcer, Message::BlockAnnounce(side.clone()), NOW);
-    node.drain_actions();
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![held_only.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    assert!(!node.store().has_batch(pooled.hash()));
-    assert!(node.store().has_batch(held_only.hash()));
-    assert_eq!(node.pending().len(), 1);
-
-    let restarted = Node::new(config(), node.into_store(), MockProofVerifier, rules(), NOW);
-    assert!(restarted.pending().is_empty());
-    assert!(!restarted.store().has_batch(held_only.hash()));
-    assert_eq!(restarted.store().batch_hashes(), vec![]);
-    assert_eq!(restarted.tip().height, Height(11));
-}
-
-/// A node whose one-batch pool holds `dear` with an eviction floor of 30, and a pending block
-/// listing `cheap` (price 20, held for the block, refused by the pool) and a batch never
-/// delivered. Returns the node, the announcer, `dear` and `cheap`.
-fn node_with_a_held_only_batch() -> (TestNode, PeerId, Batch, Batch) {
-    let mut config = config();
-    config.pool_limits.max_batches = 1;
+fn a_transaction_enters_a_template_only_once_mature() {
+    let mut config = with_producer(funded(&[(1, FUNDS)]));
+    config.producer.as_mut().unwrap().maturity_secs = 5;
     let mut node = node_with(config);
-    let announcer = connect(&mut node, 1, Role::BatchNode);
-    let genesis = node.tip().hash;
-    let mid = valid_batch(1, 1, 10, 30);
-    let dear = valid_batch(2, 1, 10, 40);
-    assert!(node.submit_batch(mid, NOW));
-    assert!(node.submit_batch(dear.clone(), NOW));
-    assert_eq!(node.pool().last_evicted_price(), Some(30));
-    let cheap = valid_batch(3, 1, 10, 20);
-    let never_delivered = valid_batch(4, 1, 10, 10);
-    let side = block_on(genesis, &[&cheap, &never_delivered]);
-    node.handle_message(announcer, Message::BlockAnnounce(side.clone()), NOW);
-    node.drain_actions();
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![cheap.clone()],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    assert!(node.store().has_batch(cheap.hash()));
-    assert!(!node.pool().contains(cheap.hash()));
-    assert_eq!(node.metrics().batches_refused, 1);
-    assert!(node.pending().contains(side.hash()));
-    (node, announcer, dear, cheap)
+    let tx = transaction(1, 0, 2, 2, 100);
+    node.submit_transaction(tx.clone(), NOW);
+    node.tick(NOW + 4);
+    let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
+    assert!(template.tx_ids.is_empty());
+    node.tick(NOW + 5);
+    let template = templates(&node.drain_actions()).pop().unwrap().unwrap();
+    assert_eq!(template.tx_ids, vec![tx.tx_hash()]);
 }
 
 #[test]
-fn a_held_only_batch_is_offered_to_the_pool_again_when_announced_or_submitted() {
-    let (mut node, announcer, dear, cheap) = node_with_a_held_only_batch();
-    let other = connect(&mut node, 2, Role::BatchNode);
-
-    // Still priced out: refused again, nothing fetched, nothing forwarded.
-    node.handle_message(other, Message::BatchAnnounce(cheap.hash()), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
-    assert!(!node.pool().contains(cheap.hash()));
-    assert_eq!(node.metrics().batches_refused, 2);
-
-    // A block takes `dear` out of the pool: room, and the eviction floor is released.
-    let block = block_on(node.tip().hash, &[&dear]);
-    node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
-    node.drain_actions();
-    assert_eq!(node.tip().hash, block.hash());
-    assert_eq!(node.pool().len(), 0);
-    assert_eq!(node.pool().last_evicted_price(), None);
-
-    // The next announce admits the stored copy without verifying it again, and forwards it
-    // to the peers not known to hold it: neither the announcers nor the peer that served it.
-    let third = connect(&mut node, 3, Role::BatchNode);
-    node.drain_actions();
-    node.handle_message(other, Message::BatchAnnounce(cheap.hash()), NOW);
-    let actions = node.drain_actions();
-    assert!(node.pool().contains(cheap.hash()));
+fn a_node_that_is_not_a_producer_has_no_template() {
+    let mut node = new_node();
+    assert!(node.template().is_none());
     assert_eq!(
-        messages_to(&actions, third),
-        vec![Message::BatchAnnounce(cheap.hash())]
+        node.own_block_found(header(node.tip().hash, 1), NOW),
+        Err(OwnBlockError::NoTemplate)
     );
-    assert_eq!(messages_to(&actions, announcer), vec![]);
-    assert_eq!(messages_to(&actions, other), vec![]);
-    assert_eq!(node.metrics().proofs_verified, 3);
-    assert_eq!(node.metrics().batches_admitted, 3);
-    assert_eq!(node.store().pool_members().len(), 1);
-
-    // A local submission does the same for a held-only batch.
-    let (mut node, _announcer, dear, cheap) = node_with_a_held_only_batch();
-    assert!(node.submit_batch(cheap.clone(), NOW));
-    assert!(!node.pool().contains(cheap.hash()));
-    let block = block_on(node.tip().hash, &[&dear]);
-    node.handle_message(_announcer, Message::BlockAnnounce(block), NOW);
-    node.drain_actions();
-    assert!(node.submit_batch(cheap.clone(), NOW));
-    assert!(node.pool().contains(cheap.hash()));
-    assert_eq!(node.metrics().proofs_verified, 3);
-}
-
-#[test]
-fn dropping_a_pending_block_offers_its_held_batches_to_the_pool_before_deleting() {
-    // Refused: the pool is still full and the batch under the eviction floor, so it goes.
-    let (mut node, _announcer, dear, cheap) = node_with_a_held_only_batch();
-    node.tick(NOW + 40);
-    node.drain_actions();
-    assert!(node.pending().is_empty());
-    assert!(!node.store().has_batch(cheap.hash()));
-    assert!(node.pool().contains(dear.hash()));
-    assert_eq!(node.metrics().batches_refused, 2);
-
-    // Admitted: the pool had room by then, so the batch stays as a pool member.
-    let (mut node, announcer, dear, cheap) = node_with_a_held_only_batch();
-    let block = block_on(node.tip().hash, &[&dear]);
-    node.handle_message(announcer, Message::BlockAnnounce(block), NOW);
-    let third = connect(&mut node, 3, Role::BatchNode);
-    node.drain_actions();
-    node.tick(NOW + 40);
-    let actions = node.drain_actions();
-    assert!(node.pending().is_empty());
-    assert!(node.store().has_batch(cheap.hash()));
-    assert!(node.pool().contains(cheap.hash()));
-    assert_eq!(node.store().pool_members().len(), 1);
-    // Forwarded to the peer not known to hold it; the one that served it is skipped.
-    assert_eq!(
-        messages_to(&actions, third),
-        vec![Message::BatchAnnounce(cheap.hash())]
-    );
-    assert_eq!(messages_to(&actions, announcer), vec![]);
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1692,208 +1700,64 @@ fn dropping_a_pending_block_offers_its_held_batches_to_the_pool_before_deleting(
 // -------------------------------------------------------------------------------------------
 
 #[test]
-fn restart_rebuilds_chain_pool_and_bans_from_the_store() {
+fn a_restart_loads_the_state_the_chain_and_the_pool_from_storage() {
     let mut node = new_node();
-    let announcer = connect(&mut node, 1, Role::BatchNode);
+    let peer = pool_peer(&mut node, 1);
     let genesis = node.tip().hash;
-    let included = valid_batch(1, 1, 10, 10);
-    let pooled = valid_batch(2, 1, 10, 10);
-    assert!(node.submit_batch(included.clone(), NOW));
-    assert!(node.submit_batch(pooled.clone(), NOW));
-    let block = block_on(genesis, &[&included]);
-    node.handle_message(announcer, Message::BlockAnnounce(block.clone()), NOW);
-    let bad = Batch::new(valid_batch(3, 1, 10, 10).output().clone(), vec![0]).unwrap();
-    node.handle_message(announcer, Message::BatchAnnounce(bad.hash()), NOW);
-    node.handle_message(
-        announcer,
-        Message::Batches(BatchesReply {
-            batches: vec![bad],
-            not_found: vec![],
-        }),
-        NOW,
-    );
-    node.drain_actions();
-    let tip_before = node.tip();
+    let included = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &included);
+    let block = block_on(genesis, &[&included], 1);
+    announce(&mut node, peer, &block);
+    // A block that failed state validation, a pool transaction and a waiting one.
+    let bad = transaction(3, 5, 2, 2, 100);
+    let invalid = block_on(block.hash(), &[&bad], 2);
+    announce(&mut node, peer, &invalid);
+    node.handle_message(peer, txs_reply(&[&bad]), NOW);
+    let (pooled, waiting) = (transaction(2, 0, 2, 3, 10), transaction(2, 0, 1, 3, 10));
+    deliver(&mut node, peer, &pooled);
+    deliver(&mut node, peer, &waiting);
+    let tip = node.tip();
+    let accounts: Vec<AccountRecord> = (1..=3).map(|seed| node.account(address(seed))).collect();
 
-    let store = node.into_store();
-    let restarted: TestNode = Node::new(config(), store, MockProofVerifier, rules(), NOW + 100);
-    assert_eq!(restarted.tip(), tip_before);
+    let mut restarted = Node::new(
+        node.config().clone(),
+        node.into_storage(),
+        rules(),
+        NOW + 60,
+    );
+    let actions = restarted.drain_actions();
+    assert_eq!(tip_changes(&actions), vec![tip]);
+    assert_eq!(restarted.tip(), tip);
+    // The state is read from the tables, not replayed.
+    let reloaded: Vec<AccountRecord> = (1..=3)
+        .map(|seed| restarted.account(address(seed)))
+        .collect();
+    assert_eq!(reloaded, accounts);
+    assert_eq!(restarted.metrics().signatures_verified, 0);
+    // The pool is back; the waiting cache was memory only; the invalid mark is permanent.
+    assert!(restarted.pool().contains(pooled.tx_hash()));
+    assert_eq!(
+        restarted.pool().get(pooled.tx_hash()).unwrap().first_seen,
+        NOW
+    );
+    assert!(restarted.waiting().is_empty());
+    assert!(restarted.chain().is_invalid(invalid.hash()));
     assert!(restarted.chain().is_on_main_chain(block.hash()));
-    assert!(restarted.pool().contains(pooled.hash()));
-    assert!(!restarted.pool().contains(included.hash()));
-    assert_eq!(restarted.pool().get(pooled.hash()).unwrap().first_seen, NOW);
-    assert!(restarted.store().has_batch(included.hash()));
-    assert!(restarted.is_banned(ip(1), NOW + 100));
-    assert_eq!(restarted.num_peers(), 0);
-    assert_eq!(restarted.metrics().proofs_verified, 0);
-}
-
-// -------------------------------------------------------------------------------------------
-// Block production (design §6)
-// -------------------------------------------------------------------------------------------
-
-#[test]
-fn producer_builds_templates_from_mature_eligible_batches() {
-    let mut node = node_with(producer_config());
-    let template = node
-        .template()
-        .cloned()
-        .expect("a producer has a template at genesis");
-    assert_eq!(template.height, Height(1));
-    assert_eq!(template.batch_ids, vec![]);
-    assert_eq!(template.header.parent_hash, node.tip().hash);
-    assert_eq!(template.header.lagged_state_root, root(0));
-    assert_eq!(template.header.lagged_paid_gas, 0);
-    assert_eq!(template.header.reward_address, Digest([7; 32]));
-    assert_eq!(template.header.base_price, 1);
-    assert_eq!(template.header.difficulty_target, Target::EASIEST);
-
-    let batch = valid_batch(1, 2, 100, 100);
-    assert!(node.submit_batch(batch.clone(), NOW + 1));
-    let emitted = templates(&node.drain_actions());
-    assert_eq!(emitted.len(), 1);
-    let template = emitted[0].clone().unwrap();
-    assert_eq!(template.batch_ids, vec![batch.hash()]);
-    assert_eq!(template.header.gas, 200);
-    assert_eq!(
-        template.header.batch_list_commitment,
-        batch_list_root(&[batch.hash()])
+    assert!(restarted.storage().has_tx(included.tx_hash()));
+    assert!(
+        restarted.storage().has_tx(bad.tx_hash()),
+        "kept with its stored block"
     );
-
-    // A second batch joins the template (same price and expiry, so ordered by hash); one over
-    // the block gas limit (1_000) is never includable and changes nothing.
-    let second = valid_batch(2, 3, 100, 100);
-    assert!(node.submit_batch(second.clone(), NOW + 2));
-    let emitted = templates(&node.drain_actions());
-    assert_eq!(emitted.len(), 1);
-    let template = emitted[0].clone().unwrap();
-    let mut expected = vec![batch.hash(), second.hash()];
-    expected.sort();
-    assert_eq!(template.batch_ids, expected);
-    assert_eq!(template.header.gas, 500);
-    let too_big = valid_batch(3, 11, 100, 100);
-    assert!(!node.submit_batch(too_big, NOW + 3));
-    assert_eq!(templates(&node.drain_actions()), vec![]);
-
-    // A tick refreshes the timestamp.
-    node.tick(NOW + 5);
-    let refreshed = templates(&node.drain_actions());
-    assert_eq!(refreshed.len(), 1);
-    assert_eq!(refreshed[0].as_ref().unwrap().header.timestamp, NOW + 5);
 }
 
 #[test]
-fn own_block_is_announced_to_every_peer_and_extends_the_chain() {
-    let mut node = node_with(producer_config());
-    let batch_peer = connect(&mut node, 1, Role::BatchNode);
-    let full = connect(&mut node, 2, Role::FullNode);
-    let batch = valid_batch(1, 1, 10, 10);
-    assert!(node.submit_batch(batch.clone(), NOW + 1));
-    node.drain_actions();
-    let template = node.template().cloned().unwrap();
-    assert_eq!(template.batch_ids, vec![batch.hash()]);
-    let mined = BlockHeader {
-        nonce: 42,
-        ..template.header
-    };
-
-    assert_eq!(
-        node.own_block_found(BlockHeader { gas: 1, ..mined }, NOW + 1),
-        Err(OwnBlockError::NotTheTemplate)
-    );
-    let block_hash = node.own_block_found(mined, NOW + 1).unwrap();
-    let actions = node.drain_actions();
-    let expected = Message::BlockAnnounce(RelayedBlock {
-        header: mined,
-        batch_ids: vec![batch.hash()],
-    });
-    assert_eq!(messages_to(&actions, batch_peer), vec![expected.clone()]);
-    assert_eq!(messages_to(&actions, full), vec![expected]);
-    assert_eq!(node.tip().hash, block_hash);
-    assert_eq!(node.tip().height, Height(1));
-    assert!(!node.pool().contains(batch.hash()));
-    let next = templates(&actions).last().cloned().flatten().unwrap();
-    assert_eq!(next.height, Height(2));
-    assert_eq!(next.header.parent_hash, block_hash);
-    assert_eq!(next.header.reward_address, Digest([7; 32]));
-    assert_eq!(next.batch_ids, vec![]);
-
-    // A competitor at the same height is not forwarded: our own block was first there.
-    let competitor = empty_block(template.header.parent_hash, 7);
-    node.handle_message(batch_peer, Message::BlockAnnounce(competitor), NOW);
-    assert_eq!(messages_to(&node.drain_actions(), full), vec![]);
-}
-
-#[test]
-fn producer_mines_only_with_a_lagged_root_and_when_synced() {
-    let mut config = producer_config();
-    config.lag = 1;
-    let mut node = node_with(config);
-    let template = node.template().cloned().unwrap();
-    let block_hash = node.own_block_found(template.header, NOW).unwrap();
-    let emitted = templates(&node.drain_actions());
-    assert_eq!(emitted, vec![None]);
-    assert!(node.template().is_none());
-    assert_eq!(
-        node.own_block_found(template.header, NOW),
-        Err(OwnBlockError::NoTemplate)
-    );
-
-    node.block_executed(
-        block_hash,
-        ExecutionResult {
-            state_root: root(5),
-            paid_gas: 3,
-        },
-        NOW + 1,
-    );
-    let emitted = templates(&node.drain_actions());
-    assert_eq!(emitted.len(), 1);
-    let next = emitted[0].clone().unwrap();
-    assert_eq!(next.height, Height(2));
-    assert_eq!(next.header.lagged_state_root, root(5));
-    assert_eq!(next.header.lagged_paid_gas, 3);
-
-    // A peer with a better chain starts a sync: mining stops until it ends.
-    node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW + 2);
-    node.handle_message(
-        PeerId(1),
-        handshake(&node, Role::BatchNode, Work(50)),
-        NOW + 2,
-    );
-    assert_eq!(templates(&node.drain_actions()), vec![None]);
-    node.handle_message(PeerId(1), Message::Headers(vec![]), NOW + 3);
-    let actions = node.drain_actions();
-    assert_eq!(
-        disconnects(&actions),
-        vec![(
-            PeerId(1),
-            DisconnectReason::WorkClaimUnmet {
-                claimed: Work(50),
-                best: Work(2)
-            }
-        )]
-    );
-    assert!(node.template().is_some());
-}
-
-#[test]
-fn own_block_found_rejects_a_header_missing_the_target() {
-    let mut config = producer_config();
-    config.genesis.difficulty_target = Target(0);
-    let mut node = Node::new(
-        config,
-        MemoryStore::new(),
-        MockProofVerifier,
-        FixedTargetRules {
-            target: Target(0),
-            ..rules()
-        },
-        NOW,
-    );
-    let template = node.template().cloned().unwrap();
-    assert_eq!(
-        node.own_block_found(template.header, NOW),
-        Err(OwnBlockError::ProofOfWorkNotMet)
-    );
+fn genesis_accounts_are_written_once() {
+    let node = node_with(funded(&[(1, 500)]));
+    assert_eq!(balance(&node, 1), 500);
+    assert_eq!(*node.storage().account(address(1)).balance, 500);
+    // A restart with another genesis list keeps the stored state.
+    let restarted: TestNode =
+        Node::new(funded(&[(1, 9), (2, 9)]), node.into_storage(), rules(), NOW);
+    assert_eq!(balance(&restarted, 1), 500);
+    assert_eq!(balance(&restarted, 2), 0);
 }

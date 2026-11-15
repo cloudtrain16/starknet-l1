@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The spq-devnet binary: one block producer of a StarknetPQ development network, the block producer library with the devnet's parameters, a mock proof verifier and fabricated batches"
+description = "The spq-devnet binary: one block producer of a StarknetPQ development network, the block producer library with the devnet's parameters, funded accounts and signed fabricated transactions"
 
 [[bin]]
 name = "spq-devnet"
@@ -16,7 +16,13 @@ workspace = true
 [dependencies]
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-producer = { path = "../starknet-pq-producer" }
-starknet-pq-p2p = { path = "../starknet-pq-p2p", features = ["mock-proofs"] }
+starknet-pq-storage = { path = "../starknet-pq-storage" }
+starknet-pq-wallet = { path = "../starknet-pq-wallet" }
+ledger_core = { path = "../ledger_core" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p" }
 tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 tracing = { version = "0.1.0", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

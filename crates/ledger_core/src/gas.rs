@@ -1,13 +1,13 @@
 //! Gas (Section 4): the block space a transaction takes, a function of its body alone, and the
-//! balance a sender must hold for the batch proof to accept the transaction.
+//! most a transaction can cost its sender.
 //!
 //! The design fixes what gas measures, not its values: every cost and limit here is a
 //! placeholder (Section 8).
 
-use crate::output::{Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, TxBody};
+use crate::transaction::{Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, TxBody};
 
 /// Execution gas per balance change: the sender's debit, each recipient's credit, and the
-/// aggregator's fee credit (Section 4.1).
+/// producer's tip credit (Section 4.1).
 pub const BALANCE_CHANGE_GAS: u64 = 500;
 /// Transaction-data gas per byte of the encoded body (Section 4.1).
 pub const BODY_BYTE_GAS: u64 = 16;
@@ -28,20 +28,17 @@ pub const GAS_MAX: u64 = (2 + MAX_RECIPIENTS as u64) * BALANCE_CHANGE_GAS
     + MAX_RECIPIENTS as u64 * RECORD_CREATE_GAS
     + MAX_DEFINITION_BYTES as u64 * DEFINITION_BYTE_GAS;
 
-/// The most gas one block holds, `block_gas_limit` (Section 5.1). A batch is included whole, so
-/// no batch has more.
+/// The most gas one block holds, `block_gas_limit` (Section 5.1).
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 const _: () = assert!(
     GAS_MAX <= BLOCK_GAS_LIMIT,
     "a maximal transaction fits a block"
 );
 
-/// The collateral multiple `k` (Section 4.4).
-pub const COLLATERAL_MULTIPLE: u128 = 10;
-
 /// The gas of the transaction with `body` (Section 4.1): one balance change for the sender, one
-/// per transfer and one for the fee credit; the encoded body's bytes; the sender's record, one new
-/// record per transfer, and the new definition's bytes. At most [`GAS_MAX`].
+/// per transfer and one for the producer's tip; the encoded body's bytes; the sender's record, one
+/// new record per transfer, and the new definition's bytes. The authorization (the public key
+/// and the signature) is not charged for: whether it should be is open. At most [`GAS_MAX`].
 pub fn tx_gas(body: &TxBody) -> u64 {
     // Lengths are capped far below u64::MAX, so these casts and sums cannot overflow.
     let num_transfers = body.transfers.len() as u64;
@@ -57,17 +54,14 @@ pub fn tx_gas(body: &TxBody) -> u64 {
     execution + data + state_diff
 }
 
-/// The balance the batch proof requires of the sender at the anchor, `required` (Section 2.5):
-/// the transfers, the aggregator fee, and [`COLLATERAL_MULTIPLE`] times `price` times
-/// [`GAS_MAX`]. `None` if that overflows a `u128`, which no balance covers.
-pub fn required_balance(body: &TxBody) -> Option<Amount> {
-    let collateral = COLLATERAL_MULTIPLE
-        .checked_mul(*body.price)?
-        .checked_mul(u128::from(GAS_MAX))?;
-    body.total_transferred()?
-        .checked_add(*body.fee_agg)?
-        .checked_add(collateral)
-        .map(Amount)
+/// The most the transaction with `body` can cost its sender: the transfers, plus its gas
+/// at the highest base price it accepts and its tip. A block includes it only if the sender's
+/// balance covers this, whatever the block's base price. `None` if that overflows a `u128`,
+/// which no balance covers.
+pub fn tx_max_cost(body: &TxBody) -> Option<Amount> {
+    let price_per_gas = body.max_base_price.checked_add(*body.tip)?;
+    let fees = price_per_gas.checked_mul(u128::from(tx_gas(body)))?;
+    body.total_transferred()?.checked_add(fees).map(Amount)
 }
 
 #[cfg(test)]

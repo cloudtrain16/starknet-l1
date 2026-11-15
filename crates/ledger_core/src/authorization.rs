@@ -2,9 +2,8 @@
 //!
 //! An address is the hash of a public key with its scheme's tag,
 //! addr = H(`ADDRESS_TAG`, scheme tag || pk), and the default definition accepts a transaction
-//! signed by that key. The key is a witness of the batch proof and never reaches the
-//! chain, so an address is one hash whatever the size of the key. Aggregators are accounts too,
-//! and sign their batches the same way (Section 3.3).
+//! signed by that key. The key travels with the transaction's signature and is not part of the
+//! account's record, so an address is one hash whatever the size of the key.
 //!
 //! The signature scheme is configurable. [`SignatureScheme`] lists the schemes an account can
 //! use; a public key names its scheme, and the address hashes the scheme's tag with the key, so an
@@ -16,7 +15,7 @@
 //! - SLH-DSA-SHA2-128s (FIPS 205, the `slh-dsa` crate): hash-based, its security resting on SHA-256
 //!   alone; 32-byte keys and 7,856-byte signatures, slower to sign.
 //! - SLH-BLAKE2s-128s (the `slh_dsa` and `slh_blake2s` modules): the same algorithms and sizes with
-//!   BLAKE2s, the ledger's hash, in place of SHA-256, so the batch circuit can verify it. Not a
+//!   BLAKE2s, the ledger's hash, in place of SHA-256, so a circuit can verify it cheaply. Not a
 //!   NIST parameter set: the algorithms pass the FIPS 205 vectors under SHAKE, and only the
 //!   BLAKE2s instantiation is this repository's own.
 //!
@@ -25,9 +24,9 @@
 //! needs no randomness: ML-DSA's deterministic variant (FIPS 204 Algorithm 2 with a zero `rnd`),
 //! and SLH-DSA's (FIPS 205 Algorithm 22 with `opt_rand` set to `PK.seed`) for both SLH schemes.
 //!
-//! A signed message is a transaction or batch hash, each under its own ledger-hash tag, and the
-//! context string of both schemes names the role ([`TX_AUTHORIZATION_CONTEXT`] or
-//! [`BATCH_AUTHORIZATION_CONTEXT`]), so a signature for one role never verifies for the other.
+//! A signed message is a transaction hash, under its own ledger-hash tag, and the context string
+//! of every scheme names the role ([`TX_AUTHORIZATION_CONTEXT`]), so a signature made for another
+//! purpose never verifies as a transaction's.
 
 use core::fmt;
 
@@ -38,16 +37,14 @@ use zeroize::Zeroize;
 use crate::LedgerHasher;
 use crate::encoding::{Decode, DecodeError, Encode, Reader};
 use crate::hash::{DomainTag, LedgerHash};
-use crate::output::{Address, BatchHash, TxHash};
 use crate::slh_blake2s::Blake2sSlh;
 use crate::slh_dsa as slh;
+use crate::transaction::{Address, TxHash};
 
 /// Domain tag of an address: addr = H(`ADDRESS_TAG`, scheme tag || public key bytes).
 pub const ADDRESS_TAG: DomainTag = DomainTag::new("SNPQ/ADDRESS/v0");
 /// Context string of a transaction authorization, whose message is the transaction hash.
 pub const TX_AUTHORIZATION_CONTEXT: &[u8] = b"SNPQ/TX-AUTHORIZATION/v0";
-/// Context string of a batch authorization, whose message is the batch hash.
-pub const BATCH_AUTHORIZATION_CONTEXT: &[u8] = b"SNPQ/BATCH-AUTHORIZATION/v0";
 
 /// A signature scheme the default definition verifies. Encoded as a one-byte tag: 0 for
 /// ML-DSA-44, 1 for SLH-DSA-SHA2-128s, 2 for SLH-BLAKE2s-128s.
@@ -59,7 +56,7 @@ pub enum SignatureScheme {
     /// signatures and slow signing.
     SlhDsaSha2_128s,
     /// SLH-BLAKE2s-128s: SLH-DSA's algorithms at the 128s parameters with BLAKE2s (see the
-    /// `slh_blake2s` module). The scheme the batch circuit verifies.
+    /// `slh_blake2s` module). The scheme the signature circuit verifies.
     SlhBlake2s128s,
 }
 
@@ -307,7 +304,7 @@ impl fmt::Debug for Signature {
     }
 }
 
-/// What the default definition requires to accept a transaction or a batch: the account's public
+/// What the default definition requires to accept a transaction: the account's public
 /// key, whose address is H(`ADDRESS_TAG`, scheme tag || key), and a signature by it under the
 /// key's scheme. It never reaches the chain.
 ///
@@ -399,21 +396,6 @@ impl Authorization {
     /// [`TX_AUTHORIZATION_CONTEXT`].
     pub fn verify_tx(&self, sender: &Address, tx_hash: &TxHash) -> Result<(), AuthorizationError> {
         self.verify(sender, tx_hash.as_bytes(), TX_AUTHORIZATION_CONTEXT)
-    }
-
-    /// Whether this authorizes the batch with hash `batch_hash` for `aggregator` under the default
-    /// definition: the key's address is `aggregator`, and the signature verifies on `batch_hash`
-    /// under [`BATCH_AUTHORIZATION_CONTEXT`].
-    pub fn verify_batch(
-        &self,
-        aggregator: &Address,
-        batch_hash: &BatchHash,
-    ) -> Result<(), AuthorizationError> {
-        self.verify(
-            aggregator,
-            batch_hash.as_bytes(),
-            BATCH_AUTHORIZATION_CONTEXT,
-        )
     }
 
     fn verify(
@@ -632,12 +614,6 @@ impl SigningKey {
     /// [`TX_AUTHORIZATION_CONTEXT`].
     pub fn authorize_tx(&self, tx_hash: &TxHash) -> Result<Authorization, SigningError> {
         self.authorize(tx_hash.as_bytes(), TX_AUTHORIZATION_CONTEXT)
-    }
-
-    /// An authorization of the batch with hash `batch_hash`: a signature on it under
-    /// [`BATCH_AUTHORIZATION_CONTEXT`].
-    pub fn authorize_batch(&self, batch_hash: &BatchHash) -> Result<Authorization, SigningError> {
-        self.authorize(batch_hash.as_bytes(), BATCH_AUTHORIZATION_CONTEXT)
     }
 
     fn authorize(&self, message: &[u8], context: &[u8]) -> Result<Authorization, SigningError> {

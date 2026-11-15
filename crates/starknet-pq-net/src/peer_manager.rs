@@ -51,6 +51,8 @@ pub struct PeerManagerConfig {
     pub reconnect_backoff_secs: u64,
     /// Consecutive failed dials after which a candidate is forgotten.
     pub max_dial_failures: u32,
+    /// Seconds before dialing a static peer again after a failed dial or a disconnect.
+    pub static_retry_secs: u64,
 }
 
 impl Default for PeerManagerConfig {
@@ -61,6 +63,7 @@ impl Default for PeerManagerConfig {
             backoff: BackoffDurations::default(),
             reconnect_backoff_secs: 60,
             max_dial_failures: 8,
+            static_retry_secs: 5,
         }
     }
 }
@@ -77,6 +80,10 @@ struct Candidate {
 pub struct PeerManager {
     config: PeerManagerConfig,
     candidates: BTreeMap<SocketAddr, Candidate>,
+    /// Addresses the operator named. They are dialed again at a short fixed interval for as
+    /// long as they are not connected, and never forgotten: the operator knows the peer
+    /// exists, and it may simply not be up yet.
+    static_peers: BTreeSet<SocketAddr>,
     dialing: BTreeSet<SocketAddr>,
     outbound: BTreeSet<SocketAddr>,
     inbound: BTreeSet<SocketAddr>,
@@ -89,6 +96,7 @@ impl PeerManager {
         Self {
             config,
             candidates: BTreeMap::new(),
+            static_peers: BTreeSet::new(),
             dialing: BTreeSet::new(),
             outbound: BTreeSet::new(),
             inbound: BTreeSet::new(),
@@ -112,6 +120,11 @@ impl PeerManager {
         self.outbound.contains(&addr) || self.inbound.contains(&addr)
     }
 
+    /// Whether the operator named `addr` ([`Self::add_static_peer`]).
+    pub fn is_static_peer(&self, addr: SocketAddr) -> bool {
+        self.static_peers.contains(&addr)
+    }
+
     /// Whether `ip` is banned at `now`.
     pub fn is_banned(&self, ip: IpAddr, now: u64) -> bool {
         self.bans.get(&ip).is_some_and(|until| *until > now)
@@ -133,6 +146,14 @@ impl PeerManager {
                 retry_at: 0,
             },
         );
+    }
+
+    /// Names a static peer: dialed now, unless it is connected or being dialed, even if it was
+    /// waiting out a backoff as a discovered address.
+    pub fn add_static_peer(&mut self, addr: SocketAddr, now: u64) {
+        self.static_peers.insert(addr);
+        self.candidates.remove(&addr);
+        self.add_candidate(addr, now);
     }
 
     /// Addresses to dial now to fill the outbound slots; each is marked dialing until
@@ -167,13 +188,18 @@ impl PeerManager {
     }
 
     /// A dial failed: back off, or forget the address after too many failures. `failures`
-    /// counts this one.
+    /// counts this one. A static peer is dialed again after the static interval, whatever the
+    /// count.
     pub fn dial_failed(&mut self, addr: SocketAddr, now: u64, failures: u32) {
         self.dialing.remove(&addr);
-        if failures >= self.config.max_dial_failures {
+        let wait = if self.static_peers.contains(&addr) {
+            self.config.static_retry_secs
+        } else if failures >= self.config.max_dial_failures {
             return;
-        }
-        let retry_at = now.saturating_add(self.config.backoff.for_failures(failures));
+        } else {
+            self.config.backoff.for_failures(failures)
+        };
+        let retry_at = now.saturating_add(wait);
         self.candidates
             .insert(addr, Candidate { failures, retry_at });
     }
@@ -189,14 +215,20 @@ impl PeerManager {
     }
 
     /// A connection closed. An outbound peer becomes a candidate again after the reconnect
-    /// backoff; an inbound one is forgotten (it may connect in again).
+    /// backoff, a static one after the static interval; an inbound one is forgotten (it may
+    /// connect in again).
     pub fn disconnected(&mut self, addr: SocketAddr, now: u64) {
         if self.outbound.remove(&addr) {
+            let wait = if self.static_peers.contains(&addr) {
+                self.config.static_retry_secs
+            } else {
+                self.config.reconnect_backoff_secs
+            };
             self.candidates.insert(
                 addr,
                 Candidate {
                     failures: 0,
-                    retry_at: now.saturating_add(self.config.reconnect_backoff_secs),
+                    retry_at: now.saturating_add(wait),
                 },
             );
         }
@@ -251,6 +283,42 @@ mod tests {
             max_inbound,
             ..PeerManagerConfig::default()
         })
+    }
+
+    #[test]
+    fn a_static_peer_is_dialed_again_at_a_short_interval_and_never_forgotten() {
+        let mut manager = manager(8, 8);
+        manager.add_static_peer(addr(1, 1), 0);
+        assert_eq!(manager.next_dials(0), vec![(addr(1, 1), 0)]);
+        // Far more failures than forget a discovered address.
+        for failures in 1..=20 {
+            let now = u64::from(failures - 1) * 5;
+            manager.dial_failed(addr(1, 1), now, failures);
+            assert_eq!(manager.next_dials(now + 4), vec![]);
+            assert_eq!(manager.next_dials(now + 5), vec![(addr(1, 1), failures)]);
+        }
+        manager.dial_succeeded(addr(1, 1));
+        // After a disconnect too, where a discovered address waits 60 s.
+        manager.disconnected(addr(1, 1), 1_000);
+        assert_eq!(manager.next_dials(1_004), vec![]);
+        assert_eq!(manager.next_dials(1_005), vec![(addr(1, 1), 0)]);
+    }
+
+    #[test]
+    fn naming_a_backed_off_address_as_static_dials_it_now() {
+        let mut manager = manager(8, 8);
+        manager.add_candidate(addr(1, 1), 0);
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(1, 1)]);
+        manager.dial_failed(addr(1, 1), 0, 1);
+        assert_eq!(dial_addrs(&mut manager, 1), vec![]);
+        manager.add_static_peer(addr(1, 1), 1);
+        assert_eq!(dial_addrs(&mut manager, 1), vec![addr(1, 1)]);
+        // Named again while it is being dialed, or connected: nothing more to dial.
+        manager.add_static_peer(addr(1, 1), 1);
+        assert_eq!(dial_addrs(&mut manager, 1), vec![]);
+        manager.dial_succeeded(addr(1, 1));
+        manager.add_static_peer(addr(1, 1), 1);
+        assert_eq!(dial_addrs(&mut manager, 1), vec![]);
     }
 
     #[test]

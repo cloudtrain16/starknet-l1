@@ -1,6 +1,6 @@
 //! Account records: what the state holds for an address (Section 2.1).
 
-use crate::output::{Amount, Definition, Nonce};
+use crate::transaction::{Amount, Definition, Nonce};
 
 /// An account's record: its balance, its nonce, and its definition.
 ///

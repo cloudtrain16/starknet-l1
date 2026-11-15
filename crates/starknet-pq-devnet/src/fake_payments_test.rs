@@ -1,0 +1,66 @@
+use starknet_pq_p2p::transaction::SignatureScheme;
+use starknet_pq_p2p::units::NetworkId;
+
+use super::*;
+use crate::chain_params::ChainParams;
+
+fn accounts() -> Arc<FundedAccounts> {
+    Arc::new(FundedAccounts::new(&ChainParams {
+        network: NetworkId(7),
+        difficulty: 1,
+        scheme: SignatureScheme::MlDsa44,
+    }))
+}
+
+#[test]
+fn the_same_seed_account_and_nonce_give_the_same_payment() {
+    let accounts = accounts();
+    let first = FakePayments::new(Arc::clone(&accounts), 2026);
+    let same = FakePayments::new(Arc::clone(&accounts), 2026);
+    let other = FakePayments::new(accounts, 2027);
+    let payment = first.payment(3, 0);
+    assert_eq!(same.payment(3, 0), payment);
+    assert_ne!(other.payment(3, 0), payment);
+    assert_ne!(first.payment(3, 1), payment);
+    assert_ne!(first.payment(4, 0), payment);
+}
+
+#[test]
+fn payments_are_within_the_fake_limits_and_go_to_another_funded_account() {
+    let accounts = accounts();
+    let payments = FakePayments::new(Arc::clone(&accounts), 1);
+    for account in 0..accounts.len() {
+        for nonce in 0..4 {
+            let payment = payments.payment(account, nonce);
+            assert_eq!(*payment.max_base_price, FAKE_MAX_BASE_PRICE);
+            assert!((1..=u128::from(MAX_FAKE_TIP)).contains(&*payment.tip));
+            assert_eq!(payment.transfers.len(), 1);
+            let transfer = payment.transfers.as_slice()[0];
+            assert!((1..=u128::from(MAX_FAKE_AMOUNT)).contains(&*transfer.amount));
+            assert_ne!(
+                transfer.recipient,
+                accounts.address(account),
+                "never to itself"
+            );
+            assert!((0..accounts.len()).any(|index| accounts.address(index) == transfer.recipient));
+        }
+    }
+}
+
+#[test]
+fn splitmix_matches_the_reference_sequence() {
+    // The first outputs of SplitMix64 from seed 0, as in the reference implementation.
+    let mut generator = SplitMix64(0);
+    assert_eq!(generator.next_u64(), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(generator.next_u64(), 0x6E78_9E6A_A1B9_65F4);
+    assert_eq!(generator.next_u64(), 0x06C4_5D18_8009_454F);
+}
+
+#[test]
+fn in_range_stays_within_bounds() {
+    let mut generator = SplitMix64(7);
+    for _ in 0..10_000 {
+        assert!((3..=5).contains(&generator.in_range(3, 5)));
+    }
+    assert_eq!(generator.in_range(4, 4), 4);
+}

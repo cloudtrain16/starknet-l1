@@ -1,0 +1,17 @@
+[package]
+name = "starknet-pq-wallet"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "A StarknetPQ wallet on top of a node: it holds account keys, follows their balances and nonces in the node's state, signs and sends transactions, and announces them again until they are included"
+
+[lints]
+workspace = true
+
+[dependencies]
+ledger_core = { path = "../ledger_core" }
+starknet-pq-net = { path = "../starknet-pq-net" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p" }
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "macros", "sync", "time"] }
+tracing = { version = "0.1.0", default-features = false, features = ["std"] }

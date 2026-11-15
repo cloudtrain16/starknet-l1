@@ -70,9 +70,8 @@ fn body(sender: Address) -> TxBody {
     TxBody {
         sender,
         nonce: Nonce(0),
-        aggregator: Address(Digest([0xa9; 32])),
-        fee_agg: Amount(100),
-        price: Amount(1),
+        max_base_price: Amount(1),
+        tip: Amount(0),
         transfers: Transfers::new(Vec::new()).expect("empty"),
         definition: None,
     }

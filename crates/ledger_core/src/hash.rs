@@ -23,7 +23,7 @@ pub const MAX_DOMAIN_TAG_LEN: usize = 255;
 
 /// Output of the ledger hash. Prints as 64 lowercase hex digits with no prefix; `Debug` wraps
 /// that as `Digest(<hex>)`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Digest(pub [u8; DIGEST_LEN]);
 
 impl Digest {

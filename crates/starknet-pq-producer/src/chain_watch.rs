@@ -4,16 +4,17 @@
 
 use core::fmt;
 
-use starknet_pq_p2p::hash::{BlockHash, Digest};
-use starknet_pq_p2p::store::{ChainTip, StoredHeader};
-use starknet_pq_p2p::types::{BlockHeader, Height};
+use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::hash::{Address, BlockHash};
+use starknet_pq_p2p::storage::{ChainTip, StoredHeader};
+use starknet_pq_p2p::units::Height;
 
 /// What the watch keeps per main-chain block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainBlock {
     pub hash: BlockHash,
-    pub reward_address: Digest,
-    /// The header's gas: zero for a block without batches.
+    pub reward_address: Address,
+    /// The header's gas: zero for a block without transactions.
     pub gas: u64,
 }
 
@@ -29,7 +30,7 @@ pub struct TipSwitch {
 /// The tip's ancestry could not be walked back to the known chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainWatchError {
-    /// The producer has no validated header for this block.
+    /// The producer has no stored header for this block.
     MissingHeader(BlockHash),
     /// The walk reached a genesis other than the watched chain's.
     ForeignGenesis(BlockHash),
@@ -70,6 +71,22 @@ impl ChainWatch {
                 reward_address: genesis.reward_address,
                 gas: genesis.gas,
             }],
+            num_reorgs: 0,
+            max_reorg_depth: 0,
+            blocks_dropped: 0,
+        }
+    }
+
+    /// A watch that starts on `main_chain`, genesis first: the chain a producer continues
+    /// from its storage. The reorg counters start at zero.
+    ///
+    /// # Panics
+    ///
+    /// If `main_chain` is empty: a chain has at least its genesis block.
+    pub fn from_main_chain(main_chain: Vec<ChainBlock>) -> Self {
+        assert!(!main_chain.is_empty(), "a chain has a genesis block");
+        Self {
+            main_chain,
             num_reorgs: 0,
             max_reorg_depth: 0,
             blocks_dropped: 0,
@@ -147,12 +164,12 @@ impl ChainWatch {
     }
 
     /// Main-chain blocks rewarded to `reward_address`.
-    pub fn blocks_by(&self, reward_address: Digest) -> u64 {
+    pub fn blocks_by(&self, reward_address: Address) -> u64 {
         self.count(|block| block.reward_address == reward_address)
     }
 
-    /// Main-chain blocks with at least one batch.
-    pub fn blocks_with_batches(&self) -> u64 {
+    /// Main-chain blocks with at least one transaction.
+    pub fn blocks_with_txs(&self) -> u64 {
         self.count(|block| block.gas > 0)
     }
 

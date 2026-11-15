@@ -1,0 +1,343 @@
+//! The wallet's accounts and the transactions it sent, without I/O.
+//!
+//! The caller feeds it what the node's state says about each account ([`Wallet::observe`]) and
+//! asks it to pay ([`Wallet::pay`]) and which transactions to announce again
+//! ([`Wallet::due_rebroadcasts`]). Time is passed in as seconds, so it is deterministic.
+
+use core::fmt;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ledger_core::{
+    AccountRecord, Address, Amount, Nonce, SigningError, SigningKey, Transaction, Transfers,
+    TxBody, tx_max_cost,
+};
+
+/// What a payment says besides who pays it and at which nonce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payment {
+    pub transfers: Transfers,
+    /// The highest base price per unit of gas the transaction accepts.
+    pub max_base_price: Amount,
+    /// What it pays the block's producer per unit of gas.
+    pub tip: Amount,
+}
+
+/// Why the wallet did not send a payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayError {
+    /// The account's transaction at its current nonce is not included yet: an account has a
+    /// single live transaction.
+    Busy,
+    /// The balance does not cover the most the transaction can cost.
+    BalanceNotCovered,
+    /// The scheme's signing failed.
+    Signing,
+}
+
+impl fmt::Display for PayError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => write!(
+                formatter,
+                "the account's last transaction is not included yet"
+            ),
+            Self::BalanceNotCovered => write!(formatter, "the balance does not cover the payment"),
+            Self::Signing => write!(formatter, "signing failed"),
+        }
+    }
+}
+
+impl std::error::Error for PayError {}
+
+impl From<SigningError> for PayError {
+    fn from(_: SigningError) -> Self {
+        Self::Signing
+    }
+}
+
+/// The wallet's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletConfig {
+    /// A transaction not included this long after it was last announced is announced again.
+    pub rebroadcast_after_secs: u64,
+    /// Sent transactions are remembered this many nonces back, so that a reorg that takes one
+    /// out of the chain finds it again instead of a new one being signed for the same nonce.
+    pub keep_nonces: u64,
+}
+
+/// A transaction the wallet sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sent {
+    transaction: Transaction,
+    /// When it was last announced, in seconds.
+    last_broadcast: u64,
+    /// Whether the account's nonce is past it: some block includes it.
+    confirmed: bool,
+}
+
+/// One account: its key, what the node's state says about it, and what was sent from it.
+struct Account {
+    key: Arc<SigningKey>,
+    address: Address,
+    record: AccountRecord,
+    sent: BTreeMap<u64, Sent>,
+}
+
+/// A payment the wallet agreed to send, before its signature. Signing takes long under the
+/// hash-based schemes, so it is done on this value, away from the wallet.
+pub struct UnsignedPayment {
+    body: TxBody,
+    key: Arc<SigningKey>,
+}
+
+impl UnsignedPayment {
+    /// Signs the payment with its account's key.
+    ///
+    /// # Errors
+    ///
+    /// The scheme's signing failed.
+    pub fn sign(self) -> Result<Transaction, PayError> {
+        let authorization = self.key.authorize_tx(&self.body.tx_hash())?;
+        Ok(Transaction {
+            body: self.body,
+            authorization,
+        })
+    }
+}
+
+/// The wallet's figures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalletStats {
+    pub num_accounts: usize,
+    /// The sum of the accounts' balances at the node's tip.
+    pub balance: u128,
+    /// Transactions signed and sent.
+    pub sent: u64,
+    /// Sent transactions the chain includes now.
+    pub confirmed: u64,
+    /// Sent transactions waiting for a block.
+    pub pending: u64,
+    /// Announcements repeated because a transaction was not included in time.
+    pub rebroadcasts: u64,
+    /// Times a reorg took a confirmed transaction out of the chain.
+    pub reverted: u64,
+}
+
+impl fmt::Display for WalletStats {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "accounts={} balance={} sent={} confirmed={} pending={} rebroadcasts={} reverted={}",
+            self.num_accounts,
+            self.balance,
+            self.sent,
+            self.confirmed,
+            self.pending,
+            self.rebroadcasts,
+            self.reverted,
+        )
+    }
+}
+
+/// Accounts with their keys, and the transactions sent from them.
+pub struct Wallet {
+    config: WalletConfig,
+    accounts: Vec<Account>,
+    sent: u64,
+    confirmed: u64,
+    rebroadcasts: u64,
+    reverted: u64,
+}
+
+impl Wallet {
+    /// A wallet over the accounts of `keys`, numbered in that order. Every account starts with
+    /// the record of an address the state does not know; [`Self::observe`] sets the real one.
+    pub fn new<K: Into<Arc<SigningKey>>>(
+        keys: impl IntoIterator<Item = K>,
+        config: WalletConfig,
+    ) -> Self {
+        let accounts = keys
+            .into_iter()
+            .map(|key| {
+                let key = key.into();
+                Account {
+                    address: key.address(),
+                    key,
+                    record: AccountRecord::default(),
+                    sent: BTreeMap::new(),
+                }
+            })
+            .collect();
+        Self {
+            config,
+            accounts,
+            sent: 0,
+            confirmed: 0,
+            rebroadcasts: 0,
+            reverted: 0,
+        }
+    }
+
+    pub fn num_accounts(&self) -> usize {
+        self.accounts.len()
+    }
+
+    /// The address of account `account`.
+    pub fn address(&self, account: usize) -> Address {
+        self.accounts[account].address
+    }
+
+    /// What the node's state said about account `account` when last observed.
+    pub fn record(&self, account: usize) -> &AccountRecord {
+        &self.accounts[account].record
+    }
+
+    /// Whether the account has no transaction waiting at its current nonce, so that it can pay.
+    pub fn is_idle(&self, account: usize) -> bool {
+        let account = &self.accounts[account];
+        !account.sent.contains_key(&*account.record.nonce)
+    }
+
+    /// Takes in the account's record at the node's tip. A nonce past a sent transaction
+    /// confirms it; a nonce back at or before one that was confirmed means a reorg took it out
+    /// of the chain, and it is pending again.
+    pub fn observe(&mut self, account: usize, record: AccountRecord) {
+        let keep_nonces = self.config.keep_nonces;
+        let state_nonce = *record.nonce;
+        let entry = &mut self.accounts[account];
+        for (nonce, sent) in &mut entry.sent {
+            let included = *nonce < state_nonce;
+            if included && !sent.confirmed {
+                sent.confirmed = true;
+                self.confirmed += 1;
+            } else if !included && sent.confirmed {
+                sent.confirmed = false;
+                self.confirmed -= 1;
+                self.reverted += 1;
+            }
+        }
+        entry
+            .sent
+            .retain(|nonce, _| nonce.saturating_add(keep_nonces) >= state_nonce);
+        entry.record = record;
+    }
+
+    /// Signs a payment from account `account` at its current nonce and records it as sent at
+    /// `now`: [`Self::prepare`], [`UnsignedPayment::sign`] and [`Self::record_sent`] in one
+    /// call. The caller hands the transaction to the node.
+    ///
+    /// # Errors
+    ///
+    /// The account is not idle, its balance does not cover the payment, or signing failed.
+    pub fn pay(
+        &mut self,
+        account: usize,
+        payment: Payment,
+        now: u64,
+    ) -> Result<Transaction, PayError> {
+        let transaction = self.prepare(account, payment)?.sign()?;
+        self.record_sent(account, transaction.clone(), now);
+        Ok(transaction)
+    }
+
+    /// The payment from account `account` at its current nonce, to be signed. Nothing is
+    /// recorded until [`Self::record_sent`].
+    ///
+    /// # Errors
+    ///
+    /// The account is not idle, or its balance does not cover the payment.
+    pub fn prepare(&self, account: usize, payment: Payment) -> Result<UnsignedPayment, PayError> {
+        if !self.is_idle(account) {
+            return Err(PayError::Busy);
+        }
+        let entry = &self.accounts[account];
+        let body = TxBody {
+            sender: entry.address,
+            nonce: entry.record.nonce,
+            max_base_price: payment.max_base_price,
+            tip: payment.tip,
+            transfers: payment.transfers,
+            definition: None,
+        };
+        match tx_max_cost(&body) {
+            Some(max_cost) if max_cost <= entry.record.balance => {}
+            _ => return Err(PayError::BalanceNotCovered),
+        }
+        Ok(UnsignedPayment {
+            body,
+            key: Arc::clone(&entry.key),
+        })
+    }
+
+    /// Records `transaction`, signed from a [`Self::prepare`] of `account`, as sent at `now`.
+    pub fn record_sent(&mut self, account: usize, transaction: Transaction, now: u64) {
+        let nonce = *transaction.body.nonce;
+        let sent = Sent {
+            transaction,
+            last_broadcast: now,
+            confirmed: false,
+        };
+        if self.accounts[account].sent.insert(nonce, sent).is_none() {
+            self.sent += 1;
+        }
+    }
+
+    /// Forgets the transaction sent from `account` at `nonce`: the node did not take it.
+    pub fn forget(&mut self, account: usize, nonce: Nonce) {
+        if self.accounts[account].sent.remove(&*nonce).is_some() {
+            self.sent -= 1;
+        }
+    }
+
+    /// The transactions to announce again at `now`: for each account, the one sent at its
+    /// current nonce, if it was last announced at least `rebroadcast_after_secs` ago. They are
+    /// marked as announced at `now`.
+    pub fn due_rebroadcasts(&mut self, now: u64) -> Vec<Transaction> {
+        let after = self.config.rebroadcast_after_secs;
+        let mut due = Vec::new();
+        for account in &mut self.accounts {
+            let Some(sent) = account.sent.get_mut(&*account.record.nonce) else {
+                continue;
+            };
+            if sent.last_broadcast.saturating_add(after) <= now {
+                sent.last_broadcast = now;
+                due.push(sent.transaction.clone());
+            }
+        }
+        self.rebroadcasts += due.len() as u64;
+        due
+    }
+
+    /// Makes every pending transaction due for [`Self::due_rebroadcasts`] now: for when a peer
+    /// connected that has not heard of them.
+    pub fn announce_pending_again(&mut self) {
+        for account in &mut self.accounts {
+            if let Some(sent) = account.sent.get_mut(&*account.record.nonce) {
+                sent.last_broadcast = 0;
+            }
+        }
+    }
+
+    pub fn stats(&self) -> WalletStats {
+        WalletStats {
+            num_accounts: self.accounts.len(),
+            balance: self.accounts.iter().fold(0u128, |sum, account| {
+                sum.saturating_add(*account.record.balance)
+            }),
+            sent: self.sent,
+            confirmed: self.confirmed,
+            pending: self
+                .accounts
+                .iter()
+                .filter(|account| account.sent.contains_key(&*account.record.nonce))
+                .count() as u64,
+            rebroadcasts: self.rebroadcasts,
+            reverted: self.reverted,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "wallet_test.rs"]
+mod tests;

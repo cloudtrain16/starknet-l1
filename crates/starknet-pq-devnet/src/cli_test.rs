@@ -16,7 +16,8 @@ fn run_without_flags_is_the_default_relay_node() {
     assert_eq!(config.producer_id, None);
     assert_eq!(config.params.difficulty, DEFAULT_DIFFICULTY);
     assert_eq!(config.params.network, DEFAULT_NETWORK);
-    assert_eq!(config.batches_per_minute, 0);
+    assert_eq!(config.params.scheme, SignatureScheme::SlhBlake2s128s);
+    assert_eq!(config.txs_per_minute, 0);
     assert_eq!(config.run_for, None);
     assert!(!config.verbose);
 }
@@ -35,16 +36,16 @@ fn every_flag_applies() {
         "3",
         "--difficulty",
         "1000",
-        "--inject-batches",
-        "30",
+        "--scheme",
+        "ml-dsa-44",
         "--network",
         "42",
-        "--seed",
-        "7",
         "--status-secs",
         "2",
         "--run-secs",
         "60",
+        "--data-dir",
+        "/var/lib/spq/producer-3",
         "--verbose",
     ]);
     assert_eq!(
@@ -55,10 +56,13 @@ fn every_flag_applies() {
             params: ChainParams {
                 network: NetworkId(42),
                 difficulty: 1000,
+                scheme: SignatureScheme::MlDsa44,
             },
+            relay_txs: true,
             producer_id: Some(3),
-            batches_per_minute: 30,
-            seed: 7,
+            txs_per_minute: 0,
+            seed: DEFAULT_SEED,
+            data_dir: Some("/var/lib/spq/producer-3".into()),
             status_interval: Duration::from_secs(2),
             run_for: Some(Duration::from_secs(60)),
             verbose: true,
@@ -136,11 +140,11 @@ fn numbers_are_checked_for_shape_and_range() {
         })
     );
     assert_eq!(
-        parse(&["run", "--inject-batches", "6001"]),
+        parse(&["wallet", "--txs-per-minute", "6001"]),
         Err(CliError::OutOfRange {
-            flag: "--inject-batches".to_string(),
-            min: 0,
-            max: MAX_BATCHES_PER_MINUTE,
+            flag: "--txs-per-minute".to_string(),
+            min: 1,
+            max: MAX_TXS_PER_MINUTE,
             value: "6001".to_string(),
         })
     );
@@ -211,5 +215,55 @@ fn errors_display_their_cause() {
 #[test]
 fn usage_names_the_default_difficulty() {
     assert!(USAGE.contains(&format!("(default {DEFAULT_DIFFICULTY})")));
-    assert!(USAGE.contains(&format!("up to {MAX_BATCHES_PER_MINUTE}")));
+    assert!(USAGE.contains(&format!("1 to {MAX_TXS_PER_MINUTE}")));
+}
+
+#[test]
+fn the_scheme_is_named_as_the_ledger_names_it() {
+    for scheme in SignatureScheme::ALL {
+        let Ok(Command::Run(config)) = parse(&["run", "--scheme", scheme.name()]) else {
+            panic!("{scheme} is a scheme");
+        };
+        assert_eq!(config.params.scheme, scheme);
+        assert!(USAGE.contains(scheme.name()));
+    }
+    let error = parse(&["run", "--scheme", "rsa"]).unwrap_err();
+    assert_eq!(error, CliError::UnknownScheme("rsa".to_string()));
+    assert!(error.to_string().contains("rsa"));
+}
+
+#[test]
+fn wallet_is_a_node_without_a_pool_that_sends_payments() {
+    let Ok(Command::Run(config)) = parse(&["wallet", "--peer", "127.0.0.1:9000"]) else {
+        panic!("wallet parses");
+    };
+    assert!(!config.relay_txs);
+    assert_eq!(config.producer_id, None);
+    assert_eq!(config.txs_per_minute, DEFAULT_WALLET_TXS_PER_MINUTE);
+    assert_eq!(config.seed, DEFAULT_SEED);
+    assert_eq!(config.peers, vec![addr("127.0.0.1:9000")]);
+
+    let Ok(Command::Run(config)) = parse(&["wallet", "--txs-per-minute", "120", "--seed", "7"])
+    else {
+        panic!("wallet flags parse");
+    };
+    assert_eq!((config.txs_per_minute, config.seed), (120, 7));
+
+    // A wallet does not mine, and a producer sends no payments.
+    assert_eq!(
+        parse(&["wallet", "--producer", "1"]),
+        Err(CliError::UnknownFlag("--producer".to_string()))
+    );
+    assert_eq!(
+        parse(&["run", "--txs-per-minute", "30"]),
+        Err(CliError::UnknownFlag("--txs-per-minute".to_string()))
+    );
+    assert_eq!(
+        parse(&["run", "--seed", "7"]),
+        Err(CliError::UnknownFlag("--seed".to_string()))
+    );
+    assert!(matches!(
+        parse(&["wallet", "--txs-per-minute", "0"]),
+        Err(CliError::OutOfRange { .. })
+    ));
 }

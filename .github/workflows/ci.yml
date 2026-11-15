@@ -29,12 +29,12 @@ jobs:
           cache-on-failure: true
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The block producer library is the real producer: no mocks, fakes, or the p2p crate's mock proofs.
-      - name: No mocks in the block producer library
+      # The block producer library is the real producer: it does not link the fakes crate.
+      - name: No fakes in the block producer library
         run: |
           dependencies=$(cargo tree -p starknet-pq-producer -e normal,features --prefix none --format '{p} {f}' --locked)
-          if grep -E '^(mocks|fakes) |mock-proofs' <<<"$dependencies"; then
-            echo "the block producer library links mocks, fakes or mock proofs" >&2
+          if grep -E '^fakes ' <<<"$dependencies"; then
+            echo "the block producer library links fakes" >&2
             exit 1
           fi
 
@@ -84,15 +84,6 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The pq-aggregator binary never links the mocks crate, whose proofs prove nothing. Only
-      # dev-dependencies may pull it in, and `-e normal` leaves those out.
-      - name: No mocks in the pq-aggregator binary
-        run: |
-          dependencies=$(cargo tree -p aggregator_cli -e normal --prefix none --format '{p}' --locked)
-          if grep '^mocks ' <<<"$dependencies"; then
-            echo "the pq-aggregator binary links the mocks crate" >&2
-            exit 1
-          fi
       - run: cargo nextest run --workspace --all-targets --locked
       - run: cargo test --doc --workspace --locked
       - run: cargo deny --locked check

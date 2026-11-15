@@ -4,49 +4,69 @@ use core::fmt;
 use core::num::IntErrorKind;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use starknet_pq_p2p::types::NetworkId;
+use starknet_pq_p2p::transaction::SignatureScheme;
+use starknet_pq_p2p::units::NetworkId;
 
 use crate::chain_params::ChainParams;
 use crate::devnet_producer::DevnetConfig;
-use crate::fake_batches::MAX_BATCHES_PER_MINUTE;
+use crate::fake_payments::MAX_TXS_PER_MINUTE;
 
 /// Expected hashes per block when `--difficulty` is not given: about 10 seconds for three
 /// producers of 2.5 million hashes per second each (one optimized thread on a 2026 laptop).
 pub const DEFAULT_DIFFICULTY: u64 = 75_000_000;
 pub const DEFAULT_NETWORK: NetworkId = NetworkId(1);
+/// Hash-based, like the rest of the design.
+pub const DEFAULT_SCHEME: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 pub const DEFAULT_SEED: u64 = 2026;
 pub const DEFAULT_STATUS_SECS: u64 = 5;
 pub const MAX_STATUS_SECS: u64 = 3_600;
 
+/// Payments a wallet sends per minute when `--txs-per-minute` is not given.
+pub const DEFAULT_WALLET_TXS_PER_MINUTE: u64 = 30;
+
 /// The usage text.
 pub const USAGE: &str = "\
-usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--difficulty N]
-                    [--inject-batches N] [--network N] [--seed N] [--status-secs N]
-                    [--run-secs N] [--verbose]
+usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-dir DIR]
+                      [--difficulty N] [--scheme NAME] [--network N] [--status-secs N]
+                      [--run-secs N] [--verbose]
+       spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-minute N] [--seed N]
+                      [--data-dir DIR] [--difficulty N] [--scheme NAME] [--network N]
+                      [--status-secs N] [--run-secs N] [--verbose]
 
-Runs one block producer of a StarknetPQ development network: the real producer (relay, sync,
-templates, mining) with the devnet's parameters, a mock proof verifier and fabricated batches.
-Every producer of a network must be started with the same --network and --difficulty. Logs go
-to stderr, status lines to stdout.
+`run` runs one block producer of a StarknetPQ development network: the real producer (relay,
+sync, templates, mining, signature verification, execution) with the devnet's parameters.
 
-  --listen ADDR       address to accept peers on (default 127.0.0.1:0, a port the OS picks)
-  --peer ADDR         a peer to dial; repeatable
-  --producer N        mine, with the reward address made from N (1 or more); without it the
-                      process only relays
-  --difficulty N      expected hashes per block, 1 or more (default 75000000)
-  --inject-batches N  fabricated batches to submit per minute, up to 6000 (default 0)
-  --network N         network id (default 1)
-  --seed N            seed of the fabricated batches (default 2026)
-  --status-secs N     seconds between status lines, 1 to 3600 (default 5)
-  --run-secs N        stop after N seconds; 0 runs until Ctrl-C (default 0)
-  --verbose           log at debug level";
+`wallet` runs the network's wallet: a node that follows the chain without mining, holds the
+keys of the accounts the genesis state funds, sends signed payments between them to the
+producers it is connected to, and tracks their balances and nonces. Run one per network.
+
+Every process of a network must be started with the same --network, --difficulty and --scheme.
+Logs go to stderr, status lines to stdout.
+
+  --listen ADDR         address to accept peers on (default 127.0.0.1:0, a port the OS picks)
+  --peer ADDR           a peer to dial; repeatable
+  --producer N          (run) mine, with the reward address made from N (1 or more); without
+                        it the process only relays
+  --txs-per-minute N    (wallet) payments to send per minute, 1 to 6000 (default 30)
+  --seed N              (wallet) seed of the fabricated payments (default 2026)
+  --data-dir DIR        keep the chain, the state and the pool in DIR and continue from them
+                        on the next run; without it they are in memory and every run starts
+                        from genesis. One directory per process
+  --difficulty N        expected hashes per block, 1 or more (default 75000000)
+  --scheme NAME         signature scheme of the network's accounts: ML-DSA-44,
+                        SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s (default SLH-BLAKE2s-128s)
+  --network N           network id (default 1)
+  --status-secs N       seconds between status lines, 1 to 3600 (default 5)
+  --run-secs N          stop after N seconds; 0 runs until Ctrl-C (default 0)
+  --verbose             log at debug level";
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Run a block producer.
+    /// Run a block producer, or a wallet.
     Run(DevnetConfig),
     /// Print the usage text.
     Help,
@@ -75,6 +95,8 @@ pub enum CliError {
     },
     /// The flag's value is not an `ip:port` socket address.
     NotAnAddress { flag: String, value: String },
+    /// The value of `--scheme` names no signature scheme.
+    UnknownScheme(String),
     /// An argument is not valid UTF-8; `lossy` shows it with replacement characters.
     NotUnicode { lossy: String },
 }
@@ -104,6 +126,10 @@ impl fmt::Display for CliError {
                     "`{flag}` needs an ip:port address, got `{value}`"
                 )
             }
+            Self::UnknownScheme(name) => write!(
+                formatter,
+                "unknown signature scheme `{name}`: ML-DSA-44, SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s"
+            ),
             Self::NotUnicode { lossy } => write!(formatter, "argument `{lossy}` is not UTF-8"),
         }
     }
@@ -119,10 +145,13 @@ pub fn default_config() -> DevnetConfig {
         params: ChainParams {
             network: DEFAULT_NETWORK,
             difficulty: DEFAULT_DIFFICULTY,
+            scheme: DEFAULT_SCHEME,
         },
+        relay_txs: true,
         producer_id: None,
-        batches_per_minute: 0,
+        txs_per_minute: 0,
         seed: DEFAULT_SEED,
+        data_dir: None,
         status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
         run_for: None,
         verbose: false,
@@ -147,12 +176,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
     let Some((command, flags)) = args.split_first() else {
         return Err(CliError::MissingCommand);
     };
-    match command.as_str() {
-        "run" => {}
+    let wallet = match command.as_str() {
+        "run" => false,
+        "wallet" => true,
         "help" | "--help" | "-h" => return Ok(Command::Help),
         other => return Err(CliError::UnknownCommand(other.to_string())),
-    }
+    };
     let mut config = default_config();
+    if wallet {
+        // A wallet's node does not keep a pool of other people's transactions.
+        config.relay_txs = false;
+        config.txs_per_minute = DEFAULT_WALLET_TXS_PER_MINUTE;
+    }
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if flag == "--help" || flag == "-h" {
@@ -167,11 +202,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         let run_flag = match flag.as_str() {
             "--listen" => RunFlag::Listen,
             "--peer" => RunFlag::Peer,
-            "--producer" => RunFlag::Producer,
+            "--producer" if !wallet => RunFlag::Producer,
+            "--data-dir" => RunFlag::DataDir,
             "--difficulty" => RunFlag::Difficulty,
-            "--inject-batches" => RunFlag::InjectBatches,
+            "--scheme" => RunFlag::Scheme,
+            "--txs-per-minute" if wallet => RunFlag::TxsPerMinute,
             "--network" => RunFlag::Network,
-            "--seed" => RunFlag::Seed,
+            "--seed" if wallet => RunFlag::Seed,
             "--status-secs" => RunFlag::StatusSecs,
             "--run-secs" => RunFlag::RunSecs,
             other => return Err(CliError::UnknownFlag(other.to_string())),
@@ -185,11 +222,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             RunFlag::Producer => {
                 config.producer_id = Some(parse_in_range(flag, value, 1, u64::MAX)?)
             }
+            RunFlag::DataDir => config.data_dir = Some(PathBuf::from(value)),
             RunFlag::Difficulty => {
                 config.params.difficulty = parse_in_range(flag, value, 1, u64::MAX)?;
             }
-            RunFlag::InjectBatches => {
-                config.batches_per_minute = parse_in_range(flag, value, 0, MAX_BATCHES_PER_MINUTE)?;
+            RunFlag::Scheme => {
+                config.params.scheme = SignatureScheme::ALL
+                    .into_iter()
+                    .find(|scheme| scheme.name().eq_ignore_ascii_case(value))
+                    .ok_or_else(|| CliError::UnknownScheme(value.to_string()))?;
+            }
+            RunFlag::TxsPerMinute => {
+                config.txs_per_minute = parse_in_range(flag, value, 1, MAX_TXS_PER_MINUTE)?;
             }
             RunFlag::Network => {
                 config.params.network = NetworkId(parse_in_range(flag, value, 0, u64::MAX)?);
@@ -208,13 +252,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
     Ok(Command::Run(config))
 }
 
-/// The flags `run` takes with a value.
+/// The flags `run` and `wallet` take with a value.
 enum RunFlag {
     Listen,
     Peer,
     Producer,
+    DataDir,
     Difficulty,
-    InjectBatches,
+    Scheme,
+    TxsPerMinute,
     Network,
     Seed,
     StatusSecs,

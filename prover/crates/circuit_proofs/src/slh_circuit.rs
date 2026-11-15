@@ -29,15 +29,15 @@ use crate::byte_wires::{
 };
 
 /// Words of an n-byte node.
-pub(crate) const NODE_WORDS: usize = N / WORD_BYTES;
+pub const NODE_WORDS: usize = N / WORD_BYTES;
 /// Words of a signature.
-pub(crate) const SIGNATURE_WORDS: usize = SIGNATURE_BYTES / WORD_BYTES;
+pub const SIGNATURE_WORDS: usize = SIGNATURE_BYTES / WORD_BYTES;
 
 /// An n-byte node as words.
-pub(crate) type NodeWords = [Word; NODE_WORDS];
+pub type NodeWords = [Word; NODE_WORDS];
 
 /// A public key in the circuit: PK.seed and PK.root.
-pub(crate) struct KeyWords {
+pub struct KeyWords {
     pub pk_seed: NodeWords,
     pub pk_root: NodeWords,
 }
@@ -181,7 +181,7 @@ fn constant<Value: IValue>(context: &mut Context<Value>, value: u32) -> Var {
 
 /// Constrains `signature`, [`SIGNATURE_WORDS`] words, to be an SLH-BLAKE2s-128s signature of
 /// `message` under `key`: the in-circuit form of FIPS 205 Algorithm 20.
-pub(crate) fn verify_signature<Value: IValue>(
+pub fn verify_signature<Value: IValue>(
     context: &mut Context<Value>,
     key: &KeyWords,
     signature: &[Word],
@@ -408,10 +408,7 @@ fn select_chain_end<Value: IValue>(
 }
 
 /// The words of a 32-byte SLH public key's two halves, PK.seed and PK.root, from its bytes.
-pub(crate) fn key_words<Value: IValue>(
-    context: &mut Context<Value>,
-    public_key: &[Byte],
-) -> KeyWords {
+pub fn key_words<Value: IValue>(context: &mut Context<Value>, public_key: &[Byte]) -> KeyWords {
     assert_eq!(public_key.len(), 2 * N, "PK.seed || PK.root");
     let all = words(context, public_key);
     KeyWords {

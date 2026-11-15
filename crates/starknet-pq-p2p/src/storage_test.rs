@@ -1,0 +1,141 @@
+use std::net::{IpAddr, Ipv4Addr};
+
+use super::*;
+use crate::block::test_support::header;
+use crate::transaction::test_support::{address, transaction};
+use crate::transaction::{Amount, Nonce};
+
+fn stored(parent: BlockHash, height: u64, work: u128) -> StoredHeader {
+    StoredHeader {
+        header: header(parent, height),
+        height: Height(height),
+        total_work: Work(work),
+        status: BlockStatus::Stored,
+    }
+}
+
+#[test]
+fn txs_and_pool_members() {
+    let mut storage = MemoryStorage::new();
+    let tx = transaction(1, 0, 5, 2, 10);
+    let tx_id = tx.tx_hash();
+    assert!(!storage.has_tx(tx_id));
+    storage.write(vec![
+        WriteOp::PutTx {
+            transaction: tx.clone(),
+        },
+        WriteOp::PutPoolMember {
+            tx_id,
+            first_seen: 7,
+        },
+    ]);
+    assert!(storage.has_tx(tx_id));
+    assert_eq!(storage.tx(tx_id), Some(tx));
+    assert_eq!(storage.pool_members(), vec![(tx_id, 7)]);
+    assert_eq!(storage.tx_ids(), vec![tx_id]);
+    assert_eq!(storage.num_txs(), 1);
+    storage.write(vec![
+        WriteOp::DeletePoolMember { tx_id },
+        WriteOp::DeleteTx { tx_id },
+    ]);
+    assert!(!storage.has_tx(tx_id));
+    assert!(storage.pool_members().is_empty());
+}
+
+#[test]
+fn one_write_applies_its_ops_in_order() {
+    let mut storage = MemoryStorage::new();
+    let tx = transaction(1, 0, 5, 2, 10);
+    let tx_id = tx.tx_hash();
+    storage.write(vec![
+        WriteOp::PutTx { transaction: tx },
+        WriteOp::DeleteTx { tx_id },
+    ]);
+    assert!(!storage.has_tx(tx_id));
+}
+
+#[test]
+fn blocks_reverse_index_and_status() {
+    let mut storage = MemoryStorage::new();
+    let (first, second) = (
+        transaction(1, 0, 5, 2, 10).tx_hash(),
+        transaction(3, 0, 5, 2, 10).tx_hash(),
+    );
+    let block_a = stored(BlockHash::default(), 1, 2);
+    let block_b = stored(BlockHash::default(), 2, 3);
+    let (hash_a, hash_b) = (block_a.header.hash(), block_b.header.hash());
+    storage.write(vec![
+        WriteOp::PutBlock {
+            block_hash: hash_a,
+            stored: block_a,
+            tx_ids: vec![first, second],
+        },
+        WriteOp::PutBlock {
+            block_hash: hash_b,
+            stored: block_b,
+            tx_ids: vec![second],
+        },
+    ]);
+    assert_eq!(storage.header(hash_a), Some(block_a));
+    assert_eq!(storage.block_txs(hash_a), Some(vec![first, second]));
+    assert_eq!(storage.blocks_including(first), vec![hash_a]);
+    let mut including = storage.blocks_including(second);
+    including.sort();
+    let mut expected = vec![hash_a, hash_b];
+    expected.sort();
+    assert_eq!(including, expected);
+    assert_eq!(storage.headers().len(), 2);
+    assert_eq!(storage.block_txs(BlockHash::default()), None);
+
+    storage.write(vec![WriteOp::SetBlockStatus {
+        block_hash: hash_b,
+        status: BlockStatus::StateInvalid,
+    }]);
+    assert_eq!(
+        storage.header(hash_b).unwrap().status,
+        BlockStatus::StateInvalid
+    );
+    assert_eq!(storage.header(hash_a).unwrap().status, BlockStatus::Stored);
+}
+
+#[test]
+fn main_chain_tip_accounts_and_bans() {
+    let mut storage = MemoryStorage::new();
+    assert_eq!(storage.tip(), None);
+    let tip = |byte: u8, height: u64| ChainTip {
+        hash: BlockHash::from([byte; 32]),
+        height: Height(height),
+        total_work: Work(u128::from(height) + 1),
+    };
+    storage.write(vec![
+        WriteOp::ConnectTip { tip: tip(0, 0) },
+        WriteOp::ConnectTip { tip: tip(1, 1) },
+    ]);
+    assert_eq!(storage.tip(), Some(tip(1, 1)));
+    assert_eq!(storage.main_chain_at(Height(1)), Some(tip(1, 1).hash));
+    storage.write(vec![WriteOp::DisconnectTip { new_tip: tip(0, 0) }]);
+    assert_eq!(storage.tip(), Some(tip(0, 0)));
+    assert_eq!(storage.main_chain_at(Height(1)), None);
+
+    assert_eq!(storage.account(address(1)), AccountRecord::default());
+    let record = AccountRecord {
+        balance: Amount(50),
+        nonce: Nonce(2),
+        definition: None,
+    };
+    storage.write(vec![WriteOp::PutAccount {
+        address: address(1),
+        record: record.clone(),
+    }]);
+    assert_eq!(storage.account(address(1)), record);
+    assert_eq!(storage.num_accounts(), 1);
+    storage.write(vec![WriteOp::PutAccount {
+        address: address(1),
+        record: AccountRecord::default(),
+    }]);
+    assert_eq!(storage.num_accounts(), 0);
+
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    storage.write(vec![WriteOp::PutBan { ip, banned_at: 99 }]);
+    assert_eq!(storage.bans(), vec![(ip, 99)]);
+}

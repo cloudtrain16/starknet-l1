@@ -1,104 +1,198 @@
-//! A development-network block producer: the real producer composed with the devnet's
-//! parameters, the mock proof verifier and a stream of fabricated batches, and the run loop of
-//! the binary.
+//! A development-network process: the real producer composed with the devnet's parameters and
+//! funded accounts, or, in place of mining, a wallet that pays from those accounts; and the
+//! run loop of the binary.
 
 use core::fmt;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
-use starknet_pq_p2p::mock_proof_verifier::MockProofVerifier;
+use starknet_pq_p2p::config::NodeConfig;
+use starknet_pq_p2p::storage::Storage;
+use starknet_pq_p2p::units::Height;
 use starknet_pq_producer::chain_watch::ChainWatch;
 use starknet_pq_producer::runner::{
-    RunConfig, RunError, RunningProducer, Status, launch as launch_producer,
+    RunConfig, RunError, RunningProducer, Status, launch as launch_producer, launch_on_storage,
 };
+use starknet_pq_storage::redb_storage::RedbStorage;
+use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
+use starknet_pq_wallet::wallet_loop::{self, SharedWallet};
 use tokio::sync::MutexGuard;
 use tokio::task::JoinHandle;
+use tracing::info;
 
-use crate::chain_params::{ChainParams, reward_address};
-use crate::fake_batches::{self, FakeBatches, InjectorStats};
+use crate::chain_params::{
+    BLOCK_INTERVAL_SECS, ChainParams, FundedAccounts, network_params, reward_address,
+};
+use crate::fake_payments::{FakePayments, MAX_TXS_PER_MINUTE};
 
-/// Everything one devnet block producer run takes.
+/// A wallet announces a transaction again if it is not included after this many block
+/// intervals.
+pub const REBROADCAST_AFTER_INTERVALS: u64 = 6;
+/// A wallet remembers the transactions it sent this many nonces back, for reorgs.
+pub const WALLET_KEEP_NONCES: u64 = 16;
+/// The database file inside a process's data directory.
+pub const STORAGE_FILE_NAME: &str = "chain.redb";
+
+/// Everything one devnet process takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevnetConfig {
     pub listen: SocketAddr,
     pub peers: Vec<SocketAddr>,
     pub params: ChainParams,
-    /// The producer's number, which its reward address is made from; `None` to relay without
-    /// mining.
+    /// Whether the node keeps a transaction pool and peers announce transactions to it. A
+    /// producer does; a wallet's node does not.
+    pub relay_txs: bool,
+    /// The producer's number, which its reward address is made from; `None` to not mine.
     pub producer_id: Option<u64>,
-    /// Fabricated batches submitted per minute; 0 for none.
-    pub batches_per_minute: u64,
-    /// The seed of the fabricated batches.
+    /// Payments the process's wallet sends per minute, from the accounts the genesis funds; 0
+    /// for no wallet.
+    pub txs_per_minute: u64,
+    /// The seed of the wallet's fabricated payments.
     pub seed: u64,
+    /// Where the node keeps its chain, state and pool across runs; `None` keeps them in
+    /// memory, so every run starts from genesis.
+    pub data_dir: Option<PathBuf>,
     pub status_interval: Duration,
     /// How long [`run`] runs; `None` until interrupted.
     pub run_for: Option<Duration>,
     pub verbose: bool,
 }
 
-/// A launched devnet block producer: the real producer plus the batch injector.
+/// A launched devnet process: the real producer's node, and the wallet if it has one.
 pub struct DevnetProducer {
     pub producer: RunningProducer,
-    injector_stats: Arc<InjectorStats>,
-    injector: Option<JoinHandle<()>>,
+    /// The accounts the network's genesis funds, with their keys.
+    pub accounts: Arc<FundedAccounts>,
+    wallet: Option<(SharedWallet, JoinHandle<()>)>,
 }
 
-/// The producer's status plus the injector's count.
+/// The node's status, and the wallet's if the process has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DevnetStatus {
     pub producer: Status,
-    /// Fabricated batches the producer admitted.
-    pub batches_injected: u64,
+    pub wallet: Option<WalletStats>,
 }
 
 impl fmt::Display for DevnetStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} injected={}",
-            self.producer, self.batches_injected
-        )
+        write!(formatter, "{}", self.producer)?;
+        if let Some(wallet) = &self.wallet {
+            write!(formatter, " | wallet: {wallet}")?;
+        }
+        Ok(())
     }
 }
 
-/// Launches the real producer with the devnet's configuration, rules and mock verifier, and the
-/// injector when batches are asked for.
+/// Launches the real producer's node with the devnet's configuration, rules and funded
+/// accounts, and the wallet when payments are asked for.
 ///
 /// # Errors
 ///
-/// See [`launch_producer`].
+/// See [`launch_producer`]. With a data directory also: the directory or its database file
+/// could not be created or opened, another process holds the file, or the file holds the chain
+/// of a network with another genesis block, signature scheme or funded accounts.
 pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
+    let params = config.params;
+    let with_wallet = config.txs_per_minute > 0;
+    // Deriving the keys takes a moment under the hash-based schemes.
+    let accounts = tokio::task::spawn_blocking(move || FundedAccounts::new(&params))
+        .await
+        .map_err(|error| RunError::Io(std::io::Error::other(error)))?;
+    let accounts = Arc::new(accounts);
+    let wallet_keys = with_wallet.then(|| accounts.keys());
     let producer = config
         .producer_id
         .map(|producer_id| ChainParams::producer_config(reward_address(producer_id)));
-    let producer = launch_producer(
-        config.params.node_config(producer),
-        MockProofVerifier,
-        config.params.rules(),
-        &RunConfig {
-            listen: config.listen,
-            peers: config.peers.clone(),
-        },
-    )
-    .await?;
-    let injector_stats = Arc::new(InjectorStats::default());
-    let injector = (config.batches_per_minute > 0).then(|| {
-        fake_batches::spawn(
+    let node_config =
+        config
+            .params
+            .node_config(accounts.genesis_accounts(), config.relay_txs, producer);
+    let rules = config.params.rules();
+    let run = RunConfig {
+        listen: config.listen,
+        peers: config.peers.clone(),
+    };
+    let producer = match &config.data_dir {
+        None => launch_producer(node_config, rules, &run).await?,
+        Some(data_dir) => {
+            let storage = open_storage(data_dir, &node_config)?;
+            launch_on_storage(node_config, storage, rules, &run).await?
+        }
+    };
+    let wallet = wallet_keys.map(|keys| {
+        let wallet: SharedWallet = Arc::new(Mutex::new(Wallet::new(
+            keys,
+            WalletConfig {
+                rebroadcast_after_secs: REBROADCAST_AFTER_INTERVALS * BLOCK_INTERVAL_SECS,
+                keep_nonces: WALLET_KEEP_NONCES,
+            },
+        )));
+        let payments = FakePayments::new(Arc::clone(&accounts), config.seed);
+        let txs_per_minute = config.txs_per_minute.clamp(1, MAX_TXS_PER_MINUTE);
+        let task = wallet_loop::spawn(
             producer.handle.clone(),
-            FakeBatches::new(config.seed, config.params.genesis_root()),
-            config.batches_per_minute,
-            Arc::clone(&injector_stats),
-        )
+            Arc::clone(&wallet),
+            move |account, nonce| payments.payment(account, nonce),
+            Duration::from_millis(60_000 / txs_per_minute),
+        );
+        (wallet, task)
     });
     Ok(DevnetProducer {
         producer,
-        injector_stats,
-        injector,
+        accounts,
+        wallet,
     })
+}
+
+/// Opens the database in `data_dir`, creating the directory and the file on the first run.
+///
+/// # Errors
+///
+/// The directory or the file could not be created or opened, another process holds the file,
+/// or the file holds the chain of a network with another genesis block (another `--network` or
+/// `--difficulty`), signature scheme (`--scheme`) or funded accounts.
+fn open_storage(data_dir: &Path, node_config: &NodeConfig) -> io::Result<RedbStorage> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(STORAGE_FILE_NAME);
+    let mut storage = RedbStorage::open(&path)
+        .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+    let genesis_hash = node_config.genesis.hash();
+    match storage.tip() {
+        Some(tip) => info!(
+            target: "devnet::storage",
+            path = %path.display(),
+            height = tip.height.0,
+            "continuing from the stored chain"
+        ),
+        None => info!(target: "devnet::storage", path = %path.display(), "new storage"),
+    }
+    if let Some(stored) = storage.main_chain_at(Height::GENESIS)
+        && stored != genesis_hash
+    {
+        return Err(io::Error::other(format!(
+            "{}: holds the chain of another network (genesis {stored}, this network's is \
+             {genesis_hash})",
+            path.display()
+        )));
+    }
+    // The genesis block does not say which signature scheme the accounts use or which
+    // accounts the state started with.
+    let params = network_params(node_config);
+    storage
+        .bind_to_network(params.as_bytes())
+        .map_err(|other| {
+            io::Error::other(format!(
+                "{}: holds the chain of a network with other parameters ({}), this run's are \
+                 {params}",
+                path.display(),
+                String::from_utf8_lossy(&other.stored)
+            ))
+        })?;
+    Ok(storage)
 }
 
 impl DevnetProducer {
@@ -106,7 +200,7 @@ impl DevnetProducer {
         &self.producer.handle
     }
 
-    /// The producer's figures now.
+    /// The process's figures now.
     ///
     /// # Errors
     ///
@@ -114,7 +208,10 @@ impl DevnetProducer {
     pub async fn status(&self) -> Result<DevnetStatus, ServiceStopped> {
         Ok(DevnetStatus {
             producer: self.producer.status().await?,
-            batches_injected: self.injector_stats.admitted.load(Ordering::Relaxed),
+            wallet: self
+                .wallet
+                .as_ref()
+                .map(|(wallet, _)| wallet_loop::stats(wallet)),
         })
     }
 
@@ -123,10 +220,10 @@ impl DevnetProducer {
         self.producer.chain_watch().await
     }
 
-    /// Stops the injector and the producer.
+    /// Stops the wallet and the node.
     pub async fn shutdown(self) {
-        if let Some(injector) = self.injector {
-            injector.abort();
+        if let Some((_, wallet_task)) = self.wallet {
+            wallet_task.abort();
         }
         self.producer.shutdown().await;
     }

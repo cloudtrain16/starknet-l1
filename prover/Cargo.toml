@@ -1,4 +1,4 @@
-# The prover workspace: crates that call the stwo circuit prover from the proving repo. It builds
+# The prover workspace: crates built on the stwo circuit library of the proving repo. It builds
 # on that repo's pinned nightly (see `rust-toolchain.toml`), so it is kept apart from the stable
 # workspace in `crates/`, whose crates it uses by path.
 [workspace]
@@ -14,25 +14,14 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-aggregator = { path = "../crates/aggregator" }
-circuit_proofs = { path = "crates/circuit_proofs" }
-fakes = { path = "../crates/fakes" }
 ledger_core = { path = "../crates/ledger_core" }
-# Test doubles with no soundness: only ever a dev-dependency. CI checks that the pq-aggregator
-# binary does not link it.
-mocks = { path = "../crates/mocks" }
 
 blake2 = "0.10.6"
 
 # The public proving repo, pinned to one revision. Every crate below must use the same `rev`.
 circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf", features = ["prover"] }
-circuit-prover = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
-circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
-circuit-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 circuits = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
-circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
-stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 
 # Every test binary links the whole proving stack; without debug info for dependencies the
 # build directory stays a fraction of the size. The wildcard covers every non-member, so the
@@ -45,26 +34,12 @@ debug = false
 [profile.dev.package.ledger_core]
 debug = true
 opt-level = 3
-[profile.dev.package.aggregator]
-debug = true
-[profile.dev.package.fakes]
-debug = true
-[profile.dev.package.mocks]
-debug = true
 
-# Proving is slow unoptimized; the proving repo builds these at opt-level 3 in tests too.
-[profile.dev.package.circuit-prover]
-opt-level = 3
 [profile.dev.package.stwo]
 opt-level = 3
 [profile.dev.package.circuits]
 opt-level = 3
 [profile.dev.package.circuit-common]
-opt-level = 3
-# The circuit verifier checks every batch proof.
-[profile.dev.package.circuit-verifier]
-opt-level = 3
-[profile.dev.package.circuits-stark-verifier]
 opt-level = 3
 # Tests and the demo generate ML-DSA keys and sign and verify transactions; see the root
 # workspace's profile.

@@ -1,5 +1,5 @@
 //! One block producer as a process: the service with its peers, the miner for a producer and the chain
-//! watch, with the status that sums them up. The proof verifier, the consensus rules and the
+//! watch, with the status that sums them up. The consensus rules and the
 //! `NodeConfig` (genesis included) are the caller's.
 
 use core::fmt;
@@ -12,17 +12,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, ServiceStopped, start};
 use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::config::NodeConfig;
-use starknet_pq_p2p::hash::{BlockHash, Digest};
+use starknet_pq_p2p::hash::{Address, BlockHash};
 use starknet_pq_p2p::node::Node;
-use starknet_pq_p2p::rules::{ConsensusRules, ProofVerifier};
-use starknet_pq_p2p::store::MemoryStore;
-use starknet_pq_p2p::types::Height;
+use starknet_pq_p2p::producer::Template;
+use starknet_pq_p2p::rules::ConsensusRules;
+use starknet_pq_p2p::storage::{ChainTip, MemoryStorage, Storage};
+use starknet_pq_p2p::units::Height;
 use tokio::sync::Mutex;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::chain_watch::ChainWatch;
+use crate::chain_watch::{ChainBlock, ChainWatch};
 use crate::miner::{self, MinerStats};
 
 /// Where the producer listens and whom it dials.
@@ -36,7 +37,7 @@ pub struct RunConfig {
 /// A launched producer and the tasks around it.
 pub struct RunningProducer {
     pub handle: NodeHandle,
-    reward_address: Option<Digest>,
+    reward_address: Option<Address>,
     miner_stats: Arc<MinerStats>,
     chain_watch: Arc<Mutex<ChainWatch>>,
     tasks: Vec<JoinHandle<()>>,
@@ -48,7 +49,7 @@ pub struct Status {
     pub height: Height,
     pub tip: BlockHash,
     pub num_peers: usize,
-    /// Batches in the pool, waiting for a block.
+    /// Transactions in the pool, waiting for a block.
     pub pool_size: usize,
     /// Own blocks the producer accepted.
     pub blocks_found: u64,
@@ -56,8 +57,9 @@ pub struct Status {
     pub own_in_chain: u64,
     pub num_reorgs: u64,
     pub max_reorg_depth: u64,
-    pub blocks_with_batches: u64,
-    pub batches_admitted: u64,
+    pub blocks_with_txs: u64,
+    /// Transactions that entered the pool.
+    pub txs_pooled: u64,
     pub hashes: u64,
 }
 
@@ -67,7 +69,7 @@ impl fmt::Display for Status {
         write!(
             formatter,
             "h={} tip={} peers={} pool={} mined={} in-chain={} stale={} reorgs={} (max depth {}) \
-             blocks-with-batches={} batches-admitted={} hashes={}",
+             blocks-with-txs={} txs-pooled={} hashes={}",
             self.height,
             &tip[..12],
             self.num_peers,
@@ -77,8 +79,8 @@ impl fmt::Display for Status {
             self.blocks_found.saturating_sub(self.own_in_chain),
             self.num_reorgs,
             self.max_reorg_depth,
-            self.blocks_with_batches,
-            self.batches_admitted,
+            self.blocks_with_txs,
+            self.txs_pooled,
             self.hashes,
         )
     }
@@ -123,43 +125,74 @@ fn now_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Starts the service on `run.listen` with a producer of `config`, dials `run.peers`, and starts
-/// the chain watch and, when `config.producer` is set, the miner under `rules`.
+/// [`launch_on_storage`] on a new [`MemoryStorage`]: a producer that starts from genesis and
+/// keeps nothing when it stops.
+///
+/// # Errors
+///
+/// See [`launch_on_storage`].
+pub async fn launch<R>(
+    config: NodeConfig,
+    rules: R,
+    run: &RunConfig,
+) -> Result<RunningProducer, RunError>
+where
+    R: ConsensusRules + Clone + Send + 'static,
+{
+    launch_on_storage(config, MemoryStorage::new(), rules, run).await
+}
+
+/// Starts the service on `run.listen` with a producer of `config` on `storage`, dials
+/// `run.peers`, and starts the chain watch and, when `config.producer` is set, the miner under
+/// `rules`. A `storage` that already holds a chain is continued from its tip and state.
 ///
 /// # Errors
 ///
 /// The listen socket could not be bound, the miner thread could not be started, or the
 /// service stopped before the peers were offered to it.
-pub async fn launch<V, R>(
+pub async fn launch_on_storage<S, R>(
     config: NodeConfig,
-    verifier: V,
+    storage: S,
     rules: R,
     run: &RunConfig,
 ) -> Result<RunningProducer, RunError>
 where
-    V: ProofVerifier + Send + 'static,
+    S: Storage + Send + 'static,
     R: ConsensusRules + Clone + Send + 'static,
 {
     let reward_address = config.producer.map(|producer| producer.reward_address);
-    let genesis = config.genesis;
     let network = config.network;
-    let node = Node::new(
-        config,
-        MemoryStore::new(),
-        verifier,
-        rules.clone(),
-        now_secs(),
-    );
+    let node = Node::new(config, storage, rules.clone(), now_secs());
+    // Read before the service starts: where the storage left the chain, nothing synced yet.
+    // The watch starts on that chain, so the status is right before the first new block.
+    let start_tip = node.tip();
+    let stored_chain = (0..=start_tip.height.0)
+        .map(|height| {
+            let chain = node.chain();
+            let hash = chain
+                .main_chain_at(Height(height))
+                .expect("the main chain has a block at every height up to the tip");
+            let header = chain
+                .get(hash)
+                .expect("a main-chain block is stored")
+                .header;
+            ChainBlock {
+                hash,
+                reward_address: header.reward_address,
+                gas: header.gas,
+            }
+        })
+        .collect();
     let service_config = ServiceConfig::new(network, Some(run.listen));
     let (handle, service_task) = start(node, service_config, NoSessionAuth).await?;
     for peer in &run.peers {
-        handle.add_candidate(*peer).await?;
+        handle.add_static_peer(*peer).await?;
     }
     let miner_stats = Arc::new(MinerStats::default());
-    let chain_watch = Arc::new(Mutex::new(ChainWatch::new(&genesis)));
+    let chain_watch = Arc::new(Mutex::new(ChainWatch::from_main_chain(stored_chain)));
     let mut tasks = vec![
         service_task,
-        spawn_event_log(handle.clone(), Arc::clone(&chain_watch)),
+        spawn_event_log(handle.clone(), Arc::clone(&chain_watch), reward_address),
     ];
     if reward_address.is_some() {
         tasks.push(miner::spawn(
@@ -168,13 +201,28 @@ where
             Arc::clone(&miner_stats),
         )?);
     }
-    info!(
-        target: "producer::runner",
-        listen = ?handle.local_addr(),
-        network = network.0,
-        reward_address = reward_address.map(|address| address.to_string()),
-        "producer started"
-    );
+    let listen = handle
+        .local_addr()
+        .map_or_else(|| "none".to_string(), |addr| addr.to_string());
+    match reward_address {
+        Some(reward_address) => info!(
+            target: "producer::runner",
+            %listen,
+            network = network.0,
+            height = start_tip.height.0,
+            tip = %short(start_tip.hash),
+            reward_address = %short_address(reward_address),
+            "block producer started"
+        ),
+        None => info!(
+            target: "producer::runner",
+            %listen,
+            network = network.0,
+            height = start_tip.height.0,
+            tip = %short(start_tip.hash),
+            "started without mining"
+        ),
+    }
     Ok(RunningProducer {
         handle,
         reward_address,
@@ -184,56 +232,76 @@ where
     })
 }
 
+/// The first 12 hex digits of a hash or an address, as the status line shows a tip.
+fn short(hash: impl fmt::Display) -> String {
+    let mut text = hash.to_string();
+    text.truncate(12);
+    text
+}
+
+/// An address with its two ends, since a devnet reward address differs only at its end.
+fn short_address(address: Address) -> String {
+    let text = address.to_string();
+    format!("{}..{}", &text[..6], &text[text.len() - 6..])
+}
+
 /// Logs the producer's events and keeps the chain watch on its tip.
-fn spawn_event_log(handle: NodeHandle, chain_watch: Arc<Mutex<ChainWatch>>) -> JoinHandle<()> {
+///
+/// One line per tip the producer settles on: a burst of tip changes (a sync, a reorg of
+/// several blocks) is waited out and logged as one line that counts the blocks. The tip the
+/// producer started at is in the start line and not logged again: the watch is already on it.
+fn spawn_event_log(
+    handle: NodeHandle,
+    chain_watch: Arc<Mutex<ChainWatch>>,
+    reward_address: Option<Address>,
+) -> JoinHandle<()> {
     let mut events = handle.subscribe();
     tokio::spawn(async move {
+        // Whether the producer had a template to mine at the last template event.
+        let mut mining = true;
+        // An event taken out of the channel while skipping through a burst of tip changes.
+        let mut taken = None;
         loop {
-            match events.recv().await {
-                Ok(NodeEvent::TipChanged(tip)) => {
-                    let switch = chain_watch
-                        .lock()
-                        .await
-                        .tip_changed(tip, |block_hash| {
-                            let handle = handle.clone();
-                            async move { handle.header(block_hash).await.unwrap_or(None) }
-                        })
-                        .await;
-                    match switch {
-                        Ok(switch) if switch.dropped > 0 => info!(
-                            target: "producer::chain",
-                            height = %switch.height,
-                            tip = %tip.hash,
-                            dropped = switch.dropped,
-                            added = switch.added,
-                            "switched tip"
-                        ),
-                        Ok(switch) => info!(
-                            target: "producer::chain",
-                            height = %switch.height,
-                            tip = %tip.hash,
-                            added = switch.added,
-                            "new tip"
-                        ),
-                        Err(error) => warn!(target: "producer::chain", %error, "tip not followed"),
+            let event = match taken.take() {
+                Some(event) => event,
+                None => events.recv().await,
+            };
+            match event {
+                Ok(NodeEvent::TipChanged(mut tip)) => {
+                    let mut template = None;
+                    loop {
+                        match events.try_recv() {
+                            Ok(NodeEvent::TipChanged(newer)) => tip = newer,
+                            // Every tip change comes with a template; only the last counts.
+                            Ok(NodeEvent::Template(newer)) => template = Some(newer),
+                            Ok(other) => {
+                                taken = Some(Ok(other));
+                                break;
+                            }
+                            Err(TryRecvError::Lagged(missed)) => {
+                                taken = Some(Err(RecvError::Lagged(missed)));
+                                break;
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                        }
+                    }
+                    log_tip(&handle, &chain_watch, reward_address, tip).await;
+                    if let Some(template) = template {
+                        log_template(template.as_ref(), &mut mining);
                     }
                 }
-                Ok(NodeEvent::Template(None)) => {
-                    info!(target: "producer::chain", "mining paused: no template")
-                }
-                Ok(NodeEvent::Template(Some(template))) => debug!(
-                    target: "producer::chain",
-                    height = %template.height,
-                    batches = template.batch_ids.len(),
-                    "new template"
-                ),
+                Ok(NodeEvent::Template(template)) => log_template(template.as_ref(), &mut mining),
                 Ok(NodeEvent::PeerConnected {
                     peer,
                     addr,
                     direction,
-                }) => info!(target: "producer::peers", %peer, %addr, ?direction, "peer connected"),
-                Ok(NodeEvent::PeerDisconnected { peer }) => {
-                    info!(target: "producer::peers", %peer, "peer disconnected")
+                }) => {
+                    let peers = handle.num_peers().await.unwrap_or(0);
+                    info!(target: "producer::peers", %peer, %addr, ?direction, peers, "peer connected");
+                }
+                Ok(NodeEvent::PeerDisconnected { peer, addr }) => {
+                    let peers = handle.num_peers().await.unwrap_or(0);
+                    info!(target: "producer::peers", %peer, %addr, peers, "peer disconnected");
                 }
                 Err(RecvError::Lagged(missed)) => {
                     warn!(target: "producer::chain", missed, "event log fell behind")
@@ -242,6 +310,72 @@ fn spawn_event_log(handle: NodeHandle, chain_watch: Arc<Mutex<ChainWatch>>) -> J
             }
         }
     })
+}
+
+/// Moves the chain watch to `tip` and logs what the move did: whose block the tip is and how
+/// many transactions it has, and for a reorg how many blocks left the chain.
+async fn log_tip(
+    handle: &NodeHandle,
+    chain_watch: &Mutex<ChainWatch>,
+    reward_address: Option<Address>,
+    tip: ChainTip,
+) {
+    let switch = chain_watch
+        .lock()
+        .await
+        .tip_changed(tip, |block_hash| {
+            let handle = handle.clone();
+            async move { handle.header(block_hash).await.unwrap_or(None) }
+        })
+        .await;
+    let switch = match switch {
+        Ok(switch) => switch,
+        Err(error) => {
+            warn!(target: "producer::chain", %error, "tip not followed");
+            return;
+        }
+    };
+    if switch.added == 0 && switch.dropped == 0 {
+        return;
+    }
+    let txs = handle
+        .num_block_txs(tip.hash)
+        .await
+        .unwrap_or(None)
+        .unwrap_or(0);
+    let miner = match handle.header(tip.hash).await.unwrap_or(None) {
+        Some(stored) if Some(stored.header.reward_address) == reward_address => "own".to_string(),
+        Some(stored) => short_address(stored.header.reward_address),
+        None => "unknown".to_string(),
+    };
+    let (height, tip, added) = (switch.height.0, short(tip.hash), switch.added);
+    if switch.dropped > 0 {
+        info!(
+            target: "producer::chain",
+            height, %tip, dropped = switch.dropped, added, txs, %miner, "reorg"
+        );
+    } else {
+        info!(target: "producer::chain", height, %tip, added, txs, %miner, "new tip");
+    }
+}
+
+/// Logs when mining stops for lack of a template (the producer is syncing) and when it
+/// starts again, once each; `mining` is the state at the last call.
+fn log_template(template: Option<&Template>, mining: &mut bool) {
+    match template {
+        None if *mining => info!(target: "producer::chain", "mining paused: no template"),
+        Some(template) if !*mining => {
+            info!(target: "producer::chain", height = %template.height, "mining resumed");
+        }
+        Some(template) => debug!(
+            target: "producer::chain",
+            height = %template.height,
+            txs = template.tx_ids.len(),
+            "new template"
+        ),
+        None => {}
+    }
+    *mining = template.is_some();
 }
 
 impl RunningProducer {
@@ -267,8 +401,8 @@ impl RunningProducer {
                 .map_or(0, |address| chain_watch.blocks_by(address)),
             num_reorgs: chain_watch.num_reorgs(),
             max_reorg_depth: chain_watch.max_reorg_depth(),
-            blocks_with_batches: chain_watch.blocks_with_batches(),
-            batches_admitted: metrics.batches_admitted,
+            blocks_with_txs: chain_watch.blocks_with_txs(),
+            txs_pooled: metrics.txs_pooled,
             hashes: self.miner_stats.hashes.load(Ordering::Relaxed),
         })
     }
@@ -278,10 +412,17 @@ impl RunningProducer {
         self.chain_watch.lock().await
     }
 
-    /// Stops the service and everything around it.
+    /// Stops the service and everything around it. When it returns, the storage is closed, so
+    /// a producer can be launched on the same storage file right away.
     pub async fn shutdown(self) {
         let _ = self.handle.shutdown().await;
-        for task in self.tasks {
+        let mut tasks = self.tasks.into_iter();
+        // The first task is the service, which owns the node and its storage: they are dropped
+        // when it ends, not when it is told to.
+        if let Some(service_task) = tasks.next() {
+            let _ = service_task.await;
+        }
+        for task in tasks {
             task.abort();
         }
     }

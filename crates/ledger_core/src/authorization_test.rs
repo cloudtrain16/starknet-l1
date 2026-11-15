@@ -14,8 +14,7 @@ use crate::authorization::{
     SchemeMismatch, Signature, SignatureScheme, SigningKey,
 };
 use crate::{
-    Address, BatchHash, DecodeError, Digest, DomainTag, Encode, LedgerHash, LedgerHasher, TxHash,
-    decode_exact,
+    Address, DecodeError, Digest, DomainTag, Encode, LedgerHash, LedgerHasher, TxHash, decode_exact,
 };
 
 const ML_DSA: SignatureScheme = SignatureScheme::MlDsa44;
@@ -172,7 +171,7 @@ fn test_from_seed_checks_the_seed_length_of_the_scheme() {
 }
 
 #[test]
-fn test_tx_and_batch_authorizations_sign_the_hash_under_their_context() {
+fn test_tx_authorizations_sign_the_hash_under_their_context() {
     for scheme in SignatureScheme::ALL {
         let signing_key = key(scheme, 1);
         let address = signing_key.address();
@@ -188,32 +187,6 @@ fn test_tx_and_batch_authorizations_sign_the_hash_under_their_context() {
         assert_eq!(
             tx_authorization.verify_tx(&address, &TxHash(Digest([0x42; 32]))),
             Ok(())
-        );
-        let batch_authorization = signing_key
-            .authorize_batch(&BatchHash(Digest([0x42; 32])))
-            .expect("signs");
-        assert!(
-            scheme_verifies(
-                &batch_authorization,
-                &[0x42; 32],
-                b"SNPQ/BATCH-AUTHORIZATION/v0"
-            ),
-            "{scheme}"
-        );
-        assert_eq!(
-            batch_authorization.verify_batch(&address, &BatchHash(Digest([0x42; 32]))),
-            Ok(())
-        );
-        // The same digest under the other role never verifies.
-        assert_eq!(
-            batch_authorization.verify_tx(&address, &TxHash(Digest([0x42; 32]))),
-            Err(AuthorizationError::InvalidSignature),
-            "{scheme}"
-        );
-        assert_eq!(
-            tx_authorization.verify_batch(&address, &BatchHash(Digest([0x42; 32]))),
-            Err(AuthorizationError::InvalidSignature),
-            "{scheme}"
         );
         // Nor does it verify for another transaction.
         assert_eq!(

@@ -12,7 +12,7 @@
 //! 6. A decoder must consume its whole input; trailing bytes are an error.
 //!
 //! These rules, with the field order and caps documented on each type and the hash tags and
-//! preimages documented on `tx_hash` and `batch_hash`, are the spec of record for the wire
+//! preimage documented on `tx_hash`, are the spec of record for the wire
 //! format and the hashes. No external spec or reference vectors exist yet; another
 //! implementation, such as the circuit side, must match this one.
 
@@ -142,6 +142,11 @@ impl<'a> Reader<'a> {
         Ok(self.take_array::<1>()?[0])
     }
 
+    /// Reads a little-endian `u16`.
+    pub fn read_u16(&mut self) -> Result<u16, DecodeError> {
+        Ok(u16::from_le_bytes(self.take_array()?))
+    }
+
     /// Reads a little-endian `u32`.
     pub fn read_u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take_array()?))
@@ -202,10 +207,60 @@ impl<'a> Reader<'a> {
 ///
 /// If `len` does not fit in a `u32`. Every length written here is bounded by a cap far below
 /// `u32::MAX`, enforced when the value was built.
-pub(crate) fn encode_len(len: usize, out: &mut Vec<u8>) {
+pub fn encode_len(len: usize, out: &mut Vec<u8>) {
     let len = u32::try_from(len).expect("lengths are capped far below u32::MAX");
     out.extend_from_slice(&len.to_le_bytes());
 }
+
+/// Appends `items` as a list: a `u32` count, then each item. For lists whose cap depends on the
+/// place they are used; a type with one fixed cap is a [`BoundedVec`].
+///
+/// # Panics
+///
+/// If the count does not fit in a `u32`.
+pub fn encode_list<T: Encode>(items: &[T], out: &mut Vec<u8>) {
+    encode_len(items.len(), out);
+    for item in items {
+        item.encode_to(out);
+    }
+}
+
+/// Reads a list named `type_name` of at most `cap` items: a `u32` count, checked against the cap
+/// before anything else is read, then each item.
+pub fn decode_list<T: Decode>(
+    reader: &mut Reader<'_>,
+    type_name: &'static str,
+    cap: usize,
+) -> Result<Vec<T>, DecodeError> {
+    let num_items = reader.read_len(type_name, cap)?;
+    // Every item takes at least one byte, so the remaining input also bounds the count.
+    let mut items = Vec::with_capacity(num_items.min(reader.remaining_len()));
+    for _ in 0..num_items {
+        items.push(T::decode_from(reader)?);
+    }
+    Ok(items)
+}
+
+macro_rules! encode_integer {
+    ($($int:ty => $read:ident),* $(,)?) => {
+        $(
+            /// Little-endian, fixed width.
+            impl Encode for $int {
+                fn encode_to(&self, out: &mut Vec<u8>) {
+                    out.extend_from_slice(&self.to_le_bytes());
+                }
+            }
+
+            impl Decode for $int {
+                fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+                    reader.$read()
+                }
+            }
+        )*
+    };
+}
+
+encode_integer!(u8 => read_u8, u16 => read_u16, u32 => read_u32, u64 => read_u64, u128 => read_u128);
 
 impl Encode for Digest {
     fn encode_to(&self, out: &mut Vec<u8>) {

@@ -4,17 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "StarknetPQ peer protocol: messages, batch pool, block relay, header sync and block templates, without I/O"
+description = "StarknetPQ peer protocol: messages, signed transactions and their pool, block relay, header sync, the executor and block templates, without I/O"
 
 [lints]
 workspace = true
 
-[features]
-# The mock proof verifier, for tests and development networks only.
-mock-proofs = []
-
 [dependencies]
-blake2.workspace = true
+ledger_core = { path = "../ledger_core" }
 
 [dev-dependencies]
 proptest.workspace = true
