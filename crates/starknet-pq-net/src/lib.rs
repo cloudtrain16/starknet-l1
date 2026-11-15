@@ -5,6 +5,8 @@
 //!   accepting and pairing them, and the session-authentication hook.
 //! - [`peer_manager`]: the connection manager after reth's design: slot refill, backoff,
 //!   inbound cap and bans.
+//! - [`message_stats`]: what the connections carried and what handling it cost, per kind of
+//!   message.
 //! - [`service`]: the loop that runs a node on its peers, and the handle to it.
 //! - [`discovery`]: feeding discovered peers from `starknet-pq-discv5` to the manager.
 //!
@@ -15,6 +17,7 @@
 
 pub mod discovery;
 pub mod framing;
+pub mod message_stats;
 pub mod peer_manager;
 pub mod service;
 pub mod transport;

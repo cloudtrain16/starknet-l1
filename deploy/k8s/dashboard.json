@@ -1,0 +1,1098 @@
+{
+  "displayName": "StarknetPQ devnet",
+  "annotations": {
+    "eventAnnotations": [
+      {
+        "displayName": "Rollouts",
+        "eventType": "GKE_WORKLOAD_DEPLOYMENT",
+        "enabled": true,
+        "filter": "resource.labels.cluster_name=\"dev-01\" AND protoPayload.resourceName:\"/namespaces/starknet-pq/statefulsets/\""
+      },
+      {
+        "displayName": "Pod crashes",
+        "eventType": "GKE_POD_CRASH",
+        "enabled": true,
+        "filter": "resource.labels.cluster_name=\"dev-01\" AND resource.labels.namespace_name=\"starknet-pq\""
+      },
+      {
+        "displayName": "Unschedulable pods",
+        "eventType": "GKE_POD_UNSCHEDULABLE",
+        "enabled": true,
+        "filter": "resource.labels.cluster_name=\"dev-01\" AND resource.labels.namespace_name=\"starknet-pq\""
+      },
+      {
+        "displayName": "Failed container creation",
+        "eventType": "GKE_CONTAINER_CREATION_FAILED",
+        "enabled": true,
+        "filter": "resource.labels.cluster_name=\"dev-01\" AND resource.labels.namespace_name=\"starknet-pq\""
+      }
+    ]
+  },
+  "mosaicLayout": {
+    "columns": 48,
+    "tiles": [
+      {
+        "width": 48,
+        "height": 40,
+        "widget": {
+          "title": "How to read this dashboard",
+          "collapsibleGroup": {
+            "collapsed": true
+          }
+        }
+      },
+      {
+        "width": 48,
+        "height": 40,
+        "widget": {
+          "text": {
+            "content": "Each process (producer-0, producer-1, producer-2, wallet-0) follows the chain itself, so most panels show one line per process. A healthy network has every process on the same tip, a block every interval or so, and the wallet's payments confirmed about as fast as it sends them.\n\n**Network at a glance**\n- **Chain height**: the highest block number any process has.\n- **Distinct chain tips**: how many different chain tips (latest blocks) the processes are on. 1 means all agree; 2 for a few seconds around a new block is normal, because the pods are scraped a few seconds apart. Staying above 1 means a fork or a stuck process.\n- **Height gap between processes**: how many blocks the furthest-behind process trails the furthest-ahead one.\n- **Time since the last block**: seconds since the newest tip's timestamp. Red above 2 minutes.\n- **Processes reporting**: how many processes Prometheus is scraping; 4 when all are up.\n- **Wallet payments waiting**: payments the wallet sent that no block includes yet.\n\n**Chain**\n- **Chain height per process**: the lines should lie on top of each other.\n- **Time between blocks**: median and 95th percentile of the gap between a block's timestamp and its parent's, against the interval the timeouts assume.\n- **Transactions added to the chain per second**: included minus reverted by reorgs.\n- **Blocks added per minute**: how fast the chain grows.\n- **Mean gas per block**: the gas the chain gained divided by the blocks it gained, over 10 minutes.\n- **Blocks undone by reorgs**: blocks taken off the chain because another branch won.\n\n**Mining** (producers only)\n- **Hash rate**: proof-of-work hashes per second. Equal rates mean equal chances; one far below the others is short of CPU.\n- **Chain blocks mined by each producer**: of the blocks on the chain now, how many each producer mined, since genesis.\n- **Share of blocks vs share of hash rate**: each producer's share of the blocks added to the chain in the last hour, next to its share of the hashes computed. The two should be close; a producer that wins well below its hash share finds blocks late or hears of new ones late. Over an hour (about 100 blocks) a few points either way is chance.\n\n**Transactions**\n- **Transactions in each pool**: transactions waiting to go into a block, per process. The pools should be close; a process far apart is not getting relayed transactions.\n- **Wallet payments sent and confirmed**: the two lines should track each other.\n- **Time from payment to inclusion**: from the wallet sending a payment to first seeing it in a block.\n- **What happened to arriving transactions**: pooled (accepted into the pool), waiting (valid, but another transaction holds its sender and nonce in the pool; kept for a while in case another producer includes it), refused (neither).\n- **Wallet rebroadcasts and reverted payments**: payments announced again because they were not included in time, and confirmed payments a reorg undid.\n- **Invalid signatures and blocks**: should stay at zero.\n\n**Peer-to-peer**\n- **Connected peers**: each process should see the other three.\n- **Bytes and messages sent, by message type**: what the processes say to each other (Txs carries transactions, BlockAnnounce new blocks, and so on).\n\n**Post-quantum cost**: what the post-quantum signature scheme costs.\n- **Time to sign a payment**: on the wallet.\n- **Time to verify a received transaction**: handling time of transaction messages per verified signature, on the producers. Mostly signature verification.\n- **Bytes received per transaction**: on the producers; mostly the signature.\n- **Share of sent bytes that are transactions**: how much of the traffic is transactions rather than blocks and control messages.\n- **Time spent handling messages, by type**: seconds of handling per second, all processes together.\n- **Signatures verified per second**: per process.\n\n**Resources** (namespace starknet-pq; CPU, memory and restarts from GKE, database size from the processes)\n- **CPU cores used**: a producer keeps one core busy mining.\n- **Memory used**: the limit is 2 GiB.\n- **Database file size**: each pod's volume is 20 GiB.\n- **Container restarts**: should stay flat.",
+            "format": "MARKDOWN",
+            "style": {}
+          }
+        }
+      },
+      {
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Network at a glance",
+          "sectionHeader": {
+            "subtitle": "Are all processes on one chain, are blocks arriving, are payments going through?",
+            "dividerBelow": true
+          }
+        },
+        "yPos": 40
+      },
+      {
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Chain height",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "max(spq_chain_height)",
+              "outputFullDuration": true
+            }
+          }
+        }
+      },
+      {
+        "xPos": 8,
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Distinct chain tips (1 = all agree)",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "count(count_values(\"tip\", spq_chain_tip_hash_prefix))",
+              "outputFullDuration": true
+            },
+            "thresholds": [
+              {
+                "value": 1.5,
+                "color": "YELLOW",
+                "direction": "ABOVE"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Height gap between processes (blocks)",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "max(spq_chain_height) - min(spq_chain_height)",
+              "outputFullDuration": true
+            },
+            "thresholds": [
+              {
+                "value": 2.5,
+                "color": "RED",
+                "direction": "ABOVE"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 24,
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Time since the last block",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "time() - max(spq_chain_tip_timestamp_seconds)",
+              "unitOverride": "s",
+              "outputFullDuration": true
+            },
+            "thresholds": [
+              {
+                "value": 120,
+                "color": "RED",
+                "direction": "ABOVE"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Processes reporting",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "count(spq_info)",
+              "outputFullDuration": true
+            },
+            "thresholds": [
+              {
+                "value": 3.5,
+                "color": "RED",
+                "direction": "BELOW"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "xPos": 40,
+        "yPos": 44,
+        "width": 8,
+        "height": 8,
+        "widget": {
+          "title": "Wallet payments waiting for a block",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "prometheusQuery": "sum(spq_wallet_txs_pending)",
+              "outputFullDuration": true
+            }
+          }
+        }
+      },
+      {
+        "yPos": 52,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Chain",
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "How the chain grows: height, block times, transactions and gas, reorgs."
+          }
+        }
+      },
+      {
+        "yPos": 56,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Chain height per process (lines should overlap)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "spq_chain_height"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 56,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Time between blocks",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_block_interval_seconds_bucket[30m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "median"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_block_interval_seconds_bucket[30m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "95th percentile"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(spq_block_interval_assumed_seconds)",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "interval the timeouts assume"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 56,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Transactions added to the chain per second",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(rate(spq_chain_txs_connected_total[5m]) - rate(spq_chain_txs_disconnected_total[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "transactions per second"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 70,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Blocks added per minute",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(rate(spq_chain_blocks_connected_total[5m])) * 60"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "blocks per minute"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 70,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Mean gas per block, per process",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "delta(spq_chain_gas[10m]) / (delta(spq_chain_height[10m]) > 0)"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 70,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Blocks undone by reorgs, per 15 minutes",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "increase(spq_chain_blocks_dropped_total[15m])"
+                },
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 84,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Mining",
+          "sectionHeader": {
+            "subtitle": "Equal hash rates mean equal chances; a producer far below the others is short of CPU.",
+            "dividerBelow": true
+          }
+        }
+      },
+      {
+        "yPos": 88,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Hash rate per producer (hashes per second)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "rate(spq_miner_hashes_total[2m]) and on (pod) spq_info{role=\"producer\"}"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 88,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Chain blocks mined by each producer, since genesis",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "spq_chain_own_blocks and on (pod) spq_info{role=\"producer\"}"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 88,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Share of the last hour's blocks vs share of hash rate (%)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "100 * (delta(spq_chain_own_blocks[1h]) and on (pod) spq_info{role=\"producer\"}) / scalar(sum(delta(spq_chain_own_blocks[1h]) and on (pod) spq_info{role=\"producer\"}))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod} blocks"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "100 * (rate(spq_miner_hashes_total[1h]) and on (pod) spq_info{role=\"producer\"}) / scalar(sum(rate(spq_miner_hashes_total[1h]) and on (pod) spq_info{role=\"producer\"}))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod} hash rate"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 102,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Transactions",
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "Payments from the wallet to the chain, and what the nodes do with transactions they receive."
+          }
+        }
+      },
+      {
+        "yPos": 106,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Transactions in each pool (should be close)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "spq_pool_txs"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 106,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Wallet payments sent and confirmed per second",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_wallet_txs_sent_total[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "sent"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(deriv(spq_wallet_txs_confirmed[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "confirmed"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 106,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Time from payment to inclusion in a block",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket[15m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "median"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket[15m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "95th percentile"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 120,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "What happened to arriving transactions, per second",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_txs_pooled_total[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "pooled"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_txs_waiting_total[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "waiting"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_txs_refused_total[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "refused"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 120,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Wallet rebroadcasts and reverted payments, per 15 minutes",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(spq_wallet_rebroadcasts_total[15m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "repeated"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(spq_wallet_txs_reverted_total[15m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "reverted by a reorg"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 120,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Invalid signatures and blocks, per 15 minutes (should be zero)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(spq_signatures_invalid_total[15m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "signatures"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(increase(spq_blocks_invalid_total[15m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "blocks"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 134,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Peer-to-peer",
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "Connections between the processes and the traffic on them."
+          }
+        }
+      },
+      {
+        "yPos": 138,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Connected peers, per process",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "spq_peers"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 138,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Bytes sent per second, by message type",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (message) (rate(spq_message_bytes_total{direction=\"sent\"}[5m]))",
+                  "unitOverride": "By/s"
+                },
+                "plotType": "STACKED_AREA",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.message}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 138,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Messages sent per second, by message type",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (message) (rate(spq_messages_total{direction=\"sent\"}[5m]))"
+                },
+                "plotType": "STACKED_AREA",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.message}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 152,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Post-quantum cost",
+          "sectionHeader": {
+            "subtitle": "What the signature scheme costs: time to sign, time to take in a signed transaction, bytes on the wire.",
+            "dividerBelow": true
+          }
+        }
+      },
+      {
+        "yPos": 156,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Time to sign a payment (wallet)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_wallet_signing_seconds_sum[15m])) / sum(rate(spq_wallet_signing_seconds_count[15m]))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "mean"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_signing_seconds_bucket[15m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "95th percentile"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 156,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Time to verify a received transaction, per producer",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "(rate(spq_message_handling_seconds_total{message=\"Txs\"}[10m]) / ignoring (message) rate(spq_signatures_verified_total[10m])) and on (pod) spq_info{role=\"producer\"}",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 156,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Bytes received per transaction (producers)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_message_bytes_total{message=\"Txs\",direction=\"received\"}[15m]) and on (pod) spq_info{role=\"producer\"}) / sum(rate(spq_signatures_verified_total[15m]) and on (pod) spq_info{role=\"producer\"})",
+                  "unitOverride": "By"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "bytes per transaction"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 170,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Share of sent bytes that are transactions",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_message_bytes_total{message=\"Txs\",direction=\"sent\"}[15m])) / sum(rate(spq_message_bytes_total{direction=\"sent\"}[15m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "share of sent bytes"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 170,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Time spent handling messages, by type (seconds per second)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (message) (rate(spq_message_handling_seconds_total[5m]))"
+                },
+                "plotType": "STACKED_AREA",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.message}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 170,
+        "width": 16,
+        "height": 14,
+        "widget": {
+          "title": "Signatures verified per second, per process",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "rate(spq_signatures_verified_total[5m])"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "yPos": 184,
+        "width": 48,
+        "height": 4,
+        "widget": {
+          "title": "Resources",
+          "sectionHeader": {
+            "subtitle": "CPU, memory and restarts from GKE's own metrics, database size from the processes; the namespace is starknet-pq.",
+            "dividerBelow": true
+          }
+        }
+      },
+      {
+        "yPos": 188,
+        "width": 12,
+        "height": 14,
+        "widget": {
+          "title": "CPU cores used, per pod (a producer mines on one)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (pod_name) (rate(kubernetes_io:container_cpu_core_usage_time{namespace_name=\"starknet-pq\"}[5m]))"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod_name}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 12,
+        "yPos": 188,
+        "width": 12,
+        "height": 14,
+        "widget": {
+          "title": "Memory used, per pod (limit 2 GiB)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (pod_name) (kubernetes_io:container_memory_used_bytes{namespace_name=\"starknet-pq\",memory_type=\"non-evictable\"})",
+                  "unitOverride": "By"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod_name}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 24,
+        "yPos": 188,
+        "width": 12,
+        "height": 14,
+        "widget": {
+          "title": "Database file size, per process (volume 20 GiB)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "spq_storage_file_bytes",
+                  "unitOverride": "By"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 36,
+        "yPos": 188,
+        "width": 12,
+        "height": 14,
+        "widget": {
+          "title": "Container restarts, per pod",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (pod_name) (kubernetes_io:container_restart_count{namespace_name=\"starknet-pq\"})"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "${labels.pod_name}"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "starknet-pq-metrics"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Measurement types the StarknetPQ processes share: a histogram of durations"
+
+[lints]
+workspace = true

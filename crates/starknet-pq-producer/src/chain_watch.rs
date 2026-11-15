@@ -4,6 +4,7 @@
 
 use core::fmt;
 
+use starknet_pq_metrics::histogram::Histogram;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash};
 use starknet_pq_p2p::storage::{ChainTip, StoredHeader};
@@ -16,7 +17,15 @@ pub struct ChainBlock {
     pub reward_address: Address,
     /// The header's gas: zero for a block without transactions.
     pub gas: u64,
+    /// The header's timestamp, in seconds since the Unix epoch.
+    pub timestamp: u64,
 }
+
+/// The buckets of [`ChainWatch::block_intervals`], in milliseconds: 1 second to 10 minutes.
+pub const BLOCK_INTERVAL_BOUNDS_MS: &[u64] = &[
+    1_000, 2_000, 5_000, 10_000, 15_000, 20_000, 30_000, 45_000, 60_000, 90_000, 120_000, 180_000,
+    300_000, 600_000,
+];
 
 /// What one tip change did to the main chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +70,7 @@ pub struct ChainWatch {
     num_reorgs: u64,
     max_reorg_depth: u64,
     blocks_dropped: u64,
+    block_intervals: Histogram,
 }
 
 impl ChainWatch {
@@ -70,15 +80,17 @@ impl ChainWatch {
                 hash: genesis.hash(),
                 reward_address: genesis.reward_address,
                 gas: genesis.gas,
+                timestamp: genesis.timestamp,
             }],
             num_reorgs: 0,
             max_reorg_depth: 0,
             blocks_dropped: 0,
+            block_intervals: Histogram::new(BLOCK_INTERVAL_BOUNDS_MS),
         }
     }
 
     /// A watch that starts on `main_chain`, genesis first: the chain a producer continues
-    /// from its storage. The reorg counters start at zero.
+    /// from its storage. The reorg counters start at zero, and the block intervals empty.
     ///
     /// # Panics
     ///
@@ -90,6 +102,7 @@ impl ChainWatch {
             num_reorgs: 0,
             max_reorg_depth: 0,
             blocks_dropped: 0,
+            block_intervals: Histogram::new(BLOCK_INTERVAL_BOUNDS_MS),
         }
     }
 
@@ -123,6 +136,7 @@ impl ChainWatch {
                 hash: current,
                 reward_address: stored.header.reward_address,
                 gas: stored.header.gas,
+                timestamp: stored.header.timestamp,
             });
             current = stored.header.parent_hash;
         };
@@ -130,7 +144,19 @@ impl ChainWatch {
         self.main_chain.truncate(fork_height + 1);
         new_blocks.reverse();
         let added = new_blocks.len();
-        self.main_chain.extend(new_blocks);
+        for block in new_blocks {
+            // The genesis timestamp is a constant of the network, not when mining began: the
+            // gap to the first block says nothing about the block interval.
+            if self.height() > Height::GENESIS {
+                let parent_timestamp = self.tip().timestamp;
+                // A header's timestamp may be before its parent's: that interval counts as
+                // zero.
+                let interval_secs = block.timestamp.saturating_sub(parent_timestamp);
+                self.block_intervals
+                    .observe_ms(interval_secs.saturating_mul(1_000));
+            }
+            self.main_chain.push(block);
+        }
         let dropped = u64::try_from(dropped).expect("a chain length fits in a u64");
         if dropped > 0 {
             self.num_reorgs += 1;
@@ -201,6 +227,14 @@ impl ChainWatch {
 
     pub const fn blocks_dropped(&self) -> u64 {
         self.blocks_dropped
+    }
+
+    /// The time between the timestamps of each block that joined the main chain since the
+    /// watch started and its parent's, to the second. Blocks learned in a sync count like
+    /// blocks relayed, and a block that joins again after a reorg counts again. A child of
+    /// genesis is not measured: the genesis timestamp is not a time anything was mined at.
+    pub const fn block_intervals(&self) -> &Histogram {
+        &self.block_intervals
     }
 }
 

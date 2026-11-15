@@ -133,18 +133,30 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) ->
     writer.flush().await
 }
 
-/// Reads one protocol message.
-pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, FrameError> {
+/// Bytes of the length that opens a frame.
+pub const FRAME_LEN_BYTES: usize = 4;
+
+/// Reads one protocol message. Returns it with the bytes its frame took on the wire, the
+/// length prefix included.
+pub async fn read_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(Message, usize), FrameError> {
     let bytes = read_frame(reader, MAX_MESSAGE_BYTES).await?;
-    Ok(decode_exact::<Message>(&bytes)?)
+    Ok((
+        decode_exact::<Message>(&bytes)?,
+        FRAME_LEN_BYTES + bytes.len(),
+    ))
 }
 
-/// Writes one protocol message.
+/// Writes one protocol message. Returns the bytes its frame took on the wire, the length
+/// prefix included.
 pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
-) -> io::Result<()> {
-    write_frame(writer, &message.encode()).await
+) -> io::Result<usize> {
+    let bytes = message.encode();
+    write_frame(writer, &bytes).await?;
+    Ok(FRAME_LEN_BYTES + bytes.len())
 }
 
 /// Reads the preamble frame.
@@ -215,9 +227,17 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         write_preamble(&mut client, &preamble()).await.unwrap();
         let message = Message::TxAnnounce(vec![TxHash::from([3; 32])]);
-        write_message(&mut client, &message).await.unwrap();
+        // The frame is the encoding behind its four-byte length.
+        let frame_bytes = 4 + message.encode().len();
+        assert_eq!(
+            write_message(&mut client, &message).await.unwrap(),
+            frame_bytes
+        );
         assert_eq!(read_preamble(&mut server).await.unwrap(), preamble());
-        assert_eq!(read_message(&mut server).await.unwrap(), message);
+        assert_eq!(
+            read_message(&mut server).await.unwrap(),
+            (message, frame_bytes)
+        );
     }
 
     #[tokio::test]

@@ -1383,6 +1383,7 @@ name = "starknet-pq-devnet"
 version = "0.1.0"
 dependencies = [
  "ledger_core",
+ "starknet-pq-metrics",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "starknet-pq-producer",
@@ -1411,6 +1412,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "starknet-pq-metrics"
+version = "0.1.0"
+
+[[package]]
 name = "starknet-pq-net"
 version = "0.1.0"
 dependencies = [
@@ -1434,6 +1439,7 @@ dependencies = [
 name = "starknet-pq-producer"
 version = "0.1.0"
 dependencies = [
+ "starknet-pq-metrics",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "tokio",
@@ -1456,6 +1462,7 @@ name = "starknet-pq-wallet"
 version = "0.1.0"
 dependencies = [
  "ledger_core",
+ "starknet-pq-metrics",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "tokio",

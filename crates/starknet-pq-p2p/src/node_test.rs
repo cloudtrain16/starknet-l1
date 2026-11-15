@@ -1280,6 +1280,13 @@ fn a_competing_block_is_stored_unvalidated_and_adopted_when_its_branch_is_heavie
     let block_a = block_on(genesis, &[&tx], 1);
     announce(&mut node, first, &block_a);
     assert_eq!(node.tip().hash, block_a.hash());
+    assert_eq!(
+        (
+            node.metrics().blocks_connected,
+            node.metrics().txs_connected
+        ),
+        (1, 1)
+    );
 
     // A competitor at the same height spends the same nonce differently.
     let rival_tx = transaction(1, 0, 2, 3, 500);
@@ -1308,6 +1315,22 @@ fn a_competing_block_is_stored_unvalidated_and_adopted_when_its_branch_is_heavie
     assert_eq!(node.tip().hash, child.hash());
     assert_eq!(tip_changes(&actions).len(), 1);
     assert_eq!(node.metrics().reorgs, 1);
+    // Our block and its transaction left the chain; the competitor, with its transaction,
+    // and its empty child joined.
+    assert_eq!(
+        (
+            node.metrics().blocks_disconnected,
+            node.metrics().txs_disconnected
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            node.metrics().blocks_connected,
+            node.metrics().txs_connected
+        ),
+        (3, 2)
+    );
     assert_eq!(balance(&node, 1), FUNDS - 500 - 3 * gas());
     assert_eq!(balance(&node, 2), FUNDS, "the reverted payment is gone");
     assert_eq!(balance(&node, 3), FUNDS + 500);

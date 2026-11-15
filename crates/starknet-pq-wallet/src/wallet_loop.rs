@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ledger_core::Transaction;
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
@@ -12,7 +12,7 @@ use starknet_pq_p2p::units::PeerId;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::wallet::{PayError, Payment, Wallet, WalletStats};
+use crate::wallet::{PayError, Payment, Wallet, WalletStats, WalletTimings};
 
 /// What the wallet pays next from an account: called with the account's number and the nonce
 /// the payment will carry.
@@ -73,6 +73,11 @@ pub fn stats(wallet: &SharedWallet) -> WalletStats {
         .lock()
         .expect("the wallet lock is never poisoned")
         .stats()
+}
+
+/// How long the transactions of `wallet` took so far.
+pub fn timings(wallet: &SharedWallet) -> WalletTimings {
+    lock(wallet).timings().clone()
 }
 
 fn now_secs() -> u64 {
@@ -165,9 +170,17 @@ pub fn spawn(
             };
             // Signing takes long enough under the hash-based schemes to keep it off the async
             // workers, and outside the wallet's lock, which the status reads take.
-            let transaction = match tokio::task::spawn_blocking(move || unsigned.sign()).await {
-                Ok(Ok(transaction)) => transaction,
-                Ok(Err(error)) => {
+            let signed = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let signed = unsigned.sign();
+                (signed, started.elapsed())
+            });
+            let transaction = match signed.await {
+                Ok((Ok(transaction), signing_time)) => {
+                    lock(&wallet).record_signing(signing_time);
+                    transaction
+                }
+                Ok((Err(error), _)) => {
                     warn!(target: "wallet", account, %error, "payment not sent");
                     continue;
                 }
@@ -175,7 +188,9 @@ pub fn spawn(
             };
             let tx_id = transaction.tx_hash();
             let tx_nonce = transaction.body.nonce;
-            lock(&wallet).record_sent(account, transaction.clone(), now);
+            // Sent now, not at the start of the round: signing and the announcements before
+            // it took time that is not this transaction's wait for a block.
+            lock(&wallet).record_sent(account, transaction.clone(), now_secs());
             match announce(&handle, routing, account, transaction).await {
                 Ok(outcome) if node_holds(outcome) => {
                     debug!(target: "wallet", account, %tx_id, ?outcome, "transaction sent");
@@ -226,7 +241,7 @@ async fn refresh(handle: &NodeHandle, wallet: &SharedWallet) -> Result<(), Servi
     };
     for (account, address) in addresses.into_iter().enumerate() {
         let record = handle.account(address).await?;
-        lock(wallet).observe(account, record);
+        lock(wallet).observe(account, record, now_secs());
     }
     Ok(())
 }

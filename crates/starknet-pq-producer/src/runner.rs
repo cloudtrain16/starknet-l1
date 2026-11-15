@@ -189,6 +189,7 @@ where
                 hash,
                 reward_address: header.reward_address,
                 gas: header.gas,
+                timestamp: header.timestamp,
             }
         })
         .collect();

@@ -43,6 +43,16 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+      # The volumes are pd-balanced Persistent Disks, from the default storage class
+      # (standard-rwo), which N4 machines cannot attach; GKE clusters may have N4 node pools.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/machine-family
+                    operator: NotIn
+                    values: [n4]
       containers:
         - name: producer
           image: spq-devnet

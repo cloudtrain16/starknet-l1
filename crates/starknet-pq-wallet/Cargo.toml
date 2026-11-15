@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 ledger_core = { path = "../ledger_core" }
+starknet-pq-metrics = { path = "../starknet-pq-metrics" }
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-p2p = { path = "../starknet-pq-p2p" }
 tokio = { version = "1.52.3", default-features = false, features = ["rt", "macros", "sync", "time"] }

@@ -1,7 +1,8 @@
 use starknet_pq_p2p::hash::{Address, Digest};
 use starknet_pq_p2p::units::{Height, Target};
+use starknet_pq_producer::chain_watch::BLOCK_INTERVAL_BOUNDS_MS;
 use starknet_pq_producer::runner::Status;
-use starknet_pq_wallet::wallet::WalletStats;
+use starknet_pq_wallet::wallet::{INCLUSION_BOUNDS_MS, SIGNING_BOUNDS_MS, WalletStats};
 
 use super::*;
 
@@ -49,12 +50,137 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
             txs_waiting: 9,
             txs_refused: 12,
             reorgs: 2,
+            blocks_connected: 33,
+            blocks_disconnected: 15,
+            txs_connected: 70,
+            txs_disconnected: 16,
         },
         waiting_size: 13,
         blocks_dropped: 14,
         chain_gas: 987_654,
         tip_header,
+        block_intervals: block_intervals(),
+        messages: messages(),
+        storage_file_bytes: None,
+        wallet_timings: wallet.map(|_| wallet_timings()),
     }
+}
+
+/// Intervals of 4, 10 and 700 seconds: the last is above every bound.
+fn block_intervals() -> Histogram {
+    let mut block_intervals = Histogram::new(BLOCK_INTERVAL_BOUNDS_MS);
+    for interval_ms in [4_000, 10_000, 700_000] {
+        block_intervals.observe_ms(interval_ms);
+    }
+    block_intervals
+}
+
+/// Two inclusions, after 3 and 12 seconds, and one signing of 90 milliseconds.
+fn wallet_timings() -> WalletTimings {
+    let mut inclusion = Histogram::new(INCLUSION_BOUNDS_MS);
+    inclusion.observe_ms(3_000);
+    inclusion.observe_ms(12_000);
+    let mut signing = Histogram::new(SIGNING_BOUNDS_MS);
+    signing.observe_ms(90);
+    WalletTimings { inclusion, signing }
+}
+
+/// Figures for `Txs` (kind 3) and `BlockAnnounce` (kind 4) only.
+fn messages() -> [MessageKindStats; NUM_MESSAGE_KINDS] {
+    let mut messages = [MessageKindStats::default(); NUM_MESSAGE_KINDS];
+    messages[3] = MessageKindStats {
+        num_received: 20,
+        received_bytes: 160_000,
+        num_sent: 21,
+        sent_bytes: 168_000,
+        handling_nanos: 1_500_000_007,
+    };
+    messages[4] = MessageKindStats {
+        num_received: 30,
+        received_bytes: 6_000,
+        num_sent: 31,
+        sent_bytes: 6_200,
+        handling_nanos: 42,
+    };
+    messages
+}
+
+/// The samples of the metrics that are one sample per kind of message, in order.
+fn message_samples() -> Vec<String> {
+    let counts = [
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (20, 21),
+        (30, 31),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+    ];
+    let bytes = [
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (160_000, 168_000),
+        (6_000, 6_200),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+    ];
+    let mut samples = Vec::new();
+    for (name, values) in [
+        ("spq_messages_total", counts),
+        ("spq_message_bytes_total", bytes),
+    ] {
+        for (kind_name, (received, sent)) in Message::KIND_NAMES.iter().zip(values) {
+            samples.push(format!(
+                "{name}{{message=\"{kind_name}\",direction=\"received\"}} {received}"
+            ));
+            samples.push(format!(
+                "{name}{{message=\"{kind_name}\",direction=\"sent\"}} {sent}"
+            ));
+        }
+    }
+    for (kind, kind_name) in Message::KIND_NAMES.iter().enumerate() {
+        let seconds = match kind {
+            3 => "1.500000007",
+            4 => "0.000000042",
+            _ => "0.000000000",
+        };
+        samples.push(format!(
+            "spq_message_handling_seconds_total{{message=\"{kind_name}\"}} {seconds}"
+        ));
+    }
+    samples
+}
+
+/// The samples of a histogram of `bounds_ms` holding `durations_ms`.
+fn histogram_samples(name: &str, bounds_ms: &[u64], durations_ms: &[u64]) -> Vec<String> {
+    let mut samples: Vec<String> = bounds_ms
+        .iter()
+        .map(|bound_ms| {
+            let count = durations_ms
+                .iter()
+                .filter(|duration_ms| *duration_ms <= bound_ms)
+                .count();
+            format!(
+                "{name}_bucket{{le=\"{}\"}} {count}",
+                seconds_from_millis(*bound_ms)
+            )
+        })
+        .collect();
+    samples.push(format!(
+        "{name}_bucket{{le=\"+Inf\"}} {}",
+        durations_ms.len()
+    ));
+    samples.push(format!(
+        "{name}_sum {}",
+        seconds_from_millis(durations_ms.iter().sum())
+    ));
+    samples.push(format!("{name}_count {}", durations_ms.len()));
+    samples
 }
 
 fn tip_header() -> BlockHeader {
@@ -88,37 +214,88 @@ fn the_tip_hash_prefix_is_the_first_six_bytes_big_endian() {
 #[test]
 fn a_producer_exposes_every_figure_under_its_own_name() {
     let exposition = render(&info(Role::Producer), &snapshot(None, Some(tip_header())));
-    assert_eq!(
-        samples(&exposition),
-        vec![
-            "spq_info{network=\"7\",scheme=\"SLH-BLAKE2s-128s\",role=\"producer\"} 1",
-            "spq_process_start_time_seconds 1794750000",
-            "spq_difficulty_hashes 75000000",
-            "spq_block_interval_assumed_seconds 10",
-            "spq_chain_height 30",
-            "spq_chain_tip_hash_prefix 4328719365",
-            "spq_chain_tip_timestamp_seconds 1794753000",
-            "spq_chain_tip_base_price 15",
-            "spq_chain_tip_gas 4200",
-            "spq_chain_gas 987654",
-            "spq_chain_blocks_with_txs 21",
-            "spq_chain_own_blocks 10",
-            "spq_chain_reorgs_total 2",
-            "spq_chain_blocks_dropped_total 14",
-            "spq_chain_reorg_max_depth 5",
-            "spq_miner_blocks_found_total 11",
-            "spq_miner_hashes_total 123456789",
-            "spq_peers 3",
-            "spq_pool_txs 4",
-            "spq_waiting_txs 13",
-            "spq_txs_pooled_total 59",
-            "spq_txs_waiting_total 9",
-            "spq_txs_refused_total 12",
-            "spq_signatures_verified_total 61",
-            "spq_signatures_invalid_total 6",
-            "spq_blocks_invalid_total{validation=\"stateless\"} 7",
-            "spq_blocks_invalid_total{validation=\"state\"} 8",
-        ]
+    let mut expected: Vec<String> = [
+        "spq_info{network=\"7\",scheme=\"SLH-BLAKE2s-128s\",role=\"producer\"} 1",
+        "spq_process_start_time_seconds 1794750000",
+        "spq_difficulty_hashes 75000000",
+        "spq_block_interval_assumed_seconds 10",
+        "spq_chain_height 30",
+        "spq_chain_tip_hash_prefix 4328719365",
+        "spq_chain_tip_timestamp_seconds 1794753000",
+        "spq_chain_tip_base_price 15",
+        "spq_chain_tip_gas 4200",
+        "spq_chain_gas 987654",
+        "spq_chain_blocks_with_txs 21",
+        "spq_chain_own_blocks 10",
+        "spq_chain_reorgs_total 2",
+        "spq_chain_blocks_dropped_total 14",
+        "spq_chain_reorg_max_depth 5",
+        "spq_miner_blocks_found_total 11",
+        "spq_miner_hashes_total 123456789",
+        "spq_peers 3",
+        "spq_pool_txs 4",
+        "spq_waiting_txs 13",
+        "spq_txs_pooled_total 59",
+        "spq_txs_waiting_total 9",
+        "spq_txs_refused_total 12",
+        "spq_signatures_verified_total 61",
+        "spq_signatures_invalid_total 6",
+        "spq_blocks_invalid_total{validation=\"stateless\"} 7",
+        "spq_blocks_invalid_total{validation=\"state\"} 8",
+        "spq_chain_blocks_connected_total 33",
+        "spq_chain_blocks_disconnected_total 15",
+        "spq_chain_txs_connected_total 70",
+        "spq_chain_txs_disconnected_total 16",
+        "spq_block_interval_seconds_bucket{le=\"1\"} 0",
+        "spq_block_interval_seconds_bucket{le=\"2\"} 0",
+        "spq_block_interval_seconds_bucket{le=\"5\"} 1",
+        "spq_block_interval_seconds_bucket{le=\"10\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"15\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"20\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"30\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"45\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"60\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"90\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"120\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"180\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"300\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"600\"} 2",
+        "spq_block_interval_seconds_bucket{le=\"+Inf\"} 3",
+        "spq_block_interval_seconds_sum 714",
+        "spq_block_interval_seconds_count 3",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    expected.extend(message_samples());
+    assert_eq!(samples(&exposition), expected);
+}
+
+#[test]
+fn durations_are_written_in_seconds() {
+    assert_eq!(seconds_from_millis(0), "0");
+    assert_eq!(seconds_from_millis(1), "0.001");
+    assert_eq!(seconds_from_millis(250), "0.25");
+    assert_eq!(seconds_from_millis(1_000), "1");
+    assert_eq!(seconds_from_millis(1_500), "1.5");
+    assert_eq!(seconds_from_millis(600_000), "600");
+    assert_eq!(seconds_from_millis(10_007), "10.007");
+    assert_eq!(seconds_from_nanos(0), "0.000000000");
+    assert_eq!(seconds_from_nanos(999_999_999), "0.999999999");
+    assert_eq!(seconds_from_nanos(61_000_000_001), "61.000000001");
+}
+
+#[test]
+fn the_storage_file_size_is_there_for_a_process_with_a_data_directory() {
+    let in_memory = render(&info(Role::Producer), &snapshot(None, None));
+    assert!(!in_memory.contains("spq_storage_file_bytes"));
+    let on_disk = MetricsSnapshot {
+        storage_file_bytes: Some(1_572_864),
+        ..snapshot(None, None)
+    };
+    let exposition = render(&info(Role::Producer), &on_disk);
+    assert!(
+        exposition
+            .contains("# TYPE spq_storage_file_bytes gauge\nspq_storage_file_bytes 1572864\n")
     );
 }
 
@@ -144,20 +321,33 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         let kind = lines[index + 1]
             .strip_prefix(&format!("# TYPE {name} "))
             .unwrap_or_else(|| panic!("{name} has no TYPE line"));
-        // A counter's name says so, and only a counter's.
+        // A counter's name says so, and only a counter's; a histogram is in seconds.
         assert_eq!(kind == "counter", name.ends_with("_total"), "{name}");
-        assert!(kind == "counter" || kind == "gauge", "{name} is a {kind}");
+        assert!(kind != "histogram" || name.ends_with("_seconds"), "{name}");
+        assert!(
+            ["counter", "gauge", "histogram"].contains(&kind),
+            "{name} is a {kind}"
+        );
         index += 2;
         let first_sample = index;
         while index < lines.len() && !lines[index].starts_with('#') {
-            let sample_name = lines[index].split(['{', ' ']).next();
-            assert_eq!(sample_name, Some(name));
+            let series = lines[index].split(['{', ' ']).next().unwrap();
+            if kind == "histogram" {
+                let suffix = series.strip_prefix(name);
+                assert!(
+                    [Some("_bucket"), Some("_sum"), Some("_count")].contains(&suffix),
+                    "{series} under {name}"
+                );
+            } else {
+                assert_eq!(series, name);
+            }
             index += 1;
         }
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    assert_eq!(num_metrics, 33);
+    // 26 of every process, 8 new with the chain's and the messages', 7 and 2 of the wallet.
+    assert_eq!(num_metrics, 26 + 8 + 7 + 2);
 }
 
 #[test]
@@ -178,20 +368,41 @@ fn a_wallet_adds_its_figures_and_a_missing_tip_header_drops_its_three() {
         samples[0],
         "spq_info{network=\"7\",scheme=\"SLH-BLAKE2s-128s\",role=\"wallet\"} 1"
     );
+    let mut wallet_samples: Vec<String> = [
+        "spq_wallet_accounts 32",
+        "spq_wallet_balance 32000000000000000001",
+        "spq_wallet_txs_sent_total 59",
+        "spq_wallet_txs_confirmed 56",
+        "spq_wallet_txs_pending 3",
+        "spq_wallet_rebroadcasts_total 4",
+        "spq_wallet_txs_reverted_total 1",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    wallet_samples.extend(histogram_samples(
+        "spq_wallet_inclusion_seconds",
+        INCLUSION_BOUNDS_MS,
+        &[3_000, 12_000],
+    ));
+    wallet_samples.extend(histogram_samples(
+        "spq_wallet_signing_seconds",
+        SIGNING_BOUNDS_MS,
+        &[90],
+    ));
     assert_eq!(
-        samples[samples.len() - 7..],
-        [
-            "spq_wallet_accounts 32",
-            "spq_wallet_balance 32000000000000000001",
-            "spq_wallet_txs_sent_total 59",
-            "spq_wallet_txs_confirmed 56",
-            "spq_wallet_txs_pending 3",
-            "spq_wallet_rebroadcasts_total 4",
-            "spq_wallet_txs_reverted_total 1",
-        ]
+        samples[samples.len() - wallet_samples.len()..],
+        wallet_samples
     );
-    // The producer's 27 samples less the tip header's 3, and the wallet's 7.
-    assert_eq!(samples.len(), 27 - 3 + 7);
+    assert!(wallet_samples.contains(&"spq_wallet_inclusion_seconds_sum 15".to_string()));
+    assert!(
+        wallet_samples.contains(&"spq_wallet_signing_seconds_bucket{le=\"0.1\"} 1".to_string())
+    );
+    assert!(
+        wallet_samples.contains(&"spq_wallet_signing_seconds_bucket{le=\"0.05\"} 0".to_string())
+    );
+    assert!(wallet_samples.contains(&"spq_wallet_signing_seconds_sum 0.09".to_string()));
+    // Without a wallet there are no wallet timings either.
+    assert!(!render(&info(Role::Producer), &snapshot(None, None)).contains("spq_wallet_"));
     assert!(!exposition.contains("spq_chain_tip_timestamp_seconds"));
     assert!(!exposition.contains("spq_chain_tip_base_price"));
     assert!(!exposition.contains("spq_chain_tip_gas"));
@@ -264,5 +475,54 @@ fn other_paths_methods_and_malformed_requests_get_an_error_status() {
         b"GET /metrics \xff\xfe\r\n\r\n",
     ] {
         assert_eq!(status_of(malformed), "HTTP/1.1 400 Bad Request");
+    }
+}
+
+/// The dashboard in `deploy/k8s/dashboard.json` queries metrics by name: every `spq_` name
+/// in it must be one a process exposes, or its panel stays empty without anyone noticing.
+#[test]
+fn the_dashboard_queries_only_metrics_a_process_exposes() {
+    let wallet = WalletStats::default();
+    let everything = MetricsSnapshot {
+        storage_file_bytes: Some(1),
+        ..snapshot(Some(wallet), Some(tip_header()))
+    };
+    let exposition = render(&info(Role::Wallet), &everything);
+    let mut exposed = Vec::new();
+    for line in exposition.lines() {
+        let Some(declared) = line.strip_prefix("# TYPE ") else {
+            continue;
+        };
+        let (name, kind) = declared.split_once(' ').unwrap();
+        if kind == "histogram" {
+            exposed.extend(["_bucket", "_sum", "_count"].map(|suffix| format!("{name}{suffix}")));
+        } else {
+            exposed.push(name.to_string());
+        }
+    }
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/k8s/dashboard.json");
+    let dashboard = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut queried: Vec<&str> = dashboard
+        .match_indices("spq_")
+        .map(|(start, _)| {
+            let name = &dashboard[start..];
+            let end = name
+                .find(|character: char| !(character.is_ascii_lowercase() || character == '_'))
+                .unwrap_or(name.len());
+            &name[..end]
+        })
+        .collect();
+    queried.sort_unstable();
+    queried.dedup();
+    // The dashboard is about this network: it reads a good part of what is exposed.
+    assert!(queried.len() >= 30, "{queried:?}");
+    for name in queried {
+        assert!(
+            exposed.iter().any(|exposed_name| exposed_name == name),
+            "{name} is not exposed"
+        );
     }
 }

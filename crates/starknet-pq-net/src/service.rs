@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::framing::{read_message, write_message};
+use crate::message_stats::{MessageKindStats, MessageStats, NUM_MESSAGE_KINDS};
 use crate::peer_manager::{PeerManager, PeerManagerConfig};
 use crate::transport::{Acceptor, PeerLink, SessionAuthenticator, dial};
 
@@ -124,9 +125,16 @@ pub struct NodeHandle {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<NodeEvent>,
     local_addr: Option<SocketAddr>,
+    message_stats: Arc<MessageStats>,
 }
 
 impl NodeHandle {
+    /// What the service's connections carried and what handling it cost since it started, at
+    /// each kind's [`Message::kind`].
+    pub fn message_stats(&self) -> [MessageKindStats; NUM_MESSAGE_KINDS] {
+        self.message_stats.snapshot()
+    }
+
     /// The address peers can dial, if the service listens.
     pub const fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
@@ -336,6 +344,7 @@ where
     let (events_tx, _) = broadcast::channel(EVENT_QUEUE);
     let (inbound_tx, inbound_rx) = mpsc::channel(1024);
     let (links_tx, links_rx) = mpsc::channel(64);
+    let message_stats = Arc::new(MessageStats::default());
     let service = Service {
         node,
         config,
@@ -350,6 +359,7 @@ where
         links_tx,
         links_rx,
         acceptor,
+        message_stats: Arc::clone(&message_stats),
     };
     let task = tokio::spawn(service.run());
     Ok((
@@ -357,6 +367,7 @@ where
             commands: commands_tx,
             events: events_tx,
             local_addr,
+            message_stats,
         },
         task,
     ))
@@ -376,6 +387,7 @@ struct Service<S, R, A> {
     links_tx: mpsc::Sender<LinkEvent>,
     links_rx: mpsc::Receiver<LinkEvent>,
     acceptor: Option<Acceptor>,
+    message_stats: Arc<MessageStats>,
 }
 
 impl<S, R, A> Service<S, R, A>
@@ -392,7 +404,10 @@ where
             tokio::select! {
                 Some(inbound) = self.inbound_rx.recv() => match inbound {
                     Inbound::Message(peer, message) => {
+                        let kind = message.kind();
+                        let started = Instant::now();
                         self.node.handle_message(peer, *message, now_secs());
+                        self.message_stats.record_handling(kind, started.elapsed());
                     }
                     Inbound::Gone(peer) => self.peer_gone(peer),
                 },
@@ -580,19 +595,31 @@ where
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let tasks = vec![
-            tokio::spawn(reader_task(peer, control_reader, self.inbound_tx.clone())),
-            tokio::spawn(reader_task(peer, bulk_reader, self.inbound_tx.clone())),
+            tokio::spawn(reader_task(
+                peer,
+                control_reader,
+                self.inbound_tx.clone(),
+                Arc::clone(&self.message_stats),
+            )),
+            tokio::spawn(reader_task(
+                peer,
+                bulk_reader,
+                self.inbound_tx.clone(),
+                Arc::clone(&self.message_stats),
+            )),
             tokio::spawn(writer_task(
                 peer,
                 control_writer,
                 control_rx,
                 self.inbound_tx.clone(),
+                Arc::clone(&self.message_stats),
             )),
             tokio::spawn(writer_task(
                 peer,
                 bulk_writer,
                 bulk_rx,
                 self.inbound_tx.clone(),
+                Arc::clone(&self.message_stats),
             )),
         ];
         self.peers.insert(
@@ -681,10 +708,12 @@ async fn reader_task(
     peer: PeerId,
     mut reader: tokio::net::tcp::OwnedReadHalf,
     inbound: mpsc::Sender<Inbound>,
+    message_stats: Arc<MessageStats>,
 ) {
     loop {
         match read_message(&mut reader).await {
-            Ok(message) => {
+            Ok((message, frame_bytes)) => {
+                message_stats.record_received(message.kind(), frame_bytes);
                 if inbound
                     .send(Inbound::Message(peer, Box::new(message)))
                     .await
@@ -707,12 +736,16 @@ async fn writer_task(
     mut writer: tokio::net::tcp::OwnedWriteHalf,
     mut outbound: mpsc::Receiver<Message>,
     inbound: mpsc::Sender<Inbound>,
+    message_stats: Arc<MessageStats>,
 ) {
     while let Some(message) = outbound.recv().await {
-        if let Err(error) = write_message(&mut writer, &message).await {
-            debug!(target: "net::service", %peer, %error, "write ended");
-            let _ = inbound.send(Inbound::Gone(peer)).await;
-            return;
+        match write_message(&mut writer, &message).await {
+            Ok(frame_bytes) => message_stats.record_sent(message.kind(), frame_bytes),
+            Err(error) => {
+                debug!(target: "net::service", %peer, %error, "write ended");
+                let _ = inbound.send(Inbound::Gone(peer)).await;
+                return;
+            }
         }
     }
 }

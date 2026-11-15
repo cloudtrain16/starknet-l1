@@ -7,11 +7,34 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ledger_core::{
     AccountRecord, Address, Amount, Nonce, SigningError, SigningKey, Transaction, Transfers,
     TxBody, tx_max_cost, tx_max_gas,
 };
+use starknet_pq_metrics::histogram::Histogram;
+
+/// The buckets of [`WalletTimings::inclusion`], in milliseconds: 1 second to 10 minutes.
+pub const INCLUSION_BOUNDS_MS: &[u64] = &[
+    1_000, 2_000, 5_000, 10_000, 15_000, 20_000, 30_000, 45_000, 60_000, 90_000, 120_000, 180_000,
+    300_000, 600_000,
+];
+/// The buckets of [`WalletTimings::signing`], in milliseconds: 1 millisecond to 10 seconds.
+pub const SIGNING_BOUNDS_MS: &[u64] = &[
+    1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000,
+];
+
+/// How long the wallet's transactions took.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletTimings {
+    /// From sending a transaction to first observing it included, to the second and no finer
+    /// than the wallet observes its accounts. A transaction a reorg takes out of the chain
+    /// and a later block includes again is not counted twice.
+    pub inclusion: Histogram,
+    /// Signing a transaction, as the caller measured it ([`Wallet::record_signing`]).
+    pub signing: Histogram,
+}
 
 /// What a payment says besides who pays it and at which nonce.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +93,14 @@ pub struct WalletConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sent {
     transaction: Transaction,
+    /// When it was sent, in seconds.
+    first_sent: u64,
     /// When it was last announced, in seconds.
     last_broadcast: u64,
     /// Whether the account's nonce is past it: some block includes it.
     confirmed: bool,
+    /// Whether its time to inclusion is in the wallet's timings.
+    inclusion_timed: bool,
 }
 
 /// One account: its key, what the node's state says about it, and what was sent from it.
@@ -148,6 +175,7 @@ pub struct Wallet {
     confirmed: u64,
     rebroadcasts: u64,
     reverted: u64,
+    timings: WalletTimings,
 }
 
 impl Wallet {
@@ -176,6 +204,10 @@ impl Wallet {
             confirmed: 0,
             rebroadcasts: 0,
             reverted: 0,
+            timings: WalletTimings {
+                inclusion: Histogram::new(INCLUSION_BOUNDS_MS),
+                signing: Histogram::new(SIGNING_BOUNDS_MS),
+            },
         }
     }
 
@@ -206,10 +238,10 @@ impl Wallet {
         !account.sent.contains_key(&*account.record.nonce)
     }
 
-    /// Takes in the account's record at the node's tip. A nonce past a sent transaction
-    /// confirms it; a nonce back at or before one that was confirmed means a reorg took it out
-    /// of the chain, and it is pending again.
-    pub fn observe(&mut self, account: usize, record: AccountRecord) {
+    /// Takes in the account's record at the node's tip, read at `now` in seconds. A nonce past
+    /// a sent transaction confirms it; a nonce back at or before one that was confirmed means
+    /// a reorg took it out of the chain, and it is pending again.
+    pub fn observe(&mut self, account: usize, record: AccountRecord, now: u64) {
         let keep_nonces = self.config.keep_nonces;
         let state_nonce = *record.nonce;
         let entry = &mut self.accounts[account];
@@ -218,6 +250,13 @@ impl Wallet {
             if included && !sent.confirmed {
                 sent.confirmed = true;
                 self.confirmed += 1;
+                if !sent.inclusion_timed {
+                    sent.inclusion_timed = true;
+                    let inclusion_secs = now.saturating_sub(sent.first_sent);
+                    self.timings
+                        .inclusion
+                        .observe_ms(inclusion_secs.saturating_mul(1_000));
+                }
             } else if !included && sent.confirmed {
                 sent.confirmed = false;
                 self.confirmed -= 1;
@@ -284,8 +323,10 @@ impl Wallet {
         let nonce = *transaction.body.nonce;
         let sent = Sent {
             transaction,
+            first_sent: now,
             last_broadcast: now,
             confirmed: false,
+            inclusion_timed: false,
         };
         if self.accounts[account].sent.insert(nonce, sent).is_none() {
             self.sent += 1;
@@ -326,6 +367,18 @@ impl Wallet {
                 sent.last_broadcast = 0;
             }
         }
+    }
+
+    /// Takes in how long signing a transaction took, to the millisecond.
+    pub fn record_signing(&mut self, elapsed: Duration) {
+        self.timings
+            .signing
+            .observe_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    /// How long the wallet's transactions took so far.
+    pub const fn timings(&self) -> &WalletTimings {
+        &self.timings
     }
 
     pub fn stats(&self) -> WalletStats {

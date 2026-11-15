@@ -2,7 +2,8 @@
 //! the endpoint is, and a `GET /metrics` there is answered with the process's figures in the
 //! Prometheus text format, while other requests and connections that send no request are
 //! turned away without stopping the process. Connections beyond the endpoint's limit are closed
-//! unanswered, and the endpoint answers again once they are gone.
+//! unanswered, and the endpoint answers again once they are gone. A producer that mines on disk
+//! reports the blocks that joined its chain, their intervals and the size of its database.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use starknet_pq_devnet::chain_params::{ChainParams, GENESIS_TIMESTAMP};
-use starknet_pq_devnet::devnet_producer::{DevnetConfig, run};
+use starknet_pq_devnet::devnet_producer::{DevnetConfig, STORAGE_FILE_NAME, run};
 use starknet_pq_devnet::metrics_endpoint::{MAX_CONCURRENT_SCRAPES, MAX_REQUEST_BYTES};
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
@@ -141,6 +142,29 @@ async fn scrape_a_relay_at_genesis(printed: Printed) {
     );
     // No wallet in this process.
     assert!(!exposition.contains("spq_wallet_"));
+    // Alone at genesis: no block joined, no message was carried, and nothing is on disk.
+    assert_eq!(sample(exposition, "spq_chain_blocks_connected_total"), "0");
+    assert_eq!(sample(exposition, "spq_chain_txs_connected_total"), "0");
+    assert_eq!(sample(exposition, "spq_block_interval_seconds_count"), "0");
+    assert_eq!(
+        sample(exposition, "spq_block_interval_seconds_bucket{le=\"+Inf\"}"),
+        "0"
+    );
+    assert_eq!(
+        sample(
+            exposition,
+            "spq_messages_total{message=\"Handshake\",direction=\"sent\"}"
+        ),
+        "0"
+    );
+    assert_eq!(
+        sample(
+            exposition,
+            "spq_message_handling_seconds_total{message=\"Txs\"}"
+        ),
+        "0.000000000"
+    );
+    assert!(!exposition.contains("spq_storage_file_bytes"));
 
     // Every scrape reads the figures again: the tip is the same one.
     let again = exchange(metrics_addr, b"GET /metrics HTTP/1.0\r\n\r\n").await;
@@ -241,4 +265,99 @@ async fn a_taken_metrics_address_fails_the_start() {
     );
     // Nothing was started before the failure.
     assert_eq!(out, b"");
+}
+
+/// One scrape of `metrics_addr`: the exposition, without the response's head.
+async fn scrape(metrics_addr: SocketAddr) -> String {
+    let answer = exchange(metrics_addr, b"GET /metrics HTTP/1.1\r\n\r\n").await;
+    let (head, exposition) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    exposition.to_string()
+}
+
+async fn wait_for_metrics_addr(printed: &Printed) -> SocketAddr {
+    let started = Instant::now();
+    loop {
+        if let Some(metrics_addr) = printed.metrics_addr() {
+            return metrics_addr;
+        }
+        assert!(started.elapsed() < WAIT, "no `metrics on` line");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Scrapes the producer until it mined three blocks, then checks what the chain's figures
+/// say about them.
+async fn scrape_a_producer_on_disk(printed: Printed, storage_file: std::path::PathBuf) {
+    let metrics_addr = wait_for_metrics_addr(&printed).await;
+    let started = Instant::now();
+    let exposition = loop {
+        let exposition = scrape(metrics_addr).await;
+        let height: u64 = sample(&exposition, "spq_chain_height").parse().unwrap();
+        if height >= 3 {
+            break exposition;
+        }
+        assert!(started.elapsed() < WAIT, "three blocks were not mined");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let number = |series: &str| -> u64 { sample(&exposition, series).parse().unwrap() };
+    let height = number("spq_chain_height");
+    // Alone, the producer has no reorg: every block of the chain joined once, and each was
+    // measured against its parent. The producer keeps mining while the scrape reads its
+    // figures one after the other, the height first, so the later ones may be a few blocks
+    // ahead of it, never behind.
+    let since_the_height = height..=height + 5;
+    let blocks_connected = number("spq_chain_blocks_connected_total");
+    assert!(
+        since_the_height.contains(&blocks_connected),
+        "{blocks_connected} at {height}"
+    );
+    assert_eq!(number("spq_chain_blocks_disconnected_total"), 0);
+    assert_eq!(number("spq_chain_txs_connected_total"), 0);
+    // Every block but the first, whose parent is genesis.
+    let num_intervals = number("spq_block_interval_seconds_count");
+    assert!(
+        since_the_height.contains(&(num_intervals + 1)),
+        "{num_intervals} at {height}"
+    );
+    // Seconds apart, not the year since the genesis timestamp.
+    let intervals_sum = number("spq_block_interval_seconds_sum");
+    assert!(intervals_sum <= WAIT.as_secs(), "{intervals_sum}");
+    assert_eq!(
+        number("spq_block_interval_seconds_bucket{le=\"+Inf\"}"),
+        num_intervals
+    );
+    // Read together with the height.
+    assert_eq!(number("spq_chain_own_blocks"), height);
+    assert_eq!(
+        sample(
+            &exposition,
+            "spq_info{network=\"77\",scheme=\"ML-DSA-44\",role=\"producer\"}"
+        ),
+        "1"
+    );
+    // The database file is what the scrape measured: it exists, and is not empty.
+    let on_disk = std::fs::metadata(&storage_file).unwrap().len();
+    let reported = number("spq_storage_file_bytes");
+    assert!(
+        reported > 0 && reported <= on_disk,
+        "{reported} of {on_disk}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mining_producer_on_disk_reports_its_blocks_and_its_storage() {
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let printed = Printed::default();
+    let config = DevnetConfig {
+        producer_id: Some(1),
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..relay_config()
+    };
+    let storage_file = data_dir.path().join(STORAGE_FILE_NAME);
+    let mut out = printed.clone();
+    tokio::select! {
+        stopped = run(&config, &mut out) => panic!("the process stopped: {:?}", stopped.map(|_| ())),
+        () = scrape_a_producer_on_disk(printed, storage_file) => {}
+    }
 }

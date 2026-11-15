@@ -7,11 +7,15 @@
 use core::fmt::{self, Write as _};
 use std::time::Duration;
 
+use starknet_pq_metrics::histogram::Histogram;
+use starknet_pq_net::message_stats::{MessageKindStats, NUM_MESSAGE_KINDS};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::BlockHash;
+use starknet_pq_p2p::message::Message;
 use starknet_pq_p2p::node::NodeMetrics;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
+use starknet_pq_wallet::wallet::WalletTimings;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -65,7 +69,7 @@ pub struct ProcessInfo {
 }
 
 /// The process's figures at one moment: the status line's, and those only a scrape reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     pub status: DevnetStatus,
     pub node: NodeMetrics,
@@ -77,6 +81,16 @@ pub struct MetricsSnapshot {
     pub chain_gas: u128,
     /// The tip's header; `None` if the node no longer had it when it was asked.
     pub tip_header: Option<BlockHeader>,
+    /// The time between each block that joined the main chain and its parent.
+    pub block_intervals: Histogram,
+    /// What the connections carried and what handling it cost, at each kind's
+    /// [`Message::kind`].
+    pub messages: [MessageKindStats; NUM_MESSAGE_KINDS],
+    /// Size of the database file; `None` for a process that keeps its chain in memory, or if
+    /// the file could not be read.
+    pub storage_file_bytes: Option<u64>,
+    /// How long the wallet's transactions took; `None` for a process without a wallet.
+    pub wallet_timings: Option<WalletTimings>,
 }
 
 /// The first six bytes of `block_hash` as a big-endian number. Six bytes are exact in the
@@ -89,45 +103,104 @@ pub fn tip_hash_prefix(block_hash: BlockHash) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+/// `millis` milliseconds in seconds, without trailing zeros: `1500` is `1.5`.
+fn seconds_from_millis(millis: u64) -> String {
+    let fraction = format!("{:03}", millis % 1_000);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{}", millis / 1_000)
+    } else {
+        format!("{}.{fraction}", millis / 1_000)
+    }
+}
+
+/// `nanos` nanoseconds in seconds, with all nine decimals.
+fn seconds_from_nanos(nanos: u64) -> String {
+    format!("{}.{:09}", nanos / 1_000_000_000, nanos % 1_000_000_000)
+}
+
 /// The text of a scrape under construction.
 struct Exposition(String);
 
 impl Exposition {
-    /// One metric with its `# HELP` and `# TYPE` lines and a sample per `(labels, value)`,
-    /// `labels` being what goes between the braces, or empty for none.
-    fn family(
-        &mut self,
-        name: &str,
-        kind: &str,
-        help: &str,
-        samples: &[(&str, &dyn fmt::Display)],
-    ) {
+    /// The `# HELP` and `# TYPE` lines that open the metric `name`.
+    fn open(&mut self, name: &str, kind: &str, help: &str) {
         // Writing to a `String` does not fail.
         let _ = writeln!(self.0, "# HELP {name} {help}");
         let _ = writeln!(self.0, "# TYPE {name} {kind}");
-        for (labels, value) in samples {
-            let _ = if labels.is_empty() {
-                writeln!(self.0, "{name} {value}")
-            } else {
-                writeln!(self.0, "{name}{{{labels}}} {value}")
-            };
-        }
+    }
+
+    /// One sample of `series`, `labels` being what goes between the braces, or empty for none.
+    fn sample(&mut self, series: &str, labels: &str, value: impl fmt::Display) {
+        let _ = if labels.is_empty() {
+            writeln!(self.0, "{series} {value}")
+        } else {
+            writeln!(self.0, "{series}{{{labels}}} {value}")
+        };
     }
 
     /// A value that goes up and down.
     fn gauge(&mut self, name: &str, help: &str, value: impl fmt::Display) {
-        self.family(name, "gauge", help, &[("", &value)]);
+        self.open(name, "gauge", help);
+        self.sample(name, "", value);
     }
 
     /// A count since the process started.
     fn counter(&mut self, name: &str, help: &str, value: impl fmt::Display) {
-        self.family(name, "counter", help, &[("", &value)]);
+        self.open(name, "counter", help);
+        self.sample(name, "", value);
+    }
+
+    /// Durations since the process started, in seconds: a cumulative count per bucket, the
+    /// sum and the count.
+    fn histogram(&mut self, name: &str, help: &str, histogram: &Histogram) {
+        self.open(name, "histogram", help);
+        let bucket = format!("{name}_bucket");
+        for (upper_bound_ms, cumulative_count) in histogram.cumulative_counts() {
+            let labels = format!("le=\"{}\"", seconds_from_millis(upper_bound_ms));
+            self.sample(&bucket, &labels, cumulative_count);
+        }
+        self.sample(&bucket, "le=\"+Inf\"", histogram.count());
+        self.sample(
+            &format!("{name}_sum"),
+            "",
+            seconds_from_millis(histogram.sum_ms()),
+        );
+        self.sample(&format!("{name}_count"), "", histogram.count());
+    }
+
+    /// One counter per kind of message, and per direction when `sent` is given: `received`
+    /// and `sent` pick the value out of a kind's figures.
+    fn per_message_kind<V: fmt::Display>(
+        &mut self,
+        name: &str,
+        help: &str,
+        messages: &[MessageKindStats; NUM_MESSAGE_KINDS],
+        received: impl Fn(&MessageKindStats) -> V,
+        sent: Option<&dyn Fn(&MessageKindStats) -> V>,
+    ) {
+        self.open(name, "counter", help);
+        for (kind_name, stats) in Message::KIND_NAMES.iter().zip(messages) {
+            match sent {
+                Some(sent) => {
+                    let labels = format!("message=\"{kind_name}\",direction=\"received\"");
+                    self.sample(name, &labels, received(stats));
+                    let labels = format!("message=\"{kind_name}\",direction=\"sent\"");
+                    self.sample(name, &labels, sent(stats));
+                }
+                None => {
+                    let labels = format!("message=\"{kind_name}\"");
+                    self.sample(name, &labels, received(stats));
+                }
+            }
+        }
     }
 }
 
 /// `snapshot` and `info` in the Prometheus text exposition format: the body of the answer to
-/// a scrape. Counters count since the process started. The wallet's metrics are there only
-/// for a process with a wallet, and the tip header's only when `snapshot.tip_header` is set.
+/// a scrape. Counters and histograms count since the process started. The wallet's metrics
+/// are there only for a process with a wallet, the tip header's only when
+/// `snapshot.tip_header` is set, and the storage's only when `snapshot.storage_file_bytes` is.
 pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
     let mut out = Exposition(String::new());
     let status = &snapshot.status.producer;
@@ -139,12 +212,12 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         info.scheme.name(),
         info.role.name()
     );
-    out.family(
+    out.open(
         "spq_info",
         "gauge",
         "The process's network id, signature scheme and role; always 1.",
-        &[(&info_labels, &1)],
     );
+    out.sample("spq_info", &info_labels, 1);
     out.gauge(
         "spq_process_start_time_seconds",
         "When the process started, in seconds since the Unix epoch.",
@@ -262,15 +335,78 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Transaction signatures that did not verify.",
         node.invalid_signatures,
     );
-    out.family(
+    out.open(
         "spq_blocks_invalid_total",
         "counter",
         "Blocks that failed validation, by the validation that failed.",
-        &[
-            ("validation=\"stateless\"", &node.invalid_blocks),
-            ("validation=\"state\"", &node.state_invalid_blocks),
-        ],
     );
+    out.sample(
+        "spq_blocks_invalid_total",
+        "validation=\"stateless\"",
+        node.invalid_blocks,
+    );
+    out.sample(
+        "spq_blocks_invalid_total",
+        "validation=\"state\"",
+        node.state_invalid_blocks,
+    );
+
+    out.counter(
+        "spq_chain_blocks_connected_total",
+        "Blocks that passed state validation and joined the chain, again each time one joins.",
+        node.blocks_connected,
+    );
+    out.counter(
+        "spq_chain_blocks_disconnected_total",
+        "Blocks reverted off the chain.",
+        node.blocks_disconnected,
+    );
+    out.counter(
+        "spq_chain_txs_connected_total",
+        "Transactions of the blocks that joined the chain.",
+        node.txs_connected,
+    );
+    out.counter(
+        "spq_chain_txs_disconnected_total",
+        "Transactions of the blocks reverted off the chain.",
+        node.txs_disconnected,
+    );
+    out.histogram(
+        "spq_block_interval_seconds",
+        "Time between the timestamps of a block that joined the chain and of its parent.",
+        &snapshot.block_intervals,
+    );
+
+    out.per_message_kind(
+        "spq_messages_total",
+        "Protocol messages read from and written to peers, by kind.",
+        &snapshot.messages,
+        |stats| stats.num_received,
+        Some(&|stats| stats.num_sent),
+    );
+    out.per_message_kind(
+        "spq_message_bytes_total",
+        "Bytes of the frames of the messages read from and written to peers, by kind.",
+        &snapshot.messages,
+        |stats| stats.received_bytes,
+        Some(&|stats| stats.sent_bytes),
+    );
+    out.per_message_kind(
+        "spq_message_handling_seconds_total",
+        "Time the node took to handle the messages read, by kind: signature verification \
+         for Txs, validation and execution for blocks.",
+        &snapshot.messages,
+        |stats| seconds_from_nanos(stats.handling_nanos),
+        None,
+    );
+
+    if let Some(storage_file_bytes) = snapshot.storage_file_bytes {
+        out.gauge(
+            "spq_storage_file_bytes",
+            "Size of the database file.",
+            storage_file_bytes,
+        );
+    }
 
     if let Some(wallet) = &snapshot.status.wallet {
         out.gauge(
@@ -307,6 +443,18 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
             "spq_wallet_txs_reverted_total",
             "Times a reorg took a confirmed transaction out of the chain.",
             wallet.reverted,
+        );
+    }
+    if let Some(wallet_timings) = &snapshot.wallet_timings {
+        out.histogram(
+            "spq_wallet_inclusion_seconds",
+            "Time from sending a transaction to first observing it included.",
+            &wallet_timings.inclusion,
+        );
+        out.histogram(
+            "spq_wallet_signing_seconds",
+            "Time to sign a transaction.",
+            &wallet_timings.signing,
         );
     }
     out.0

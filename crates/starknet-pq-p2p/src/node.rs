@@ -118,6 +118,15 @@ pub struct NodeMetrics {
     pub txs_refused: u64,
     /// Tip changes that disconnected at least one block.
     pub reorgs: u64,
+    /// Blocks that passed state validation and joined the current chain, a block again each
+    /// time it joins.
+    pub blocks_connected: u64,
+    /// Blocks reverted off the current chain.
+    pub blocks_disconnected: u64,
+    /// Transactions of the blocks counted in `blocks_connected`.
+    pub txs_connected: u64,
+    /// Transactions of the blocks counted in `blocks_disconnected`.
+    pub txs_disconnected: u64,
 }
 
 /// Why a transaction is in neither the pool nor the waiting cache (design §4.4 steps 4 and
@@ -1579,6 +1588,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             new_tip: self.chain.tip(),
         });
         self.storage.write(ops);
+        self.metrics.blocks_disconnected += 1;
+        self.metrics.txs_disconnected += transactions.len() as u64;
         self.returning
             .extend(transactions.iter().map(Transaction::tx_hash));
         self.touch(&header, &transactions);
@@ -1613,6 +1624,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.waiting.remove(tx_id);
         }
         self.storage.write(ops);
+        self.metrics.blocks_connected += 1;
+        self.metrics.txs_connected += transactions.len() as u64;
         self.touch(&header, &transactions);
         true
     }

@@ -13,6 +13,7 @@ use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::merkle::tx_list_root;
+use starknet_pq_p2p::message::Message;
 use starknet_pq_p2p::node::{Node, Placement, Refusal, SubmitOutcome};
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
@@ -278,6 +279,35 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     assert_eq!(metrics.invalid_signatures, 0);
     assert_eq!(pool_node.metrics().await.unwrap().signatures_verified, 2);
     assert_eq!(producer.num_peers().await.unwrap(), 3);
+
+    // What the connections carried, per kind of message. The pool node has one peer, the
+    // producer: one handshake each way, and the two transactions fetched from it.
+    let kind = |name: &str| {
+        Message::KIND_NAMES
+            .iter()
+            .position(|kind_name| *kind_name == name)
+            .unwrap()
+    };
+    let pool_node_stats = pool_node.message_stats();
+    let handshake = pool_node_stats[kind("Handshake")];
+    assert_eq!((handshake.num_sent, handshake.num_received), (1, 1));
+    // Both sides encode a handshake in the same number of bytes.
+    assert_eq!(handshake.sent_bytes, handshake.received_bytes);
+    assert!(handshake.sent_bytes > 4, "{handshake:?}");
+    let txs = pool_node_stats[kind("Txs")];
+    assert_eq!((txs.num_received, txs.num_sent), (2, 0));
+    // Handling a payload verifies its signature, which takes time.
+    assert!(txs.handling_nanos > 0, "{txs:?}");
+    // Every byte the pool node read of a kind, the producer wrote, to it or to another peer.
+    let producer_stats = producer.message_stats();
+    for (received, sent) in pool_node_stats.iter().zip(&producer_stats) {
+        assert!(received.num_received <= sent.num_sent);
+        assert!(received.received_bytes <= sent.sent_bytes);
+    }
+    // The observer has no pool: the one payload it read is the block's transaction.
+    let observer_txs = observer.message_stats()[kind("Txs")];
+    assert_eq!((observer_txs.num_received, observer_txs.num_sent), (1, 0));
+    assert!(observer_txs.received_bytes < txs.received_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

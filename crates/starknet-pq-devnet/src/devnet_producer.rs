@@ -83,6 +83,8 @@ pub struct DevnetProducer {
     /// The accounts the network's genesis funds, with their keys.
     pub accounts: Arc<FundedAccounts>,
     wallet: Option<(SharedWallet, JoinHandle<()>)>,
+    /// The database file, for a process that keeps its chain on disk.
+    storage_path: Option<PathBuf>,
 }
 
 /// The node's status, and the wallet's if the process has one.
@@ -166,6 +168,10 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
         producer,
         accounts,
         wallet,
+        storage_path: config
+            .data_dir
+            .as_ref()
+            .map(|data_dir| data_dir.join(STORAGE_FILE_NAME)),
     })
 }
 
@@ -251,6 +257,15 @@ impl DevnetProducer {
             .header(status.producer.tip)
             .await?
             .map(|stored| stored.header);
+        let storage_file_bytes = self
+            .storage_path
+            .as_ref()
+            .and_then(|storage_path| std::fs::metadata(storage_path).ok())
+            .map(|metadata| metadata.len());
+        let wallet_timings = self
+            .wallet
+            .as_ref()
+            .map(|(wallet, _)| wallet_loop::timings(wallet));
         let chain_watch = self.chain_watch().await;
         Ok(MetricsSnapshot {
             status,
@@ -259,6 +274,10 @@ impl DevnetProducer {
             blocks_dropped: chain_watch.blocks_dropped(),
             chain_gas: chain_watch.gas_used(),
             tip_header,
+            block_intervals: chain_watch.block_intervals().clone(),
+            messages: handle.message_stats(),
+            storage_file_bytes,
+            wallet_timings,
         })
     }
 

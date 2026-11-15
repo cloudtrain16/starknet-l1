@@ -52,14 +52,41 @@ fn every_message_round_trips() {
             not_found: vec![BlockHash::from([9; 32])],
         }),
     ];
+    let mut kinds_seen = [false; 9];
     for message in messages {
+        let encoded = message.encode();
         assert_eq!(
-            decode_exact::<Message>(&message.encode()),
+            decode_exact::<Message>(&encoded),
             Ok(message.clone()),
             "{}",
             message.name()
         );
+        // The kind is the tag that opens the encoding, and names the message.
+        assert_eq!(message.kind(), usize::from(encoded[0]));
+        assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
+        kinds_seen[message.kind()] = true;
     }
+    assert_eq!(kinds_seen, [true; 9]);
+}
+
+#[test]
+fn kinds_are_named_in_tag_order() {
+    assert_eq!(
+        Message::KIND_NAMES,
+        [
+            "Handshake",
+            "TxAnnounce",
+            "GetTxs",
+            "Txs",
+            "BlockAnnounce",
+            "GetHeaders",
+            "Headers",
+            "GetBlockTxIds",
+            "BlockTxIds",
+        ]
+    );
+    assert_eq!(Message::Txs(TxsReply::default()).name(), "Txs");
+    assert_eq!(Message::Txs(TxsReply::default()).kind(), 3);
 }
 
 #[test]

@@ -237,19 +237,37 @@ impl Message {
         }
     }
 
-    /// The message's name, for logs.
+    /// The names of the kinds of message, at each kind's [`Self::kind`].
+    pub const KIND_NAMES: [&'static str; 9] = [
+        "Handshake",
+        "TxAnnounce",
+        "GetTxs",
+        "Txs",
+        "BlockAnnounce",
+        "GetHeaders",
+        "Headers",
+        "GetBlockTxIds",
+        "BlockTxIds",
+    ];
+
+    /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
+    pub const fn kind(&self) -> usize {
+        (match self {
+            Self::Handshake(_) => Self::HANDSHAKE_TAG,
+            Self::TxAnnounce(_) => Self::TX_ANNOUNCE_TAG,
+            Self::GetTxs(_) => Self::GET_TXS_TAG,
+            Self::Txs(_) => Self::TXS_TAG,
+            Self::BlockAnnounce(_) => Self::BLOCK_ANNOUNCE_TAG,
+            Self::GetHeaders(_) => Self::GET_HEADERS_TAG,
+            Self::Headers(_) => Self::HEADERS_TAG,
+            Self::GetBlockTxIds(_) => Self::GET_BLOCK_TX_IDS_TAG,
+            Self::BlockTxIds(_) => Self::BLOCK_TX_IDS_TAG,
+        }) as usize
+    }
+
+    /// The message's name, for logs and metrics.
     pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Handshake(_) => "Handshake",
-            Self::TxAnnounce(_) => "TxAnnounce",
-            Self::GetTxs(_) => "GetTxs",
-            Self::Txs(_) => "Txs",
-            Self::BlockAnnounce(_) => "BlockAnnounce",
-            Self::GetHeaders(_) => "GetHeaders",
-            Self::Headers(_) => "Headers",
-            Self::GetBlockTxIds(_) => "GetBlockTxIds",
-            Self::BlockTxIds(_) => "BlockTxIds",
-        }
+        Self::KIND_NAMES[self.kind()]
     }
 }
 
