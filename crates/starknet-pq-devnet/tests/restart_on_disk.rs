@@ -33,10 +33,12 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers,
+        peer_names: vec![],
         params: PARAMS,
         relay_txs: true,
         producer_id: None,
         txs_per_minute: 0,
+        split_accounts: false,
         seed: 1,
         data_dir: data_dir.map(Path::to_path_buf),
         status_interval: Duration::from_secs(1),

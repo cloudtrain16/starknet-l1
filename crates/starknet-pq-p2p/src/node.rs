@@ -553,6 +553,45 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// A transaction handed to the node locally (a wallet's entry point, a test): verified and
     /// placed like one fetched from a peer, and announced if it enters the pool.
     pub fn submit_transaction(&mut self, transaction: Transaction, now: u64) -> SubmitOutcome {
+        self.submit(transaction, true, now)
+    }
+
+    /// [`Self::submit_transaction`] for an originator that chooses who hears of the
+    /// transaction first: if it is in the pool after the call, it is announced to `peer` alone
+    /// (when `peer` is a connected pool peer), also if `peer` was told before. The other peers
+    /// learn it from `peer`. Calling it again repeats the announcement.
+    pub fn submit_transaction_to(
+        &mut self,
+        transaction: Transaction,
+        peer: PeerId,
+        now: u64,
+    ) -> SubmitOutcome {
+        let tx_id = transaction.tx_hash();
+        let outcome = self.submit(transaction, false, now);
+        if outcome == SubmitOutcome::Placed(Placement::Pool)
+            && self
+                .peers
+                .get(&peer)
+                .is_some_and(|peer| peer.is_pool_peer())
+        {
+            self.send(peer, Message::TxAnnounce(vec![tx_id]));
+        }
+        outcome
+    }
+
+    /// The connected peers that keep a pool, in ID order.
+    pub fn pool_peer_ids(&self) -> Vec<PeerId> {
+        let mut peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.is_pool_peer())
+            .map(|(id, _)| *id)
+            .collect();
+        peers.sort();
+        peers
+    }
+
+    fn submit(&mut self, transaction: Transaction, announce: bool, now: u64) -> SubmitOutcome {
         let tx_id = transaction.tx_hash();
         if self.pool.contains(tx_id) {
             return SubmitOutcome::Placed(Placement::Pool);
@@ -562,7 +601,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         let offer = Offer {
             from: None,
-            announce: true,
+            announce,
             seen: now,
         };
         if self.storage.has_tx(tx_id) {
@@ -597,14 +636,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if !self.pool.contains(tx_id) {
             return false;
         }
-        let mut peers: Vec<PeerId> = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.is_pool_peer())
-            .map(|(id, _)| *id)
-            .collect();
-        peers.sort();
-        for peer in peers {
+        for peer in self.pool_peer_ids() {
             self.send(peer, Message::TxAnnounce(vec![tx_id]));
         }
         true

@@ -100,6 +100,22 @@ impl Process {
         })
     }
 
+    /// SIGTERM, as Kubernetes stops a pod; returns whether the process exited with success and
+    /// everything it logged.
+    fn terminate(mut self) -> (bool, String) {
+        let pid = self.child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let exited = self.child.wait().unwrap();
+        let log = std::fs::read_to_string(&self.stderr_path).unwrap();
+        (exited.success(), log)
+    }
+
     /// SIGKILL: the process gets no chance to close its database.
     fn kill(mut self) {
         self.child.kill().unwrap();
@@ -242,4 +258,25 @@ fn killed_producers_come_back_from_disk_and_the_network_converges() {
     wait_for("payments included after the restarts", || {
         (wallet.confirmed() >= confirmed_before + 3).then_some(())
     });
+}
+
+/// SIGTERM stops a process cleanly: it exits with success after closing its storage, and the
+/// next run continues from what it stored.
+#[test]
+fn a_terminated_producer_stops_cleanly_and_continues_on_the_next_run() {
+    let directory = TempDir::new().unwrap();
+    let data_dir = directory.path().join("producer");
+    let any_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    let first_run = producer(&data_dir, 0, 1, any_port, &[]);
+    wait_for("the first blocks", || {
+        (first_run.height() >= 3).then_some(())
+    });
+    let height = first_run.height();
+    let (success, log) = first_run.terminate();
+    assert!(success, "{log}");
+    assert!(log.contains("stopped"), "{log}");
+
+    let second_run = producer(&data_dir, 1, 1, any_port, &[]);
+    assert!(second_run.started_at_height() >= height);
 }

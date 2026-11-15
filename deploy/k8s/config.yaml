@@ -1,0 +1,18 @@
+# The network's parameters. Every process must run with the same values, so they live in one
+# place. PRODUCERS must equal the `replicas` of the producer StatefulSet (producers.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spq-network
+data:
+  NETWORK: "1"
+  # Expected hashes per block: about producers × (hashes per second of one producer) × the
+  # block interval wanted in seconds. Read the hash rate off a producer's status line.
+  DIFFICULTY: "75000000"
+  SCHEME: SLH-BLAKE2s-128s
+  PRODUCERS: "3"
+  PORT: "9000"
+  STATUS_SECS: "30"
+  # Wallet only.
+  TXS_PER_MINUTE: "30"
+  SPLIT_ACCOUNTS: "true"

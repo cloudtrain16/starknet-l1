@@ -19,7 +19,8 @@ use starknet_pq_producer::runner::{
 };
 use starknet_pq_storage::redb_storage::RedbStorage;
 use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
-use starknet_pq_wallet::wallet_loop::{self, SharedWallet};
+use starknet_pq_wallet::wallet_loop::{self, Routing, SharedWallet};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::MutexGuard;
 use tokio::task::JoinHandle;
 use tracing::info;
@@ -42,6 +43,8 @@ pub const STORAGE_FILE_NAME: &str = "chain.redb";
 pub struct DevnetConfig {
     pub listen: SocketAddr,
     pub peers: Vec<SocketAddr>,
+    /// Peers to dial by `host:port` name, resolved again every few seconds.
+    pub peer_names: Vec<String>,
     pub params: ChainParams,
     /// Whether the node keeps a transaction pool and peers announce transactions to it. A
     /// producer does; a wallet's node does not.
@@ -51,6 +54,9 @@ pub struct DevnetConfig {
     /// Payments the process's wallet sends per minute, from the accounts the genesis funds; 0
     /// for no wallet.
     pub txs_per_minute: u64,
+    /// Whether the wallet announces each account's payments to one producer only, the accounts
+    /// dealt out over the producers it is connected to; otherwise to all of them.
+    pub split_accounts: bool,
     /// The seed of the wallet's fabricated payments.
     pub seed: u64,
     /// Where the node keeps its chain, state and pool across runs; `None` keeps them in
@@ -115,6 +121,7 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
     let run = RunConfig {
         listen: config.listen,
         peers: config.peers.clone(),
+        peer_names: config.peer_names.clone(),
     };
     let producer = match &config.data_dir {
         None => launch_producer(node_config, rules, &run).await?,
@@ -138,6 +145,11 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
             Arc::clone(&wallet),
             move |account, nonce| payments.payment(account, nonce),
             Duration::from_millis(60_000 / txs_per_minute),
+            if config.split_accounts {
+                Routing::OnePeerPerAccount
+            } else {
+                Routing::AllPeers
+            },
         );
         (wallet, task)
     });
@@ -230,7 +242,7 @@ impl DevnetProducer {
 }
 
 /// Launches the producer, writes a status line to `out` every `config.status_interval` for
-/// `config.run_for` (or until Ctrl-C), and returns the last status.
+/// `config.run_for` (or until Ctrl-C or SIGTERM), and returns the last status.
 ///
 /// # Errors
 ///
@@ -251,6 +263,8 @@ pub async fn run(
         }
     };
     let interrupted = tokio::signal::ctrl_c();
+    // What a service manager or Kubernetes sends to stop a process.
+    let mut terminate = signal(SignalKind::terminate())?;
     tokio::pin!(until_deadline, interrupted);
     let mut ticker = tokio::time::interval(config.status_interval);
     ticker.tick().await;
@@ -262,6 +276,7 @@ pub async fn run(
             }
             () = &mut until_deadline => break,
             _ = &mut interrupted => break,
+            _ = terminate.recv() => break,
         }
     }
     let status = producer.status().await?;

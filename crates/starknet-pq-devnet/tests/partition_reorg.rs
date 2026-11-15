@@ -40,10 +40,12 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers,
+        peer_names: vec![],
         params: PARAMS,
         relay_txs: true,
         producer_id,
         txs_per_minute: 0,
+        split_accounts: false,
         seed: 2,
         status_interval: Duration::from_secs(1),
         run_for: None,

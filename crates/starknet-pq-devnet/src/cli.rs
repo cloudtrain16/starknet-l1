@@ -33,7 +33,7 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--difficulty N] [--scheme NAME] [--network N] [--status-secs N]
                       [--run-secs N] [--verbose]
        spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-minute N] [--seed N]
-                      [--data-dir DIR] [--difficulty N] [--scheme NAME] [--network N]
+                      [--split-accounts] [--data-dir DIR] [--difficulty N] [--scheme NAME] [--network N]
                       [--status-secs N] [--run-secs N] [--verbose]
 
 `run` runs one block producer of a StarknetPQ development network: the real producer (relay,
@@ -44,13 +44,18 @@ keys of the accounts the genesis state funds, sends signed payments between them
 producers it is connected to, and tracks their balances and nonces. Run one per network.
 
 Every process of a network must be started with the same --network, --difficulty and --scheme.
-Logs go to stderr, status lines to stdout.
+Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
 
   --listen ADDR         address to accept peers on (default 127.0.0.1:0, a port the OS picks)
-  --peer ADDR           a peer to dial; repeatable
+  --peer ADDR           a peer to dial, as ip:port or as host:port (a name is resolved again
+                        every few seconds, so a peer whose address changes is found again);
+                        repeatable. A peer that is not up yet is dialed again until it is
   --producer N          (run) mine, with the reward address made from N (1 or more); without
                         it the process only relays
   --txs-per-minute N    (wallet) payments to send per minute, 1 to 6000 (default 30)
+  --split-accounts      (wallet) announce each account's payments to one producer only, the
+                        accounts dealt out over the connected producers; the other producers
+                        learn them from that one. Without it, to all connected producers
   --seed N              (wallet) seed of the fabricated payments (default 2026)
   --data-dir DIR        keep the chain, the state and the pool in DIR and continue from them
                         on the next run; without it they are in memory and every run starts
@@ -93,7 +98,8 @@ pub enum CliError {
         max: u64,
         value: String,
     },
-    /// The flag's value is not an `ip:port` socket address.
+    /// The flag's value is not an `ip:port` socket address, nor, for `--peer`, a `host:port`
+    /// name.
     NotAnAddress { flag: String, value: String },
     /// The value of `--scheme` names no signature scheme.
     UnknownScheme(String),
@@ -121,9 +127,14 @@ impl fmt::Display for CliError {
                 "`{flag}` must be between {min} and {max}, got {value}"
             ),
             Self::NotAnAddress { flag, value } => {
+                let forms = if flag == "--peer" {
+                    "ip:port or host:port"
+                } else {
+                    "ip:port"
+                };
                 write!(
                     formatter,
-                    "`{flag}` needs an ip:port address, got `{value}`"
+                    "`{flag}` needs an {forms} address, got `{value}`"
                 )
             }
             Self::UnknownScheme(name) => write!(
@@ -142,6 +153,7 @@ pub fn default_config() -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers: Vec::new(),
+        peer_names: Vec::new(),
         params: ChainParams {
             network: DEFAULT_NETWORK,
             difficulty: DEFAULT_DIFFICULTY,
@@ -150,6 +162,7 @@ pub fn default_config() -> DevnetConfig {
         relay_txs: true,
         producer_id: None,
         txs_per_minute: 0,
+        split_accounts: false,
         seed: DEFAULT_SEED,
         data_dir: None,
         status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
@@ -197,6 +210,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             config.verbose = true;
             continue;
         }
+        if wallet && flag == "--split-accounts" {
+            config.split_accounts = true;
+            continue;
+        }
         // The flag is recognized before its value is read, so a stray word or an unknown
         // flag in the last position is reported as unknown, not as missing a value.
         let run_flag = match flag.as_str() {
@@ -218,7 +235,11 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         })?;
         match run_flag {
             RunFlag::Listen => config.listen = parse_addr(flag, value)?,
-            RunFlag::Peer => config.peers.push(parse_addr(flag, value)?),
+            RunFlag::Peer => match parse_addr(flag, value) {
+                Ok(addr) => config.peers.push(addr),
+                Err(_) if is_host_and_port(value) => config.peer_names.push(value.to_string()),
+                Err(error) => return Err(error),
+            },
             RunFlag::Producer => {
                 config.producer_id = Some(parse_in_range(flag, value, 1, u64::MAX)?)
             }
@@ -271,6 +292,15 @@ fn parse_addr(flag: &str, value: &str) -> Result<SocketAddr, CliError> {
     value.parse().map_err(|_| CliError::NotAnAddress {
         flag: flag.to_string(),
         value: value.to_string(),
+    })
+}
+
+/// Whether `value` is a `host:port` name: a host without spaces or colons, and a port.
+fn is_host_and_port(value: &str) -> bool {
+    value.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && !host.contains([':', ' ', '/'])
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
     })
 }
 

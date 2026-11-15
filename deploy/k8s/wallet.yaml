@@ -1,0 +1,69 @@
+# The wallet: one pod that follows the chain without mining, holds the keys of the funded
+# accounts and pays between them. Run exactly one per network: two would sign different
+# transactions for the same accounts and nonces.
+apiVersion: v1
+kind: Service
+metadata:
+  name: wallet
+spec:
+  clusterIP: None
+  selector:
+    app: spq-wallet
+  ports:
+    - name: p2p
+      port: 9000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: wallet
+spec:
+  serviceName: wallet
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spq-wallet
+  template:
+    metadata:
+      labels:
+        app: spq-wallet
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: wallet
+          image: spq-devnet
+          env:
+            - name: ROLE
+              value: wallet
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi

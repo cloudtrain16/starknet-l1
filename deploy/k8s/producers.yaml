@@ -1,0 +1,79 @@
+# The block producers: one StatefulSet, so each pod keeps its name (producer-0, producer-1, …)
+# and its volume across restarts, behind a headless Service that gives each pod a DNS name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: producers
+spec:
+  clusterIP: None
+  # A producer must be resolvable by its peers before it is ready, and while it restarts.
+  publishNotReadyAddresses: true
+  selector:
+    app: spq-producer
+  ports:
+    - name: p2p
+      port: 9000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: producer
+spec:
+  serviceName: producers
+  # Keep equal to PRODUCERS in config.yaml.
+  replicas: 3
+  # Producers do not depend on each other's start order.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: spq-producer
+  template:
+    metadata:
+      labels:
+        app: spq-producer
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: producer
+          image: spq-devnet
+          env:
+            - name: ROLE
+              value: producer
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+          resources:
+            # Mining keeps one core busy; the rest is for the network and validation. Without
+            # a full core per producer the hash rates differ and so does who mines.
+            requests:
+              cpu: "2"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi

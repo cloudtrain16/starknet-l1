@@ -34,10 +34,13 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         peers,
+        peer_names: vec![],
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
         txs_per_minute: if producer_id.is_some() { 0 } else { 600 },
+        // Each account's payments go to one of the wallet's two producers only.
+        split_accounts: producer_id.is_none(),
         seed: 1,
         status_interval: Duration::from_secs(1),
         run_for: None,

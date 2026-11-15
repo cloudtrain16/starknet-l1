@@ -1,0 +1,13 @@
+# kubectl apply -k deploy/k8s
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# namespace: starknet-pq
+resources:
+  - config.yaml
+  - producers.yaml
+  - wallet.yaml
+images:
+  # Point at the pushed image: `kustomize edit set image spq-devnet=<registry>/spq-devnet:<tag>`.
+  - name: spq-devnet
+    newName: spq-devnet
+    newTag: latest

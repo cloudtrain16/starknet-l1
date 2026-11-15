@@ -84,6 +84,9 @@ pub struct PeerManager {
     /// long as they are not connected, and never forgotten: the operator knows the peer
     /// exists, and it may simply not be up yet.
     static_peers: BTreeSet<SocketAddr>,
+    /// Static peers taken back while they were being dialed or connected: when the dial fails
+    /// or the connection closes, the address is forgotten, not offered again.
+    taken_back: BTreeSet<SocketAddr>,
     dialing: BTreeSet<SocketAddr>,
     outbound: BTreeSet<SocketAddr>,
     inbound: BTreeSet<SocketAddr>,
@@ -97,6 +100,7 @@ impl PeerManager {
             config,
             candidates: BTreeMap::new(),
             static_peers: BTreeSet::new(),
+            taken_back: BTreeSet::new(),
             dialing: BTreeSet::new(),
             outbound: BTreeSet::new(),
             inbound: BTreeSet::new(),
@@ -118,6 +122,18 @@ impl PeerManager {
 
     pub fn is_connected(&self, addr: SocketAddr) -> bool {
         self.outbound.contains(&addr) || self.inbound.contains(&addr)
+    }
+
+    /// Takes back [`Self::add_static_peer`]: the address is not dialed again. A dial under
+    /// way runs to its end and a connection stays until it closes; neither makes the address
+    /// a candidate again.
+    pub fn remove_static_peer(&mut self, addr: SocketAddr) {
+        if self.static_peers.remove(&addr) {
+            self.candidates.remove(&addr);
+            if self.dialing.contains(&addr) || self.outbound.contains(&addr) {
+                self.taken_back.insert(addr);
+            }
+        }
     }
 
     /// Whether the operator named `addr` ([`Self::add_static_peer`]).
@@ -152,6 +168,7 @@ impl PeerManager {
     /// waiting out a backoff as a discovered address.
     pub fn add_static_peer(&mut self, addr: SocketAddr, now: u64) {
         self.static_peers.insert(addr);
+        self.taken_back.remove(&addr);
         self.candidates.remove(&addr);
         self.add_candidate(addr, now);
     }
@@ -192,6 +209,9 @@ impl PeerManager {
     /// count.
     pub fn dial_failed(&mut self, addr: SocketAddr, now: u64, failures: u32) {
         self.dialing.remove(&addr);
+        if self.taken_back.remove(&addr) {
+            return;
+        }
         let wait = if self.static_peers.contains(&addr) {
             self.config.static_retry_secs
         } else if failures >= self.config.max_dial_failures {
@@ -218,7 +238,7 @@ impl PeerManager {
     /// backoff, a static one after the static interval; an inbound one is forgotten (it may
     /// connect in again).
     pub fn disconnected(&mut self, addr: SocketAddr, now: u64) {
-        if self.outbound.remove(&addr) {
+        if self.outbound.remove(&addr) && !self.taken_back.remove(&addr) {
             let wait = if self.static_peers.contains(&addr) {
                 self.config.static_retry_secs
             } else {
@@ -302,6 +322,57 @@ mod tests {
         manager.disconnected(addr(1, 1), 1_000);
         assert_eq!(manager.next_dials(1_004), vec![]);
         assert_eq!(manager.next_dials(1_005), vec![(addr(1, 1), 0)]);
+    }
+
+    #[test]
+    fn a_removed_static_peer_is_not_dialed_again() {
+        let mut manager = manager(8, 8);
+        manager.add_static_peer(addr(1, 1), 0);
+        manager.add_static_peer(addr(2, 1), 0);
+        manager.remove_static_peer(addr(1, 1));
+        assert!(!manager.is_static_peer(addr(1, 1)));
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(2, 1)]);
+        // Removed while it is being dialed: the failed dial, its first, is the last one.
+        manager.remove_static_peer(addr(2, 1));
+        manager.dial_failed(addr(2, 1), 0, 1);
+        assert_eq!(manager.num_candidates(), 0);
+        assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
+        // An address that was never named is left alone.
+        manager.add_candidate(addr(3, 1), 0);
+        manager.remove_static_peer(addr(3, 1));
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(3, 1)]);
+    }
+
+    #[test]
+    fn a_static_peer_removed_while_connected_is_forgotten_when_the_connection_closes() {
+        let mut manager = manager(8, 8);
+        manager.add_static_peer(addr(1, 1), 0);
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(1, 1)]);
+        // Removed during the dial, which then succeeds: the connection stays.
+        manager.remove_static_peer(addr(1, 1));
+        manager.dial_succeeded(addr(1, 1));
+        assert!(manager.is_connected(addr(1, 1)));
+        manager.disconnected(addr(1, 1), 100);
+        assert_eq!(manager.num_candidates(), 0);
+        assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
+
+        // Removed while connected, the same.
+        manager.add_static_peer(addr(2, 1), 0);
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(2, 1)]);
+        manager.dial_succeeded(addr(2, 1));
+        manager.remove_static_peer(addr(2, 1));
+        manager.disconnected(addr(2, 1), 100);
+        assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
+
+        // Named again before the connection closes: it is a static peer again and redialed.
+        manager.add_static_peer(addr(3, 1), 0);
+        assert_eq!(dial_addrs(&mut manager, 0), vec![addr(3, 1)]);
+        manager.dial_succeeded(addr(3, 1));
+        manager.remove_static_peer(addr(3, 1));
+        manager.add_static_peer(addr(3, 1), 50);
+        manager.disconnected(addr(3, 1), 100);
+        assert_eq!(dial_addrs(&mut manager, 104), vec![]);
+        assert_eq!(dial_addrs(&mut manager, 105), vec![addr(3, 1)]);
     }
 
     #[test]

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Starts one process of a StarknetPQ devnet in a pod: a block producer or the wallet, by ROLE.
+#
+# Producers are the pods of one StatefulSet, so producer <i> is reachable by the others at
+# <PRODUCER_PREFIX>-<i>.<PEER_DOMAIN>:<PORT>, whatever its address is after a restart. Producer
+# <i> dials the producers before it; the wallet dials all of them.
+#
+# Environment:
+#   ROLE              producer | wallet
+#   POD_NAME          (producer) the pod's name; its ordinal + 1 is the producer number
+#   PRODUCERS         number of producers in the network
+#   NETWORK, DIFFICULTY, SCHEME   the network's parameters, the same in every process
+#   PRODUCER_PREFIX   the producers' StatefulSet name (default producer)
+#   PEER_DOMAIN       the producers' headless Service (default producers)
+#   PORT              the port every process listens on (default 9000)
+#   DATA_DIR          where the chain and the state are kept (default /data)
+#   STATUS_SECS       seconds between status lines (default 30)
+#   TXS_PER_MINUTE    (wallet) payments per minute (default 30)
+#   SPLIT_ACCOUNTS    (wallet) true: each account's payments go to one producer (default true)
+#   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
+set -euo pipefail
+
+role=${ROLE:?ROLE must be producer or wallet}
+producers=${PRODUCERS:?PRODUCERS must be the number of producers}
+network=${NETWORK:?NETWORK must be the network id}
+difficulty=${DIFFICULTY:?DIFFICULTY must be the expected hashes per block}
+scheme=${SCHEME:?SCHEME must be the signature scheme}
+prefix=${PRODUCER_PREFIX:-producer}
+domain=${PEER_DOMAIN:-producers}
+port=${PORT:-9000}
+
+args=(--listen "0.0.0.0:$port" --network "$network" --difficulty "$difficulty"
+    --scheme "$scheme" --data-dir "${DATA_DIR:-/data}" --status-secs "${STATUS_SECS:-30}")
+
+peer() {
+    args+=(--peer "$prefix-$1.$domain:$port")
+}
+
+case "$role" in
+producer)
+    pod=${POD_NAME:?POD_NAME must be the pod name}
+    ordinal=${pod##*-}
+    if ! [[ "$ordinal" =~ ^[0-9]+$ ]] || [ "$ordinal" -ge "$producers" ]; then
+        echo "pod $pod is not one of the $producers producers $prefix-0..$prefix-$((producers - 1))" >&2
+        exit 1
+    fi
+    command=run
+    args+=(--producer "$((ordinal + 1))")
+    for ((i = 0; i < ordinal; i++)); do
+        peer "$i"
+    done
+    ;;
+wallet)
+    command=wallet
+    args+=(--txs-per-minute "${TXS_PER_MINUTE:-30}")
+    if [ "${SPLIT_ACCOUNTS:-true}" = true ]; then
+        args+=(--split-accounts)
+    fi
+    for ((i = 0; i < producers; i++)); do
+        peer "$i"
+    done
+    ;;
+*)
+    echo "ROLE must be producer or wallet, got $role" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${SPQ_PRINT_COMMAND:-}" = 1 ]; then
+    echo spq-devnet "$command" "${args[@]}"
+    exit 0
+fi
+# exec: the process must receive the pod's SIGTERM itself to stop cleanly.
+exec spq-devnet "$command" "${args[@]}"

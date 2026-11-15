@@ -53,6 +53,7 @@ fn every_flag_applies() {
         Ok(Command::Run(DevnetConfig {
             listen: addr("127.0.0.1:9000"),
             peers: vec![addr("127.0.0.1:9001"), addr("[::1]:9002")],
+            peer_names: vec![],
             params: ChainParams {
                 network: NetworkId(42),
                 difficulty: 1000,
@@ -61,6 +62,7 @@ fn every_flag_applies() {
             relay_txs: true,
             producer_id: Some(3),
             txs_per_minute: 0,
+            split_accounts: false,
             seed: DEFAULT_SEED,
             data_dir: Some("/var/lib/spq/producer-3".into()),
             status_interval: Duration::from_secs(2),
@@ -168,12 +170,57 @@ fn addresses_need_a_port() {
             value: "127.0.0.1".to_string(),
         })
     );
+    for not_a_peer in [
+        "localhost",
+        "localhost:",
+        ":9000",
+        "localhost:0",
+        "a b:9000",
+        "http://a:9000",
+    ] {
+        assert_eq!(
+            parse(&["run", "--peer", not_a_peer]),
+            Err(CliError::NotAnAddress {
+                flag: "--peer".to_string(),
+                value: not_a_peer.to_string(),
+            })
+        );
+    }
+}
+
+#[test]
+fn a_peer_is_an_address_or_a_name_to_resolve() {
+    let Ok(Command::Run(config)) = parse(&[
+        "run",
+        "--peer",
+        "10.0.0.1:9000",
+        "--peer",
+        "producer-0.producers:9000",
+        "--peer",
+        "localhost:9001",
+    ]) else {
+        panic!("not a run command");
+    };
+    assert_eq!(config.peers, vec![addr("10.0.0.1:9000")]);
     assert_eq!(
-        parse(&["run", "--peer", "localhost:9000"]),
-        Err(CliError::NotAnAddress {
-            flag: "--peer".to_string(),
-            value: "localhost:9000".to_string(),
-        })
+        config.peer_names,
+        vec!["producer-0.producers:9000", "localhost:9001"]
+    );
+}
+
+#[test]
+fn only_a_wallet_splits_its_accounts_over_the_producers() {
+    let Ok(Command::Run(config)) = parse(&["wallet", "--split-accounts"]) else {
+        panic!("not a run command");
+    };
+    assert!(config.split_accounts);
+    let Ok(Command::Run(config)) = parse(&["wallet"]) else {
+        panic!("not a run command");
+    };
+    assert!(!config.split_accounts);
+    assert_eq!(
+        parse(&["run", "--split-accounts"]),
+        Err(CliError::UnknownFlag("--split-accounts".to_string()))
     );
 }
 
@@ -198,7 +245,7 @@ fn errors_display_their_cause() {
             value: "x".to_string(),
         }
         .to_string(),
-        "`--peer` needs an ip:port address, got `x`"
+        "`--peer` needs an ip:port or host:port address, got `x`"
     );
     assert_eq!(
         CliError::OutOfRange {

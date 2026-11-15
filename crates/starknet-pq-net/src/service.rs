@@ -95,6 +95,9 @@ const STATIC_PEER_WARN_EVERY: u32 = 12;
 
 enum Command {
     SubmitTransaction(Box<Transaction>, oneshot::Sender<SubmitOutcome>),
+    SubmitTransactionTo(Box<Transaction>, PeerId, oneshot::Sender<SubmitOutcome>),
+    PoolPeers(oneshot::Sender<Vec<(PeerId, SocketAddr)>>),
+    RemoveStaticPeer(SocketAddr),
     RebroadcastTransaction(TxHash, oneshot::Sender<bool>),
     OwnBlockFound(
         BlockHeader,
@@ -163,6 +166,22 @@ impl NodeHandle {
             .await
     }
 
+    /// Hands the node a transaction to announce to `peer` alone; see
+    /// [`Node::submit_transaction_to`].
+    pub async fn submit_transaction_to(
+        &self,
+        transaction: Transaction,
+        peer: PeerId,
+    ) -> Result<SubmitOutcome, ServiceStopped> {
+        self.ask(|reply| Command::SubmitTransactionTo(Box::new(transaction), peer, reply))
+            .await
+    }
+
+    /// The connected peers that keep a pool, with their addresses, in address order.
+    pub async fn pool_peers(&self) -> Result<Vec<(PeerId, SocketAddr)>, ServiceStopped> {
+        self.ask(Command::PoolPeers).await
+    }
+
     /// Announces a transaction of this node's pool to every pool peer again; `false` if it is
     /// not in the pool. For the transaction's originator when it is not included after a while.
     pub async fn rebroadcast_transaction(&self, tx_id: TxHash) -> Result<bool, ServiceStopped> {
@@ -189,6 +208,12 @@ impl NodeHandle {
     /// processes of a network start does not matter.
     pub async fn add_static_peer(&self, addr: SocketAddr) -> Result<(), ServiceStopped> {
         self.tell(Command::AddStaticPeer(addr)).await
+    }
+
+    /// Takes back [`Self::add_static_peer`], e.g. when the peer's name resolves to another
+    /// address now.
+    pub async fn remove_static_peer(&self, addr: SocketAddr) -> Result<(), ServiceStopped> {
+        self.tell(Command::RemoveStaticPeer(addr)).await
     }
 
     pub async fn tip(&self) -> Result<ChainTip, ServiceStopped> {
@@ -398,6 +423,20 @@ where
             Command::SubmitTransaction(transaction, reply) => {
                 let _ = reply.send(self.node.submit_transaction(*transaction, now));
             }
+            Command::SubmitTransactionTo(transaction, peer, reply) => {
+                let _ = reply.send(self.node.submit_transaction_to(*transaction, peer, now));
+            }
+            Command::PoolPeers(reply) => {
+                let mut peers: Vec<(PeerId, SocketAddr)> = self
+                    .node
+                    .pool_peer_ids()
+                    .into_iter()
+                    .filter_map(|peer| Some((peer, self.peers.get(&peer)?.addr)))
+                    .collect();
+                peers.sort_by_key(|(_, addr)| *addr);
+                let _ = reply.send(peers);
+            }
+            Command::RemoveStaticPeer(addr) => self.manager.remove_static_peer(addr),
             Command::RebroadcastTransaction(tx_id, reply) => {
                 let _ = reply.send(self.node.rebroadcast_transaction(tx_id));
             }

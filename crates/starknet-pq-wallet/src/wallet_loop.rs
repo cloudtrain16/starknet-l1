@@ -1,11 +1,14 @@
 //! The task that drives a [`Wallet`] against a running node: it reads the accounts from the
 //! node's state, sends payments at a steady rate, and announces again what is not included.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use starknet_pq_net::service::NodeHandle;
+use ledger_core::Transaction;
+use starknet_pq_net::service::{NodeHandle, ServiceStopped};
 use starknet_pq_p2p::node::{Placement, SubmitOutcome};
+use starknet_pq_p2p::units::PeerId;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -21,6 +24,44 @@ impl<F: FnMut(usize, u64) -> Payment + Send + 'static> PaymentSource for F {
     fn next_payment(&mut self, account: usize, nonce: u64) -> Payment {
         self(account, nonce)
     }
+}
+
+/// Which peers the wallet announces a transaction to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Routing {
+    /// Every peer that keeps a pool.
+    AllPeers,
+    /// One peer per account: the accounts are dealt out over the connected pool peers, in
+    /// address order, and an account's transactions are announced to its peer alone. The other
+    /// peers learn them from that one. When a peer connects or goes away the accounts are
+    /// dealt out again over the peers that are there.
+    OnePeerPerAccount,
+}
+
+/// The peer account `account` announces to among `peers`, the connected pool peers in address
+/// order.
+fn peer_of(account: usize, peers: &[(PeerId, SocketAddr)]) -> Option<PeerId> {
+    (!peers.is_empty()).then(|| peers[account % peers.len()].0)
+}
+
+/// Hands `transaction` of account `account` to the node and has it announced as `routing`
+/// says, also if the peers were told before.
+async fn announce(
+    handle: &NodeHandle,
+    routing: Routing,
+    account: usize,
+    transaction: Transaction,
+) -> Result<SubmitOutcome, ServiceStopped> {
+    if routing == Routing::OnePeerPerAccount
+        && let Some(peer) = peer_of(account, &handle.pool_peers().await?)
+    {
+        return handle.submit_transaction_to(transaction, peer).await;
+    }
+    let tx_id = transaction.tx_hash();
+    // The node may have dropped it; hand it over again, then announce it.
+    let outcome = handle.submit_transaction(transaction).await?;
+    handle.rebroadcast_transaction(tx_id).await?;
+    Ok(outcome)
 }
 
 /// A wallet shared between its loop and whoever reads its figures.
@@ -44,6 +85,8 @@ fn now_secs() -> u64 {
 /// reads the accounts from the node's state, announces again the transactions that are due,
 /// and sends one payment from the next account that has no transaction waiting.
 ///
+/// `routing` says which peers a transaction is announced to.
+///
 /// With no peer there is nobody to send to, so it sends nothing new; when the number of peers
 /// grows, it announces every pending transaction again, since the new peer has not heard of
 /// them.
@@ -52,6 +95,7 @@ pub fn spawn(
     wallet: SharedWallet,
     mut payments: impl PaymentSource,
     interval: Duration,
+    routing: Routing,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         info!(
@@ -88,9 +132,12 @@ pub fn spawn(
             let due = lock(&wallet).due_rebroadcasts(now);
             for transaction in due {
                 let tx_id = transaction.tx_hash();
-                // The node may have dropped it; hand it over again, then announce it.
-                if handle.submit_transaction(transaction).await.is_err()
-                    || handle.rebroadcast_transaction(tx_id).await.is_err()
+                let Some(account) = lock(&wallet).account_of(transaction.body.sender) else {
+                    continue;
+                };
+                if announce(&handle, routing, account, transaction)
+                    .await
+                    .is_err()
                 {
                     return;
                 }
@@ -129,7 +176,7 @@ pub fn spawn(
             let tx_id = transaction.tx_hash();
             let tx_nonce = transaction.body.nonce;
             lock(&wallet).record_sent(account, transaction.clone(), now);
-            match handle.submit_transaction(transaction).await {
+            match announce(&handle, routing, account, transaction).await {
                 Ok(outcome) if node_holds(outcome) => {
                     debug!(target: "wallet", account, %tx_id, ?outcome, "transaction sent");
                 }
@@ -170,10 +217,7 @@ fn lock(wallet: &SharedWallet) -> std::sync::MutexGuard<'_, Wallet> {
 }
 
 /// Reads every account's record from the node's state into the wallet.
-async fn refresh(
-    handle: &NodeHandle,
-    wallet: &SharedWallet,
-) -> Result<(), starknet_pq_net::service::ServiceStopped> {
+async fn refresh(handle: &NodeHandle, wallet: &SharedWallet) -> Result<(), ServiceStopped> {
     let addresses: Vec<_> = {
         let wallet = lock(wallet);
         (0..wallet.num_accounts())

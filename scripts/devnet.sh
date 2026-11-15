@@ -10,7 +10,8 @@
 # Environment: DIFFICULTY (expected hashes per block, default 75000000), BASE_PORT (default
 # 9000), RUN_SECS (0 = until this script is interrupted, default 0), LATE_JOINER_AFTER_SECS
 # (default 60, 0 for none), TXS_PER_MINUTE (payments the wallet sends, default 30, 0 for no
-# wallet), WALLET_PEERS (producers the wallet connects to, default 1), DATA_DIR (a directory
+# wallet), WALLET_PEERS (producers the wallet connects to, default 1), SPLIT_ACCOUNTS (1: the
+# wallet announces each account's payments to one of its producers only, default 0), DATA_DIR (a directory
 # where every process keeps its chain and state, in a subdirectory of its own, and continues
 # from them on the next run; unset = in memory, every run starts from genesis).
 set -euo pipefail
@@ -75,6 +76,9 @@ if [ "$txs_per_minute" -gt 0 ]; then
     done
     if [ -n "$data_dir" ]; then
         wallet_peers+=(--data-dir "$data_dir/wallet")
+    fi
+    if [ "${SPLIT_ACCOUNTS:-0}" = 1 ]; then
+        wallet_peers+=(--split-accounts)
     fi
     "$node_bin" wallet --listen "127.0.0.1:$((base_port + 99))" --network "$network" \
         --difficulty "$difficulty" --run-secs "$run_secs" --txs-per-minute "$txs_per_minute" \

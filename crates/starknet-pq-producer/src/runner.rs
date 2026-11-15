@@ -3,11 +3,12 @@
 //! `NodeConfig` (genesis included) are the caller's.
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, ServiceStopped, start};
 use starknet_pq_net::transport::NoSessionAuth;
@@ -32,7 +33,15 @@ pub struct RunConfig {
     pub listen: SocketAddr,
     /// Peers to dial; more arrive through them only if discovery is wired, which it is not.
     pub peers: Vec<SocketAddr>,
+    /// Peers to dial by `host:port` name. A name is resolved again every few seconds, so a peer
+    /// whose address changes (a restarted pod) is found again.
+    pub peer_names: Vec<String>,
 }
+
+/// How often a peer's name is resolved again.
+const RESOLVE_INTERVAL: Duration = Duration::from_secs(5);
+/// A warning for a name that does not resolve is repeated every this many attempts.
+const RESOLVE_WARN_EVERY: u32 = 12;
 
 /// A launched producer and the tasks around it.
 pub struct RunningProducer {
@@ -194,6 +203,9 @@ where
         service_task,
         spawn_event_log(handle.clone(), Arc::clone(&chain_watch), reward_address),
     ];
+    if !run.peer_names.is_empty() {
+        tasks.push(spawn_peer_resolver(handle.clone(), run.peer_names.clone()));
+    }
     if reward_address.is_some() {
         tasks.push(miner::spawn(
             handle.clone(),
@@ -229,6 +241,47 @@ where
         miner_stats,
         chain_watch,
         tasks,
+    })
+}
+
+/// Keeps the service's static peers on the addresses `names` resolve to now: a new address is
+/// added, one a name no longer resolves to is taken back. While a name does not resolve, its
+/// last addresses stay.
+fn spawn_peer_resolver(handle: NodeHandle, names: Vec<String>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut resolved = vec![BTreeSet::new(); names.len()];
+        let mut failures = vec![0u32; names.len()];
+        let mut ticker = tokio::time::interval(RESOLVE_INTERVAL);
+        loop {
+            ticker.tick().await;
+            for (index, name) in names.iter().enumerate() {
+                let now: BTreeSet<SocketAddr> = match tokio::net::lookup_host(name.as_str()).await {
+                    Ok(addrs) => addrs.collect(),
+                    Err(error) => {
+                        failures[index] += 1;
+                        if failures[index] == 1
+                            || failures[index].is_multiple_of(RESOLVE_WARN_EVERY)
+                        {
+                            warn!(target: "producer::peers", %name, %error, attempts = failures[index], "peer name not resolved");
+                        }
+                        continue;
+                    }
+                };
+                failures[index] = 0;
+                for gone in resolved[index].difference(&now) {
+                    if handle.remove_static_peer(*gone).await.is_err() {
+                        return;
+                    }
+                }
+                for addr in now.difference(&resolved[index]) {
+                    info!(target: "producer::peers", %name, %addr, "peer name resolved");
+                    if handle.add_static_peer(*addr).await.is_err() {
+                        return;
+                    }
+                }
+                resolved[index] = now;
+            }
+        }
     })
 }
 

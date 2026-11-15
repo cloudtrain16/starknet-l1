@@ -697,6 +697,36 @@ fn a_local_submission_is_placed_and_announced() {
 }
 
 #[test]
+fn an_originator_can_announce_its_transaction_to_one_peer_only() {
+    let mut node = new_node();
+    let (first, second, observer) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        plain_peer(&mut node, 3),
+    );
+    assert_eq!(node.pool_peer_ids(), vec![first, second]);
+    let tx = transaction(1, 0, 2, 2, 100);
+    let announce = Message::TxAnnounce(vec![tx.tx_hash()]);
+    for _ in 0..2 {
+        // The second call finds it in the pool and repeats the announcement.
+        assert_eq!(
+            node.submit_transaction_to(tx.clone(), second, NOW),
+            SubmitOutcome::Placed(Placement::Pool)
+        );
+        let actions = node.drain_actions();
+        assert_eq!(messages_to(&actions, second), vec![announce.clone()]);
+        assert!(messages_to(&actions, first).is_empty());
+    }
+    // A peer without a pool is not announced to, and a refused transaction to nobody.
+    node.submit_transaction_to(tx, observer, NOW);
+    let unfunded = transaction(1, 0, 2, 2, FUNDS);
+    node.submit_transaction_to(unfunded, first, NOW);
+    let actions = node.drain_actions();
+    assert!(messages_to(&actions, observer).is_empty());
+    assert!(messages_to(&actions, first).is_empty());
+}
+
+#[test]
 fn the_originator_can_announce_its_pool_transaction_again() {
     let mut node = new_node();
     let (first, second, observer) = (

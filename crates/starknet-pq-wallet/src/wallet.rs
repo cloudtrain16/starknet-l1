@@ -188,6 +188,13 @@ impl Wallet {
         self.accounts[account].address
     }
 
+    /// The number of the account at `address`, if it is one of the wallet's.
+    pub fn account_of(&self, address: Address) -> Option<usize> {
+        self.accounts
+            .iter()
+            .position(|account| account.address == address)
+    }
+
     /// What the node's state said about account `account` when last observed.
     pub fn record(&self, account: usize) -> &AccountRecord {
         &self.accounts[account].record
