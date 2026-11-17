@@ -19,7 +19,6 @@ use starknet_pq_wallet::wallet::WalletTimings;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::chain_params::BLOCK_INTERVAL_SECS;
 use crate::devnet_producer::DevnetStatus;
 
 /// The path a scrape asks for.
@@ -62,8 +61,10 @@ pub struct ProcessInfo {
     pub network: NetworkId,
     pub scheme: SignatureScheme,
     pub role: Role,
-    /// Expected hashes per block.
+    /// Expected hashes per block at the genesis block's target.
     pub difficulty: u64,
+    /// The network's block interval, in seconds.
+    pub block_interval_secs: u64,
     /// When the process started, in seconds since the Unix epoch.
     pub start_time_secs: u64,
 }
@@ -223,15 +224,22 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "When the process started, in seconds since the Unix epoch.",
         info.start_time_secs,
     );
+    // The tip's difficulty; the one the chain started at while the tip's header is unknown.
+    let difficulty = snapshot
+        .tip_header
+        .map_or(u128::from(info.difficulty), |tip_header| {
+            u128::MAX / tip_header.difficulty_target.0.max(1)
+        });
     out.gauge(
         "spq_difficulty_hashes",
-        "Expected hashes per block.",
-        info.difficulty,
+        "Expected hashes per block at the tip's difficulty target.",
+        difficulty,
     );
     out.gauge(
-        "spq_block_interval_assumed_seconds",
-        "The block interval the timeouts assume; the difficulty decides the real one.",
-        BLOCK_INTERVAL_SECS,
+        "spq_block_interval_target_seconds",
+        "The network's block interval: the timeouts are multiples of it, and the difficulty \
+         adjustment holds it unless the difficulty is fixed.",
+        info.block_interval_secs,
     );
 
     out.gauge("spq_chain_height", "Height of the tip.", status.height.0);

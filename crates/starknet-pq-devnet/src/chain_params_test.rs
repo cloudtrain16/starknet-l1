@@ -1,5 +1,3 @@
-use starknet_pq_p2p::rules::ConsensusRules;
-
 use super::*;
 
 fn params(network: u64, difficulty: u64) -> ChainParams {
@@ -7,6 +5,9 @@ fn params(network: u64, difficulty: u64) -> ChainParams {
         network: NetworkId(network),
         difficulty,
         scheme: SignatureScheme::MlDsa44,
+        num_funded_accounts: 32,
+        block_interval_secs: 10,
+        difficulty_period_blocks: None,
     }
 }
 
@@ -34,7 +35,7 @@ fn genesis_differs_per_network_and_carries_the_target_and_no_transactions() {
 #[test]
 fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
     let accounts = FundedAccounts::new(&params(7, 10));
-    assert_eq!(accounts.len(), NUM_FUNDED_ACCOUNTS as usize);
+    assert_eq!(accounts.len(), 32);
     assert!(!accounts.is_empty());
     let genesis = accounts.genesis_accounts();
     let addresses: std::collections::HashSet<_> =
@@ -67,25 +68,14 @@ fn seeds_have_the_length_of_every_scheme() {
     for scheme in SignatureScheme::ALL {
         let params = ChainParams {
             scheme,
+            num_funded_accounts: 32,
+            block_interval_secs: 10,
+            difficulty_period_blocks: None,
             ..params(7, 10)
         };
         assert_eq!(params.funded_seed(0).len(), scheme.seed_bytes());
         assert_ne!(params.funded_seed(0), params.funded_seed(1));
     }
-}
-
-#[test]
-fn rules_hold_the_target_the_base_price_and_the_reward_fixed() {
-    let rules = params(7, 10).rules();
-    let genesis = params(7, 10).genesis();
-    assert_eq!(rules.target, Target(u128::MAX / 10));
-    assert_eq!(rules.next_base_price(&genesis), BASE_PRICE);
-    assert_eq!(rules.block_reward(&genesis), BLOCK_REWARD);
-    let full = BlockHeader {
-        gas: BLOCK_GAS_LIMIT,
-        ..genesis
-    };
-    assert_eq!(rules.block_reward(&full), BLOCK_REWARD);
 }
 
 #[test]
@@ -121,4 +111,139 @@ fn reward_address_puts_the_id_in_the_last_bytes() {
         reward_address(0x0102_0304_0506_0708).to_string(),
         "0000000000000000000000000000000000000000000000000102030405060708"
     );
+}
+
+#[test]
+fn the_number_of_funded_accounts_is_the_network_s_and_keeps_each_account() {
+    let with_accounts = |num_funded_accounts: u64| {
+        FundedAccounts::new(&ChainParams {
+            num_funded_accounts,
+            ..params(7, 10)
+        })
+    };
+    let few = with_accounts(2);
+    let default = with_accounts(32);
+    // More accounts than any machine has cores, and not a multiple of their number.
+    let many = with_accounts(301);
+    assert_eq!((few.len(), default.len(), many.len()), (2, 32, 301));
+    // Account `index` is the same account in each, in the same place.
+    for index in 0..2 {
+        assert_eq!(few.address(index), many.address(index));
+    }
+    for index in 0..32 {
+        assert_eq!(default.address(index), many.address(index));
+    }
+    let addresses: std::collections::HashSet<_> =
+        (0..301).map(|index| many.address(index)).collect();
+    assert_eq!(addresses.len(), 301);
+    // Each is the key of its own seed, whichever thread derived it.
+    let params = ChainParams {
+        num_funded_accounts: 301,
+        ..params(7, 10)
+    };
+    for index in [0, 1, 150, 299, 300] {
+        let key = SigningKey::from_seed(params.scheme, &params.funded_seed(index)).unwrap();
+        assert_eq!(many.address(index as usize), key.address());
+    }
+}
+
+#[test]
+fn the_timeouts_are_multiples_of_the_block_interval() {
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let minute_blocks = ChainParams {
+        block_interval_secs: 60,
+        ..params(7, 10)
+    };
+    let config = minute_blocks.node_config(accounts.genesis_accounts(), true, None);
+    assert_eq!(config.validate(), Ok(()));
+    assert_eq!(config.block_interval_secs, 60);
+    assert_eq!(config.waiting_limits.ttl_secs, 180);
+    assert_eq!(config.pending_forget_intervals, 6);
+    let default = params(7, 10).node_config(accounts.genesis_accounts(), true, None);
+    assert_eq!(default.block_interval_secs, 10);
+    assert_eq!(default.waiting_limits.ttl_secs, 30);
+}
+
+#[test]
+fn a_stored_chain_is_bound_to_its_difficulty_adjustment() {
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let config = params(7, 10).node_config(accounts.genesis_accounts(), true, None);
+    let fixed = network_params(&config, None);
+    // A chain of a fixed difficulty is bound as before there was an adjustment.
+    assert!(fixed.starts_with(&format!(
+        "genesis={} scheme=ML-DSA-44 genesis-accounts=",
+        config.genesis.hash()
+    )));
+    assert!(!fixed.contains("difficulty-period-blocks"));
+    let adjustment = |block_interval_secs, period_blocks| {
+        Some(DifficultyAdjustment {
+            block_interval_secs,
+            period_blocks,
+        })
+    };
+    let minute = network_params(&config, adjustment(60, 60));
+    assert_eq!(
+        minute,
+        format!("{fixed} block-interval-secs=60 difficulty-period-blocks=60")
+    );
+    // Another interval or another period is another network.
+    assert_ne!(network_params(&config, adjustment(180, 60)), minute);
+    assert_ne!(network_params(&config, adjustment(60, 30)), minute);
+    // So is another number of funded accounts.
+    let more_accounts = FundedAccounts::new(&ChainParams {
+        num_funded_accounts: 33,
+        ..params(7, 10)
+    });
+    let more = params(7, 10).node_config(more_accounts.genesis_accounts(), true, None);
+    assert_ne!(network_params(&more, None), fixed);
+}
+
+#[test]
+fn the_rules_are_the_network_s_target_adjustment_base_price_and_reward() {
+    let fixed = params(7, 10);
+    assert_eq!(fixed.difficulty_adjustment(), None);
+    assert_eq!(
+        fixed.rules(),
+        DevnetRules {
+            start_target: Target(u128::MAX / 10),
+            difficulty_adjustment: None,
+            base_price: BasePriceRule::constant(BASE_PRICE),
+            reward: BLOCK_REWARD,
+        }
+    );
+    let adjusted = ChainParams {
+        block_interval_secs: 60,
+        difficulty_period_blocks: Some(DIFFICULTY_PERIOD_BLOCKS),
+        ..fixed
+    };
+    let adjustment = DifficultyAdjustment {
+        block_interval_secs: 60,
+        period_blocks: 60,
+    };
+    assert_eq!(adjusted.difficulty_adjustment(), Some(adjustment));
+    assert_eq!(
+        adjusted.rules(),
+        DevnetRules {
+            difficulty_adjustment: Some(adjustment),
+            ..fixed.rules()
+        }
+    );
+}
+
+#[test]
+fn a_transaction_stays_in_the_pool_an_hour_or_sixty_intervals() {
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let pool_ttl = |block_interval_secs: u64| {
+        ChainParams {
+            block_interval_secs,
+            ..params(7, 10)
+        }
+        .node_config(accounts.genesis_accounts(), true, None)
+        .pool_tx_ttl_secs
+    };
+    assert_eq!(pool_ttl(10), 3_600);
+    assert_eq!(pool_ttl(60), 3_600);
+    assert_eq!(pool_ttl(61), 3_660);
+    assert_eq!(pool_ttl(600), 36_000);
+    assert_eq!(pool_ttl(86_400), 5_184_000);
 }

@@ -9,6 +9,9 @@ fn accounts() -> Arc<FundedAccounts> {
         network: NetworkId(7),
         difficulty: 1,
         scheme: SignatureScheme::MlDsa44,
+        num_funded_accounts: 32,
+        block_interval_secs: 10,
+        difficulty_period_blocks: None,
     }))
 }
 

@@ -26,6 +26,9 @@ const PARAMS: ChainParams = ChainParams {
     difficulty: 100_000,
     // The fastest scheme to sign with.
     scheme: SignatureScheme::MlDsa44,
+    num_funded_accounts: 32,
+    block_interval_secs: 10,
+    difficulty_period_blocks: None,
 };
 
 /// A node that keeps a pool and does not mine or pay, on `data_dir` if given.
@@ -37,7 +40,7 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id: None,
-        txs_per_minute: 0,
+        payment_interval: None,
         split_accounts: false,
         seed: 1,
         data_dir: data_dir.map(Path::to_path_buf),
@@ -58,7 +61,7 @@ fn producer_config(data_dir: &Path) -> DevnetConfig {
 fn wallet_config(producer: SocketAddr, data_dir: &Path) -> DevnetConfig {
     DevnetConfig {
         relay_txs: false,
-        txs_per_minute: 600,
+        payment_interval: Some(Duration::from_millis(100)),
         ..config(vec![producer], Some(data_dir))
     }
 }
@@ -215,7 +218,36 @@ async fn a_restarted_producer_continues_from_its_stored_tip_and_state() {
         panic!("a data directory of another signature scheme was accepted");
     };
     assert!(error.to_string().contains("other parameters"), "{error}");
-    // Neither refusal changed what the directory is bound to.
+    // And to the rule its targets follow: this chain's difficulty is fixed, and a run that
+    // adjusts it would reject the chain's own blocks after the first period.
+    let adjusted = DevnetConfig {
+        params: ChainParams {
+            difficulty_period_blocks: Some(60),
+            ..PARAMS
+        },
+        ..config(vec![], Some(&producer_dir))
+    };
+    let Err(error) = launch(&adjusted).await else {
+        panic!("a data directory of a fixed difficulty was accepted by a run that adjusts it");
+    };
+    assert!(error.to_string().contains("other parameters"), "{error}");
+    assert!(
+        error.to_string().contains("difficulty-period-blocks=60"),
+        "{error}"
+    );
+    // And to the accounts its state started with.
+    let more_accounts = DevnetConfig {
+        params: ChainParams {
+            num_funded_accounts: 33,
+            ..PARAMS
+        },
+        ..config(vec![], Some(&producer_dir))
+    };
+    let Err(error) = launch(&more_accounts).await else {
+        panic!("a data directory of other funded accounts was accepted");
+    };
+    assert!(error.to_string().contains("other parameters"), "{error}");
+    // None of the refusals changed what the directory is bound to.
     launch(&config(vec![], Some(&producer_dir)))
         .await
         .unwrap()
@@ -277,7 +309,7 @@ async fn a_producer_restarted_while_another_mines_catches_up_and_mines_again() {
     let running_addr = running.handle().local_addr().unwrap();
     let wallet = launch(&DevnetConfig {
         relay_txs: false,
-        txs_per_minute: 600,
+        payment_interval: Some(Duration::from_millis(100)),
         ..config(vec![running_addr], None)
     })
     .await

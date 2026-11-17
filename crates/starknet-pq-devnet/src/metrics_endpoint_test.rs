@@ -18,6 +18,7 @@ fn info(role: Role) -> ProcessInfo {
         scheme: SignatureScheme::SlhBlake2s128s,
         role,
         difficulty: 75_000_000,
+        block_interval_secs: 180,
         start_time_secs: 1_794_750_000,
     }
 }
@@ -191,7 +192,8 @@ fn tip_header() -> BlockHeader {
         base_price: 15,
         reward_address: Address::default(),
         timestamp: 1_794_753_000,
-        difficulty_target: Target::EASIEST,
+        // 300 million expected hashes: four times where the chain started.
+        difficulty_target: Target(u128::MAX / 300_000_000),
         nonce: 0,
     }
 }
@@ -217,8 +219,8 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
     let mut expected: Vec<String> = [
         "spq_info{network=\"7\",scheme=\"SLH-BLAKE2s-128s\",role=\"producer\"} 1",
         "spq_process_start_time_seconds 1794750000",
-        "spq_difficulty_hashes 75000000",
-        "spq_block_interval_assumed_seconds 10",
+        "spq_difficulty_hashes 300000000",
+        "spq_block_interval_target_seconds 180",
         "spq_chain_height 30",
         "spq_chain_tip_hash_prefix 4328719365",
         "spq_chain_tip_timestamp_seconds 1794753000",
@@ -403,6 +405,8 @@ fn a_wallet_adds_its_figures_and_a_missing_tip_header_drops_its_three() {
     assert!(wallet_samples.contains(&"spq_wallet_signing_seconds_sum 0.09".to_string()));
     // Without a wallet there are no wallet timings either.
     assert!(!render(&info(Role::Producer), &snapshot(None, None)).contains("spq_wallet_"));
+    // Without the tip's header, the difficulty is the one the chain started at.
+    assert!(exposition.contains("\nspq_difficulty_hashes 75000000\n"));
     assert!(!exposition.contains("spq_chain_tip_timestamp_seconds"));
     assert!(!exposition.contains("spq_chain_tip_base_price"));
     assert!(!exposition.contains("spq_chain_tip_gas"));

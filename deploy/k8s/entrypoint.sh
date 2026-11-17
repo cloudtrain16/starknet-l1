@@ -9,7 +9,13 @@
 #   ROLE              producer | wallet
 #   POD_NAME          (producer) the pod's name; its ordinal + 1 is the producer number
 #   PRODUCERS         number of producers in the network
-#   NETWORK, DIFFICULTY, SCHEME   the network's parameters, the same in every process
+#   NETWORK, SCHEME   the network's id and signature scheme, the same in every process
+#   BLOCK_INTERVAL_SECS  the block interval the network holds (default 10), the same in every
+#                     process: the difficulty is adjusted to it
+#   DIFFICULTY        expected hashes per block at the start (default: the binary's), the
+#                     same in every process; the adjustment corrects it
+#   FUNDED_ACCOUNTS   accounts the genesis state funds (default: the binary's, 256), the same
+#                     in every process
 #   PRODUCER_PREFIX   the producers' StatefulSet name (default producer)
 #   PEER_DOMAIN       the producers' headless Service (default producers)
 #   PORT              the port every process listens on (default 9000)
@@ -17,7 +23,7 @@
 #   STATUS_SECS       seconds between status lines (default 30)
 #   METRICS_PORT      the port that answers GET /metrics for Prometheus (default 9464); 0 for
 #                     no metrics endpoint
-#   TXS_PER_MINUTE    (wallet) payments per minute (default 30)
+#   TXS_PER_BLOCK     (wallet) payments per block interval (default 5)
 #   SPLIT_ACCOUNTS    (wallet) true: each account's payments go to one producer (default true)
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
 set -euo pipefail
@@ -25,14 +31,20 @@ set -euo pipefail
 role=${ROLE:?ROLE must be producer or wallet}
 producers=${PRODUCERS:?PRODUCERS must be the number of producers}
 network=${NETWORK:?NETWORK must be the network id}
-difficulty=${DIFFICULTY:?DIFFICULTY must be the expected hashes per block}
 scheme=${SCHEME:?SCHEME must be the signature scheme}
 prefix=${PRODUCER_PREFIX:-producer}
 domain=${PEER_DOMAIN:-producers}
 port=${PORT:-9000}
 
-args=(--listen "0.0.0.0:$port" --network "$network" --difficulty "$difficulty"
-    --scheme "$scheme" --data-dir "${DATA_DIR:-/data}" --status-secs "${STATUS_SECS:-30}")
+args=(--listen "0.0.0.0:$port" --network "$network" --scheme "$scheme"
+    --block-interval-secs "${BLOCK_INTERVAL_SECS:-10}"
+    --data-dir "${DATA_DIR:-/data}" --status-secs "${STATUS_SECS:-30}")
+if [ -n "${DIFFICULTY:-}" ]; then
+    args+=(--difficulty "$DIFFICULTY")
+fi
+if [ -n "${FUNDED_ACCOUNTS:-}" ]; then
+    args+=(--funded-accounts "$FUNDED_ACCOUNTS")
+fi
 
 metrics_port=${METRICS_PORT:-9464}
 if [ "$metrics_port" != 0 ]; then
@@ -59,7 +71,13 @@ producer)
     ;;
 wallet)
     command=wallet
-    args+=(--txs-per-minute "${TXS_PER_MINUTE:-30}")
+    # A configuration from before payments were counted per block would otherwise run at
+    # the default pace without a word.
+    if [ -n "${TXS_PER_MINUTE:-}" ]; then
+        echo "TXS_PER_MINUTE is no longer read: set TXS_PER_BLOCK, the payments per block interval" >&2
+        exit 1
+    fi
+    args+=(--txs-per-block "${TXS_PER_BLOCK:-5}")
     if [ "${SPLIT_ACCOUNTS:-true}" = true ]; then
         args+=(--split-accounts)
     fi

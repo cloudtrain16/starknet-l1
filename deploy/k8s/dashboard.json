@@ -46,7 +46,7 @@
         "height": 40,
         "widget": {
           "text": {
-            "content": "Each process (producer-0, producer-1, producer-2, wallet-0) follows the chain itself, so most panels show one line per process. A healthy network has every process on the same tip, a block every interval or so, and the wallet's payments confirmed about as fast as it sends them.\n\n**Network at a glance**\n- **Chain height**: the highest block number any process has.\n- **Distinct chain tips**: how many different chain tips (latest blocks) the processes are on. 1 means all agree; 2 for a few seconds around a new block is normal, because the pods are scraped a few seconds apart. Staying above 1 means a fork or a stuck process.\n- **Height gap between processes**: how many blocks the furthest-behind process trails the furthest-ahead one.\n- **Time since the last block**: seconds since the newest tip's timestamp. Red above 2 minutes.\n- **Processes reporting**: how many processes Prometheus is scraping; 4 when all are up.\n- **Wallet payments waiting**: payments the wallet sent that no block includes yet.\n\n**Chain**\n- **Chain height per process**: the lines should lie on top of each other.\n- **Time between blocks**: median and 95th percentile of the gap between a block's timestamp and its parent's, against the interval the timeouts assume.\n- **Transactions added to the chain per second**: included minus reverted by reorgs.\n- **Blocks added per minute**: how fast the chain grows.\n- **Mean gas per block**: the gas the chain gained divided by the blocks it gained, over 10 minutes.\n- **Blocks undone by reorgs**: blocks taken off the chain because another branch won.\n\n**Mining** (producers only)\n- **Hash rate**: proof-of-work hashes per second. Equal rates mean equal chances; one far below the others is short of CPU.\n- **Chain blocks mined by each producer**: of the blocks on the chain now, how many each producer mined, since genesis.\n- **Share of blocks vs share of hash rate**: each producer's share of the blocks added to the chain in the last hour, next to its share of the hashes computed. The two should be close; a producer that wins well below its hash share finds blocks late or hears of new ones late. Over an hour (about 100 blocks) a few points either way is chance.\n\n**Transactions**\n- **Transactions in each pool**: transactions waiting to go into a block, per process. The pools should be close; a process far apart is not getting relayed transactions.\n- **Wallet payments sent and confirmed**: the two lines should track each other.\n- **Time from payment to inclusion**: from the wallet sending a payment to first seeing it in a block.\n- **What happened to arriving transactions**: pooled (accepted into the pool), waiting (valid, but another transaction holds its sender and nonce in the pool; kept for a while in case another producer includes it), refused (neither).\n- **Wallet rebroadcasts and reverted payments**: payments announced again because they were not included in time, and confirmed payments a reorg undid.\n- **Invalid signatures and blocks**: should stay at zero.\n\n**Peer-to-peer**\n- **Connected peers**: each process should see the other three.\n- **Bytes and messages sent, by message type**: what the processes say to each other (Txs carries transactions, BlockAnnounce new blocks, and so on).\n\n**Post-quantum cost**: what the post-quantum signature scheme costs.\n- **Time to sign a payment**: on the wallet.\n- **Time to verify a received transaction**: handling time of transaction messages per verified signature, on the producers. Mostly signature verification.\n- **Bytes received per transaction**: on the producers; mostly the signature.\n- **Share of sent bytes that are transactions**: how much of the traffic is transactions rather than blocks and control messages.\n- **Time spent handling messages, by type**: seconds of handling per second, all processes together.\n- **Signatures verified per second**: per process.\n\n**Resources** (namespace starknet-pq; CPU, memory and restarts from GKE, database size from the processes)\n- **CPU cores used**: a producer keeps one core busy mining.\n- **Memory used**: the limit is 2 GiB.\n- **Database file size**: each pod's volume is 20 GiB.\n- **Container restarts**: should stay flat.",
+            "content": "Each process (producer-0, producer-1, producer-2, wallet-0) follows the chain itself, so most panels show one line per process. A healthy network has every process on the same tip, a block about every block interval, and the wallet's payments confirmed about as fast as it sends them.\n\n**Network at a glance**\n- **Chain height**: the highest block number any process has.\n- **Distinct chain tips**: how many different chain tips (latest blocks) the processes are on. 1 means all agree; 2 for a few seconds around a new block is normal, because the pods are scraped a few seconds apart. Staying above 1 means a fork or a stuck process.\n- **Height gap between processes**: how many blocks the furthest-behind process trails the furthest-ahead one.\n- **Time since the last block**: seconds since the newest tip's timestamp. Red above 5 minutes: with blocks a minute apart on average, a gap that long is rare.\n- **Processes reporting**: how many processes Prometheus is scraping; 4 when all are up.\n- **Wallet payments waiting**: payments the wallet sent that no block includes yet.\n\n**Chain**\n- **Chain height per process**: the lines should lie on top of each other.\n- **Time between blocks**: mean, median and 95th percentile of the gap between a block's timestamp and its parent's, against the network's block interval (target). The difficulty adjustment holds the mean a little above the target (61 seconds for a minute); block times are spread out, so the median sits at about 0.7 of it and the 95th percentile at about 3 times it.\n- **Transactions added to the chain per second**: included minus reverted by reorgs.\n- **Blocks added per minute**: how fast the chain grows.\n- **Mean gas per block**: the gas the chain gained divided by the blocks it gained, over 10 minutes.\n- **Blocks undone by reorgs**: blocks taken off the chain because another branch won.\n\n**Mining** (producers only)\n- **Hash rate**: proof-of-work hashes per second. Equal rates mean equal chances; one far below the others is short of CPU.\n- **Chain blocks mined by each producer**: of the blocks on the chain now, how many each producer mined, since genesis.\n- **Share of blocks vs share of hash rate**: each producer's share of the blocks added to the chain in the last hour, next to its share of the hashes computed. The two should be close; a producer that wins well below its hash share finds blocks late or hears of new ones late. Over an hour (about 60 blocks at a minute a block) several points either way is chance.\n- **Difficulty**: expected hashes per block at the tip. It changes once every 60 blocks, by the ratio of the time those blocks took to the time they should have taken (at most 4 times either way), so a step up follows a period of fast blocks and a step down a period of slow ones.\n\n**Transactions**\n- **Transactions in each pool**: transactions waiting to go into a block, per process. The pools should be close; a process far apart is not getting relayed transactions.\n- **Wallet payments sent and confirmed**: the two lines should track each other.\n- **Time from payment to inclusion**: from the wallet sending a payment to first seeing it in a block.\n- **What happened to arriving transactions**: pooled (accepted into the pool), waiting (valid, but another transaction holds its sender and nonce in the pool; kept for a while in case another producer includes it), refused (neither).\n- **Wallet rebroadcasts and reverted payments**: payments announced again because they were not included in time, and confirmed payments a reorg undid.\n- **Invalid signatures and blocks**: should stay at zero.\n\n**Peer-to-peer**\n- **Connected peers**: each process should see the other three.\n- **Bytes and messages sent, by message type**: what the processes say to each other (Txs carries transactions, BlockAnnounce new blocks, and so on).\n\n**Post-quantum cost**: what the post-quantum signature scheme costs.\n- **Time to sign a payment**: on the wallet.\n- **Time to verify a received transaction**: handling time of transaction messages per verified signature, on the producers. Mostly signature verification.\n- **Bytes received per transaction**: on the producers; mostly the signature.\n- **Share of sent bytes that are transactions**: how much of the traffic is transactions rather than blocks and control messages.\n- **Time spent handling messages, by type**: seconds of handling per second, all processes together.\n- **Signatures verified per second**: per process.\n\n**Resources** (namespace starknet-pq; CPU, memory and restarts from GKE, database size from the processes)\n- **CPU cores used**: a producer keeps one core busy mining.\n- **Memory used**: the limit is 2 GiB.\n- **Database file size**: each pod's volume is 20 GiB.\n- **Container restarts**: should stay flat.",
             "format": "MARKDOWN",
             "style": {}
           }
@@ -137,7 +137,7 @@
             },
             "thresholds": [
               {
-                "value": 120,
+                "value": 300,
                 "color": "RED",
                 "direction": "ABOVE"
               }
@@ -231,6 +231,15 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(spq_block_interval_seconds_sum[30m])) / sum(rate(spq_block_interval_seconds_count[30m]))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "mean"
+              },
+              {
+                "timeSeriesQuery": {
                   "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_block_interval_seconds_bucket[30m])))",
                   "unitOverride": "s"
                 },
@@ -249,12 +258,12 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_block_interval_assumed_seconds)",
+                  "prometheusQuery": "max(spq_block_interval_target_seconds)",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
-                "legendTemplate": "interval the timeouts assume"
+                "legendTemplate": "target"
               }
             ],
             "chartOptions": {
@@ -387,7 +396,7 @@
       },
       {
         "yPos": 88,
-        "width": 16,
+        "width": 12,
         "height": 14,
         "widget": {
           "title": "Hash rate per producer (hashes per second)",
@@ -412,9 +421,9 @@
         }
       },
       {
-        "xPos": 16,
+        "xPos": 12,
         "yPos": 88,
-        "width": 16,
+        "width": 12,
         "height": 14,
         "widget": {
           "title": "Chain blocks mined by each producer, since genesis",
@@ -439,9 +448,9 @@
         }
       },
       {
-        "xPos": 32,
+        "xPos": 24,
         "yPos": 88,
-        "width": 16,
+        "width": 12,
         "height": 14,
         "widget": {
           "title": "Share of the last hour's blocks vs share of hash rate (%)",
@@ -462,6 +471,33 @@
                 "plotType": "LINE",
                 "targetAxis": "Y1",
                 "legendTemplate": "${labels.pod} hash rate"
+              }
+            ],
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "yAxis": {
+              "scale": "LINEAR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 36,
+        "yPos": 88,
+        "width": 12,
+        "height": 14,
+        "widget": {
+          "title": "Difficulty (expected hashes per block)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(spq_difficulty_hashes)"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "difficulty"
               }
             ],
             "chartOptions": {

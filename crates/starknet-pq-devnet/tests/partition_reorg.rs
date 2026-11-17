@@ -9,9 +9,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use starknet_pq_devnet::chain_params::{
-    BLOCK_REWARD, ChainParams, FUNDED_BALANCE, NUM_FUNDED_ACCOUNTS, reward_address,
-};
+use starknet_pq_devnet::chain_params::{BLOCK_REWARD, ChainParams, FUNDED_BALANCE, reward_address};
 use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch};
 use starknet_pq_p2p::storage::AccountRecord;
 use starknet_pq_p2p::transaction::{Amount, Nonce, SignatureScheme};
@@ -33,6 +31,9 @@ const PARAMS: ChainParams = ChainParams {
     difficulty: TEST_DIFFICULTY,
     // The fastest scheme to sign with.
     scheme: SignatureScheme::MlDsa44,
+    num_funded_accounts: 32,
+    block_interval_secs: 10,
+    difficulty_period_blocks: None,
 };
 
 /// A node that keeps a pool: a producer when `producer_id` is given, a relay otherwise.
@@ -44,7 +45,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id,
-        txs_per_minute: 0,
+        payment_interval: None,
         split_accounts: false,
         seed: 2,
         status_interval: Duration::from_secs(1),
@@ -87,7 +88,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     let follower = launch(&config(vec![first_addr], None)).await.unwrap();
     let wallet = launch(&DevnetConfig {
         relay_txs: false,
-        txs_per_minute: 600,
+        payment_interval: Some(Duration::from_millis(100)),
         ..config(vec![first_addr], None)
     })
     .await
@@ -186,7 +187,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     // a sender's later ones wait behind it.
     assert!(switched_status.producer.pool_size >= 1, "{switched_status}");
     assert!(
-        switched_status.producer.pool_size <= usize::try_from(NUM_FUNDED_ACCOUNTS).unwrap(),
+        switched_status.producer.pool_size <= usize::try_from(PARAMS.num_funded_accounts).unwrap(),
         "{switched_status}"
     );
     assert_eq!(switched_status.producer.blocks_found, 0);

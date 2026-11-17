@@ -26,10 +26,13 @@ const PARAMS: ChainParams = ChainParams {
     difficulty: TEST_DIFFICULTY,
     // The fastest scheme to sign with.
     scheme: SignatureScheme::MlDsa44,
+    num_funded_accounts: 32,
+    block_interval_secs: 10,
+    difficulty_period_blocks: None,
 };
 
 /// A producer when `producer_id` is given; otherwise the network's wallet, a node that does not
-/// mine or keep a pool and sends 600 payments a minute.
+/// mine or keep a pool and sends ten payments a second.
 fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
     DevnetConfig {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -38,7 +41,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
-        txs_per_minute: if producer_id.is_some() { 0 } else { 600 },
+        payment_interval: producer_id.is_none().then_some(Duration::from_millis(100)),
         // Each account's payments go to one of the wallet's two producers only.
         split_accounts: producer_id.is_none(),
         seed: 1,

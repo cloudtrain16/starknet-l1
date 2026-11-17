@@ -26,10 +26,9 @@ use tokio::sync::{MutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::chain_params::{
-    BLOCK_INTERVAL_SECS, ChainParams, FundedAccounts, network_params, reward_address,
-};
-use crate::fake_payments::{FakePayments, MAX_TXS_PER_MINUTE};
+use crate::chain_params::{ChainParams, FundedAccounts, network_params, reward_address};
+use crate::difficulty_adjustment::DifficultyAdjustment;
+use crate::fake_payments::{FakePayments, MIN_PAYMENT_INTERVAL};
 use crate::metrics_endpoint::{
     MAX_CONCURRENT_SCRAPES, MetricsSnapshot, ProcessInfo, Role, answer_scrape, render,
 };
@@ -57,9 +56,9 @@ pub struct DevnetConfig {
     pub relay_txs: bool,
     /// The producer's number, which its reward address is made from; `None` to not mine.
     pub producer_id: Option<u64>,
-    /// Payments the process's wallet sends per minute, from the accounts the genesis funds; 0
-    /// for no wallet.
-    pub txs_per_minute: u64,
+    /// The time between two payments the process's wallet sends, from the accounts the genesis
+    /// funds, [`MIN_PAYMENT_INTERVAL`] at least; `None` for no wallet.
+    pub payment_interval: Option<Duration>,
     /// Whether the wallet announces each account's payments to one producer only, the accounts
     /// dealt out over the producers it is connected to; otherwise to all of them.
     pub split_accounts: bool,
@@ -111,10 +110,11 @@ impl fmt::Display for DevnetStatus {
 ///
 /// See [`launch_producer`]. With a data directory also: the directory or its database file
 /// could not be created or opened, another process holds the file, or the file holds the chain
-/// of a network with another genesis block, signature scheme or funded accounts.
+/// of a network with another genesis block, signature scheme, funded accounts or difficulty
+/// adjustment.
 pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
     let params = config.params;
-    let with_wallet = config.txs_per_minute > 0;
+    let with_wallet = config.payment_interval.is_some();
     // Deriving the keys takes a moment under the hash-based schemes.
     let accounts = tokio::task::spawn_blocking(move || FundedAccounts::new(&params))
         .await
@@ -137,33 +137,39 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
     let producer = match &config.data_dir {
         None => launch_producer(node_config, rules, &run).await?,
         Some(data_dir) => {
-            let storage = open_storage(data_dir, &node_config)?;
+            let storage = open_storage(
+                data_dir,
+                &node_config,
+                config.params.difficulty_adjustment(),
+            )?;
             launch_on_storage(node_config, storage, rules, &run).await?
         }
     };
-    let wallet = wallet_keys.map(|keys| {
-        let wallet: SharedWallet = Arc::new(Mutex::new(Wallet::new(
-            keys,
-            WalletConfig {
-                rebroadcast_after_secs: REBROADCAST_AFTER_INTERVALS * BLOCK_INTERVAL_SECS,
-                keep_nonces: WALLET_KEEP_NONCES,
-            },
-        )));
-        let payments = FakePayments::new(Arc::clone(&accounts), config.seed);
-        let txs_per_minute = config.txs_per_minute.clamp(1, MAX_TXS_PER_MINUTE);
-        let task = wallet_loop::spawn(
-            producer.handle.clone(),
-            Arc::clone(&wallet),
-            move |account, nonce| payments.payment(account, nonce),
-            Duration::from_millis(60_000 / txs_per_minute),
-            if config.split_accounts {
-                Routing::OnePeerPerAccount
-            } else {
-                Routing::AllPeers
-            },
-        );
-        (wallet, task)
-    });
+    let wallet = wallet_keys
+        .zip(config.payment_interval)
+        .map(|(keys, payment_interval)| {
+            let wallet: SharedWallet = Arc::new(Mutex::new(Wallet::new(
+                keys,
+                WalletConfig {
+                    rebroadcast_after_secs: REBROADCAST_AFTER_INTERVALS
+                        .saturating_mul(params.block_interval_secs),
+                    keep_nonces: WALLET_KEEP_NONCES,
+                },
+            )));
+            let payments = FakePayments::new(Arc::clone(&accounts), config.seed);
+            let task = wallet_loop::spawn(
+                producer.handle.clone(),
+                Arc::clone(&wallet),
+                move |account, nonce| payments.payment(account, nonce),
+                payment_interval.max(MIN_PAYMENT_INTERVAL),
+                if config.split_accounts {
+                    Routing::OnePeerPerAccount
+                } else {
+                    Routing::AllPeers
+                },
+            );
+            (wallet, task)
+        });
     Ok(DevnetProducer {
         producer,
         accounts,
@@ -181,8 +187,14 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
 ///
 /// The directory or the file could not be created or opened, another process holds the file,
 /// or the file holds the chain of a network with another genesis block (another `--network` or
-/// `--difficulty`), signature scheme (`--scheme`) or funded accounts.
-fn open_storage(data_dir: &Path, node_config: &NodeConfig) -> io::Result<RedbStorage> {
+/// `--difficulty`), signature scheme (`--scheme`), funded accounts (`--funded-accounts`) or
+/// difficulty adjustment (`--block-interval-secs` with an adjustment, `--fixed-difficulty`
+/// without).
+fn open_storage(
+    data_dir: &Path,
+    node_config: &NodeConfig,
+    difficulty_adjustment: Option<DifficultyAdjustment>,
+) -> io::Result<RedbStorage> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(STORAGE_FILE_NAME);
     let mut storage = RedbStorage::open(&path)
@@ -208,7 +220,7 @@ fn open_storage(data_dir: &Path, node_config: &NodeConfig) -> io::Result<RedbSto
     }
     // The genesis block does not say which signature scheme the accounts use or which
     // accounts the state started with.
-    let params = network_params(node_config);
+    let params = network_params(node_config, difficulty_adjustment);
     storage
         .bind_to_network(params.as_bytes())
         .map_err(|other| {
@@ -297,7 +309,7 @@ impl DevnetProducer {
 
 /// What `config` makes of the process, for its metrics.
 fn process_info(config: &DevnetConfig) -> ProcessInfo {
-    let role = if config.txs_per_minute > 0 {
+    let role = if config.payment_interval.is_some() {
         Role::Wallet
     } else if config.producer_id.is_some() {
         Role::Producer
@@ -309,6 +321,7 @@ fn process_info(config: &DevnetConfig) -> ProcessInfo {
         scheme: config.params.scheme,
         role,
         difficulty: config.params.difficulty,
+        block_interval_secs: config.params.block_interval_secs,
         start_time_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs()),

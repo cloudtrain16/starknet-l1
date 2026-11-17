@@ -1,20 +1,43 @@
 # The network's parameters. Every process must run with the same values, so they live in one
 # place. PRODUCERS must equal the `replicas` of the producer StatefulSet (producers.yaml).
+#
+# Two of them are what to tune: BLOCK_INTERVAL_SECS and TXS_PER_BLOCK. A devnet deployed
+# before the difficulty was adjusted cannot continue under this file: start over. A change to
+# BLOCK_INTERVAL_SECS, DIFFICULTY, SCHEME, NETWORK or FUNDED_ACCOUNTS makes another chain: the
+# volumes of the old one refuse it (README, "Start over"). TXS_PER_BLOCK and SPLIT_ACCOUNTS
+# need only a restart of the wallet.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: spq-network
 data:
   NETWORK: "1"
-  # Expected hashes per block: about producers × (hashes per second of one producer) × the
-  # block interval wanted in seconds. Read the hash rate off a producer's status line.
-  DIFFICULTY: "75000000"
+  # The block interval. Every 60 blocks the difficulty is set again from the time they took,
+  # so as to hold it whatever the producers' hash rate; the pool's and the wallet's timeouts
+  # are multiples of it.
+  BLOCK_INTERVAL_SECS: "60"
+  # Expected hashes per block at the start: about (hashes per second of all the producers
+  # together) × BLOCK_INTERVAL_SECS. It only decides the pace of the first hour: the
+  # adjustment corrects it, four times per period at most. This value is a minute a block at
+  # 1.9 million hashes per second for the three producers together, which is what a block
+  # every 40 seconds at a difficulty of 75,000,000 came to on dev-01 on 2026-11-17.
+  DIFFICULTY: "112500000"
+  # Accounts the genesis state funds and the wallet pays from, 2 to 1024 (256 if unset). A
+  # block holds at most one payment per account, and block times are spread out, so the
+  # accounts must cover the payments of a block that takes several intervals: 512 cover
+  # 3.6 intervals of 141 payments. Every pod derives their keys before it listens, about 45
+  # ms of one core each under SLH-BLAKE2s-128s.
+  FUNDED_ACCOUNTS: "512"
   SCHEME: SLH-BLAKE2s-128s
   PRODUCERS: "3"
   PORT: "9000"
   STATUS_SECS: "30"
   # Where each pod answers GET /metrics; keep equal to the `metrics` container port.
   METRICS_PORT: "9464"
-  # Wallet only.
-  TXS_PER_MINUTE: "30"
+  # Wallet only: payments per block interval, spread evenly over it. A block has room for
+  # about 565 payments (30 million gas at about 53,000 each), so 141 is a quarter of it. The
+  # blocks come out a little under that: in a block that takes longer than FUNDED_ACCOUNTS
+  # cover, the wallet runs out of accounts free to pay, and it signs one payment at a time,
+  # about 0.4 seconds each, which 141 a minute nearly fills.
+  TXS_PER_BLOCK: "141"
   SPLIT_ACCOUNTS: "true"

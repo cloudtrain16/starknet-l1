@@ -4,6 +4,7 @@
 //! fabricated payments; they are not protocol values.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use starknet_pq_p2p::transaction::{Amount, Transfer, Transfers};
 use starknet_pq_wallet::wallet::Payment;
@@ -17,8 +18,8 @@ pub const MAX_FAKE_PRIORITY: u64 = 20;
 /// The highest base price a fabricated payment can be included at with its whole priority
 /// paid: twice the devnet's constant one. Its `price` is this plus its priority.
 pub const FAKE_MAX_BASE_PRICE: u128 = 2 * BASE_PRICE as u128;
-/// Transactions per minute, at most: one every 10 ms.
-pub const MAX_TXS_PER_MINUTE: u64 = 6_000;
+/// The least time between two payments of a wallet: 6000 a minute.
+pub const MIN_PAYMENT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A deterministic source of fabricated payments: the payment of an account at a nonce is a
 /// function of the seed, the account and the nonce.

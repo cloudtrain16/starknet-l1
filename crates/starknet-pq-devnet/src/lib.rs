@@ -4,9 +4,13 @@
 //! network adds around it, none of which belongs in a real block producer:
 //!
 //! - [`chain_params`]: the genesis, `NodeConfig` and consensus rules every producer of a
-//!   devnet derives from its network id, difficulty and signature scheme. Shortcuts: a fixed
-//!   difficulty target; a constant base price; a genesis state that funds a set of accounts
-//!   whose keys anyone can derive.
+//!   devnet derives from its network id, block interval, starting difficulty, signature
+//!   scheme and number of funded accounts. Shortcuts: a constant base price; a genesis state
+//!   that funds a set of accounts whose keys anyone can derive.
+//! - [`difficulty_adjustment`]: the target set again once per period of blocks from the time
+//!   the period took, as in Bitcoin, so that the network holds its block interval. A
+//!   shortcut too: it trusts header timestamps, which no rule checks yet.
+//! - [`devnet_rules`]: the consensus rules made of the above.
 //! - [`fake_payments`]: fabricated payments between the funded accounts, which the devnet's
 //!   wallet signs and sends in place of real users.
 //! - [`devnet_producer`]: the block producer library composed with the above, or a wallet's
@@ -22,5 +26,7 @@
 pub mod chain_params;
 pub mod cli;
 pub mod devnet_producer;
+pub mod devnet_rules;
+pub mod difficulty_adjustment;
 pub mod fake_payments;
 pub mod metrics_endpoint;

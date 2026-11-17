@@ -46,7 +46,14 @@ impl Process {
         let stderr_path = data_dir.with_extension(format!("{run}.log"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_spq-devnet"))
             .arg(command)
-            .args(["--network", "46", "--difficulty", DIFFICULTY])
+            // Fast blocks at a low difficulty: the adjustment would slow them to seconds.
+            .args([
+                "--network",
+                "46",
+                "--difficulty",
+                DIFFICULTY,
+                "--fixed-difficulty",
+            ])
             // The fastest scheme to sign with.
             .args(["--scheme", "ML-DSA-44", "--status-secs", "1"])
             .arg("--data-dir")
@@ -203,8 +210,9 @@ fn killed_producers_come_back_from_disk_and_the_network_converges() {
         &dir("wallet"),
         0,
         &[
-            "--txs-per-minute".to_string(),
-            "600".to_string(),
+            // Ten payments a second, at the default block interval of 10 seconds.
+            "--txs-per-block".to_string(),
+            "100".to_string(),
             "--peer".to_string(),
             first_addr.to_string(),
         ],

@@ -10,12 +10,16 @@ use std::time::Duration;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
 
-use crate::chain_params::ChainParams;
+use crate::chain_params::{
+    ChainParams, DEFAULT_BLOCK_INTERVAL_SECS, DEFAULT_NUM_FUNDED_ACCOUNTS,
+    DIFFICULTY_PERIOD_BLOCKS, MAX_BLOCK_INTERVAL_SECS, MAX_FUNDED_ACCOUNTS, MIN_FUNDED_ACCOUNTS,
+};
 use crate::devnet_producer::DevnetConfig;
-use crate::fake_payments::MAX_TXS_PER_MINUTE;
+use crate::fake_payments::MIN_PAYMENT_INTERVAL;
 
-/// Expected hashes per block when `--difficulty` is not given: about 10 seconds for three
-/// producers of 2.5 million hashes per second each (one optimized thread on a 2026 laptop).
+/// Expected hashes per block at the start when `--difficulty` is not given: about 10 seconds
+/// for three producers of 2.5 million hashes per second each (one optimized thread on a 2026
+/// laptop).
 pub const DEFAULT_DIFFICULTY: u64 = 75_000_000;
 pub const DEFAULT_NETWORK: NetworkId = NetworkId(1);
 /// Hash-based, like the rest of the design.
@@ -24,17 +28,20 @@ pub const DEFAULT_SEED: u64 = 2026;
 pub const DEFAULT_STATUS_SECS: u64 = 5;
 pub const MAX_STATUS_SECS: u64 = 3_600;
 
-/// Payments a wallet sends per minute when `--txs-per-minute` is not given.
-pub const DEFAULT_WALLET_TXS_PER_MINUTE: u64 = 30;
+/// Payments a wallet sends per block interval when `--txs-per-block` is not given.
+pub const DEFAULT_WALLET_TXS_PER_BLOCK: u64 = 5;
 
 /// The usage text.
 pub const USAGE: &str = "\
 usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-dir DIR]
-                      [--difficulty N] [--scheme NAME] [--network N] [--metrics-listen ADDR]
-                      [--status-secs N] [--run-secs N] [--verbose]
-       spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-minute N] [--seed N]
-                      [--split-accounts] [--data-dir DIR] [--difficulty N] [--scheme NAME] [--network N]
+                      [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
+                      [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--status-secs N] [--run-secs N] [--verbose]
+       spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-block N] [--seed N]
+                      [--split-accounts] [--data-dir DIR] [--block-interval-secs N]
+                      [--difficulty N] [--fixed-difficulty] [--scheme NAME] [--network N]
+                      [--funded-accounts N] [--metrics-listen ADDR] [--status-secs N]
+                      [--run-secs N] [--verbose]
 
 `run` runs one block producer of a StarknetPQ development network: the real producer (relay,
 sync, templates, mining, signature verification, execution) with the devnet's parameters.
@@ -43,7 +50,8 @@ sync, templates, mining, signature verification, execution) with the devnet's pa
 keys of the accounts the genesis state funds, sends signed payments between them to the
 producers it is connected to, and tracks their balances and nonces. Run one per network.
 
-Every process of a network must be started with the same --network, --difficulty and --scheme.
+Every process of a network must be started with the same --network, --block-interval-secs,
+--difficulty, --fixed-difficulty, --scheme and --funded-accounts.
 Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
 
   --listen ADDR         address to accept peers on (default 127.0.0.1:0, a port the OS picks)
@@ -52,7 +60,9 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
                         repeatable. A peer that is not up yet is dialed again until it is
   --producer N          (run) mine, with the reward address made from N (1 or more); without
                         it the process only relays
-  --txs-per-minute N    (wallet) payments to send per minute, 1 to 6000 (default 30)
+  --txs-per-block N     (wallet) payments to send per block interval, 1 to 1024 (default 5),
+                        spread evenly over it and at most 6000 a minute. A block holds at
+                        most one payment per funded account, and about 565 by its gas
   --split-accounts      (wallet) announce each account's payments to one producer only, the
                         accounts dealt out over the connected producers; the other producers
                         learn them from that one. Without it, to all connected producers
@@ -60,10 +70,21 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --data-dir DIR        keep the chain, the state and the pool in DIR and continue from them
                         on the next run; without it they are in memory and every run starts
                         from genesis. One directory per process
-  --difficulty N        expected hashes per block, 1 or more (default 75000000)
+  --block-interval-secs N
+                        the block interval, 1 to 86400 (default 10). Every 60 blocks the
+                        difficulty is set again from the time they took, so as to hold it,
+                        and the timeouts are multiples of it
+  --difficulty N        expected hashes per block at the start, 1 or more (default 75000000).
+                        The adjustment corrects it; a value near producers x hash rate x
+                        block interval starts at the right pace
+  --fixed-difficulty    keep the difficulty at --difficulty: no adjustment. The block interval
+                        is then what the hash rate gives, and --block-interval-secs should
+                        be set to it
   --scheme NAME         signature scheme of the network's accounts: ML-DSA-44,
                         SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s (default SLH-BLAKE2s-128s)
   --network N           network id (default 1)
+  --funded-accounts N   accounts the genesis state funds and the wallet pays from, 2 to 1024
+                        (default 256). Every process derives their keys when it starts
   --metrics-listen ADDR answer GET /metrics on ADDR (ip:port) with the process's figures in
                         the Prometheus text format; without it there is no metrics endpoint.
                         Not authenticated: keep it inside the deployment
@@ -161,10 +182,13 @@ pub fn default_config() -> DevnetConfig {
             network: DEFAULT_NETWORK,
             difficulty: DEFAULT_DIFFICULTY,
             scheme: DEFAULT_SCHEME,
+            num_funded_accounts: DEFAULT_NUM_FUNDED_ACCOUNTS,
+            block_interval_secs: DEFAULT_BLOCK_INTERVAL_SECS,
+            difficulty_period_blocks: Some(DIFFICULTY_PERIOD_BLOCKS),
         },
         relay_txs: true,
         producer_id: None,
-        txs_per_minute: 0,
+        payment_interval: None,
         split_accounts: false,
         seed: DEFAULT_SEED,
         data_dir: None,
@@ -203,8 +227,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
     if wallet {
         // A wallet's node does not keep a pool of other people's transactions.
         config.relay_txs = false;
-        config.txs_per_minute = DEFAULT_WALLET_TXS_PER_MINUTE;
     }
+    let mut txs_per_block = DEFAULT_WALLET_TXS_PER_BLOCK;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if flag == "--help" || flag == "-h" {
@@ -218,6 +242,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             config.split_accounts = true;
             continue;
         }
+        if flag == "--fixed-difficulty" {
+            config.params.difficulty_period_blocks = None;
+            continue;
+        }
         // The flag is recognized before its value is read, so a stray word or an unknown
         // flag in the last position is reported as unknown, not as missing a value.
         let run_flag = match flag.as_str() {
@@ -227,8 +255,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--data-dir" => RunFlag::DataDir,
             "--difficulty" => RunFlag::Difficulty,
             "--scheme" => RunFlag::Scheme,
-            "--txs-per-minute" if wallet => RunFlag::TxsPerMinute,
+            "--txs-per-block" if wallet => RunFlag::TxsPerBlock,
             "--network" => RunFlag::Network,
+            "--funded-accounts" => RunFlag::FundedAccounts,
+            "--block-interval-secs" => RunFlag::BlockIntervalSecs,
             "--seed" if wallet => RunFlag::Seed,
             "--metrics-listen" => RunFlag::MetricsListen,
             "--status-secs" => RunFlag::StatusSecs,
@@ -258,8 +288,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
                     .find(|scheme| scheme.name().eq_ignore_ascii_case(value))
                     .ok_or_else(|| CliError::UnknownScheme(value.to_string()))?;
             }
-            RunFlag::TxsPerMinute => {
-                config.txs_per_minute = parse_in_range(flag, value, 1, MAX_TXS_PER_MINUTE)?;
+            RunFlag::TxsPerBlock => {
+                txs_per_block = parse_in_range(flag, value, 1, MAX_FUNDED_ACCOUNTS)?;
+            }
+            RunFlag::FundedAccounts => {
+                config.params.num_funded_accounts =
+                    parse_in_range(flag, value, MIN_FUNDED_ACCOUNTS, MAX_FUNDED_ACCOUNTS)?;
+            }
+            RunFlag::BlockIntervalSecs => {
+                config.params.block_interval_secs =
+                    parse_in_range(flag, value, 1, MAX_BLOCK_INTERVAL_SECS)?;
             }
             RunFlag::Network => {
                 config.params.network = NetworkId(parse_in_range(flag, value, 0, u64::MAX)?);
@@ -276,7 +314,26 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             }
         }
     }
+    if wallet {
+        // After every flag: the block interval may follow the payments on the command line.
+        config.payment_interval = Some(payment_interval(
+            txs_per_block,
+            config.params.block_interval_secs,
+        ));
+    }
     Ok(Command::Run(Box::new(config)))
+}
+
+/// The time between two payments that makes `txs_per_block` of them per block interval of
+/// `block_interval_secs` seconds, to the millisecond below and [`MIN_PAYMENT_INTERVAL`] at
+/// least.
+///
+/// # Panics
+///
+/// If `txs_per_block` is zero.
+pub fn payment_interval(txs_per_block: u64, block_interval_secs: u64) -> Duration {
+    Duration::from_millis(block_interval_secs.saturating_mul(1_000) / txs_per_block)
+        .max(MIN_PAYMENT_INTERVAL)
 }
 
 /// The flags `run` and `wallet` take with a value.
@@ -287,8 +344,10 @@ enum RunFlag {
     DataDir,
     Difficulty,
     Scheme,
-    TxsPerMinute,
+    TxsPerBlock,
     Network,
+    FundedAccounts,
+    BlockIntervalSecs,
     Seed,
     MetricsListen,
     StatusSecs,

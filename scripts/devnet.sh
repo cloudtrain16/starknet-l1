@@ -7,10 +7,11 @@
 #
 #   scripts/devnet.sh [N]
 #
-# Environment: DIFFICULTY (expected hashes per block, default 75000000), BASE_PORT (default
+# Environment: BLOCK_INTERVAL_SECS (the block interval the difficulty is adjusted to, default
+# 10), DIFFICULTY (expected hashes per block at the start, default 75000000), BASE_PORT (default
 # 9000), RUN_SECS (0 = until this script is interrupted, default 0), LATE_JOINER_AFTER_SECS
-# (default 60, 0 for none), TXS_PER_MINUTE (payments the wallet sends, default 30, 0 for no
-# wallet), WALLET_PEERS (producers the wallet connects to, default 1), SPLIT_ACCOUNTS (1: the
+# (default 60, 0 for none), TXS_PER_BLOCK (payments the wallet sends per block interval,
+# default 5, 0 for no wallet), WALLET_PEERS (producers the wallet connects to, default 1), SPLIT_ACCOUNTS (1: the
 # wallet announces each account's payments to one of its producers only, default 0), DATA_DIR (a directory
 # where every process keeps its chain and state, in a subdirectory of its own, and continues
 # from them on the next run; unset = in memory, every run starts from genesis).
@@ -21,7 +22,8 @@ difficulty=${DIFFICULTY:-75000000}
 base_port=${BASE_PORT:-9000}
 run_secs=${RUN_SECS:-0}
 late_joiner_after=${LATE_JOINER_AFTER_SECS:-60}
-txs_per_minute=${TXS_PER_MINUTE:-30}
+block_interval_secs=${BLOCK_INTERVAL_SECS:-10}
+txs_per_block=${TXS_PER_BLOCK:-5}
 data_dir=${DATA_DIR:-}
 wallet_peer_count=${WALLET_PEERS:-1}
 if [ "$wallet_peer_count" -lt 1 ] || [ "$wallet_peer_count" -gt "$count" ]; then
@@ -46,7 +48,8 @@ start_node() {
     local index=$1 producer=$2
     shift 2
     local args=(run --listen "127.0.0.1:$((base_port + index))" --network "$network" \
-        --difficulty "$difficulty" --run-secs "$run_secs")
+        --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
+        --run-secs "$run_secs")
     if [ "$producer" -gt 0 ]; then
         args+=(--producer "$producer")
     fi
@@ -69,7 +72,7 @@ for ((i = 0; i < count; i++)); do
     start_node "$i" "$((i + 1))" "${peers[@]}"
 done
 
-if [ "$txs_per_minute" -gt 0 ]; then
+if [ "$txs_per_block" -gt 0 ]; then
     wallet_peers=()
     for ((i = 0; i < wallet_peer_count; i++)); do
         wallet_peers+=(--peer "127.0.0.1:$((base_port + i))")
@@ -81,10 +84,11 @@ if [ "$txs_per_minute" -gt 0 ]; then
         wallet_peers+=(--split-accounts)
     fi
     "$node_bin" wallet --listen "127.0.0.1:$((base_port + 99))" --network "$network" \
-        --difficulty "$difficulty" --run-secs "$run_secs" --txs-per-minute "$txs_per_minute" \
+        --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
+        --run-secs "$run_secs" --txs-per-block "$txs_per_block" \
         "${wallet_peers[@]}" >devnet-logs/wallet.log 2>&1 &
     pids+=($!)
-    echo "wallet: pid ${pids[-1]} on 127.0.0.1:$((base_port + 99)), $txs_per_minute payments a minute" \
+    echo "wallet: pid ${pids[-1]} on 127.0.0.1:$((base_port + 99)), $txs_per_block payments per block" \
         "to the first $wallet_peer_count producer(s)"
 fi
 

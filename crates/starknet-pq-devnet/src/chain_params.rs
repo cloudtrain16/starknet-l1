@@ -1,4 +1,4 @@
-//! What every producer of a development network agrees on, derived from three values: the
+//! What every producer of a development network agrees on, derived from a few values: the
 //! genesis header, the genesis accounts and their keys, the `NodeConfig` and the consensus
 //! rules. Every number here is provisional.
 
@@ -10,10 +10,13 @@ use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, DomainTag, ledger_hash};
 use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::pool::PoolLimits;
-use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
+use starknet_pq_p2p::rules::BasePriceRule;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{NetworkId, ProtocolVersion, Target};
 use starknet_pq_p2p::waiting::WaitingLimits;
+
+use crate::devnet_rules::DevnetRules;
+use crate::difficulty_adjustment::DifficultyAdjustment;
 
 /// Domain tag of a funded account's key seed, `H(tag, network id, index, counter)`, so that
 /// networks differ in their genesis accounts.
@@ -25,32 +28,63 @@ pub const BASE_PRICE: u64 = 1;
 /// The reward minted per block, on top of the priority fees of its transactions.
 pub const BLOCK_REWARD: u128 = 1_000_000;
 pub const MAX_TXS_PER_BLOCK: usize = 1_024;
-/// The block interval the timeouts assume, in seconds; the difficulty decides the real one.
-pub const BLOCK_INTERVAL_SECS: u64 = 10;
+/// The block interval of a network that names none, in seconds.
+pub const DEFAULT_BLOCK_INTERVAL_SECS: u64 = 10;
+/// The longest block interval a network can have, in seconds: a day.
+pub const MAX_BLOCK_INTERVAL_SECS: u64 = 86_400;
+/// Blocks per difficulty adjustment: an hour of blocks a minute apart. Bitcoin's 2016 are two
+/// weeks of its blocks; a devnet is watched for hours.
+pub const DIFFICULTY_PERIOD_BLOCKS: u64 = 60;
 pub const GENESIS_TIMESTAMP: u64 = 1_762_000_000;
-/// Accounts the genesis state funds, so that transactions can be sent from the first block.
-pub const NUM_FUNDED_ACCOUNTS: u64 = 32;
+/// Accounts the genesis state funds when a network names no number, so that transactions can
+/// be sent from the first block.
+pub const DEFAULT_NUM_FUNDED_ACCOUNTS: u64 = 256;
+/// The fewest accounts a network funds: a payment goes from one funded account to another.
+pub const MIN_FUNDED_ACCOUNTS: u64 = 2;
+/// The most accounts a network funds: more than a block holds payments. Every process
+/// derives every key before it listens, about 45 ms of one core per key under
+/// SLH-BLAKE2s-128s, and a pod that takes minutes to listen fails its liveness probe.
+pub const MAX_FUNDED_ACCOUNTS: u64 = 1_024;
 pub const FUNDED_BALANCE: u128 = 1_000_000_000_000_000;
 pub const POOL_MAX_TXS: usize = 10_000;
 pub const POOL_MAX_BYTES: usize = 1 << 27;
+/// A transaction stays in the pool for an hour at least.
 pub const POOL_TX_TTL_SECS: u64 = 3_600;
+/// And for this many block intervals at least, so that a network of long intervals does not
+/// drop a transaction before a block is likely to take it.
+pub const POOL_TX_TTL_INTERVALS: u64 = 60;
 pub const REPLACE_BUMP_PERCENT: u64 = 10;
 pub const WAITING_MAX_TXS: usize = 10_000;
-/// A few block intervals.
-pub const WAITING_TTL_SECS: u64 = 3 * BLOCK_INTERVAL_SECS;
+/// A transaction stays in the waiting cache for this many block intervals: a few.
+pub const WAITING_TTL_INTERVALS: u64 = 3;
 pub const ACCOUNT_CACHE_SIZE: usize = 100_000;
 /// Transactions enter a template as soon as they arrive.
 pub const MATURITY_SECS: u64 = 0;
 pub const REBUILD_INTERVAL_SECS: u64 = 1;
 
-/// A development network: its id, the expected number of hashes a block takes, and the
-/// signature scheme of its accounts.
+/// A development network: its id, the expected number of hashes its first blocks take, the
+/// signature scheme of its accounts, how many accounts its genesis state funds, its block
+/// interval, and whether the difficulty is adjusted to hold it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainParams {
     pub network: NetworkId,
-    /// Expected hashes per block, at least 1; `1` means every hash meets the target.
+    /// Expected hashes per block at the genesis block's target, at least 1; `1` means every
+    /// hash meets the target. With a difficulty adjustment it is where the difficulty starts.
     pub difficulty: u64,
     pub scheme: SignatureScheme,
+    /// Accounts the genesis state funds, [`MIN_FUNDED_ACCOUNTS`] to [`MAX_FUNDED_ACCOUNTS`].
+    /// An account has one transaction waiting for a block at a time, so this is also the most
+    /// transactions of the network's wallet a block can hold.
+    pub num_funded_accounts: u64,
+    /// The block interval, in seconds, at least 1. The timeouts are multiples of it: how
+    /// long a transaction waits aside, when a pending block is forgotten, when the wallet
+    /// announces again. With a difficulty adjustment the network holds it; without one the
+    /// difficulty and the hash rate decide the real interval, and this should be set to what
+    /// they give.
+    pub block_interval_secs: u64,
+    /// Blocks per difficulty adjustment, at least 2; `None` keeps the difficulty fixed at
+    /// `difficulty`.
+    pub difficulty_period_blocks: Option<u64>,
 }
 
 /// The accounts a devnet's genesis state funds, with their signing keys: a devnet account's
@@ -61,14 +95,43 @@ pub struct FundedAccounts {
 }
 
 impl FundedAccounts {
-    /// The [`NUM_FUNDED_ACCOUNTS`] accounts of `params`' network.
+    /// The `params.num_funded_accounts` accounts of `params`' network. Account `index` is the
+    /// same account whatever the number of accounts. The keys are derived on every core the
+    /// process may use: under the hash-based schemes one takes tens of milliseconds.
     pub fn new(params: &ChainParams) -> Self {
-        let keys = (0..NUM_FUNDED_ACCOUNTS)
+        let key = |index: u64| {
+            let seed = params.funded_seed(index);
+            let key = SigningKey::from_seed(params.scheme, &seed)
+                .expect("the seed has the scheme's length");
+            Arc::new(key)
+        };
+        let num_accounts = params.num_funded_accounts;
+        let num_threads = std::thread::available_parallelism()
+            .map_or(1, |parallelism| parallelism.get() as u64)
+            .min(num_accounts.max(1));
+        // Thread `thread` derives the accounts `thread`, `thread + num_threads`, and so on.
+        let per_thread: Vec<Vec<Arc<SigningKey>>> = std::thread::scope(|scope| {
+            let derivations: Vec<_> = (0..num_threads)
+                .map(|thread| {
+                    let key = &key;
+                    scope.spawn(move || {
+                        (thread..num_accounts)
+                            .step_by(num_threads as usize)
+                            .map(key)
+                            .collect()
+                    })
+                })
+                .collect();
+            derivations
+                .into_iter()
+                .map(|derivation| derivation.join().expect("deriving a key does not panic"))
+                .collect()
+        });
+        let keys = (0..num_accounts)
             .map(|index| {
-                let seed = params.funded_seed(index);
-                let key = SigningKey::from_seed(params.scheme, &seed)
-                    .expect("the seed has the scheme's length");
-                Arc::new(key)
+                let thread = (index % num_threads) as usize;
+                let position = (index / num_threads) as usize;
+                Arc::clone(&per_thread[thread][position])
             })
             .collect();
         Self { keys }
@@ -108,7 +171,7 @@ impl FundedAccounts {
 }
 
 impl ChainParams {
-    /// The fixed target: a hash meets it with probability `1 / difficulty`.
+    /// The genesis block's target: a hash meets it with probability `1 / difficulty`.
     pub const fn target(&self) -> Target {
         Target(u128::MAX / (self.difficulty as u128))
     }
@@ -149,9 +212,21 @@ impl ChainParams {
         seed
     }
 
-    pub const fn rules(&self) -> FixedTargetRules {
-        FixedTargetRules {
-            target: self.target(),
+    /// How the target follows the block times; `None` for a fixed difficulty.
+    pub const fn difficulty_adjustment(&self) -> Option<DifficultyAdjustment> {
+        match self.difficulty_period_blocks {
+            Some(period_blocks) => Some(DifficultyAdjustment {
+                block_interval_secs: self.block_interval_secs,
+                period_blocks,
+            }),
+            None => None,
+        }
+    }
+
+    pub const fn rules(&self) -> DevnetRules {
+        DevnetRules {
+            start_target: self.target(),
+            difficulty_adjustment: self.difficulty_adjustment(),
             base_price: BasePriceRule::constant(BASE_PRICE),
             reward: BLOCK_REWARD,
         }
@@ -181,17 +256,19 @@ impl ChainParams {
             max_pending_headers_per_peer: 1_000,
             max_blocks_in_flight_per_peer: 16,
             max_pending_blocks_per_peer: 64,
-            block_interval_secs: BLOCK_INTERVAL_SECS,
+            block_interval_secs: self.block_interval_secs,
             pending_forget_intervals: 6,
             pool_limits: PoolLimits {
                 max_txs: POOL_MAX_TXS,
                 max_bytes: POOL_MAX_BYTES,
             },
-            pool_tx_ttl_secs: POOL_TX_TTL_SECS,
+            pool_tx_ttl_secs: POOL_TX_TTL_INTERVALS
+                .saturating_mul(self.block_interval_secs)
+                .max(POOL_TX_TTL_SECS),
             replace_bump_percent: REPLACE_BUMP_PERCENT,
             waiting_limits: WaitingLimits {
                 max_txs: WAITING_MAX_TXS,
-                ttl_secs: WAITING_TTL_SECS,
+                ttl_secs: WAITING_TTL_INTERVALS.saturating_mul(self.block_interval_secs),
             },
             account_cache_size: ACCOUNT_CACHE_SIZE,
             ban_duration_secs: 3_600,
@@ -221,21 +298,33 @@ pub fn reward_address(producer_id: u64) -> Address {
 }
 
 /// What a stored chain of `config`'s network depends on, as one line: the genesis block (which
-/// holds the network id and the starting target and base price), the signature scheme, and the
-/// accounts the genesis state funds. A data directory is bound to it, so a later run with
-/// other parameters is refused instead of continuing a chain it cannot extend.
-pub fn network_params(config: &NodeConfig) -> String {
+/// holds the network id and the starting target and base price), the signature scheme, the
+/// accounts the genesis state funds, and `difficulty_adjustment`, the rule the targets of its
+/// blocks follow, if it has one. A data directory is bound to it, so a later run with other
+/// parameters is refused instead of continuing a chain it cannot extend.
+pub fn network_params(
+    config: &NodeConfig,
+    difficulty_adjustment: Option<DifficultyAdjustment>,
+) -> String {
     let mut accounts = Vec::new();
     for (address, balance) in &config.genesis_accounts {
         address.encode_to(&mut accounts);
         balance.encode_to(&mut accounts);
     }
-    format!(
+    let mut params = format!(
         "genesis={} scheme={} genesis-accounts={}",
         config.genesis.hash(),
         config.signature_scheme.name(),
         ledger_hash(GENESIS_ACCOUNTS_TAG, &[&accounts]),
-    )
+    );
+    // A chain of a fixed difficulty is bound as it was before there was an adjustment.
+    if let Some(difficulty_adjustment) = difficulty_adjustment {
+        params.push_str(&format!(
+            " block-interval-secs={} difficulty-period-blocks={}",
+            difficulty_adjustment.block_interval_secs, difficulty_adjustment.period_blocks,
+        ));
+    }
+    params
 }
 
 #[cfg(test)]

@@ -20,7 +20,11 @@ fn run_without_flags_is_the_default_relay_node() {
     assert_eq!(config.params.difficulty, DEFAULT_DIFFICULTY);
     assert_eq!(config.params.network, DEFAULT_NETWORK);
     assert_eq!(config.params.scheme, SignatureScheme::SlhBlake2s128s);
-    assert_eq!(config.txs_per_minute, 0);
+    assert_eq!(config.params.num_funded_accounts, 256);
+    assert_eq!(config.params.block_interval_secs, 10);
+    // The difficulty is adjusted unless the command line says otherwise.
+    assert_eq!(config.params.difficulty_period_blocks, Some(60));
+    assert_eq!(config.payment_interval, None);
     assert_eq!(config.run_for, None);
     assert_eq!(config.metrics_listen, None);
     assert!(!config.verbose);
@@ -52,6 +56,11 @@ fn every_flag_applies() {
         "/var/lib/spq/producer-3",
         "--metrics-listen",
         "0.0.0.0:9100",
+        "--funded-accounts",
+        "300",
+        "--block-interval-secs",
+        "60",
+        "--fixed-difficulty",
         "--verbose",
     ]);
     assert_eq!(
@@ -64,10 +73,13 @@ fn every_flag_applies() {
                 network: NetworkId(42),
                 difficulty: 1000,
                 scheme: SignatureScheme::MlDsa44,
+                num_funded_accounts: 300,
+                block_interval_secs: 60,
+                difficulty_period_blocks: None,
             },
             relay_txs: true,
             producer_id: Some(3),
-            txs_per_minute: 0,
+            payment_interval: None,
             split_accounts: false,
             seed: DEFAULT_SEED,
             data_dir: Some("/var/lib/spq/producer-3".into()),
@@ -149,14 +161,44 @@ fn numbers_are_checked_for_shape_and_range() {
         })
     );
     assert_eq!(
-        parse(&["wallet", "--txs-per-minute", "6001"]),
+        parse(&["wallet", "--txs-per-block", "1025"]),
         Err(CliError::OutOfRange {
-            flag: "--txs-per-minute".to_string(),
+            flag: "--txs-per-block".to_string(),
             min: 1,
-            max: MAX_TXS_PER_MINUTE,
-            value: "6001".to_string(),
+            max: 1_024,
+            value: "1025".to_string(),
         })
     );
+    for (accounts, in_range) in [("1", false), ("2", true), ("1024", true), ("1025", false)] {
+        let parsed = parse(&["run", "--funded-accounts", accounts]);
+        if in_range {
+            let Ok(Command::Run(config)) = parsed else {
+                panic!("{accounts} accounts are in range");
+            };
+            assert_eq!(config.params.num_funded_accounts.to_string(), accounts);
+        } else {
+            assert_eq!(
+                parsed,
+                Err(CliError::OutOfRange {
+                    flag: "--funded-accounts".to_string(),
+                    min: 2,
+                    max: 1_024,
+                    value: accounts.to_string(),
+                })
+            );
+        }
+    }
+    for out_of_range in ["0", "86401"] {
+        assert_eq!(
+            parse(&["wallet", "--block-interval-secs", out_of_range]),
+            Err(CliError::OutOfRange {
+                flag: "--block-interval-secs".to_string(),
+                min: 1,
+                max: 86_400,
+                value: out_of_range.to_string(),
+            })
+        );
+    }
     assert_eq!(
         parse(&["run", "--status-secs", "0"]),
         Err(CliError::OutOfRange {
@@ -269,7 +311,16 @@ fn errors_display_their_cause() {
 #[test]
 fn usage_names_the_default_difficulty() {
     assert!(USAGE.contains(&format!("(default {DEFAULT_DIFFICULTY})")));
-    assert!(USAGE.contains(&format!("1 to {MAX_TXS_PER_MINUTE}")));
+    // The least time between two payments, as a rate.
+    let max_txs_per_minute = 60_000 / MIN_PAYMENT_INTERVAL.as_millis();
+    assert_eq!(max_txs_per_minute, 6_000);
+    assert!(USAGE.contains(&format!("at most {max_txs_per_minute} a minute")));
+    assert!(USAGE.contains(&format!("2 to {MAX_FUNDED_ACCOUNTS}")));
+    assert!(USAGE.contains(&format!("1 to {MAX_FUNDED_ACCOUNTS} (default")));
+    assert!(USAGE.contains(&format!("(default {DEFAULT_NUM_FUNDED_ACCOUNTS})")));
+    assert!(USAGE.contains(&format!("(default {DEFAULT_BLOCK_INTERVAL_SECS})")));
+    assert!(USAGE.contains(&format!("Every {DIFFICULTY_PERIOD_BLOCKS} blocks")));
+    assert!(USAGE.contains(&format!("(default {DEFAULT_WALLET_TXS_PER_BLOCK})")));
 }
 
 #[test]
@@ -293,15 +344,18 @@ fn wallet_is_a_node_without_a_pool_that_sends_payments() {
     };
     assert!(!config.relay_txs);
     assert_eq!(config.producer_id, None);
-    assert_eq!(config.txs_per_minute, DEFAULT_WALLET_TXS_PER_MINUTE);
+    // 5 payments per block of 10 seconds: one every 2 seconds.
+    assert_eq!(config.payment_interval, Some(Duration::from_secs(2)));
     assert_eq!(config.seed, DEFAULT_SEED);
     assert_eq!(config.peers, vec![addr("127.0.0.1:9000")]);
 
-    let Ok(Command::Run(config)) = parse(&["wallet", "--txs-per-minute", "120", "--seed", "7"])
+    let Ok(Command::Run(config)) = parse(&["wallet", "--txs-per-block", "20", "--seed", "7"])
     else {
         panic!("wallet flags parse");
     };
-    assert_eq!((config.txs_per_minute, config.seed), (120, 7));
+    // 20 payments per block of 10 seconds.
+    assert_eq!(config.payment_interval, Some(Duration::from_millis(500)));
+    assert_eq!(config.seed, 7);
 
     // A wallet does not mine, and a producer sends no payments.
     assert_eq!(
@@ -309,15 +363,15 @@ fn wallet_is_a_node_without_a_pool_that_sends_payments() {
         Err(CliError::UnknownFlag("--producer".to_string()))
     );
     assert_eq!(
-        parse(&["run", "--txs-per-minute", "30"]),
-        Err(CliError::UnknownFlag("--txs-per-minute".to_string()))
+        parse(&["run", "--txs-per-block", "30"]),
+        Err(CliError::UnknownFlag("--txs-per-block".to_string()))
     );
     assert_eq!(
         parse(&["run", "--seed", "7"]),
         Err(CliError::UnknownFlag("--seed".to_string()))
     );
     assert!(matches!(
-        parse(&["wallet", "--txs-per-minute", "0"]),
+        parse(&["wallet", "--txs-per-block", "0"]),
         Err(CliError::OutOfRange { .. })
     ));
 }
@@ -343,5 +397,74 @@ fn the_metrics_address_is_an_ip_and_a_port_for_a_producer_or_a_wallet() {
         Err(CliError::MissingValue {
             flag: "--metrics-listen".to_string(),
         })
+    );
+}
+
+#[test]
+fn the_wallet_spreads_its_payments_per_block_over_the_block_interval() {
+    // Whichever of the two flags comes first.
+    for args in [
+        [
+            "wallet",
+            "--txs-per-block",
+            "141",
+            "--block-interval-secs",
+            "60",
+        ],
+        [
+            "wallet",
+            "--block-interval-secs",
+            "60",
+            "--txs-per-block",
+            "141",
+        ],
+    ] {
+        let Ok(Command::Run(config)) = parse(&args) else {
+            panic!("{args:?} parses");
+        };
+        // A minute over 141 payments, to the millisecond below.
+        assert_eq!(config.payment_interval, Some(Duration::from_millis(425)));
+        assert_eq!(config.params.block_interval_secs, 60);
+    }
+    // A producer sends no payments, whatever its block interval.
+    let Ok(Command::Run(config)) = parse(&["run", "--block-interval-secs", "60"]) else {
+        panic!("run parses");
+    };
+    assert_eq!(config.payment_interval, None);
+
+    assert_eq!(payment_interval(5, 10), Duration::from_secs(2));
+    assert_eq!(payment_interval(141, 60), Duration::from_millis(425));
+    assert_eq!(payment_interval(283, 180), Duration::from_millis(636));
+    // One payment per block, however long the block interval: not one a minute.
+    assert_eq!(payment_interval(1, 600), Duration::from_secs(600));
+    assert_eq!(payment_interval(5, 3_600), Duration::from_secs(720));
+    assert_eq!(payment_interval(1, 86_400), Duration::from_secs(86_400));
+    // And no faster than the wallet sends.
+    assert_eq!(payment_interval(1_024, 1), MIN_PAYMENT_INTERVAL);
+    assert_eq!(payment_interval(100, 1), MIN_PAYMENT_INTERVAL);
+    assert_eq!(payment_interval(99, 1), Duration::from_millis(10));
+    assert_eq!(payment_interval(50, 1), Duration::from_millis(20));
+    assert_eq!(payment_interval(u64::MAX, 1), MIN_PAYMENT_INTERVAL);
+}
+
+#[test]
+fn the_difficulty_is_fixed_only_when_asked() {
+    for command in ["run", "wallet"] {
+        let Ok(Command::Run(adjusted)) = parse(&[command]) else {
+            panic!("{command} parses");
+        };
+        assert_eq!(
+            adjusted.params.difficulty_period_blocks,
+            Some(DIFFICULTY_PERIOD_BLOCKS)
+        );
+        let Ok(Command::Run(fixed)) = parse(&[command, "--fixed-difficulty"]) else {
+            panic!("{command} --fixed-difficulty parses");
+        };
+        assert_eq!(fixed.params.difficulty_period_blocks, None);
+    }
+    // It takes no value.
+    assert_eq!(
+        parse(&["run", "--fixed-difficulty", "yes"]),
+        Err(CliError::UnknownFlag("yes".to_string()))
     );
 }
