@@ -33,6 +33,9 @@ pub struct Peer {
     pub known_inventory: RecentSet<Digest>,
     /// A `GetHeaders` awaits its reply.
     pub headers_in_flight: bool,
+    /// Seconds since the Unix epoch by which the `GetHeaders` in flight must be answered.
+    /// Read only while `headers_in_flight`.
+    pub headers_deadline: u64,
     /// The next headers page waits for pending blocks from this peer to drain (design §3.8).
     pub headers_paused: bool,
     /// The last `Headers` reply was shorter than the maximum: its tip is known.
@@ -47,6 +50,9 @@ pub struct Peer {
     pub header_queue: VecDeque<StoredHeader>,
     /// Headers whose transaction-ID lists were requested with `GetBlockTxIds`, in chain order.
     pub tx_ids_in_flight: VecDeque<StoredHeader>,
+    /// Seconds since the Unix epoch by which the `GetBlockTxIds` in flight must be answered.
+    /// Read only while `tx_ids_in_flight` is not empty.
+    pub tx_ids_deadline: u64,
     /// Pending blocks from this peer's sync whose transactions are still to be requested, in
     /// chain order.
     pub sync_queue: VecDeque<BlockHash>,
@@ -65,12 +71,14 @@ impl Peer {
             claimed_work: Work::ZERO,
             known_inventory: RecentSet::new(inventory_capacity),
             headers_in_flight: false,
+            headers_deadline: 0,
             headers_paused: false,
             headers_synced: false,
             best_header_work: Work::ZERO,
             last_header: None,
             header_queue: VecDeque::new(),
             tx_ids_in_flight: VecDeque::new(),
+            tx_ids_deadline: 0,
             sync_queue: VecDeque::new(),
             sync_in_flight: BTreeSet::new(),
         }
@@ -85,6 +93,14 @@ impl Peer {
     /// right after the cheap header checks (design §2.0).
     pub fn is_pool_peer(&self) -> bool {
         self.relay_txs == Some(true)
+    }
+
+    /// Whether the peer owes a `Headers` or a `BlockTxIds` reply whose deadline is `now` or
+    /// earlier. A node waits for these replies before it mines again, so a peer must not be
+    /// able to withhold one forever.
+    pub fn is_sync_reply_overdue(&self, now: u64) -> bool {
+        (self.headers_in_flight && self.headers_deadline <= now)
+            || (!self.tx_ids_in_flight.is_empty() && self.tx_ids_deadline <= now)
     }
 
     /// Whether a header sync or a block-by-block download from this peer is under way.

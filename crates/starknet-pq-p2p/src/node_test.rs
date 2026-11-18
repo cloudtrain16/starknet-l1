@@ -1236,6 +1236,141 @@ fn an_announced_block_with_an_unknown_parent_starts_a_header_request() {
 }
 
 #[test]
+fn a_peer_that_never_answers_a_header_request_is_dropped_and_mining_resumes() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS)])));
+    let timeout = node.config().request_timeout_secs;
+    node.tick(NOW);
+    node.drain_actions();
+    assert!(node.template().is_some());
+
+    // A handshake claiming more work than we have starts a header sync, and mining stops.
+    let actions = connect_with_work(&mut node, 1, true, Work(u128::MAX));
+    assert_eq!(templates(&actions), vec![None]);
+    assert!(!node.is_synced());
+
+    // The peer says nothing. Until the request times out, the node waits for it.
+    node.tick(NOW + timeout - 1);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert!(!node.is_synced());
+    assert_eq!(node.num_peers(), 1);
+
+    node.tick(NOW + timeout);
+    let actions = node.drain_actions();
+    assert_eq!(
+        disconnects(&actions),
+        vec![(PeerId(1), DisconnectReason::SyncRequestTimedOut)]
+    );
+    assert_eq!(node.num_peers(), 0);
+    assert!(node.is_synced());
+    // Exactly one template is handed to the miner again.
+    assert_eq!(
+        templates(&actions)
+            .iter()
+            .map(Option::is_some)
+            .collect::<Vec<_>>(),
+        vec![true]
+    );
+}
+
+#[test]
+fn a_silent_peer_after_a_block_with_an_unknown_parent_is_dropped_and_mining_resumes() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS)])));
+    let timeout = node.config().request_timeout_secs;
+    let peer = pool_peer(&mut node, 1);
+    node.tick(NOW);
+    node.drain_actions();
+    assert!(node.template().is_some());
+
+    // The parent is unknown, so no proof of work was checked: any peer can send this.
+    let orphan = block_on(BlockHash::from([9; 32]), &[], 1);
+    let actions = announce(&mut node, peer, &orphan);
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetHeaders(GetHeaders {
+            locator: vec![node.tip().hash],
+            stop_hash: None
+        })]
+    );
+    assert!(!node.is_synced());
+
+    node.tick(NOW + timeout - 1);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    node.tick(NOW + timeout);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(peer, DisconnectReason::SyncRequestTimedOut)]
+    );
+    assert!(node.is_synced());
+    assert!(node.template().is_some());
+}
+
+#[test]
+fn a_peer_that_answers_headers_but_never_the_id_lists_is_dropped() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)])));
+    let timeout = node.config().request_timeout_secs;
+    let genesis = node.tip().hash;
+    let (blocks, _, _) = three_blocks(genesis);
+    let headers: Vec<BlockHeader> = blocks.iter().map(|block| block.header).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    connect_with_work(&mut node, 1, true, Work(4));
+    let source = PeerId(1);
+
+    // The headers come two seconds later, in time: a full page, so the node asks for the next
+    // one and for the ID lists of this one. The next page comes at once, and is empty.
+    let headers_at = NOW + 2;
+    node.handle_message(source, Message::Headers(headers), headers_at);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetHeaders(GetHeaders {
+                locator: vec![hashes[2], genesis],
+                stop_hash: None
+            }),
+            Message::GetBlockTxIds(hashes),
+        ]
+    );
+    node.handle_message(source, Message::Headers(vec![]), headers_at);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    // The deadline of the first header request passes: it was answered, so nothing happens.
+    // The ID lists have their own deadline, counted from their request.
+    node.tick(NOW + timeout);
+    node.tick(headers_at + timeout - 1);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert_eq!(node.num_peers(), 1);
+    assert!(!node.is_synced());
+
+    node.tick(headers_at + timeout);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(source, DisconnectReason::SyncRequestTimedOut)]
+    );
+    assert!(node.is_synced());
+    assert!(node.template().is_some());
+}
+
+#[test]
+fn silent_peers_are_dropped_in_the_order_of_their_ids_and_a_peer_that_owes_nothing_is_kept() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS)])));
+    let timeout = node.config().request_timeout_secs;
+    connect_with_work(&mut node, 3, true, Work(4));
+    connect_with_work(&mut node, 1, true, Work(4));
+    // Peer 2 claims no more work than ours, so nothing was asked of it.
+    pool_peer(&mut node, 2);
+
+    node.tick(NOW + timeout);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![
+            (PeerId(1), DisconnectReason::SyncRequestTimedOut),
+            (PeerId(3), DisconnectReason::SyncRequestTimedOut)
+        ]
+    );
+    assert_eq!(node.num_peers(), 1);
+    assert!(node.is_synced());
+}
+
+#[test]
 fn a_pending_block_is_forgotten_and_its_held_transactions_released() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);
@@ -1260,6 +1395,73 @@ fn a_pending_block_is_forgotten_and_its_held_transactions_released() {
     // The block is handled as new if it comes back.
     announce(&mut node, peer, &block);
     assert!(node.pending().contains(block.hash()));
+}
+
+#[test]
+fn a_header_sync_paused_behind_blocks_the_peer_announced_resumes_and_then_times_out() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS)])));
+    let config = node.config().clone();
+    node.tick(NOW);
+    node.drain_actions();
+    let genesis = node.tip().hash;
+    connect_with_work(&mut node, 1, true, Work(u128::MAX));
+    let peer = PeerId(1);
+
+    // The peer announces as many blocks as its header backlog may hold and withholds a
+    // transaction of the first, so all of them are pending.
+    let withheld = transaction(1, 0, 2, 2, 100);
+    let mut blocks = vec![block_on(genesis, &[&withheld], 1)];
+    for nonce in 2..=config.max_pending_headers_per_peer as u64 {
+        let parent = blocks.last().expect("one block above").hash();
+        blocks.push(block_on(parent, &[], nonce));
+    }
+    for block in &blocks {
+        announce(&mut node, peer, block);
+    }
+    // It answers the header request with a full page of headers the node already holds.
+    // Nothing is queued and the backlog is at its cap, so the header sync is paused with no
+    // request in flight.
+    let page: Vec<BlockHeader> = blocks[..config.max_headers_per_reply]
+        .iter()
+        .map(|block| block.header)
+        .collect();
+    let last_of_page = blocks[config.max_headers_per_reply - 1].hash();
+    node.handle_message(peer, Message::Headers(page), NOW);
+    assert_eq!(messages_to(&node.drain_actions(), peer), vec![]);
+    assert!(node.peer(peer).unwrap().headers_paused);
+    assert!(!node.is_synced());
+
+    // The peer says nothing more. Its pending blocks are forgotten, the backlog is empty, and
+    // the header sync resumes from the last header it sent.
+    let forgotten_at = NOW + config.pending_forget_intervals * config.block_interval_secs + 1;
+    node.tick(forgotten_at);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetHeaders(GetHeaders {
+            locator: vec![last_of_page, genesis],
+            stop_hash: None
+        })]
+    );
+    assert!(!node.peer(peer).unwrap().headers_paused);
+
+    // That request has a deadline like any other: the silent peer is dropped and the node
+    // mines again.
+    node.tick(forgotten_at + config.request_timeout_secs);
+    let actions = node.drain_actions();
+    assert_eq!(
+        disconnects(&actions),
+        vec![(peer, DisconnectReason::SyncRequestTimedOut)]
+    );
+    assert!(node.is_synced());
+    assert_eq!(
+        templates(&actions)
+            .iter()
+            .map(Option::is_some)
+            .collect::<Vec<_>>(),
+        vec![true]
+    );
 }
 
 // -------------------------------------------------------------------------------------------

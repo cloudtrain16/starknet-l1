@@ -70,6 +70,9 @@ pub enum DisconnectReason {
     NeverIncludableTx,
     /// No locator entry on our chain, genesis included: another network (design §3.3).
     UnknownLocator,
+    /// No `Headers` or `BlockTxIds` reply within `request_timeout_secs` of the request
+    /// (design §3.7).
+    SyncRequestTimedOut,
     /// A `Headers` reply whose first header has an unknown parent or whose headers do not
     /// chain (design §3.5 step 1).
     HeadersNotLinked,
@@ -525,6 +528,19 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// The clock: request timeouts, forgetting pending blocks, the pool's and the waiting
     /// cache's time limits, template refresh.
     pub fn tick(&mut self, now: u64) {
+        // A peer that owes a sync reply keeps the node from mining (design §3.7), so it is
+        // given up on, in the order of the peer IDs.
+        let mut overdue_peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_sync_reply_overdue(now))
+            .map(|(peer, _)| *peer)
+            .collect();
+        overdue_peers.sort();
+        for peer in overdue_peers {
+            self.disconnect(peer, DisconnectReason::SyncRequestTimedOut, now);
+        }
+
         let timed_out: Vec<TxHash> = self
             .in_flight
             .iter()
@@ -544,6 +560,21 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             if self.pending.contains(block_hash) {
                 self.drop_pending_subtree(block_hash, false, now);
             }
+        }
+
+        // A sync can wait with no request in flight: for the peer's backlog to drain, which
+        // counts the pending blocks it announced. Those end without an event that names the
+        // sync (they are forgotten above, or another peer completes them), so the sync is
+        // looked at again here. Whatever it then asks for has a deadline.
+        let mut syncing_peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_syncing())
+            .map(|(peer, _)| *peer)
+            .collect();
+        syncing_peers.sort();
+        for peer in syncing_peers {
+            self.schedule_sync(peer, now);
         }
 
         if self.age_out(now) {
@@ -730,7 +761,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         state.claimed_tip = Some(handshake.tip);
         state.claimed_work = handshake.work;
         if handshake.work > self.chain.tip().total_work {
-            self.request_headers(peer);
+            self.request_headers(peer, now);
             // Mining stops while a sync is under way (design §3.7).
             self.rebuild_template(now, false);
         }
@@ -1165,7 +1196,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 return BlockOutcome::Rejected;
             }
             if origin == BlockOrigin::Announce {
-                self.request_headers(peer);
+                self.request_headers(peer, now);
             }
             return BlockOutcome::UnknownParent;
         };
@@ -1781,7 +1812,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     // Header sync (design §3)
     // ---------------------------------------------------------------------------------------
 
-    fn request_headers(&mut self, peer: PeerId) {
+    /// When a `GetHeaders` or `GetBlockTxIds` sent at `now` is given up on.
+    const fn sync_reply_deadline(&self, now: u64) -> u64 {
+        now.saturating_add(self.config.request_timeout_secs)
+    }
+
+    fn request_headers(&mut self, peer: PeerId, now: u64) {
+        let deadline = self.sync_reply_deadline(now);
         let Some(state) = self.peers.get_mut(&peer) else {
             return;
         };
@@ -1789,6 +1826,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         }
         state.headers_in_flight = true;
+        state.headers_deadline = deadline;
         state.headers_synced = false;
         let locator = self.chain.locator();
         self.send(
@@ -1935,10 +1973,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         } else if full && let Some(last) = last_received {
             if self.sync_backlog(peer) < cap {
                 let locator = self.chain.locator_from(last.header.hash());
-                self.peers
-                    .get_mut(&peer)
-                    .expect("still connected")
-                    .headers_in_flight = true;
+                let deadline = self.sync_reply_deadline(now);
+                let state = self.peers.get_mut(&peer).expect("still connected");
+                state.headers_in_flight = true;
+                state.headers_deadline = deadline;
                 self.send(
                     peer,
                     Message::GetHeaders(GetHeaders {
@@ -1991,7 +2029,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 // The peer no longer holds the block: its chain changed. Start over from our
                 // locator.
                 self.abandon_header_queue(peer);
-                self.request_headers(peer);
+                self.request_headers(peer, now);
                 break;
             };
             match self.on_block(
@@ -2052,11 +2090,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             && !state.header_queue.is_empty()
             && self.pending.count_from(peer) < cap
         {
+            let deadline = self.sync_reply_deadline(now);
             let state = self.peers.get_mut(&peer).expect("checked above");
             let count = state.header_queue.len().min(MAX_BLOCKS_PER_TX_IDS_REQUEST);
             let batch: Vec<StoredHeader> = state.header_queue.drain(..count).collect();
             let block_hashes = batch.iter().map(|queued| queued.header.hash()).collect();
             state.tx_ids_in_flight.extend(batch);
+            state.tx_ids_deadline = deadline;
             self.send(peer, Message::GetBlockTxIds(block_hashes));
         }
 
@@ -2086,6 +2126,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .is_some_and(|state| state.headers_paused)
             && self.sync_backlog(peer) < cap
         {
+            let deadline = self.sync_reply_deadline(now);
             let state = self.peers.get_mut(&peer).expect("checked above");
             state.headers_paused = false;
             let locator = state.last_header.map_or_else(
@@ -2093,6 +2134,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 |last| self.chain.locator_from(last.header.hash()),
             );
             state.headers_in_flight = true;
+            state.headers_deadline = deadline;
             self.send(
                 peer,
                 Message::GetHeaders(GetHeaders {

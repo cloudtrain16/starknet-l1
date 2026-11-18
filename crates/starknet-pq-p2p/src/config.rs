@@ -74,7 +74,8 @@ pub struct NodeConfig {
     pub account_cache_size: usize,
     /// How long a ban for an invalid proof lasts (design §1.2, §4.8).
     pub ban_duration_secs: u64,
-    /// After this long without a reply, a transaction request moves to the next announcer.
+    /// After this long without a reply, a transaction request moves to the next announcer,
+    /// and a peer that owes headers or transaction-ID lists is disconnected (design §3.7).
     pub request_timeout_secs: u64,
     /// Capacity of the `invalid_proofs` and `invalid_blocks` caches.
     pub invalid_cache_size: usize,
