@@ -193,7 +193,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     assert!(!observer.has_tx(tx_id).await.unwrap());
 
     // An account has a single live transaction: the sender's next one is refused until the
-    // first is included, and a cheaper one with the same nonce waits aside.
+    // first is included, and so is a cheaper one with the same nonce.
     let next = payment(1, payee, 5);
     let next_id = next.tx_hash();
     assert_eq!(
@@ -203,9 +203,9 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     let cheaper = signed(payment_body(0, 1, payee, 7));
     assert_eq!(
         producer.submit_transaction(cheaper).await.unwrap(),
-        SubmitOutcome::Placed(Placement::Waiting)
+        SubmitOutcome::Placed(Placement::Refused(Refusal::MarginNotMet))
     );
-    assert_eq!(producer.waiting_size().await.unwrap(), 1);
+    assert_eq!(producer.waiting_size().await.unwrap(), 0);
 
     // The producer's template picks the transaction up; mining it (every nonce meets the
     // easiest target) yields a block announced to both peers, which validate and apply it.
@@ -248,8 +248,8 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
         let producer_account = node.account(Address::from([1; 32])).await.unwrap();
         assert_eq!(*producer_account.balance, REWARD + 2 * gas);
     }
-    // The block took the transaction out of the pools and used its nonce, so the cheaper one
-    // is gone too. Now the wallet sends the next nonce, which is relayed like the first.
+    // The block took the transaction out of the pools and used its nonce. Now the wallet sends
+    // the next nonce, which is relayed like the first.
     assert_eq!(producer.pool_size().await.unwrap(), 0);
     assert_eq!(producer.waiting_size().await.unwrap(), 0);
     assert_eq!(

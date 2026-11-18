@@ -146,6 +146,10 @@ pub enum Refusal {
     BalanceNotCovered,
     /// The pool is full and the transaction would not pay more than its lowest-paying one.
     PoolFull,
+    /// The pool holds a transaction of this sender, and this one does not have both `price`
+    /// and `priority` higher by the replacement margin (original design §4.2).
+    MarginNotMet,
+    /// A verified transaction that is not the pool's had no room left in `waiting`.
     WaitingFull,
 }
 
@@ -659,7 +663,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // The state checks come before the authorization (design §4.4 step 4), unless a pending
         // block lists the transaction: the block needs it whatever the tip's state says.
         if !self.pending.lists(tx_id)
-            && let Err(refusal) = self.check_state(&transaction)
+            && let Err(refusal) = self.check_before_authorization(&transaction)
         {
             self.metrics.txs_refused += 1;
             return SubmitOutcome::Placed(Placement::Refused(refusal));
@@ -869,10 +873,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
             return;
         }
-        // Step 4: the state checks, which cost little, before the authorization. They are
-        // skipped for a transaction a pending block lists (step 3): the block needs it whatever
-        // the tip's state says of it. A refusal is no violation, and nothing is cached.
-        if !self.pending.lists(tx_id) && self.check_state(&transaction).is_err() {
+        // Step 4: the state checks and the replacement margin, which cost little, before the
+        // authorization. They are skipped for a transaction a pending block lists (step 3): the
+        // block needs it whatever the tip's state says of it. A refusal is no violation, and
+        // nothing is cached.
+        if !self.pending.lists(tx_id) && self.check_before_authorization(&transaction).is_err() {
             self.in_flight.remove(&tx_id);
             self.metrics.txs_refused += 1;
             return;
@@ -924,6 +929,26 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
+    /// What admission checks before the authorization (design §4.4 step 4, original design §4.2): the
+    /// state checks, then the replacement margin. A transaction with the nonce of its sender's
+    /// pool transaction goes on only if it would replace that one; any other is refused here,
+    /// with its authorization not looked at.
+    fn check_before_authorization(&self, transaction: &Transaction) -> Result<(), Refusal> {
+        self.check_state(transaction)?;
+        if self.replaces_pool_tx(&transaction.body) == Some(false) {
+            return Err(Refusal::MarginNotMet);
+        }
+        Ok(())
+    }
+
+    /// Whether `body` would replace its sender's pool transaction: both `price` and `priority`
+    /// higher by the margin (original design §4.2), the fields themselves and not what the two
+    /// transactions would pay. `None` when the pool holds no transaction of the sender.
+    fn replaces_pool_tx(&self, body: &TxBody) -> Option<bool> {
+        let pooled = self.pool.get(self.pool.of_sender(body.sender)?)?;
+        Some(self.bumps(*body.price, pooled.price) && self.bumps(*body.priority, pooled.priority))
+    }
+
     /// The Authorization rule (design §4.1): the sender's definition accepts the body and the
     /// authorization. Every account has the default definition, so the public key must hash to
     /// the sender's address and the signature must verify on the transaction hash under it.
@@ -965,8 +990,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Design §4.4 steps 4 and 5: where a verified transaction goes, judged against the state
     /// at the tip. An account has a single live transaction, the one with its next free nonce:
-    /// the pool holds it, and a same-nonce transaction that does not replace it waits. A nonce
-    /// ahead is refused.
+    /// the pool holds it, and a verified same-nonce transaction that does not replace it waits.
+    /// A nonce ahead is refused. A transaction that arrives on its own does not get here unless
+    /// it would replace the pool's ([`Self::check_before_authorization`]); the ones that wait
+    /// were verified for another reason.
     fn place(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
         let tx_id = transaction.tx_hash();
         if self.pool.contains(tx_id) {
@@ -988,11 +1015,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     announced_by: offer.from.into_iter().collect(),
                 };
                 if let Some(pool_tx) = self.pool.of_sender(sender) {
-                    let pooled = self.pool.get(pool_tx).expect("indexed");
-                    // Both fields higher by the margin (original design §4.2): the fields themselves,
-                    // not what the two transactions would pay.
-                    let replaces = self.bumps(entry.price, pooled.price)
-                        && self.bumps(entry.priority, pooled.priority);
+                    let replaces = self.replaces_pool_tx(body) == Some(true);
                     if replaces {
                         // The replaced transaction is valid too: another producer may put
                         // it in a block, so it waits.

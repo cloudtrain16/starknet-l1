@@ -539,14 +539,11 @@ fn an_account_has_a_single_live_transaction() {
 fn a_waiting_transaction_is_served_and_not_fetched_again() {
     let mut node = new_node();
     let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
-    let (dear, cheap) = (transaction(1, 0, 5, 2, 100), transaction(1, 0, 2, 2, 100));
+    let (cheap, dear) = (transaction(1, 0, 2, 2, 100), transaction(1, 0, 5, 2, 100));
+    deliver(&mut node, peer, &cheap);
+    // The dearer one replaces it in the pool, and it waits.
     deliver(&mut node, peer, &dear);
-    let actions = deliver(&mut node, peer, &cheap);
     assert!(node.waiting().contains(cheap.tx_hash()));
-    assert!(
-        messages_to(&actions, other).is_empty(),
-        "announced only from the pool"
-    );
     node.handle_message(other, Message::GetTxs(vec![cheap.tx_hash()]), NOW);
     assert_eq!(
         messages_to(&node.drain_actions(), other),
@@ -554,6 +551,133 @@ fn a_waiting_transaction_is_served_and_not_fetched_again() {
     );
     node.handle_message(other, Message::TxAnnounce(vec![cheap.tx_hash()]), NOW);
     assert!(node.drain_actions().is_empty());
+}
+
+#[test]
+fn a_same_nonce_transaction_that_misses_the_margin_is_refused_before_its_authorization() {
+    let mut node = new_node();
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let pooled = transaction(1, 0, 10, 2, 100);
+    deliver(&mut node, peer, &pooled);
+    let signatures_verified = node.metrics().signatures_verified;
+    let txs_refused = node.metrics().txs_refused;
+
+    // The same price and priority to another recipient: it would not replace the pool's, so
+    // it goes no further. Nothing of it is kept, nothing is verified and nobody is told.
+    let rival = transaction(1, 0, 10, 3, 100);
+    let actions = deliver(&mut node, peer, &rival);
+    assert_eq!(node.metrics().signatures_verified, signatures_verified);
+    assert_eq!(node.metrics().txs_refused, txs_refused + 1);
+    assert!(!node.waiting().contains(rival.tx_hash()));
+    assert!(!node.storage().has_tx(rival.tx_hash()));
+    assert_eq!(messages_to(&actions, other), vec![]);
+    // It is not held, so the node answers a request for it with "not found".
+    node.handle_message(other, Message::GetTxs(vec![rival.tx_hash()]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), other),
+        vec![not_found(&rival)]
+    );
+    // The same for one whose signature does not verify: it is refused before anyone looks at
+    // the signature, so its sender is not banned.
+    let unverifiable = forged(1, body(1, 0, 10, 3, 1_001));
+    let actions = deliver(&mut node, peer, &unverifiable);
+    assert_eq!(node.metrics().signatures_verified, signatures_verified);
+    assert_eq!(node.metrics().invalid_signatures, 0);
+    assert_eq!(node.metrics().txs_refused, txs_refused + 2);
+    assert_eq!(bans(&actions), vec![]);
+    assert_eq!(disconnects(&actions), vec![]);
+    // A local submission is refused the same way.
+    assert_eq!(
+        node.submit_transaction(transaction(1, 0, 10, 3, 1_002), NOW),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::MarginNotMet))
+    );
+    assert_eq!(node.metrics().signatures_verified, signatures_verified);
+    assert_eq!(node.metrics().txs_refused, txs_refused + 3);
+    assert!(node.waiting().is_empty());
+
+    // One that meets the margin is verified and takes the pool slot.
+    let dear = transaction(1, 0, 12, 2, 100);
+    deliver(&mut node, peer, &dear);
+    assert_eq!(node.metrics().signatures_verified, signatures_verified + 1);
+    assert_eq!(node.pool().of_sender(address(1)), Some(dear.tx_hash()));
+}
+
+#[test]
+fn a_verified_transaction_that_does_not_replace_is_refused_when_waiting_is_full() {
+    let mut config = funded(&[(1, FUNDS), (3, FUNDS)]);
+    config.waiting_limits.max_txs = 2;
+    let mut node = node_with(config);
+    let peer = pool_peer(&mut node, 1);
+    // Two replacements in the pool: the two replaced transactions fill `waiting`.
+    let (first, second, third) = (
+        transaction(1, 0, 10, 2, 100),
+        transaction(1, 0, 12, 2, 100),
+        transaction(1, 0, 14, 2, 100),
+    );
+    for tx in [&first, &second, &third] {
+        deliver(&mut node, peer, tx);
+    }
+    assert_eq!(node.pool().of_sender(address(1)), Some(third.tx_hash()));
+    assert!(node.waiting().contains(first.tx_hash()));
+    assert!(node.waiting().contains(second.tx_hash()));
+
+    // A pending block lists another transaction with that nonce, so it is verified whatever
+    // the margin says. It does not replace the pool's, and `waiting` has no room for it.
+    let rival = transaction(1, 0, 14, 3, 100);
+    let never_arrives = transaction(3, 0, 2, 2, 1);
+    let pending = block_on(node.tip().hash, &[&rival, &never_arrives], 1);
+    announce(&mut node, peer, &pending);
+    assert_eq!(
+        node.submit_transaction(rival.clone(), NOW),
+        SubmitOutcome::Placed(Placement::Refused(Refusal::WaitingFull))
+    );
+    assert_eq!(node.pool().of_sender(address(1)), Some(third.tx_hash()));
+    assert!(!node.waiting().contains(rival.tx_hash()));
+    assert_eq!(node.waiting().len(), 2);
+    // It is still held for the block that lists it.
+    assert!(node.storage().has_tx(rival.tx_hash()));
+    assert!(node.pending().contains(pending.hash()));
+
+    // A full `waiting` does not stand in the way of a replacement: a transaction that meets
+    // the margin goes to the pool, not to `waiting`.
+    let replacement = transaction(1, 0, 17, 2, 100);
+    let signatures_verified = node.metrics().signatures_verified;
+    deliver(&mut node, peer, &replacement);
+    assert_eq!(node.metrics().signatures_verified, signatures_verified + 1);
+    assert_eq!(
+        node.pool().of_sender(address(1)),
+        Some(replacement.tx_hash())
+    );
+    assert!(!node.waiting().contains(replacement.tx_hash()));
+    assert!(node.waiting().contains(first.tx_hash()));
+    assert!(node.waiting().contains(second.tx_hash()));
+    assert_eq!(node.waiting().len(), 2);
+}
+
+#[test]
+fn a_block_that_lists_a_refused_transaction_is_fetched_and_applied() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let pooled = transaction(1, 0, 10, 2, 100);
+    deliver(&mut node, peer, &pooled);
+    let rival = transaction(1, 0, 10, 3, 100);
+    deliver(&mut node, peer, &rival);
+    assert!(!node.storage().has_tx(rival.tx_hash()));
+
+    // Another producer put the rival in a block. The node does not hold it, so it asks the
+    // announcer; with the transaction the block is applied, and the pool's transaction with
+    // that nonce is expired.
+    let block = block_on(node.tip().hash, &[&rival], 1);
+    let actions = announce(&mut node, peer, &block);
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetTxs(vec![rival.tx_hash()])]
+    );
+    node.handle_message(peer, txs_reply(&[&rival]), NOW);
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.storage().has_tx(rival.tx_hash()));
+    assert!(node.pool().is_empty());
+    assert!(!node.storage().has_tx(pooled.tx_hash()));
 }
 
 #[test]
@@ -625,17 +749,11 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
     let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
     let cheap = transaction(1, 0, 10, 2, 100);
     deliver(&mut node, peer, &cheap);
-    // Not enough of a bump (10% is required): it waits, since another producer may include it.
+    // Not enough of a bump (10% is required): refused, with nothing of it kept.
     let barely = transaction(1, 0, 10, 3, 100);
-    deliver(&mut node, peer, &barely);
-    assert!(node.pool().contains(cheap.tx_hash()));
-    assert!(node.waiting().contains(barely.tx_hash()));
-    // A lower priority waits too.
+    // A lower priority.
     let lower = transaction(1, 0, 5, 2, 100);
-    deliver(&mut node, peer, &lower);
-    assert!(node.waiting().contains(lower.tx_hash()));
-    // A higher priority under the same price waits as well: both fields must rise by the
-    // margin.
+    // A higher priority under the same price: both fields must rise by the margin.
     let priority_only = signed_by(
         1,
         TxBody {
@@ -643,13 +761,15 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
             ..cheap.body.clone()
         },
     );
-    deliver(&mut node, peer, &priority_only);
-    assert!(node.pool().contains(cheap.tx_hash()));
-    assert!(node.waiting().contains(priority_only.tx_hash()));
-    // So does a priority up by the margin under a price that is not: 13 to 14 is under 10%.
+    // A priority up by the margin under a price that is not: 13 to 14 is under 10%.
     let price_short = transaction(1, 0, 11, 2, 100);
-    deliver(&mut node, peer, &price_short);
-    assert!(node.waiting().contains(price_short.tx_hash()));
+    for refused in [&barely, &lower, &priority_only, &price_short] {
+        deliver(&mut node, peer, refused);
+        assert_eq!(node.pool().of_sender(address(1)), Some(cheap.tx_hash()));
+        assert!(!node.waiting().contains(refused.tx_hash()));
+        assert!(!node.storage().has_tx(refused.tx_hash()));
+    }
+    assert_eq!(node.metrics().txs_refused, 4);
     // Both up by the margin (the price 13 to 15, the priority 10 to 12): it takes the pool
     // slot; the replaced one waits and leaves the tables.
     let dear = transaction(1, 0, 12, 2, 100);
@@ -663,7 +783,7 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
         vec![Message::TxAnnounce(vec![dear.tx_hash()])]
     );
     assert_eq!(node.pool().len(), 1);
-    assert_eq!(node.waiting().len(), 5);
+    assert_eq!(node.waiting().len(), 1);
 }
 
 #[test]
@@ -672,7 +792,9 @@ fn a_tip_change_keeps_the_pool_transaction_over_a_waiting_one_that_does_not_meet
     let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
     let pooled = transaction(1, 0, 10, 2, 100);
     deliver(&mut node, peer, &pooled);
-    // A higher priority under the same price does not replace the pool's: it waits.
+    // A higher priority under the same price does not replace the pool's. On its own it would
+    // be refused; a pending block lists it, so it is fetched for the block, verified, and
+    // waits beside the pool's transaction.
     let rival = signed_by(
         1,
         TxBody {
@@ -680,7 +802,19 @@ fn a_tip_change_keeps_the_pool_transaction_over_a_waiting_one_that_does_not_meet
             ..pooled.body.clone()
         },
     );
-    deliver(&mut node, peer, &rival);
+    let never_arrives = transaction(3, 0, 2, 2, 1);
+    let pending = block_on(node.tip().hash, &[&rival, &never_arrives], 9);
+    announce(&mut node, peer, &pending);
+    node.handle_message(
+        peer,
+        Message::Txs(TxsReply {
+            txs: vec![rival.clone()],
+            not_found: vec![never_arrives.tx_hash()],
+        }),
+        NOW,
+    );
+    node.drain_actions();
+    assert!(node.pending().contains(pending.hash()));
     assert_eq!(node.pool().of_sender(address(1)), Some(pooled.tx_hash()));
     assert!(node.waiting().contains(rival.tx_hash()));
     // A block pays account 1, so its transactions are placed again; nothing else about the
@@ -791,7 +925,7 @@ fn a_local_submission_is_placed_and_announced() {
     );
     assert_eq!(
         node.submit_transaction(transaction(1, 0, 1, 2, 100), NOW),
-        SubmitOutcome::Placed(Placement::Waiting)
+        SubmitOutcome::Placed(Placement::Refused(Refusal::MarginNotMet))
     );
     assert_eq!(
         node.submit_transaction(transaction(1, 1, 2, 2, 100), NOW),
@@ -865,9 +999,10 @@ fn the_originator_can_announce_its_pool_transaction_again() {
 fn the_time_limits_drop_waiting_and_pool_transactions() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);
-    let (pooled, waiting) = (transaction(1, 0, 2, 2, 100), transaction(1, 0, 1, 2, 100));
-    deliver(&mut node, peer, &pooled);
+    let (waiting, pooled) = (transaction(1, 0, 1, 2, 100), transaction(1, 0, 2, 2, 100));
+    // The second replaces the first in the pool, and the first waits.
     deliver(&mut node, peer, &waiting);
+    deliver(&mut node, peer, &pooled);
     let waiting_ttl = node.config().waiting_limits.ttl_secs;
     node.tick(NOW + waiting_ttl);
     assert!(
@@ -1128,12 +1263,11 @@ fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
         reads_and_reply_on_announcement(&mut node, second, &pooled),
         (0, vec![])
     );
-    // In `waiting`: a same-nonce transaction that does not replace the pool's.
-    let waiting = transaction(1, 0, 10, 3, 100);
-    deliver(&mut node, first, &waiting);
-    assert!(node.waiting().contains(waiting.tx_hash()));
+    // In `waiting`: a dearer transaction with the same nonce replaces it in the pool.
+    deliver(&mut node, first, &transaction(1, 0, 12, 2, 100));
+    assert!(node.waiting().contains(pooled.tx_hash()));
     assert_eq!(
-        reads_and_reply_on_announcement(&mut node, second, &waiting),
+        reads_and_reply_on_announcement(&mut node, second, &pooled),
         (0, vec![])
     );
 
@@ -1337,9 +1471,10 @@ fn an_announcer_of_a_pending_block_becomes_a_fallback_while_a_request_is_in_flig
 fn a_waiting_transaction_counts_as_held_for_a_block() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);
-    let (dear, cheap) = (transaction(1, 0, 11, 2, 100), transaction(1, 0, 5, 2, 100));
-    deliver(&mut node, peer, &dear);
+    let (cheap, dear) = (transaction(1, 0, 5, 2, 100), transaction(1, 0, 11, 2, 100));
+    // The dearer one replaces the cheaper in the pool, and the cheaper waits.
     deliver(&mut node, peer, &cheap);
+    deliver(&mut node, peer, &dear);
     assert!(node.waiting().contains(cheap.tx_hash()));
     assert!(!node.storage().has_tx(cheap.tx_hash()));
     // Another producer included the cheaper one: nothing is fetched, the block is applied,

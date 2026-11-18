@@ -1,7 +1,10 @@
 //! The `waiting` cache (design §5.2): verified transactions that are valid on the tip's state
-//! but are not the pool's choice for their sender: same-nonce transactions that did not
-//! replace the pool's, or that it replaced, which another producer may include. Memory only, bounded, and short-lived;
-//! never a source for the block the node builds.
+//! but are not the pool's choice for their sender, which another producer may include. They
+//! are the transaction a replacement pushed out of the pool, and a same-nonce transaction the
+//! node verified for another reason (a pending block lists it, or it came back from a reverted
+//! block) that did not replace the pool's. One that arrives on its own and misses the
+//! replacement margin never gets here: it is refused before its authorization is verified.
+//! Memory only, bounded, and short-lived; never a source for the block the node builds.
 
 use std::collections::{BTreeMap, HashMap};
 
