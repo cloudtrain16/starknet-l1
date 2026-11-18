@@ -85,6 +85,36 @@ fn template_header_fields_come_from_inputs() {
 }
 
 #[test]
+fn a_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions() {
+    let template = build_template(inputs(), ids(&[2, 1]), 55);
+    let parent = BlockHash::from([1; 32]);
+    let content = template.content_for(parent, &ids(&[2, 1]));
+    assert_eq!(
+        content,
+        Some(BlockContent {
+            gas: 55,
+            tx_list_commitment: tx_list_root(&ids(&[2, 1])),
+        })
+    );
+    // Another order, another list or another parent is another block.
+    assert_eq!(template.content_for(parent, &ids(&[1, 2])), None);
+    assert_eq!(template.content_for(parent, &ids(&[2])), None);
+    assert_eq!(
+        template.content_for(BlockHash::from([9; 32]), &ids(&[2, 1])),
+        None
+    );
+    // Built with that content at a later time, the template is the one built from scratch.
+    let later = TemplateInputs {
+        timestamp: 1_700_000_999,
+        ..inputs()
+    };
+    assert_eq!(
+        build_template_with(later, ids(&[2, 1]), content.unwrap()),
+        build_template(later, ids(&[2, 1]), 55)
+    );
+}
+
+#[test]
 fn same_block_and_produced_ignore_timestamp_and_nonce() {
     let template = build_template(inputs(), ids(&[1]), 30);
     let later = build_template(

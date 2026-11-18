@@ -4,7 +4,7 @@
 use core::cmp::Reverse;
 
 use crate::block::BlockHeader;
-use crate::hash::{Address, TxHash};
+use crate::hash::{Address, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
 use crate::storage::ChainTip;
 use crate::units::{Height, Target};
@@ -18,7 +18,26 @@ pub struct Template {
     pub tx_ids: Vec<TxHash>,
 }
 
+/// The part of a template that takes work to find and depends on the parent and the ordered
+/// transactions alone: the block's gas, found by executing them in order from the parent's
+/// state, and the root of the ID list. A template for the same parent and the same
+/// transactions has the same content, whatever the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockContent {
+    pub gas: u64,
+    pub tx_list_commitment: Digest,
+}
+
 impl Template {
+    /// This template's content if it is for a block on `parent` holding `tx_ids` in this
+    /// order; `None` for any other block.
+    pub fn content_for(&self, parent: BlockHash, tx_ids: &[TxHash]) -> Option<BlockContent> {
+        (self.header.parent_hash == parent && self.tx_ids == tx_ids).then_some(BlockContent {
+            gas: self.header.gas,
+            tx_list_commitment: self.header.tx_list_commitment,
+        })
+    }
+
     /// Whether `other` mines the same block up to the fields the search varies: everything
     /// but `timestamp` and `nonce`.
     pub fn same_block(&self, other: &Self) -> bool {
@@ -109,10 +128,24 @@ pub fn select_transactions(
 /// Builds the template for `inputs` holding `tx_ids`, in this order, whose gas executed in
 /// this order from the parent's state is `gas`.
 pub fn build_template(inputs: TemplateInputs, tx_ids: Vec<TxHash>, gas: u64) -> Template {
+    let content = BlockContent {
+        gas,
+        tx_list_commitment: tx_list_root(&tx_ids),
+    };
+    build_template_with(inputs, tx_ids, content)
+}
+
+/// [`build_template`] for a block whose `content` is known already, from an earlier template
+/// for the same parent and the same `tx_ids` ([`Template::content_for`]).
+pub fn build_template_with(
+    inputs: TemplateInputs,
+    tx_ids: Vec<TxHash>,
+    content: BlockContent,
+) -> Template {
     let header = BlockHeader {
         parent_hash: inputs.parent.hash,
-        tx_list_commitment: tx_list_root(&tx_ids),
-        gas,
+        tx_list_commitment: content.tx_list_commitment,
+        gas: content.gas,
         base_price: inputs.base_price,
         reward_address: inputs.reward_address,
         timestamp: inputs.timestamp,

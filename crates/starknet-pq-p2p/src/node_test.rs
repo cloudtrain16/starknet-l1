@@ -1345,6 +1345,70 @@ fn applying_a_block_reads_each_account_it_touches_once() {
 }
 
 #[test]
+fn a_template_for_the_same_block_is_not_built_from_storage_again() {
+    let mut node = Node::new(
+        with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)])),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    node.tick(NOW);
+    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    deliver(&mut node, peer, &transaction(1, 0, 2, 2, 100));
+    deliver(&mut node, peer, &transaction(2, 0, 3, 1, 100));
+    node.tick(NOW + 1);
+    let built = templates(&node.drain_actions())
+        .pop()
+        .flatten()
+        .expect("a template with the two transactions");
+    assert_eq!(built.tx_ids.len(), 2);
+    let num_tx_reads = node.storage().num_tx_reads.get();
+    let at = |timestamp: u64| {
+        Some(Template {
+            header: BlockHeader {
+                timestamp,
+                ..built.header
+            },
+            ..built.clone()
+        })
+    };
+
+    // The clock alone: the same tip and the same transactions, so only the timestamp moves.
+    node.tick(NOW + 2);
+    assert_eq!(templates(&node.drain_actions()), vec![at(NOW + 2)]);
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+
+    // Mining stops for a peer's sync and resumes on the same tip: the same block again.
+    let timeout = node.config().request_timeout_secs;
+    let actions = connect_with_work(&mut node, 9, true, Work(u128::MAX));
+    assert_eq!(templates(&actions), vec![None]);
+    node.tick(NOW + 2 + timeout);
+    assert_eq!(
+        templates(&node.drain_actions()),
+        vec![at(NOW + 2 + timeout)]
+    );
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+
+    // Another transaction changes the selection: the block is built anew, from storage.
+    let third = transaction(3, 0, 4, 1, 100);
+    deliver(&mut node, peer, &third);
+    let num_tx_reads = node.storage().num_tx_reads.get();
+    node.tick(NOW + 3 + timeout);
+    let rebuilt = templates(&node.drain_actions())
+        .pop()
+        .flatten()
+        .expect("a template with the three transactions");
+    assert_eq!(rebuilt.tx_ids.len(), 3);
+    assert_eq!(rebuilt.tx_ids[0], third.tx_hash());
+    assert_eq!(
+        rebuilt.header.tx_list_commitment,
+        tx_list_root(&rebuilt.tx_ids)
+    );
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads + 3);
+}
+
+#[test]
 fn a_repeated_announcement_of_a_pending_block_reads_no_storage() {
     let mut node = Node::new(
         funded(&[(1, FUNDS), (2, FUNDS)]),

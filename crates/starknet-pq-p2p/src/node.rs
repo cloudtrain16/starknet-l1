@@ -22,7 +22,8 @@ use crate::peer::{Direction, InFlightRequest, Peer};
 use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
 use crate::pool::{PoolEntry, TxPool, priority_fee};
 use crate::producer::{
-    Template, TemplateCandidate, TemplateInputs, build_template, select_transactions,
+    BlockContent, Template, TemplateCandidate, TemplateInputs, build_template_with,
+    select_transactions,
 };
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
@@ -239,6 +240,9 @@ struct Offer {
 #[derive(Debug)]
 struct ProducerState {
     template: Option<Template>,
+    /// The template mining last stopped on, kept until the next one is built: mining that
+    /// resumes on the same tip with the same transactions needs the same block.
+    stopped_template: Option<Template>,
     /// When the last template was emitted.
     last_rebuild: u64,
     /// The pool changed; rebuild at the next allowed time.
@@ -325,6 +329,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         let producer = config.producer.map(|_| ProducerState {
             template: None,
+            stopped_template: None,
             last_rebuild: 0,
             dirty: false,
         });
@@ -2259,6 +2264,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Builds the next template and emits it if it changed, or if `force` (a new tip or
     /// timestamp). Emits `Template(None)` when mining must stop.
+    ///
+    /// The selection is made again every time; the block's gas and the root of its ID list
+    /// are read and computed only when the tip or the selection changed, since they are
+    /// functions of the two alone. A clock tick, and mining that resumes after a peer's sync,
+    /// then cost no storage read.
     fn rebuild_template(&mut self, now: u64, force: bool) {
         let Some(producer_config) = self.config.producer else {
             return;
@@ -2266,7 +2276,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(producer) = &self.producer else {
             return;
         };
-        let previous = producer.template.clone();
         let tip = self.chain.tip();
         let template = self.is_synced().then(|| {
             let tip_header = self.chain.get(tip.hash).expect("tip is stored");
@@ -2298,23 +2307,34 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.config.block_gas_limit,
                 self.config.max_txs_per_block,
             );
-            // The header's gas is exact: the selection executed in order, each transaction
-            // against the state after the previous one (two that pay one new address do not
-            // both create it). It is at most the sum the selection was bounded by.
-            let selected: Vec<Transaction> = tx_ids
-                .iter()
-                .map(|tx_id| {
-                    self.storage
-                        .tx(*tx_id)
-                        .expect("a pool transaction is stored")
-                })
-                .collect();
-            let bodies: Vec<&TxBody> = selected
-                .iter()
-                .map(|transaction| &transaction.body)
-                .collect();
-            let gas = self.executor.gas_in_order(&self.storage, &bodies);
-            build_template(
+            let built_before = producer
+                .template
+                .as_ref()
+                .or(producer.stopped_template.as_ref())
+                .and_then(|built| built.content_for(tip.hash, &tx_ids));
+            let content = built_before.unwrap_or_else(|| {
+                // The header's gas is exact: the selection executed in order, each
+                // transaction against the state after the previous one (two that pay one
+                // new address do not both create it). It is at most the sum the selection
+                // was bounded by.
+                let selected: Vec<Transaction> = tx_ids
+                    .iter()
+                    .map(|tx_id| {
+                        self.storage
+                            .tx(*tx_id)
+                            .expect("a pool transaction is stored")
+                    })
+                    .collect();
+                let bodies: Vec<&TxBody> = selected
+                    .iter()
+                    .map(|transaction| &transaction.body)
+                    .collect();
+                BlockContent {
+                    gas: self.executor.gas_in_order(&self.storage, &bodies),
+                    tx_list_commitment: tx_list_root(&tx_ids),
+                }
+            });
+            build_template_with(
                 TemplateInputs {
                     parent: tip,
                     base_price,
@@ -2325,10 +2345,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     reward_address: producer_config.reward_address,
                 },
                 tx_ids,
-                gas,
+                content,
             )
         });
-        let changed = match (&previous, &template) {
+        let changed = match (&producer.template, &template) {
             (None, None) => false,
             (Some(old), Some(new)) => !old.same_block(new),
             _ => true,
@@ -2336,7 +2356,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let producer = self.producer.as_mut().expect("checked above");
         producer.dirty = false;
         if changed || force {
-            producer.template.clone_from(&template);
+            if template.is_some() {
+                producer.stopped_template = None;
+                producer.template.clone_from(&template);
+            } else if let Some(stopped_template) = producer.template.take() {
+                producer.stopped_template = Some(stopped_template);
+            }
             producer.last_rebuild = now;
             self.actions.push(Action::Template(template));
         }
