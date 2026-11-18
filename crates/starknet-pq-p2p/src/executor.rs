@@ -102,7 +102,14 @@ impl Executor {
 
     /// The gas of the transaction with `body` at the tip's state.
     pub fn gas_at_tip(&self, storage: &impl Storage, body: &TxBody) -> u64 {
-        self.gas_in(storage, &HashMap::new(), body)
+        let num_created =
+            num_created_records(body, |address| self.exists_at_tip(storage, *address));
+        tx_gas(body, num_created)
+    }
+
+    /// Whether `address` has a record at the tip.
+    fn exists_at_tip(&self, storage: &impl Storage, address: Address) -> bool {
+        self.view(storage, address) != AccountRecord::default()
     }
 
     /// Checks one transaction against the state at the tip, in the order of admission (design
@@ -141,7 +148,7 @@ impl Executor {
         let mut total = 0u64;
         for body in bodies {
             let num_created = num_created_records(body, |address| {
-                created.contains(address) || self.exists(storage, &HashMap::new(), *address)
+                created.contains(address) || self.exists_at_tip(storage, *address)
             });
             total = total.saturating_add(tx_gas(body, num_created));
             created.extend(
@@ -166,12 +173,15 @@ impl Executor {
         transactions: &[Transaction],
     ) -> Result<Vec<WriteOp>, StateFailure> {
         let base_price = u128::from(header.base_price);
+        // Every record the block reads, as it was at the tip: read from the cache or from
+        // storage once, and kept for the undo record.
+        let mut before: HashMap<Address, AccountRecord> = HashMap::new();
         let mut changes: HashMap<Address, AccountRecord> = HashMap::new();
         let mut gas_sum = 0u128;
         let mut priority_fees = 0u128;
         for (index, transaction) in transactions.iter().enumerate() {
             let body = &transaction.body;
-            let mut sender = self.read(storage, &changes, body.sender);
+            let mut sender = self.read(storage, &mut before, &changes, body.sender);
             if body.nonce != sender.nonce {
                 return Err(StateFailure::Nonce {
                     index,
@@ -180,7 +190,7 @@ impl Executor {
                 });
             }
             // Before the transaction changes anything: the state it executes against.
-            let gas = self.gas_in(storage, &changes, body);
+            let gas = self.gas_in(storage, &mut before, &changes, body);
             if gas > limits.gas_max {
                 return Err(StateFailure::GasAboveMax { index });
             }
@@ -205,7 +215,7 @@ impl Executor {
             changes.insert(body.sender, sender);
             // The base fee is burned: nobody is credited. The priority fee is credited below.
             for transfer in body.transfers.as_slice() {
-                let mut recipient = self.read(storage, &changes, transfer.recipient);
+                let mut recipient = self.read(storage, &mut before, &changes, transfer.recipient);
                 recipient.balance = Amount(
                     recipient
                         .balance
@@ -233,13 +243,15 @@ impl Executor {
         let income = priority_fees
             .checked_add(rules.block_reward(header))
             .ok_or(overflow)?;
-        let mut producer = self.read(storage, &changes, header.reward_address);
+        let mut producer = self.read(storage, &mut before, &changes, header.reward_address);
         producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
         changes.insert(header.reward_address, producer);
 
         let mut undo = BlockUndo::default();
         for (address, record) in &changes {
-            let before = self.view(storage, *address);
+            let before = before
+                .remove(address)
+                .expect("a record is read before it is changed");
             if before == *record {
                 continue;
             }
@@ -282,37 +294,36 @@ impl Executor {
         ops
     }
 
+    /// The record of `address` in the state with `changes` on top of the tip's. A record the
+    /// block has not changed is taken from `before`, which gets it from the tip's state the
+    /// first time it is asked for.
     fn read(
         &self,
         storage: &impl Storage,
+        before: &mut HashMap<Address, AccountRecord>,
         changes: &HashMap<Address, AccountRecord>,
         address: Address,
     ) -> AccountRecord {
-        changes
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| self.view(storage, address))
-    }
-
-    /// Whether `address` has a record in the state with `changes` on top of the tip's.
-    fn exists(
-        &self,
-        storage: &impl Storage,
-        changes: &HashMap<Address, AccountRecord>,
-        address: Address,
-    ) -> bool {
-        self.read(storage, changes, address) != AccountRecord::default()
+        if let Some(changed) = changes.get(&address) {
+            return changed.clone();
+        }
+        before
+            .entry(address)
+            .or_insert_with(|| self.view(storage, address))
+            .clone()
     }
 
     /// The gas of `body` in the state with `changes` on top of the tip's.
     fn gas_in(
         &self,
         storage: &impl Storage,
+        before: &mut HashMap<Address, AccountRecord>,
         changes: &HashMap<Address, AccountRecord>,
         body: &TxBody,
     ) -> u64 {
-        let num_created =
-            num_created_records(body, |address| self.exists(storage, changes, *address));
+        let num_created = num_created_records(body, |address| {
+            self.read(storage, before, changes, *address) != AccountRecord::default()
+        });
         tx_gas(body, num_created)
     }
 

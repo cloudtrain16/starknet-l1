@@ -1020,12 +1020,14 @@ fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_was_give
     assert!(node.pending().is_empty());
 }
 
-/// [`MemoryStorage`] that counts the reads keyed by a transaction: its data, whether it is
-/// stored, and the blocks that include it.
+/// [`MemoryStorage`] that counts two kinds of reads: those keyed by a transaction (its data,
+/// whether it is stored, and the blocks that include it) in `num_tx_reads`, and those of an
+/// account's record in `num_account_reads`.
 #[derive(Default)]
 struct CountingStorage {
     inner: MemoryStorage,
     num_tx_reads: std::cell::Cell<usize>,
+    num_account_reads: std::cell::Cell<usize>,
 }
 
 impl CountingStorage {
@@ -1072,6 +1074,7 @@ impl Storage for CountingStorage {
         self.inner.tip()
     }
     fn account(&self, address: Address) -> AccountRecord {
+        self.num_account_reads.set(self.num_account_reads.get() + 1);
         self.inner.account(address)
     }
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
@@ -1167,6 +1170,44 @@ fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
         (3, vec![])
     );
     assert!(!node.pool().contains(ahead.tx_hash()));
+}
+
+#[test]
+fn applying_a_block_reads_each_account_it_touches_once() {
+    let mut node = Node::new(
+        funded(&[(1, FUNDS), (2, FUNDS)]),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    // Two payments: one to an account that has a record, one that creates a record.
+    let (to_known, to_new) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 7, 5));
+    deliver(&mut node, peer, &to_known);
+    deliver(&mut node, peer, &to_new);
+    let block = block_with_gas(
+        node.tip().hash,
+        &[&to_known, &to_new],
+        1,
+        gas() + gas_creating(),
+    );
+    let num_account_reads = node.storage().num_account_reads.get();
+    announce(&mut node, peer, &block);
+    assert_eq!(node.tip().hash, block.hash());
+    // Accounts 1, 2 and 7 and the producer's: four records, none of them in the executor's
+    // cache before the block, each read from storage once.
+    assert_eq!(
+        node.storage().num_account_reads.get(),
+        num_account_reads + 4
+    );
+    // The block did what it says: the payments, and the fee of the second at the base price
+    // of 1 and its priority of 2.
+    assert_eq!(*node.account(address(7)).balance, 5);
+    assert_eq!(
+        *node.account(address(2)).balance,
+        FUNDS + 100 - 5 - 3 * gas_creating()
+    );
 }
 
 #[test]
