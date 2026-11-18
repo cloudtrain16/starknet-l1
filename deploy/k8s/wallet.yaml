@@ -65,8 +65,10 @@ spec:
             - name: metrics
               containerPort: 9464
           resources:
+            # Signing takes one core: 141 payments a minute at about 0.4 seconds each came to
+            # 0.93 of a core on dev-01 on 2026-11-17.
             requests:
-              cpu: 500m
+              cpu: "1"
               memory: 512Mi
             limits:
               memory: 2Gi
