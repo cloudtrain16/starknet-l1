@@ -7,14 +7,16 @@
 [advisories]
 yanked = "deny"
 ignore = [
-    # zip 0.6, via cairo-vm. Archive extraction only; the batch prover never reads or extracts an
-    # archive.
+    # zip 0.6, via cairo-vm (circuit-prover → stwo-cairo-prover → stwo-cairo-adapter). Archive
+    # reading and extraction only; nothing in this workspace reads or extracts an archive.
     { id = "RUSTSEC-2026-0367", reason = "zip extraction, via cairo-vm; never called here" },
     { id = "RUSTSEC-2026-0368", reason = "zip extraction, via cairo-vm; never called here" },
     { id = "RUSTSEC-2026-0369", reason = "zip extraction, via cairo-vm; never called here" },
     { id = "RUSTSEC-2026-0429", reason = "zip extraction, via cairo-vm; never called here" },
-    # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; the batch
-    # circuit hashes and proves public data only.
+    { id = "RUSTSEC-2026-0545", reason = "zip AES entry reading, via cairo-vm; never called here" },
+    { id = "RUSTSEC-2026-0548", reason = "zip stream extraction, via cairo-vm; never called here" },
+    # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; this
+    # workspace's circuits hash and prove public data only.
     { id = "RUSTSEC-2026-0387", reason = "timing variability, via starknet-crypto; no secrets here" },
     # Unmaintained, with no known vulnerability.
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, via cairo-air" },
