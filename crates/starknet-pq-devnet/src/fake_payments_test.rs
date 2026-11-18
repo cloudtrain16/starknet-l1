@@ -52,6 +52,29 @@ fn payments_are_within_the_fake_limits_and_go_to_another_funded_account() {
 }
 
 #[test]
+fn every_payment_has_the_fake_payment_gas() {
+    // One signature verification, two balance changes, and a body of 80 bytes plus one
+    // transfer of 48, at 16 gas a byte.
+    assert_eq!(fake_payment_gas(), 50_000 + 2 * 500 + (80 + 48) * 16);
+    let accounts = accounts();
+    let payments = FakePayments::new(Arc::clone(&accounts), 5);
+    for account in 0..accounts.len() {
+        for nonce in [0, 1, 1_000_000] {
+            let payment = payments.payment(account, nonce);
+            let body = TxBody {
+                sender: accounts.address(account),
+                nonce: Nonce(nonce),
+                price: payment.price,
+                priority: payment.priority,
+                transfers: payment.transfers,
+                definition: None,
+            };
+            assert_eq!(tx_min_gas(&body), fake_payment_gas());
+        }
+    }
+}
+
+#[test]
 fn splitmix_matches_the_reference_sequence() {
     // The first outputs of SplitMix64 from seed 0, as in the reference implementation.
     let mut generator = SplitMix64(0);

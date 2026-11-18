@@ -67,6 +67,17 @@ pub struct ProcessInfo {
     pub block_interval_secs: u64,
     /// When the process started, in seconds since the Unix epoch.
     pub start_time_secs: u64,
+    /// The payments the wallet sends; `None` for a process without a wallet.
+    pub wallet_load: Option<WalletLoad>,
+}
+
+/// The payments a wallet sends: what it asks of the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletLoad {
+    /// The time between two payments, to the millisecond.
+    pub payment_interval: Duration,
+    /// The gas of each payment.
+    pub payment_gas: u64,
 }
 
 /// The process's figures at one moment: the status line's, and those only a scrape reads.
@@ -451,6 +462,22 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
             "spq_wallet_txs_reverted_total",
             "Times a reorg took a confirmed transaction out of the chain.",
             wallet.reverted,
+        );
+    }
+    if let Some(wallet_load) = &info.wallet_load {
+        let payment_interval_ms =
+            u64::try_from(wallet_load.payment_interval.as_millis()).unwrap_or(u64::MAX);
+        out.gauge(
+            "spq_wallet_payment_interval_seconds",
+            "Time between two of the wallet's payments: the block interval over it is the \
+             payments per block the wallet asks for.",
+            seconds_from_millis(payment_interval_ms),
+        );
+        out.gauge(
+            "spq_wallet_payment_gas",
+            "Gas of each of the wallet's payments: times the payments per block, the gas per \
+             block the wallet asks for.",
+            wallet_load.payment_gas,
         );
     }
     if let Some(wallet_timings) = &snapshot.wallet_timings {

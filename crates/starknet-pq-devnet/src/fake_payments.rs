@@ -6,7 +6,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use starknet_pq_p2p::transaction::{Amount, Transfer, Transfers};
+use starknet_pq_p2p::hash::Address;
+use starknet_pq_p2p::transaction::{Amount, Nonce, Transfer, Transfers, TxBody, tx_min_gas};
 use starknet_pq_wallet::wallet::Payment;
 
 use crate::chain_params::{BASE_PRICE, FundedAccounts};
@@ -20,6 +21,27 @@ pub const MAX_FAKE_PRIORITY: u64 = 20;
 pub const FAKE_MAX_BASE_PRICE: u128 = 2 * BASE_PRICE as u128;
 /// The least time between two payments of a wallet: 6000 a minute.
 pub const MIN_PAYMENT_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The gas of every fabricated payment: one transfer, to an account the genesis funds and so
+/// creating no record, and no new definition. It is computed on a stand-in body whose sender
+/// and recipient are the zero address, with [`tx_min_gas`], which charges no record creation
+/// whatever the recipient. The body's encoding is fixed-width, so the sender, the recipient,
+/// the nonce, the amount and the priority do not change it.
+pub fn fake_payment_gas() -> u64 {
+    let body = TxBody {
+        sender: Address::default(),
+        nonce: Nonce(0),
+        price: Amount(FAKE_MAX_BASE_PRICE + 1),
+        priority: Amount(1),
+        transfers: Transfers::new(vec![Transfer {
+            recipient: Address::default(),
+            amount: Amount(1),
+        }])
+        .expect("one transfer is within the limit"),
+        definition: None,
+    };
+    tx_min_gas(&body)
+}
 
 /// A deterministic source of fabricated payments: the payment of an account at a nonce is a
 /// function of the seed, the account and the nonce.

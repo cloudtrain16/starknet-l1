@@ -20,6 +20,11 @@ fn info(role: Role) -> ProcessInfo {
         difficulty: 75_000_000,
         block_interval_secs: 180,
         start_time_secs: 1_794_750_000,
+        // 141 payments per block interval of 180 seconds.
+        wallet_load: (role == Role::Wallet).then_some(WalletLoad {
+            payment_interval: Duration::from_millis(1_276),
+            payment_gas: 53_048,
+        }),
     }
 }
 
@@ -348,8 +353,8 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 26 of every process, 8 new with the chain's and the messages', 7 and 2 of the wallet.
-    assert_eq!(num_metrics, 26 + 8 + 7 + 2);
+    // 26 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet.
+    assert_eq!(num_metrics, 26 + 8 + 9 + 2);
 }
 
 #[test]
@@ -378,6 +383,8 @@ fn a_wallet_adds_its_figures_and_a_missing_tip_header_drops_its_three() {
         "spq_wallet_txs_pending 3",
         "spq_wallet_rebroadcasts_total 4",
         "spq_wallet_txs_reverted_total 1",
+        "spq_wallet_payment_interval_seconds 1.276",
+        "spq_wallet_payment_gas 53048",
     ]
     .map(str::to_string)
     .to_vec();

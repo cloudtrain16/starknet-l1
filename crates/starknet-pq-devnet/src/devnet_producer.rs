@@ -28,9 +28,9 @@ use tracing::{info, warn};
 
 use crate::chain_params::{ChainParams, FundedAccounts, network_params, reward_address};
 use crate::difficulty_adjustment::DifficultyAdjustment;
-use crate::fake_payments::{FakePayments, MIN_PAYMENT_INTERVAL};
+use crate::fake_payments::{FakePayments, MIN_PAYMENT_INTERVAL, fake_payment_gas};
 use crate::metrics_endpoint::{
-    MAX_CONCURRENT_SCRAPES, MetricsSnapshot, ProcessInfo, Role, answer_scrape, render,
+    MAX_CONCURRENT_SCRAPES, MetricsSnapshot, ProcessInfo, Role, WalletLoad, answer_scrape, render,
 };
 
 /// A wallet announces a transaction again if it is not included after this many block
@@ -325,6 +325,11 @@ fn process_info(config: &DevnetConfig) -> ProcessInfo {
         start_time_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs()),
+        wallet_load: config.payment_interval.map(|payment_interval| WalletLoad {
+            // As the wallet loop in `launch` paces them.
+            payment_interval: payment_interval.max(MIN_PAYMENT_INTERVAL),
+            payment_gas: fake_payment_gas(),
+        }),
     }
 }
 
