@@ -663,6 +663,42 @@ fn a_higher_price_replaces_the_pool_transaction_and_the_other_waits() {
 }
 
 #[test]
+fn a_tip_change_keeps_the_pool_transaction_over_a_waiting_one_that_does_not_meet_the_margin() {
+    let mut node = new_node();
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let pooled = transaction(1, 0, 10, 2, 100);
+    deliver(&mut node, peer, &pooled);
+    // A higher priority under the same price does not replace the pool's: it waits.
+    let rival = signed_by(
+        1,
+        TxBody {
+            priority: Amount(20),
+            ..pooled.body.clone()
+        },
+    );
+    deliver(&mut node, peer, &rival);
+    assert_eq!(node.pool().of_sender(address(1)), Some(pooled.tx_hash()));
+    assert!(node.waiting().contains(rival.tx_hash()));
+    // A block pays account 1, so its transactions are placed again; nothing else about the
+    // account changes, and the rival is no closer to the margin than it was.
+    let payment = transaction(2, 0, 2, 1, 5);
+    deliver(&mut node, peer, &payment);
+    let block = block_on(node.tip().hash, &[&payment], 1);
+    let actions = announce(&mut node, peer, &block);
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(balance(&node, 1), FUNDS + 5);
+    assert_eq!(node.pool().of_sender(address(1)), Some(pooled.tx_hash()));
+    assert!(node.waiting().contains(rival.tx_hash()));
+    assert!(!node.waiting().contains(pooled.tx_hash()));
+    assert_eq!(node.storage().pool_members(), vec![(pooled.tx_hash(), NOW)]);
+    // The rival did not enter the pool, so it is not announced: the block is all that is sent.
+    assert_eq!(
+        messages_to(&actions, other),
+        vec![Message::BlockAnnounce(block)]
+    );
+}
+
+#[test]
 fn a_full_pool_admits_only_a_price_above_its_lowest() {
     let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS), (4, FUNDS)]);
     config.pool_limits.max_txs = 2;

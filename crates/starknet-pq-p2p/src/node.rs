@@ -1815,12 +1815,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 },
             ));
         }
+        // Within a nonce the pool's own goes first: a tip change is no new offer, so another of
+        // the sender's takes the slot only by the replacement margin (original design §4.2), as on arrival.
         offers.sort_by_key(|(transaction, _)| {
             let body = &transaction.body;
+            let tx_id = transaction.tx_hash();
+            let is_not_the_pool_tx = pool_tx != Some(tx_id);
             (
                 body.nonce,
+                is_not_the_pool_tx,
                 core::cmp::Reverse(body.priority),
-                transaction.tx_hash(),
+                tx_id,
             )
         });
         for (transaction, offer) in offers {
