@@ -2036,6 +2036,55 @@ fn a_valid_block_reaches_pool_peers_even_if_an_invalid_one_was_first_at_its_heig
 }
 
 #[test]
+fn after_a_restart_a_competitor_of_a_block_on_the_chain_is_not_forwarded() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let on_chain = block_on(genesis, &[], 1);
+    announce(&mut node, peer, &on_chain);
+    assert_eq!(node.tip().hash, on_chain.hash());
+
+    // The restart forgets which block arrived first at each height; the chain still has one.
+    let mut node: TestNode = Node::new(node.config().clone(), node.into_storage(), rules(), NOW);
+    node.drain_actions();
+    assert_eq!(node.tip().hash, on_chain.hash());
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let competitor = block_on(genesis, &[], 2);
+    let actions = announce(&mut node, first, &competitor);
+    assert_eq!(node.tip().hash, on_chain.hash(), "a tie stays");
+    assert_eq!(messages_to(&actions, second), vec![]);
+
+    // A block at a height the chain has not reached is the first there: forwarded.
+    let next = block_on(on_chain.hash(), &[], 3);
+    let actions = announce(&mut node, first, &next);
+    assert_eq!(node.tip().hash, next.hash());
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::BlockAnnounce(next)]
+    );
+}
+
+#[test]
+fn a_competitor_of_a_block_that_arrived_by_header_sync_is_not_forwarded() {
+    let mut node = new_node();
+    let genesis = node.tip().hash;
+    let synced = block_on(genesis, &[], 1);
+    connect_with_work(&mut node, 1, true, Work(2));
+    let source = PeerId(1);
+    node.handle_message(source, Message::Headers(vec![synced.header]), NOW);
+    node.drain_actions();
+    node.handle_message(source, tx_ids_reply(std::slice::from_ref(&synced)), NOW);
+    node.drain_actions();
+    assert_eq!(node.tip().hash, synced.hash());
+
+    let (second, third) = (pool_peer(&mut node, 2), pool_peer(&mut node, 3));
+    let competitor = block_on(genesis, &[], 2);
+    let actions = announce(&mut node, second, &competitor);
+    assert_eq!(node.tip().hash, synced.hash(), "a tie stays");
+    assert_eq!(messages_to(&actions, third), vec![]);
+}
+
+#[test]
 fn a_pool_transaction_expires_when_a_block_uses_its_nonce() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);

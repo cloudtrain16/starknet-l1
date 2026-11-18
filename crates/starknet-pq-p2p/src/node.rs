@@ -1333,10 +1333,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.request_txs(peer, missing.clone(), now);
         }
 
-        // Step 6: forward to pool peers if first at its height.
+        // Step 6: forward to pool peers if first at its height. A block the chain already has
+        // at this height came before this one, whatever the map says: the map is empty after
+        // a restart and has no entry for a block that came by header sync.
         let mut forwarded = false;
         if origin == BlockOrigin::Announce {
-            if let Entry::Vacant(first_seen) = self.first_seen_at_height.entry(height) {
+            if self.chain.main_chain_at(height).is_none()
+                && let Entry::Vacant(first_seen) = self.first_seen_at_height.entry(height)
+            {
                 first_seen.insert(block_hash);
                 forwarded = true;
             }
