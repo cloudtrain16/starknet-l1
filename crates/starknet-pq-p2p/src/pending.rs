@@ -47,6 +47,9 @@ pub struct PendingBlocks {
     waiting_on_parent: HashMap<BlockHash, BTreeSet<BlockHash>>,
     /// Every transaction a pending block lists, missing or held (design §5.2, `listed_by_pending`).
     listed_by: HashMap<TxHash, BTreeSet<BlockHash>>,
+    /// How many pending blocks each peer was the first to announce. A block's first announcer
+    /// never changes: later ones are added after it.
+    num_first_announced: HashMap<PeerId, usize>,
 }
 
 impl PendingBlocks {
@@ -99,6 +102,12 @@ impl PendingBlocks {
         for tx_id in &block.tx_ids {
             self.listed_by.entry(*tx_id).or_default().insert(block_hash);
         }
+        if let Some(first_announcer) = block.announcers.first() {
+            *self
+                .num_first_announced
+                .entry(*first_announcer)
+                .or_default() += 1;
+        }
         self.blocks.insert(block_hash, block);
     }
 
@@ -115,6 +124,14 @@ impl PendingBlocks {
         );
         for tx_id in &block.tx_ids {
             Self::unregister(&mut self.listed_by, *tx_id, block_hash);
+        }
+        if let Some(first_announcer) = block.announcers.first()
+            && let Some(num_blocks) = self.num_first_announced.get_mut(first_announcer)
+        {
+            *num_blocks -= 1;
+            if *num_blocks == 0 {
+                self.num_first_announced.remove(first_announcer);
+            }
         }
         Some(block)
     }
@@ -184,12 +201,20 @@ impl PendingBlocks {
         old
     }
 
-    /// Pending blocks whose first announcer is `peer`.
+    /// Pending blocks whose first announcer is `peer`. Kept as a count per peer: this is asked
+    /// once for every header of a sync reply, and a walk over all pending blocks each time
+    /// would grow with both.
     pub fn count_from(&self, peer: PeerId) -> usize {
-        self.blocks
-            .values()
-            .filter(|block| block.announcers.first() == Some(&peer))
-            .count()
+        let num_blocks = self.num_first_announced.get(&peer).copied().unwrap_or(0);
+        debug_assert_eq!(
+            num_blocks,
+            self.blocks
+                .values()
+                .filter(|block| block.announcers.first() == Some(&peer))
+                .count(),
+            "the count per peer follows every insert and remove"
+        );
+        num_blocks
     }
 
     fn unregister<K: Eq + std::hash::Hash>(

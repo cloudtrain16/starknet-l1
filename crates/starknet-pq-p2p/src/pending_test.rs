@@ -113,6 +113,47 @@ fn descendants_are_listed_parents_first() {
 }
 
 #[test]
+fn the_count_per_first_announcer_follows_inserts_removes_and_later_announcers() {
+    let mut pending = PendingBlocks::new();
+    assert_eq!(pending.count_from(PeerId(1)), 0);
+    pending.insert(block_hash(1), block(block_hash(0), &[], 10, 1), false);
+    pending.insert(block_hash(2), block(block_hash(0), &[], 10, 1), false);
+    pending.insert(block_hash(3), block(block_hash(0), &[], 10, 2), false);
+    // A block already pending is not counted twice.
+    pending.insert(block_hash(1), block(block_hash(0), &[], 99, 2), false);
+    assert_eq!(pending.count_from(PeerId(1)), 2);
+    assert_eq!(pending.count_from(PeerId(2)), 1);
+
+    // A later announcer of a block is a source for it, and is not counted for it.
+    pending
+        .get_mut(block_hash(1))
+        .unwrap()
+        .announcers
+        .push(PeerId(2));
+    assert_eq!(pending.count_from(PeerId(1)), 2);
+    assert_eq!(pending.count_from(PeerId(2)), 1);
+
+    assert!(pending.remove(block_hash(1)).is_some());
+    assert!(pending.remove(block_hash(1)).is_none());
+    // Removing a block moves the count of its first announcer alone: peer 2 announced it
+    // later, and still has the block it announced first.
+    assert_eq!(pending.count_from(PeerId(2)), 1);
+    assert_eq!(pending.count_from(PeerId(1)), 1);
+    assert!(pending.remove(block_hash(2)).is_some());
+    assert_eq!(pending.count_from(PeerId(1)), 0);
+    assert!(pending.remove(block_hash(3)).is_some());
+    assert_eq!(pending.count_from(PeerId(2)), 0);
+    assert!(pending.is_empty());
+    // A peer with no pending block left has no entry: the map does not grow with the peers
+    // the node has ever had.
+    assert!(pending.num_first_announced.is_empty());
+
+    // Counted again from nothing.
+    pending.insert(block_hash(4), block(block_hash(0), &[], 10, 1), false);
+    assert_eq!(pending.count_from(PeerId(1)), 1);
+}
+
+#[test]
 fn received_before_and_duplicate_insert() {
     let mut pending = PendingBlocks::new();
     pending.insert(block_hash(1), block(block_hash(0), &[], 10, 1), false);
