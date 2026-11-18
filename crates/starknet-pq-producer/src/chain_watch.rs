@@ -3,6 +3,8 @@
 //! figures the design wants from a test network (design §7.1).
 
 use core::fmt;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use starknet_pq_metrics::histogram::Histogram;
 use starknet_pq_p2p::block::BlockHeader;
@@ -66,7 +68,14 @@ impl std::error::Error for ChainWatchError {}
 /// The main chain from genesis, by height, with reorg counters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainWatch {
+    /// The block at height `h` is at index `h`.
     main_chain: Vec<ChainBlock>,
+    /// The totals below are over the blocks of `main_chain` above genesis. They follow every
+    /// block that joins or leaves, so that reading one does not walk the chain.
+    gas_used: u128,
+    num_blocks_with_txs: u64,
+    /// Blocks per reward address. An address with no block on the chain has no entry.
+    num_blocks_by: HashMap<Address, u64>,
     num_reorgs: u64,
     max_reorg_depth: u64,
     blocks_dropped: u64,
@@ -75,18 +84,12 @@ pub struct ChainWatch {
 
 impl ChainWatch {
     pub fn new(genesis: &BlockHeader) -> Self {
-        Self {
-            main_chain: vec![ChainBlock {
-                hash: genesis.hash(),
-                reward_address: genesis.reward_address,
-                gas: genesis.gas,
-                timestamp: genesis.timestamp,
-            }],
-            num_reorgs: 0,
-            max_reorg_depth: 0,
-            blocks_dropped: 0,
-            block_intervals: Histogram::new(BLOCK_INTERVAL_BOUNDS_MS),
-        }
+        Self::on_genesis(ChainBlock {
+            hash: genesis.hash(),
+            reward_address: genesis.reward_address,
+            gas: genesis.gas,
+            timestamp: genesis.timestamp,
+        })
     }
 
     /// A watch that starts on `main_chain`, genesis first: the chain a producer continues
@@ -96,9 +99,21 @@ impl ChainWatch {
     ///
     /// If `main_chain` is empty: a chain has at least its genesis block.
     pub fn from_main_chain(main_chain: Vec<ChainBlock>) -> Self {
-        assert!(!main_chain.is_empty(), "a chain has a genesis block");
+        let mut blocks = main_chain.into_iter();
+        let genesis = blocks.next().expect("a chain has a genesis block");
+        let mut chain_watch = Self::on_genesis(genesis);
+        for block in blocks {
+            chain_watch.push(block);
+        }
+        chain_watch
+    }
+
+    fn on_genesis(genesis: ChainBlock) -> Self {
         Self {
-            main_chain,
+            main_chain: vec![genesis],
+            gas_used: 0,
+            num_blocks_with_txs: 0,
+            num_blocks_by: HashMap::new(),
             num_reorgs: 0,
             max_reorg_depth: 0,
             blocks_dropped: 0,
@@ -108,6 +123,8 @@ impl ChainWatch {
 
     /// Walks from `tip` back to the first block already on the watched chain, through
     /// `header` (the producer's validated headers), and replaces everything above it.
+    /// `tip.height` is the height of `tip.hash`, as in the producer's own tip record. The work
+    /// is in proportion to the blocks that leave and join, not to the length of the chain.
     ///
     /// # Errors
     ///
@@ -122,8 +139,9 @@ impl ChainWatch {
     {
         let mut new_blocks = Vec::new();
         let mut current = tip.hash;
+        let mut current_height = tip.height;
         let fork_height = loop {
-            if let Some(height) = self.height_of(current) {
+            if let Some(height) = self.index_at(current, current_height) {
                 break height;
             }
             let Some(stored) = header(current).await else {
@@ -139,9 +157,17 @@ impl ChainWatch {
                 timestamp: stored.header.timestamp,
             });
             current = stored.header.parent_hash;
+            current_height = stored
+                .height
+                .minus(1)
+                .expect("a block above genesis has a parent height");
         };
-        let dropped = self.main_chain.len() - (fork_height + 1);
-        self.main_chain.truncate(fork_height + 1);
+        // Genesis is at index zero, so it never leaves.
+        let dropped_blocks = self.main_chain.split_off(fork_height + 1);
+        for block in &dropped_blocks {
+            self.remove_from_totals(block);
+        }
+        let dropped = dropped_blocks.len();
         new_blocks.reverse();
         let added = new_blocks.len();
         for block in new_blocks {
@@ -155,7 +181,7 @@ impl ChainWatch {
                 self.block_intervals
                     .observe_ms(interval_secs.saturating_mul(1_000));
             }
-            self.main_chain.push(block);
+            self.push(block);
         }
         let dropped = u64::try_from(dropped).expect("a chain length fits in a u64");
         if dropped > 0 {
@@ -170,12 +196,47 @@ impl ChainWatch {
         })
     }
 
-    /// The height of `block_hash` if it is on the watched chain.
-    fn height_of(&self, block_hash: BlockHash) -> Option<usize> {
-        // Switches are near the tip, so the search starts there.
-        self.main_chain
-            .iter()
-            .rposition(|block| block.hash == block_hash)
+    /// The index of `block_hash` on the watched chain, given that its height is `height`. A
+    /// block's height is its index on every chain from this genesis, so only that index is
+    /// looked at.
+    fn index_at(&self, block_hash: BlockHash, height: Height) -> Option<usize> {
+        let found = usize::try_from(height.0).ok().filter(|index| {
+            self.main_chain
+                .get(*index)
+                .is_some_and(|block| block.hash == block_hash)
+        });
+        debug_assert_eq!(
+            found,
+            self.main_chain
+                .iter()
+                .rposition(|block| block.hash == block_hash),
+            "a block is on the chain exactly when it is the block at its height",
+        );
+        found
+    }
+
+    /// Puts `block` on top of the chain and counts it in the totals.
+    fn push(&mut self, block: ChainBlock) {
+        self.gas_used += u128::from(block.gas);
+        if block.gas > 0 {
+            self.num_blocks_with_txs += 1;
+        }
+        *self.num_blocks_by.entry(block.reward_address).or_insert(0) += 1;
+        self.main_chain.push(block);
+    }
+
+    /// Takes `block`, which has just left the chain, out of the totals.
+    fn remove_from_totals(&mut self, block: &ChainBlock) {
+        self.gas_used -= u128::from(block.gas);
+        if block.gas > 0 {
+            self.num_blocks_with_txs -= 1;
+        }
+        if let Entry::Occupied(mut num_blocks) = self.num_blocks_by.entry(block.reward_address) {
+            *num_blocks.get_mut() -= 1;
+            if *num_blocks.get() == 0 {
+                num_blocks.remove();
+            }
+        }
     }
 
     pub fn height(&self) -> Height {
@@ -189,24 +250,46 @@ impl ChainWatch {
             .expect("the chain always holds genesis")
     }
 
-    /// Main-chain blocks rewarded to `reward_address`.
+    /// Main-chain blocks above genesis rewarded to `reward_address`.
     pub fn blocks_by(&self, reward_address: Address) -> u64 {
-        self.count(|block| block.reward_address == reward_address)
+        let num_blocks = self
+            .num_blocks_by
+            .get(&reward_address)
+            .copied()
+            .unwrap_or(0);
+        debug_assert_eq!(
+            num_blocks,
+            self.count(|block| block.reward_address == reward_address),
+            "the count kept per reward address is the count on the chain",
+        );
+        num_blocks
     }
 
     /// Main-chain blocks with at least one transaction.
     pub fn blocks_with_txs(&self) -> u64 {
-        self.count(|block| block.gas > 0)
+        debug_assert_eq!(
+            self.num_blocks_with_txs,
+            self.count(|block| block.gas > 0),
+            "the count kept of blocks with transactions is the count on the chain",
+        );
+        self.num_blocks_with_txs
     }
 
     /// Gas of the main chain's blocks above genesis. A reorg can lower it.
     pub fn gas_used(&self) -> u128 {
-        self.main_chain[1..]
-            .iter()
-            .map(|block| u128::from(block.gas))
-            .sum()
+        debug_assert_eq!(
+            self.gas_used,
+            self.main_chain[1..]
+                .iter()
+                .map(|block| u128::from(block.gas))
+                .sum::<u128>(),
+            "the gas kept is the gas of the chain's blocks",
+        );
+        self.gas_used
     }
 
+    /// The blocks above genesis that `predicate` holds for, by walking the chain: what the
+    /// kept totals are checked against in a debug build.
     fn count(&self, predicate: impl Fn(&ChainBlock) -> bool) -> u64 {
         u64::try_from(
             self.main_chain[1..]

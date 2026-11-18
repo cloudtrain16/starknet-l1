@@ -1,5 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::Index;
 use starknet_pq_p2p::hash::Digest;
 use starknet_pq_p2p::storage::BlockStatus;
 use starknet_pq_p2p::units::{Target, Work};
@@ -48,8 +51,9 @@ impl Headers {
             reward_address: Address::from([producer; 32]),
             gas,
             timestamp,
-            // Distinct siblings need distinct nonces.
-            nonce: u64::from(producer),
+            // Every added block gets a nonce of its own, so that two children of one parent
+            // with the same producer and gas are two blocks.
+            nonce: u64::try_from(self.0.len()).unwrap(),
             ..parent_stored.header
         };
         let hash = header.hash();
@@ -76,6 +80,27 @@ impl Headers {
 
     async fn lookup(&self, hash: BlockHash) -> Option<StoredHeader> {
         self.0.get(&hash).copied()
+    }
+
+    /// The blocks from genesis to `hash`, as the watch keeps them.
+    fn chain_to(&self, hash: BlockHash) -> Vec<ChainBlock> {
+        let mut chain = Vec::new();
+        let mut current = hash;
+        loop {
+            let stored = self.0[&current];
+            chain.push(ChainBlock {
+                hash: current,
+                reward_address: stored.header.reward_address,
+                gas: stored.header.gas,
+                timestamp: stored.header.timestamp,
+            });
+            if stored.height == Height::GENESIS {
+                break;
+            }
+            current = stored.header.parent_hash;
+        }
+        chain.reverse();
+        chain
     }
 }
 
@@ -317,4 +342,128 @@ fn a_watch_started_on_a_stored_chain_has_measured_no_interval() {
         watch.block_intervals().cumulative_counts().last(),
         Some((600_000, 0))
     );
+}
+
+#[tokio::test]
+async fn the_gas_total_is_exact_for_blocks_of_the_largest_gas() {
+    let (mut headers, genesis) = Headers::genesis();
+    let mut watch = ChainWatch::new(&genesis);
+    let a1 = headers.add(genesis.hash(), 1, u64::MAX);
+    let a2 = headers.add(a1, 1, u64::MAX);
+    watch
+        .tip_changed(headers.tip(a1), |hash| headers.lookup(hash))
+        .await
+        .unwrap();
+    assert_eq!(watch.gas_used(), u128::from(u64::MAX));
+    // Two such blocks: more than a `u64` holds.
+    watch
+        .tip_changed(headers.tip(a2), |hash| headers.lookup(hash))
+        .await
+        .unwrap();
+    assert_eq!(watch.gas_used(), 2 * u128::from(u64::MAX));
+    assert_eq!(watch.blocks_with_txs(), 2);
+
+    // A reorg to a block without gas takes both off the chain, and all of their gas.
+    let b1 = headers.add(genesis.hash(), 2, 0);
+    let switch = watch
+        .tip_changed(headers.tip(b1), |hash| headers.lookup(hash))
+        .await
+        .unwrap();
+    assert_eq!((switch.dropped, switch.added), (2, 1));
+    assert_eq!(watch.gas_used(), 0);
+    assert_eq!(watch.blocks_with_txs(), 0);
+}
+
+proptest! {
+    /// On any tree of blocks and any order of tips in it, the watch holds the chain to the
+    /// tip it was last given, and every figure it reports is the one a walk of that chain
+    /// gives.
+    #[test]
+    fn the_watch_reports_the_chain_to_the_last_tip_of_any_sequence_of_tips(
+        // Each block is a child of one of the blocks before it: the first, of genesis.
+        blocks in vec(
+            (
+                any::<Index>(),
+                1..=3_u8,
+                prop_oneof![Just(0_u64), 1..50_u64, Just(u64::MAX)],
+            ),
+            1..24,
+        ),
+        tips in vec(any::<Index>(), 1..12),
+    ) {
+        let (mut headers, genesis) = Headers::genesis();
+        let mut block_hashes = vec![genesis.hash()];
+        for (parent, producer, gas) in blocks {
+            let parent_hash = block_hashes[parent.index(block_hashes.len())];
+            block_hashes.push(headers.add(parent_hash, producer, gas));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime without I/O or timers can be built");
+
+        let mut watch = ChainWatch::new(&genesis);
+        let mut chain = headers.chain_to(genesis.hash());
+        let (mut num_reorgs, mut max_reorg_depth, mut blocks_dropped) = (0, 0, 0);
+        for tip in tips {
+            let tip_hash = block_hashes[tip.index(block_hashes.len())];
+            let new_chain = headers.chain_to(tip_hash);
+            let num_shared = chain
+                .iter()
+                .zip(&new_chain)
+                .take_while(|(old, new)| old == new)
+                .count();
+            let dropped = u64::try_from(chain.len() - num_shared).unwrap();
+            let added = u64::try_from(new_chain.len() - num_shared).unwrap();
+            if dropped > 0 {
+                num_reorgs += 1;
+                max_reorg_depth = max_reorg_depth.max(dropped);
+                blocks_dropped += dropped;
+            }
+            chain = new_chain;
+
+            let switch = runtime
+                .block_on(watch.tip_changed(headers.tip(tip_hash), |hash| headers.lookup(hash)));
+            let height = Height(u64::try_from(chain.len() - 1).unwrap());
+            prop_assert_eq!(switch, Ok(TipSwitch { height, dropped, added }));
+            prop_assert_eq!(&watch.main_chain, &chain);
+            prop_assert_eq!(watch.height(), height);
+            prop_assert_eq!(watch.tip().hash, tip_hash);
+
+            let above_genesis = &chain[1..];
+            let gas_used: u128 = above_genesis.iter().map(|block| u128::from(block.gas)).sum();
+            prop_assert_eq!(watch.gas_used(), gas_used);
+            let num_blocks_with_txs = above_genesis.iter().filter(|block| block.gas > 0).count();
+            prop_assert_eq!(
+                watch.blocks_with_txs(),
+                u64::try_from(num_blocks_with_txs).unwrap()
+            );
+            for producer in 0..=4_u8 {
+                let reward_address = Address::from([producer; 32]);
+                let num_blocks = above_genesis
+                    .iter()
+                    .filter(|block| block.reward_address == reward_address)
+                    .count();
+                prop_assert_eq!(
+                    watch.blocks_by(reward_address),
+                    u64::try_from(num_blocks).unwrap()
+                );
+            }
+            // An address whose blocks have all left the chain leaves the map.
+            let reward_addresses: HashSet<Address> = above_genesis
+                .iter()
+                .map(|block| block.reward_address)
+                .collect();
+            prop_assert_eq!(watch.num_blocks_by.len(), reward_addresses.len());
+
+            prop_assert_eq!(watch.num_reorgs(), num_reorgs);
+            prop_assert_eq!(watch.max_reorg_depth(), max_reorg_depth);
+            prop_assert_eq!(watch.blocks_dropped(), blocks_dropped);
+
+            // A watch started on this chain reports the same totals.
+            let started = ChainWatch::from_main_chain(chain.clone());
+            prop_assert_eq!(started.gas_used, watch.gas_used);
+            prop_assert_eq!(started.num_blocks_with_txs, watch.num_blocks_with_txs);
+            prop_assert_eq!(&started.num_blocks_by, &watch.num_blocks_by);
+        }
+    }
 }
