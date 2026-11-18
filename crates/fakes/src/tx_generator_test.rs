@@ -84,14 +84,14 @@ fn test_generator_produces_every_shape_it_documents() {
     let mut nonces = BTreeSet::new();
     let mut transfer_counts = BTreeSet::new();
     let mut prices = BTreeSet::new();
-    let mut tips = BTreeSet::new();
+    let mut priorities = BTreeSet::new();
     let (mut num_with_definition, mut num_without_definition) = (0, 0);
     for _ in 0..200 {
         let body = generator.body(Address(Digest([1; 32])));
         nonces.insert(*body.nonce);
         transfer_counts.insert(body.transfers.len());
         prices.insert(*body.price);
-        tips.insert(*body.priority);
+        priorities.insert(*body.priority);
         match body.definition {
             Some(_) => num_with_definition += 1,
             None => num_without_definition += 1,
@@ -100,7 +100,7 @@ fn test_generator_produces_every_shape_it_documents() {
     assert_eq!(nonces, BTreeSet::from([0, 1, 2, 3]));
     assert_eq!(transfer_counts, BTreeSet::from([0, 1, 2, 3]));
     assert_eq!(prices, (1..=10).collect());
-    assert_eq!(tips, (0..=9).collect());
+    assert_eq!(priorities, (0..=9).collect());
     assert!(num_with_definition > 0 && num_without_definition > num_with_definition);
 }
 

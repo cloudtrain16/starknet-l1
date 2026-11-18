@@ -112,14 +112,14 @@ async fn spawn_node(relay_txs: bool, producer: bool) -> NodeHandle {
     handle
 }
 
-/// A body of the funded account paying `amount` to `to` with a priority of `tip` per unit of
-/// gas, under a price that leaves room for all of it at a base price up to 2.
-fn payment_body(nonce: u64, tip: u128, to: Address, amount: u128) -> TxBody {
+/// A body of the funded account paying `amount` to `to` with a `priority` per unit of gas,
+/// under a price that leaves room for all of it at a base price up to 2.
+fn payment_body(nonce: u64, priority: u128, to: Address, amount: u128) -> TxBody {
     TxBody {
         sender: PAYER.address(),
         nonce: Nonce(nonce),
-        price: Amount(2 + tip),
-        priority: Amount(tip),
+        price: Amount(2 + priority),
+        priority: Amount(priority),
         transfers: Transfers::new(vec![Transfer {
             recipient: to,
             amount: Amount(amount),
@@ -138,7 +138,7 @@ fn signed(body: TxBody) -> Transaction {
     }
 }
 
-/// The funded account pays `amount` to `to` at a tip of 2 per unit of gas.
+/// The funded account pays `amount` to `to` at a priority of 2 per unit of gas.
 fn payment(nonce: u64, to: Address, amount: u128) -> Transaction {
     signed(payment_body(nonce, 2, to, amount))
 }
@@ -241,7 +241,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     for node in [&producer, &pool_node, &observer] {
         assert_eq!(*node.account(payee).await.unwrap().balance, 100);
         let payer = node.account(PAYER.address()).await.unwrap();
-        // The gas at the base price of 1 is burned; the gas at the tip of 2 goes to the
+        // The gas at the base price of 1 is burned; the gas at the priority of 2 goes to the
         // producer, with the block reward.
         assert_eq!(*payer.balance, PAYER_FUNDS - 100 - 3 * gas);
         assert_eq!(*payer.nonce, 1);

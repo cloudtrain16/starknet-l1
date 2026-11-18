@@ -26,8 +26,8 @@ pub const MAX_HEADERS_PER_MESSAGE: usize = 2_000;
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
 /// Which of the two TCP connections to a peer carries a message (design §1.2): transaction
-/// transfers and transaction-ID lists go on the bulk connection so a large proof never delays
-/// a block announcement.
+/// transfers and transaction-ID lists go on the bulk connection so a large transaction
+/// never delays a block announcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Channel {
     Control,

@@ -212,8 +212,8 @@ fn announce<S: Storage>(
     node.drain_actions()
 }
 
-/// A transaction of account `from` to account `to` whose highest accepted base price is 0,
-/// below the test rules' base price of 1.
+/// A transaction of account `from` to account `to` whose `price` is 0, below the test rules'
+/// base price of 1.
 fn below_base_price(from: u8, to: u8) -> Transaction {
     signed_by(
         from,
@@ -336,7 +336,7 @@ fn an_unrequested_transaction_is_ignored() {
 }
 
 #[test]
-fn an_invalid_proof_bans_the_peer_and_the_next_announcer_is_asked() {
+fn an_invalid_authorization_bans_the_peer_and_the_next_announcer_is_asked() {
     let mut node = new_node();
     let (liar, honest) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
     let tx = transaction(1, 0, 2, 2, 100);
@@ -350,7 +350,7 @@ fn an_invalid_proof_bans_the_peer_and_the_next_announcer_is_asked() {
     assert!(node.is_banned(ip(1), NOW));
     assert!(!node.is_banned(ip(1), NOW + node.config().ban_duration_secs));
     assert_eq!(node.metrics().invalid_signatures, 1);
-    // The fallback announcer is asked, and its valid proof of the same body is accepted.
+    // The fallback announcer is asked, and its valid authorization of the same body is accepted.
     assert_eq!(
         messages_to(&actions, honest),
         vec![Message::GetTxs(vec![tx.tx_hash()])]
@@ -379,7 +379,7 @@ fn the_rest_of_a_reply_from_a_banned_peer_is_ignored() {
     );
     node.handle_message(honest, Message::TxAnnounce(vec![second.tx_hash()]), NOW);
     node.drain_actions();
-    // The forged proof bans the peer; the valid transaction after it in the same reply is
+    // The forged authorization bans the peer; the valid transaction after it in the same reply is
     // not taken from it, and is asked for from the other announcer.
     node.handle_message(liar, txs_reply(&[&forged, &second]), NOW);
     let actions = node.drain_actions();
@@ -393,7 +393,7 @@ fn the_rest_of_a_reply_from_a_banned_peer_is_ignored() {
 }
 
 #[test]
-fn the_same_failed_proof_is_not_verified_twice() {
+fn the_same_failed_authorization_is_not_verified_twice() {
     let mut node = new_node();
     let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
     let tx = transaction(1, 0, 2, 2, 100);
@@ -723,7 +723,7 @@ fn a_full_pool_admits_only_a_price_above_its_lowest() {
     assert!(!node.pool().contains(low.tx_hash()));
     assert!(!node.waiting().contains(low.tx_hash()));
     assert!(!node.storage().has_tx(low.tx_hash()));
-    // Below the last evicted tip: refused.
+    // Below the last evicted priority fee: refused.
     let cheap = transaction(4, 0, 4, 9, 1);
     deliver(&mut node, peer, &cheap);
     assert!(!node.pool().contains(cheap.tx_hash()));
@@ -911,7 +911,7 @@ fn a_block_whose_transactions_are_held_is_forwarded_validated_and_applied() {
     assert_eq!(node.tip().height, Height(1));
 
     // The state: the amount moved; the base fee (the gas at the base price of 1) burned; the
-    // tip (the gas at 2) and the reward credited to the producer.
+    // priority fee (the gas at 2) and the reward credited to the producer.
     assert_eq!(balance(&node, 1), FUNDS - 100 - 3 * gas());
     assert_eq!(nonce(&node, 1), 1);
     assert_eq!(balance(&node, 2), FUNDS + 100);

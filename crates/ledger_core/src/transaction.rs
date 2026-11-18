@@ -15,8 +15,10 @@ use crate::authorization::{Authorization, AuthorizationError, MAX_AUTHORIZATION_
 use crate::encoding::{BoundedBytes, BoundedVec, Decode, DecodeError, Encode, Reader, encode_len};
 use crate::hash::{DIGEST_LEN, Digest, DomainTag, LedgerHash};
 
-/// Most transfers in one transaction, `max_recipients` (Definition 1): a body holds 0 to 16, and
-/// longer lists are rejected when built or decoded. Placeholder: the value is open (Section 8).
+/// Most transfers in one transaction: a body holds 0 to 16, and longer lists are rejected when
+/// built or decoded. The original design gives the list no bound (Definition 1) and leaves the bound on a
+/// transaction's size open (Section 8, Transaction size), so the cap is this implementation's and
+/// its value a placeholder. `docs/P2P_DESIGN.md` records it among the differences from the original design.
 pub const MAX_RECIPIENTS: usize = 16;
 /// Longest account definition, in bytes. Room for a multisig definition holding several ML-DSA
 /// public keys (1,312 to 2,592 bytes each). Placeholder: the definition language and its bound

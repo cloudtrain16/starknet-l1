@@ -52,15 +52,15 @@ pub(crate) mod test_support {
         signing_key(seed).address()
     }
 
-    /// A body of account `from` paying `amount` to account `to`, with a priority of `tip` per
-    /// unit of gas and a price that leaves room for all of it at any base price up to
+    /// A body of account `from` paying `amount` to account `to`, with a `priority` per unit of
+    /// gas and a price that leaves room for all of it at any base price up to
     /// [`MAX_BASE_PRICE`].
-    pub fn body(from: u8, nonce: u64, tip: u128, to: u8, amount: u128) -> TxBody {
+    pub fn body(from: u8, nonce: u64, priority: u128, to: u8, amount: u128) -> TxBody {
         TxBody {
             sender: address(from),
             nonce: Nonce(nonce),
-            price: Amount(MAX_BASE_PRICE + tip),
-            priority: Amount(tip),
+            price: Amount(MAX_BASE_PRICE + priority),
+            priority: Amount(priority),
             transfers: Transfers::new(vec![Transfer {
                 recipient: address(to),
                 amount: Amount(amount),
@@ -80,8 +80,8 @@ pub(crate) mod test_support {
     }
 
     /// A transaction of account `from` paying `amount` to account `to`, signed by `from`.
-    pub fn transaction(from: u8, nonce: u64, tip: u128, to: u8, amount: u128) -> Transaction {
-        signed_by(from, body(from, nonce, tip, to, amount))
+    pub fn transaction(from: u8, nonce: u64, priority: u128, to: u8, amount: u128) -> Transaction {
+        signed_by(from, body(from, nonce, priority, to, amount))
     }
 
     /// `body` under a signature of its sender's that is on another transaction: the key is

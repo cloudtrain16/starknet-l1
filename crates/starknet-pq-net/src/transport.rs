@@ -1,6 +1,6 @@
 //! Two TCP connections per peer (design §1.2, decided 2026-11-03): a control connection for
 //! handshakes, announcements, headers and requests, and a bulk connection for transaction
-//! transfers, so a large proof never delays a block announcement.
+//! transfers, so a large transaction never delays a block announcement.
 //!
 //! The dialer opens both, sending a [`Preamble`] with one random session token on each; the
 //! acceptor pairs the two by token. Session authentication (design §1.2: a hybrid post-quantum

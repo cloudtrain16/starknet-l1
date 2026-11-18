@@ -66,18 +66,18 @@ pub struct NodeConfig {
     /// A pool transaction is dropped this long after it entered the pool (`pool_tx_ttl`,
     /// design §5.3 E6). Housekeeping, not expiry.
     pub pool_tx_ttl_secs: u64,
-    /// A transaction replaces the sender's pool transaction only if its tip is higher by at
-    /// least this many percent (`replace_bump`, design §4.4 step 5).
+    /// A transaction replaces the sender's pool transaction only if both its `price` and its
+    /// `priority` are higher by at least this many percent (`replace_bump`, design §4.4 step 5).
     pub replace_bump_percent: u64,
     pub waiting_limits: WaitingLimits,
     /// Records the executor's account cache holds (design §5.2).
     pub account_cache_size: usize,
-    /// How long a ban for an invalid proof lasts (design §1.2, §4.8).
+    /// How long a ban for an invalid authorization lasts (design §1.2, §4.8).
     pub ban_duration_secs: u64,
     /// After this long without a reply, a transaction request moves to the next announcer,
     /// and a peer that owes headers or transaction-ID lists is disconnected (design §3.7).
     pub request_timeout_secs: u64,
-    /// Capacity of the `invalid_proofs` and `invalid_blocks` caches.
+    /// Capacity of the `invalid_signatures` and `invalid_blocks` caches.
     pub invalid_cache_size: usize,
     /// Capacity of each peer's `known_inventory`.
     pub known_inventory_size: usize,

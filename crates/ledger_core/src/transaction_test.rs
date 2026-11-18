@@ -309,8 +309,8 @@ fn sample_body_expected_bytes() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend([0x11; 32]); // Sender.
     bytes.extend(7u64.to_le_bytes()); // Nonce.
-    bytes.extend(5u128.to_le_bytes()); // Highest base price accepted.
-    bytes.extend(3u128.to_le_bytes()); // Tip.
+    bytes.extend(5u128.to_le_bytes()); // Price.
+    bytes.extend(3u128.to_le_bytes()); // Priority.
     bytes.extend(2u32.to_le_bytes()); // Number of transfers.
     bytes.extend([0x33; 32]);
     bytes.extend(1_000u128.to_le_bytes());
