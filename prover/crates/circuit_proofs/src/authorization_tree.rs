@@ -1,0 +1,135 @@
+//! The shape of an authorization proof tree, which the prover and the verifier must agree on, and
+//! the output at its root, which the verifier recomputes from the list alone.
+//!
+//! The list is cut, in order, into leaves of `leaf_signatures` pairs; the last leaf is filled by
+//! repeating the list's last pair, so every leaf is the same circuit. Each layer folds adjacent
+//! nodes two by two, left to right, and a last node without a partner moves up to the next layer
+//! unchanged, so the tree has depth ⌈log2(leaves)⌉. A single leaf is folded with itself, so the
+//! root is always a fold and that tree has depth 1, not 0. This is the proving repo's recursive tree
+//! (`stwo_run_and_prove_recursive_tree`).
+//!
+//! [`reduce`] builds that tree as the leaves arrive, not layer by layer: a leaf is folded with
+//! the complete subtrees of its size to its left as soon as it exists, and the subtrees left at
+//! the end are folded from the right. It holds at most one node per level, so a prover keeps
+//! ⌊log2(leaves)⌋ + 1 proofs, not one per leaf.
+//!
+//! A leaf's output is the authorization list hash of its pairs. A fold's output is the proving
+//! repo's multiverifier output: BLAKE2s of `circuit_hash_left || output_left || circuit_hash_right
+//! || output_right`, where a child's circuit hash identifies the circuit that proved it (the leaf
+//! or the fold) and is computed inside the fold from the child's preprocessed root. A verifier
+//! that recomputes the root's output with the known circuit hashes therefore accepts only a tree
+//! whose every node was proven by the expected circuit over the expected children.
+//!
+//! The root fixes the pairs it covers up to repeats that fill a leaf or a fold: a proof of
+//! `[a, b, c]` with two pairs per leaf, whose last leaf is `[c, c]`, is also a proof of
+//! `[a, b, c, c]`. Every pair of either list is authorized, which is all the proof claims.
+
+use std::convert::Infallible;
+
+use blake2::{Blake2s256, Digest as _};
+use ledger_core::{DIGEST_LEN, Digest};
+
+use crate::authorization_list::{TxSender, authorization_list_hash};
+
+/// `items` cut, in order, into leaves of `leaf_size`, the last one filled by repeating the last
+/// item. Lazy, so a caller builds one leaf at a time; none if `items` is empty.
+pub(crate) fn leaves<Item>(items: &[Item], leaf_size: usize) -> impl Iterator<Item = Vec<&Item>> {
+    assert!(leaf_size > 0, "the config check refuses empty leaves");
+    items.chunks(leaf_size).map(move |chunk| {
+        let last = chunk.last().expect("chunks are never empty");
+        let mut leaf: Vec<&Item> = chunk.iter().collect();
+        leaf.resize(leaf_size, last);
+        leaf
+    })
+}
+
+/// Folds `leaves` into the root of the tree the module describes. Each leaf is pulled, then the
+/// folds it completes with the subtrees to its left run at once, before the next leaf is pulled.
+/// Stops at the first error, from a leaf or from `fold`, without pulling another leaf.
+///
+/// # Panics
+///
+/// If `leaves` yields nothing: callers refuse an empty list first.
+pub(crate) fn reduce<Node, Error>(
+    leaves: impl IntoIterator<Item = Result<Node, Error>>,
+    mut fold: impl FnMut(&Node, &Node) -> Result<Node, Error>,
+) -> Result<Node, Error> {
+    // Complete subtrees of 2^height leaves, left to right, each lower than the one before.
+    let mut subtrees: Vec<(u32, Node)> = Vec::new();
+    let mut num_leaves = 0usize;
+    for leaf in leaves {
+        let mut node = leaf?;
+        num_leaves += 1;
+        let mut height = 0;
+        while subtrees
+            .last()
+            .is_some_and(|(top_height, _)| *top_height == height)
+        {
+            let (_, left) = subtrees.pop().expect("checked just above");
+            node = fold(&left, &node)?;
+            height += 1;
+        }
+        subtrees.push((height, node));
+    }
+    let (_, mut root) = subtrees.pop().expect("callers refuse an empty list first");
+    if num_leaves == 1 {
+        return fold(&root, &root);
+    }
+    // A last node without a partner moves up a layer: the trailing subtrees fold from the right.
+    while let Some((_, left)) = subtrees.pop() {
+        root = fold(&left, &root)?;
+    }
+    Ok(root)
+}
+
+/// What the root's output depends on besides the list: the leaf size and the circuit hash of
+/// each of the tree's two circuits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TreeHashes {
+    pub leaf_signatures: usize,
+    pub leaf_circuit_hash: [u8; DIGEST_LEN],
+    pub fold_circuit_hash: [u8; DIGEST_LEN],
+}
+
+/// A node as the verifier sees it: the hash of the circuit that proves it, and its output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeOutput {
+    pub circuit_hash: [u8; DIGEST_LEN],
+    pub output: [u8; DIGEST_LEN],
+}
+
+/// The output of the fold of `left` and `right`: BLAKE2s of `left.circuit_hash || left.output ||
+/// right.circuit_hash || right.output`.
+pub(crate) fn fold_output(left: &NodeOutput, right: &NodeOutput) -> [u8; DIGEST_LEN] {
+    let mut hasher = Blake2s256::new();
+    for node in [left, right] {
+        hasher.update(node.circuit_hash);
+        hasher.update(node.output);
+    }
+    hasher.finalize().into()
+}
+
+/// The output of the root of the tree over `tx_senders`, which must not be empty.
+pub(crate) fn root_output(tx_senders: &[TxSender], hashes: &TreeHashes) -> Digest {
+    let leaf_outputs = leaves(tx_senders, hashes.leaf_signatures).map(|leaf| {
+        let pairs: Vec<TxSender> = leaf.into_iter().copied().collect();
+        Ok(NodeOutput {
+            circuit_hash: hashes.leaf_circuit_hash,
+            output: authorization_list_hash(&pairs).0,
+        })
+    });
+    let root = reduce(leaf_outputs, |left, right| {
+        Ok::<_, Infallible>(NodeOutput {
+            circuit_hash: hashes.fold_circuit_hash,
+            output: fold_output(left, right),
+        })
+    });
+    match root {
+        Ok(root) => Digest(root.output),
+        Err(never) => match never {},
+    }
+}
+
+#[cfg(test)]
+#[path = "authorization_tree_test.rs"]
+mod authorization_tree_test;

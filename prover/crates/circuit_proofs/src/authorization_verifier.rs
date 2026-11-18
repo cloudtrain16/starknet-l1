@@ -1,0 +1,106 @@
+//! Verifying an authorization proof against the list it claims to cover.
+
+use core::fmt;
+
+use circuits_stark_verifier::order_hash_map::OrderedHashMap;
+use stwo::core::pcs::PcsConfig;
+use stwo::core::vcs::blake2_hash::Blake2sHash;
+use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
+
+use crate::authorization_list::TxSender;
+use crate::authorization_tree::{TreeHashes, root_output};
+use crate::proof_config::AuthorizationProofConfig;
+use crate::stwo_backend::{BackendError, verify_serialized};
+use crate::tree_circuits::{SetupError, TreeCircuits};
+
+/// Longest proof bytes the verifier reads, checked before anything is parsed. The standard
+/// config's proof is 173,300 bytes; the peer protocol carries at most the same 256 KiB
+/// (`MAX_AUTHORIZATION_PROOF_BYTES` of `starknet-pq-p2p`).
+pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 256 * 1024;
+
+/// Why an authorization proof was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The list is empty: no authorization proof covers it.
+    Empty,
+    /// The bytes are longer than [`MAX_AUTHORIZATION_PROOF_BYTES`], or not exactly one proof in
+    /// the layout of the config's tree.
+    Malformed,
+    /// The bytes are a proof in that layout, but not of this list under this config: the
+    /// circuit verifier rejects it.
+    Rejected,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "no proof covers an empty list"),
+            Self::Malformed => write!(formatter, "malformed authorization proof"),
+            Self::Rejected => write!(formatter, "the proof does not prove this list"),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// Verifies authorization proofs made under one config. Keeps a few kilobytes: the fold circuit's
+/// layout and preprocessed root, and both circuits' hashes.
+pub struct AuthorizationVerifier {
+    hashes: TreeHashes,
+    preprocessed_column_log_sizes: OrderedHashMap<PreProcessedColumnId, u32>,
+    pcs_config: PcsConfig,
+    fold_root: Blake2sHash,
+}
+
+impl AuthorizationVerifier {
+    /// A verifier for `config`'s tree. Builds and commits to both circuits once, which takes
+    /// seconds; each proof after that costs one proof verification and hashing the list.
+    ///
+    /// # Errors
+    ///
+    /// The [`SetupError`] of a config whose circuits do not fit its target.
+    pub fn new(config: &AuthorizationProofConfig) -> Result<Self, SetupError> {
+        let keys = TreeCircuits::build(config)?.keys();
+        Ok(Self {
+            hashes: keys.hashes,
+            preprocessed_column_log_sizes: keys.preprocessed_column_log_sizes,
+            pcs_config: keys.pcs_config,
+            fold_root: keys.fold_root,
+        })
+    }
+
+    /// Accepts `proof_bytes` only if it proves that every transaction of `tx_senders` is
+    /// authorized by its sender under the default definition: it must be a proof of the fold
+    /// circuit whose public output is the root output of the tree over `tx_senders`, in this
+    /// order (see the `authorization_tree` module).
+    ///
+    /// # Errors
+    ///
+    /// [`VerifyError::Empty`] if `tx_senders` is empty; [`VerifyError::Malformed`] if
+    /// `proof_bytes` is over [`MAX_AUTHORIZATION_PROOF_BYTES`], checked before any parsing, or
+    /// not exactly one proof in the tree's layout; [`VerifyError::Rejected`] if
+    /// the circuit verifier rejects it, which includes a proof of another list.
+    pub fn verify(&self, proof_bytes: &[u8], tx_senders: &[TxSender]) -> Result<(), VerifyError> {
+        if tx_senders.is_empty() {
+            return Err(VerifyError::Empty);
+        }
+        if proof_bytes.len() > MAX_AUTHORIZATION_PROOF_BYTES {
+            return Err(VerifyError::Malformed);
+        }
+        verify_serialized(
+            proof_bytes,
+            &self.preprocessed_column_log_sizes,
+            self.pcs_config,
+            self.fold_root,
+            &root_output(tx_senders, &self.hashes),
+        )
+        .map_err(|error| match error {
+            BackendError::Malformed => VerifyError::Malformed,
+            BackendError::Rejected => VerifyError::Rejected,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "authorization_verifier_test.rs"]
+mod authorization_verifier_test;

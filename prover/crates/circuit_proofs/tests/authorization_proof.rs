@@ -1,0 +1,164 @@
+//! Recursive authorization proofs end to end, under a small config so they prove in seconds: one
+//! signature per leaf, a 2^19-row trace and 4 FRI queries, which is no security at all but the
+//! same circuits, tree and checks as the standard config.
+//!
+//! Three transactions make three leaves: the first two fold, and the third is carried up and
+//! folded with that fold. The proof verifies for exactly their `(tx_hash, sender)` list, in
+//! order. A reordered, shortened, extended or changed list, a verifier of another config, and
+//! changed, truncated or extended proof bytes are each refused with their exact error.
+
+use circuit_common::finalize::ComponentSizes;
+use circuit_proofs::{
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, TxSender, VerifyError,
+};
+use fakes::FakeTxGenerator;
+use ledger_core::{Address, Digest, SignatureScheme, Transaction, TxHash};
+use stwo::core::fri::FriConfig;
+
+/// The first byte after the 16-byte channel salt, where the serializer writes the trace
+/// commitment today. The tamper check does not depend on that layout: a flipped bit anywhere in
+/// the proof must be refused.
+const TRACE_ROOT_OFFSET: usize = 16;
+
+#[test]
+fn test_a_proof_verifies_for_its_own_list_only() {
+    let config = small_config(1, 1 << 19);
+    let prover = AuthorizationProver::new(&config).expect("the config fits");
+    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let transactions = signed(4);
+    let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| tx_sender(&transactions[index]));
+    let proof = prover
+        .prove(&transactions[..3])
+        .expect("all three are authorized");
+    assert_eq!(verifier.verify(&proof, &[first, second, third]), Ok(()));
+
+    let other_sender = TxSender {
+        sender: Address(Digest([0x5e; 32])),
+        ..second
+    };
+    let other_tx_hash = TxSender {
+        tx_hash: TxHash(Digest([0x5f; 32])),
+        ..second
+    };
+    let refused: [(&str, Vec<TxSender>); 7] = [
+        ("first two swapped", vec![second, first, third]),
+        ("last two swapped", vec![first, third, second]),
+        ("another sender", vec![first, other_sender, third]),
+        (
+            "another transaction hash",
+            vec![first, other_tx_hash, third],
+        ),
+        ("another transaction", vec![first, second, fourth]),
+        ("the last pair dropped", vec![first, second]),
+        ("a pair added", vec![first, second, third, fourth]),
+    ];
+    for (change, list) in refused {
+        assert_eq!(
+            verifier.verify(&proof, &list),
+            Err(VerifyError::Rejected),
+            "{change}"
+        );
+    }
+
+    // One flipped bit anywhere in the proof is refused: just past the salt, where the trace
+    // commitment sits in today's layout, then a spread of offsets through the rest.
+    let num_bytes = proof.len();
+    let tamper_offsets = [TRACE_ROOT_OFFSET]
+        .into_iter()
+        .chain((1..8).map(|eighth| num_bytes * eighth / 8));
+    for offset in tamper_offsets {
+        let mut tampered = proof.clone();
+        tampered[offset] ^= 1;
+        assert_eq!(
+            verifier.verify(&tampered, &[first, second, third]),
+            Err(VerifyError::Rejected),
+            "bit flipped at byte {offset} of {num_bytes}"
+        );
+    }
+    assert_eq!(
+        verifier.verify(&proof[..num_bytes - 1], &[first, second, third]),
+        Err(VerifyError::Malformed),
+        "truncated"
+    );
+    let mut extended = proof.clone();
+    extended.push(0);
+    assert_eq!(
+        verifier.verify(&extended, &[first, second, third]),
+        Err(VerifyError::Malformed),
+        "extended"
+    );
+}
+
+#[test]
+fn test_one_transaction_is_a_leaf_folded_with_itself() {
+    let config = small_config(1, 1 << 19);
+    let prover = AuthorizationProver::new(&config).expect("the config fits");
+    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let transactions = signed(2);
+    let [first, second] = [0, 1].map(|index| tx_sender(&transactions[index]));
+    let proof = prover.prove(&transactions[..1]).expect("authorized");
+    assert_eq!(verifier.verify(&proof, &[first]), Ok(()));
+    // The same pair twice is the same tree: every pair of the list is authorized.
+    assert_eq!(verifier.verify(&proof, &[first, first]), Ok(()));
+    assert_eq!(
+        verifier.verify(&proof, &[second]),
+        Err(VerifyError::Rejected)
+    );
+}
+
+#[test]
+fn test_a_last_leaf_is_filled_and_another_config_refuses_the_proof() {
+    // Two signatures per leaf: three transactions make the leaves [a, b] and [c, c].
+    let config = small_config(2, 1 << 20);
+    let prover = AuthorizationProver::new(&config).expect("the config fits");
+    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let transactions = signed(3);
+    let list: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
+    let proof = prover
+        .prove(&transactions)
+        .expect("all three are authorized");
+    assert_eq!(verifier.verify(&proof, &list), Ok(()));
+    // A verifier of another config, here one signature per leaf on a smaller trace, rejects it.
+    let one_per_leaf = AuthorizationVerifier::new(&small_config(1, 1 << 19)).expect("fits");
+    assert_eq!(
+        one_per_leaf.verify(&proof, &list),
+        Err(VerifyError::Rejected)
+    );
+}
+
+/// A config with `leaf_signatures` per leaf and every component padded to at most `max_rows`,
+/// under a 4-query FRI config with 10 bits of grinding.
+fn small_config(leaf_signatures: usize, max_rows: usize) -> AuthorizationProofConfig {
+    AuthorizationProofConfig {
+        leaf_signatures,
+        fri_config: FriConfig {
+            pow_bits: 10,
+            log_blowup_factor: 1,
+            log_last_layer_degree_bound: 0,
+            n_queries: 4,
+            fold_step: 4,
+        },
+        target_sizes: ComponentSizes {
+            eq: max_rows >> 5,
+            qm31_ops: max_rows >> 1,
+            m31_to_u32: max_rows >> 4,
+            triple_xor: max_rows >> 2,
+            blake_g_gate: max_rows,
+        },
+    }
+}
+
+/// `count` transactions, each from a fresh account and signed by it with SLH-BLAKE2s-128s.
+fn signed(count: usize) -> Vec<Transaction> {
+    let mut generator = FakeTxGenerator::with_scheme(11, SignatureScheme::SlhBlake2s128s);
+    (0..count)
+        .map(|_| generator.transaction().expect("signs").transaction)
+        .collect()
+}
+
+fn tx_sender(transaction: &Transaction) -> TxSender {
+    TxSender {
+        tx_hash: transaction.body.tx_hash(),
+        sender: transaction.body.sender,
+    }
+}

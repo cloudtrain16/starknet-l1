@@ -1,0 +1,13 @@
+# Tests that prove, or build the standard config's circuits, each take 2 to 5 GB. They run one at
+# a time, beside the light tests, so a CI runner with 7 GB holds them.
+[test-groups]
+heavy = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(authorization_proof) | test(/authorization_verifier_test|tree_circuits_test|shape_depends_only_on_the_count/)'
+test-group = 'heavy'
+
+# While a heavy test takes every core, a light test's process can take over a second to close its
+# output after it exits, which nextest would report as a leak.
+[profile.default]
+leak-timeout = "5s"

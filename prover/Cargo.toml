@@ -14,14 +14,22 @@ publish = false
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+# Deterministic fake accounts and signed transactions: only ever a dev-dependency.
+fakes = { path = "../crates/fakes" }
 ledger_core = { path = "../crates/ledger_core" }
 
 blake2 = "0.10.6"
 
 # The public proving repo, pinned to one revision. Every crate below must use the same `rev`.
 circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf", features = ["prover"] }
+circuit-multiverifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuit-prover = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuit-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 circuits = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 
 # Every test binary links the whole proving stack; without debug info for dependencies the
 # build directory stays a fraction of the size. The wildcard covers every non-member, so the
@@ -34,12 +42,25 @@ debug = false
 [profile.dev.package.ledger_core]
 debug = true
 opt-level = 3
+[profile.dev.package.fakes]
+debug = true
+
+# Proving is slow unoptimized; the proving repo builds these at opt-level 3 in tests too.
+[profile.dev.package.circuit-prover]
+opt-level = 3
 
 [profile.dev.package.stwo]
 opt-level = 3
 [profile.dev.package.circuits]
 opt-level = 3
 [profile.dev.package.circuit-common]
+opt-level = 3
+# The circuit verifier checks every authorization proof.
+[profile.dev.package.circuit-verifier]
+opt-level = 3
+[profile.dev.package.circuits-stark-verifier]
+opt-level = 3
+[profile.dev.package.circuit-multiverifier]
 opt-level = 3
 # Tests and the demo generate ML-DSA keys and sign and verify transactions; see the root
 # workspace's profile.
