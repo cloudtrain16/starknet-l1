@@ -1480,6 +1480,64 @@ fn a_header_missing_its_target_disconnects_the_relayer() {
 }
 
 #[test]
+fn a_header_that_fails_is_refused_before_the_id_list_is_looked_at() {
+    // The ID list of each block neither matches the header's commitment nor is free of
+    // repeats. The header's own failure is the one reported: hashing a list of up to the
+    // largest block is work a peer could otherwise have for a header that cost it nothing.
+    let unmet_target = FixedTargetRules {
+        target: Target(0),
+        ..rules()
+    };
+    let repeated_id = TxHash::from([7; 32]);
+    let cases = [
+        (
+            unmet_target,
+            BlockHeader {
+                difficulty_target: Target(0),
+                ..block_on(BlockHash::default(), &[], 1).header
+            },
+            DisconnectReason::InvalidProofOfWork,
+        ),
+        (
+            rules(),
+            BlockHeader {
+                difficulty_target: Target(5),
+                ..block_on(BlockHash::default(), &[], 1).header
+            },
+            DisconnectReason::WrongTarget,
+        ),
+        (
+            rules(),
+            BlockHeader {
+                base_price: 2,
+                ..block_on(BlockHash::default(), &[], 1).header
+            },
+            DisconnectReason::WrongBasePrice,
+        ),
+    ];
+    for (consensus_rules, header, reason) in cases {
+        let mut node = Node::new(
+            funded(&[(1, FUNDS)]),
+            MemoryStorage::new(),
+            consensus_rules,
+            NOW,
+        );
+        node.drain_actions();
+        let peer = pool_peer(&mut node, 1);
+        let block = RelayedBlock {
+            header: BlockHeader {
+                parent_hash: node.tip().hash,
+                ..header
+            },
+            tx_ids: vec![repeated_id, repeated_id],
+        };
+        let actions = announce(&mut node, peer, &block);
+        assert_eq!(disconnects(&actions), vec![(peer, reason)]);
+        assert!(node.pending().is_empty());
+    }
+}
+
+#[test]
 fn blocks_breaking_a_rule_on_their_transactions_are_invalid_without_penalty() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);

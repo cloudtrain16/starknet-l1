@@ -1252,7 +1252,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.mark_invalid(block_hash);
             return BlockOutcome::Rejected;
         }
-        // Cheap header checks; any failure is a protocol violation.
+        // Cheap header checks; any failure is a protocol violation. Those that do not read the
+        // IDs come first (the size check takes only their count), the proof of work among them.
         if block.tx_ids.len() > self.config.max_txs_per_block {
             self.disconnect(
                 peer,
@@ -1261,15 +1262,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 },
                 now,
             );
-            return BlockOutcome::Rejected;
-        }
-        if tx_list_root(&block.tx_ids) != header.tx_list_commitment {
-            self.disconnect(peer, DisconnectReason::CommitmentMismatch, now);
-            return BlockOutcome::Rejected;
-        }
-        let mut listed: HashSet<TxHash> = HashSet::new();
-        if !block.tx_ids.iter().all(|tx_id| listed.insert(*tx_id)) {
-            self.disconnect(peer, DisconnectReason::DuplicateTxId, now);
             return BlockOutcome::Rejected;
         }
         let expected_target = self
@@ -1288,6 +1280,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         if header.base_price != self.rules.next_base_price(&parent.header) {
             self.disconnect(peer, DisconnectReason::WrongBasePrice, now);
+            return BlockOutcome::Rejected;
+        }
+        // The IDs themselves are read only now: hashing them and looking for a repeat grow with
+        // the block, and until here the header could have cost its sender nothing.
+        if tx_list_root(&block.tx_ids) != header.tx_list_commitment {
+            self.disconnect(peer, DisconnectReason::CommitmentMismatch, now);
+            return BlockOutcome::Rejected;
+        }
+        let mut listed: HashSet<TxHash> = HashSet::new();
+        if !block.tx_ids.iter().all(|tx_id| listed.insert(*tx_id)) {
+            self.disconnect(peer, DisconnectReason::DuplicateTxId, now);
             return BlockOutcome::Rejected;
         }
         let (pending_cap, cap_outcome) = match origin {
