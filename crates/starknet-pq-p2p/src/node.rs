@@ -223,8 +223,10 @@ enum Relay {
 struct Offer {
     /// The peer it came from, which is not announced to.
     from: Option<PeerId>,
-    /// Whether peers are told if it enters the pool. Not for a transaction returning from a
-    /// reverted block (propagation is one-shot) or one that was in the pool already.
+    /// Whether peers are told if it enters the pool. Not for a transaction that a reorg
+    /// returns from a reverted block (propagation is one-shot) or one that was in the pool
+    /// already. A transaction held with a reverted block that a peer announces is told like
+    /// a new one (design §5.3 E10).
     announce: bool,
     /// Its `first_seen` if it enters the pool, and its `received` if it waits.
     seen: u64,
@@ -772,26 +774,49 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     // ---------------------------------------------------------------------------------------
 
     /// Design §4.3. Any peer may announce transactions. An announcement carries transaction
-    /// IDs and nothing else: this only decides which ones to fetch. A transaction's data is
-    /// validated when it arrives ([`Self::on_tx_received`]).
+    /// IDs and nothing else: this decides which ones to fetch, and offers to the pool one the
+    /// node holds only with a reverted or pending block (design §5.3 E10). A transaction's
+    /// data is validated when it arrives ([`Self::on_tx_received`]).
+    ///
+    /// What memory knows is asked first, so that an announcement of a transaction in the pool,
+    /// in `waiting` or in flight reads no storage. A transaction none of them has costs one
+    /// read, which says whether it is stored.
     fn on_tx_announce(&mut self, peer: PeerId, tx_ids: &[TxHash], now: u64) {
-        let mut wanted = Vec::new();
+        let mut not_held_tx_ids = Vec::new();
         for tx_id in tx_ids {
             let tx_id = *tx_id;
             self.known(peer, tx_id.0);
-            if self.is_held(tx_id) {
-                if let Some(announced_by) = self.pool.announced_by_mut(tx_id) {
-                    announced_by.insert(peer);
-                }
+            if let Some(announced_by) = self.pool.announced_by_mut(tx_id) {
+                announced_by.insert(peer);
+                continue;
+            }
+            if self.waiting.contains(tx_id) {
                 continue;
             }
             if let Some(request) = self.in_flight.get_mut(&tx_id) {
                 request.add_fallback(peer);
                 continue;
             }
-            wanted.push(tx_id);
+            if !self.storage.has_tx(tx_id) {
+                not_held_tx_ids.push(tx_id);
+                continue;
+            }
+            // Stored and not in the pool: in a block of the current chain, which leaves nothing
+            // to do, or held only with a block that left the chain or with a pending block.
+            // The data of such a transaction is here and its authorization was verified when it
+            // was stored, so it is offered to the pool as it is. Fetching it again would be
+            // refused as already held, and it could never return to the pool from the network
+            // (design §5.4: "the wallet sends them again in turn").
+            if let Some(held_transaction) = self.held_only(tx_id) {
+                let offer = Offer {
+                    from: Some(peer),
+                    announce: true,
+                    seen: now,
+                };
+                self.place(held_transaction, offer, now);
+            }
         }
-        self.request_txs(peer, wanted, now);
+        self.request_txs_not_held(peer, not_held_tx_ids, now);
     }
 
     /// Design §2.3: every verified transaction the node holds, from `txs` or from `waiting`.
@@ -1065,7 +1090,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// A transaction stored only for a pending block or a side-chain block: verified, but
     /// neither in the pool nor in a block of the current chain. Offered to the pool when it is
-    /// submitted locally.
+    /// submitted locally or announced by a peer.
     fn held_only(&self, tx_id: TxHash) -> Option<Transaction> {
         if self.pool.contains(tx_id) || self.is_included(tx_id) {
             return None;

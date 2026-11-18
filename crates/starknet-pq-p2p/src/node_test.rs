@@ -165,7 +165,11 @@ fn txs_reply(txs: &[&Transaction]) -> Message {
 }
 
 /// `peer` announces `tx` and serves it when asked. Returns the actions of the delivery.
-fn deliver(node: &mut TestNode, peer: PeerId, tx: &Transaction) -> Vec<Action> {
+fn deliver<S: Storage>(
+    node: &mut Node<S, FixedTargetRules>,
+    peer: PeerId,
+    tx: &Transaction,
+) -> Vec<Action> {
     node.handle_message(peer, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
     let asked = node.drain_actions();
     assert_eq!(
@@ -1016,7 +1020,8 @@ fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_was_give
     assert!(node.pending().is_empty());
 }
 
-/// [`MemoryStorage`] that counts the reads of the transaction table.
+/// [`MemoryStorage`] that counts the reads keyed by a transaction: its data, whether it is
+/// stored, and the blocks that include it.
 #[derive(Default)]
 struct CountingStorage {
     inner: MemoryStorage,
@@ -1057,6 +1062,7 @@ impl Storage for CountingStorage {
         self.inner.block_txs(block_hash)
     }
     fn blocks_including(&self, tx_id: TxHash) -> Vec<BlockHash> {
+        self.count_tx_read();
         self.inner.blocks_including(tx_id)
     }
     fn main_chain_at(&self, height: Height) -> Option<BlockHash> {
@@ -1074,6 +1080,93 @@ impl Storage for CountingStorage {
     fn bans(&self) -> Vec<(IpAddr, u64)> {
         self.inner.bans()
     }
+}
+
+/// The storage reads an announcement of `tx` by `peer` costs, and what the node sends to
+/// `peer` in answer.
+fn reads_and_reply_on_announcement(
+    node: &mut Node<CountingStorage, FixedTargetRules>,
+    peer: PeerId,
+    tx: &Transaction,
+) -> (usize, Vec<Message>) {
+    let num_tx_reads = node.storage().num_tx_reads.get();
+    node.handle_message(peer, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    let reply = messages_to(&node.drain_actions(), peer);
+    (node.storage().num_tx_reads.get() - num_tx_reads, reply)
+}
+
+#[test]
+fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
+    let mut node = Node::new(
+        funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    node.drain_actions();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+
+    // Unknown to the node: one read says it is not stored, and it is asked for.
+    let pooled = transaction(1, 0, 10, 2, 100);
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, first, &pooled),
+        (1, vec![Message::GetTxs(vec![pooled.tx_hash()])])
+    );
+    // In flight: the second announcer is a fallback, with no read and no second request.
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, second, &pooled),
+        (0, vec![])
+    );
+    // In the pool.
+    node.handle_message(first, txs_reply(&[&pooled]), NOW);
+    node.drain_actions();
+    assert!(node.pool().contains(pooled.tx_hash()));
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, second, &pooled),
+        (0, vec![])
+    );
+    // In `waiting`: a same-nonce transaction that does not replace the pool's.
+    let waiting = transaction(1, 0, 10, 3, 100);
+    deliver(&mut node, first, &waiting);
+    assert!(node.waiting().contains(waiting.tx_hash()));
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, second, &waiting),
+        (0, vec![])
+    );
+
+    // In a block of the current chain: one read says it is stored, one finds its block.
+    let included = transaction(2, 0, 2, 3, 5);
+    deliver(&mut node, first, &included);
+    let block = block_on(node.tip().hash, &[&included], 1);
+    announce(&mut node, first, &block);
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, second, &included),
+        (2, vec![])
+    );
+
+    // Held only with a pending block, and ahead of its account's nonce so the pool refused
+    // it: stored, in no block of the chain, and its data is read to offer it again.
+    let (ahead, missing) = (transaction(3, 1, 2, 2, 5), transaction(3, 0, 2, 2, 5));
+    let pending = block_on(node.tip().hash, &[&ahead, &missing], 2);
+    announce(&mut node, first, &pending);
+    node.handle_message(
+        first,
+        Message::Txs(TxsReply {
+            txs: vec![ahead.clone()],
+            not_found: vec![missing.tx_hash()],
+        }),
+        NOW,
+    );
+    node.drain_actions();
+    assert!(node.pending().contains(pending.hash()));
+    assert!(node.storage().has_tx(ahead.tx_hash()));
+    assert!(!node.pool().contains(ahead.tx_hash()));
+    assert_eq!(
+        reads_and_reply_on_announcement(&mut node, second, &ahead),
+        (3, vec![])
+    );
+    assert!(!node.pool().contains(ahead.tx_hash()));
 }
 
 #[test]
@@ -1968,6 +2061,69 @@ fn after_a_reorg_returning_transactions_are_placed_again_against_the_new_state()
         !messages_to(&actions, other).contains(&Message::TxAnnounce(vec![funding.tx_hash()])),
         "propagation is one-shot"
     );
+}
+
+#[test]
+fn a_transaction_held_with_a_reverted_block_enters_the_pool_when_it_is_announced_again() {
+    let mut node = node_with(funded(&[(1, FUNDS), (2, FUNDS)]));
+    let (peer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let genesis = node.tip().hash;
+    // Two transactions of account 1, in two blocks.
+    let first = transaction(1, 0, 2, 2, 100);
+    let second = transaction(1, 1, 2, 2, 100);
+    deliver(&mut node, peer, &first);
+    let block_a = block_on(genesis, &[&first], 1);
+    announce(&mut node, peer, &block_a);
+    deliver(&mut node, peer, &second);
+    let block_b = block_on(block_a.hash(), &[&second], 2);
+    announce(&mut node, peer, &block_b);
+    assert_eq!(node.tip().hash, block_b.hash());
+    let num_verified = node.metrics().signatures_verified;
+
+    // A heavier empty branch replaces both blocks. The first transaction returns to the pool.
+    // The second is ahead of the account's nonce and is not placed; its data stays with the
+    // reverted block.
+    let mut tip = genesis;
+    for block_nonce in 11..=13 {
+        let block = block_on(tip, &[], block_nonce);
+        announce(&mut node, peer, &block);
+        tip = block.hash();
+    }
+    assert_eq!(node.tip().hash, tip);
+    assert_eq!(node.pool().of_sender(address(1)), Some(first.tx_hash()));
+    assert!(node.storage().has_tx(second.tx_hash()));
+
+    // Announced now, it is still a nonce ahead: nothing is fetched, placed or sent.
+    node.handle_message(other, Message::TxAnnounce(vec![second.tx_hash()]), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.pool().of_sender(address(1)), Some(first.tx_hash()));
+
+    // The new chain includes the first transaction, so the second is the account's next one.
+    let including_first = block_on(tip, &[&first], 14);
+    announce(&mut node, peer, &including_first);
+    assert_eq!(node.tip().hash, including_first.hash());
+    assert_eq!(nonce(&node, 1), 1);
+    assert!(node.pool().is_empty());
+
+    // A peer announces it again. The node holds its data and verified it already, so it
+    // goes to the pool without a fetch or a second verification, and on to a pool peer that
+    // has not heard of it. The first peer delivered it once, so it is not told again.
+    let newcomer = pool_peer(&mut node, 3);
+    node.handle_message(other, Message::TxAnnounce(vec![second.tx_hash()]), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(node.pool().of_sender(address(1)), Some(second.tx_hash()));
+    assert_eq!(messages_to(&actions, other), vec![]);
+    assert_eq!(messages_to(&actions, peer), vec![]);
+    assert_eq!(
+        messages_to(&actions, newcomer),
+        vec![Message::TxAnnounce(vec![second.tx_hash()])]
+    );
+    assert_eq!(node.metrics().signatures_verified, num_verified);
+
+    // An included transaction that is announced again stays where it is.
+    node.handle_message(other, Message::TxAnnounce(vec![first.tx_hash()]), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.pool().of_sender(address(1)), Some(second.tx_hash()));
 }
 
 #[test]
