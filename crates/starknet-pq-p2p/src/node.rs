@@ -1116,12 +1116,23 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         !old.is_empty()
     }
 
-    /// Sends `GetTxs` for `tx_ids` to `peer`, registering each in `in_flight`; a transaction
-    /// already in flight gets `peer` as a fallback instead.
+    /// Sends `GetTxs` to `peer` for those of `tx_ids` the node does not hold, registering each
+    /// in `in_flight`; a transaction already in flight gets `peer` as a fallback instead.
     fn request_txs(&mut self, peer: PeerId, tx_ids: Vec<TxHash>, now: u64) {
+        let not_held_tx_ids: Vec<TxHash> = tx_ids
+            .into_iter()
+            .filter(|tx_id| !self.is_held(*tx_id))
+            .collect();
+        self.request_txs_not_held(peer, not_held_tx_ids, now);
+    }
+
+    /// [`Self::request_txs`] for transactions the caller knows the node does not hold, such as
+    /// the missing set of a pending block. It reads memory only, so a peer that repeats a
+    /// message cannot make the node read its storage once for every transaction of a block.
+    fn request_txs_not_held(&mut self, peer: PeerId, tx_ids: Vec<TxHash>, now: u64) {
         let mut fresh: Vec<TxHash> = Vec::new();
         for tx_id in tx_ids {
-            if self.is_held(tx_id) || fresh.contains(&tx_id) {
+            if fresh.contains(&tx_id) {
                 continue;
             }
             if let Some(request) = self.in_flight.get_mut(&tx_id) {
@@ -1138,6 +1149,23 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             self.send(peer, Message::GetTxs(chunk.to_vec()));
         }
+    }
+
+    /// `peer` showed that it has a block that is pending here, by announcing it or by listing
+    /// its header in a sync: it is another source of the block's transactions (design §4.5
+    /// step 1). The transactions still missing are asked of it; for one whose request is in
+    /// flight it becomes a fallback instead. Without the request, a block whose first request
+    /// was given up (`NotFound`, a timeout, a disconnect) would stay pending until forgotten.
+    fn fetch_missing_from(&mut self, peer: PeerId, block_hash: BlockHash, now: u64) {
+        let Some(pending) = self.pending.get_mut(block_hash) else {
+            return;
+        };
+        if !pending.announcers.contains(&peer) {
+            pending.announcers.push(peer);
+        }
+        // A missing transaction is not held: it leaves the set when it arrives.
+        let missing_tx_ids: Vec<TxHash> = pending.missing.iter().copied().collect();
+        self.request_txs_not_held(peer, missing_tx_ids, now);
     }
 
     /// Moves a request to its next connected fallback announcer, or drops it (design §5.3
@@ -1175,16 +1203,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if self.chain.contains(block_hash) || self.invalid_blocks.contains(&block_hash) {
             return BlockOutcome::Known;
         }
-        if let Some(pending) = self.pending.get_mut(block_hash) {
-            if !pending.announcers.contains(&peer) {
-                pending.announcers.push(peer);
-            }
-            let missing: Vec<TxHash> = pending.missing.iter().copied().collect();
-            for tx_id in missing {
-                if let Some(request) = self.in_flight.get_mut(&tx_id) {
-                    request.add_fallback(peer);
-                }
-            }
+        if self.pending.contains(block_hash) {
+            self.fetch_missing_from(peer, block_hash, now);
             return BlockOutcome::Known;
         }
 
@@ -1948,6 +1968,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             views.insert(block_hash, view);
             previous = Some(view);
             self.known(peer, block_hash.0);
+            // A pending block is not queued again, and the peer is a source of what it lacks.
+            self.fetch_missing_from(peer, block_hash, now);
             let known = self.chain.contains(block_hash)
                 || self.pending.contains(block_hash)
                 || self.invalid_blocks.contains(&block_hash);

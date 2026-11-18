@@ -8,7 +8,7 @@ use crate::config::ProducerConfig;
 use crate::config::test_support::config;
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
-use crate::storage::MemoryStorage;
+use crate::storage::{BlockUndo, MemoryStorage};
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
     address, body, forged, one_transfer_gas, one_transfer_gas_creating, signed_by, transaction,
@@ -72,7 +72,7 @@ fn ip(id: u64) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, u8::try_from(id).unwrap()))
 }
 
-fn handshake(node: &TestNode, relay_txs: bool, work: Work) -> Message {
+fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
         version: ProtocolVersion::V1,
         network: node.config().network,
@@ -83,7 +83,12 @@ fn handshake(node: &TestNode, relay_txs: bool, work: Work) -> Message {
 }
 
 /// Connects peer `id` claiming `work`, returning the resulting actions.
-fn connect_with_work(node: &mut TestNode, id: u64, relay_txs: bool, work: Work) -> Vec<Action> {
+fn connect_with_work<S: Storage>(
+    node: &mut Node<S, FixedTargetRules>,
+    id: u64,
+    relay_txs: bool,
+    work: Work,
+) -> Vec<Action> {
     let peer = PeerId(id);
     node.peer_connected(peer, ip(id), Direction::Outbound, NOW);
     node.handle_message(peer, handshake(node, relay_txs, work), NOW);
@@ -91,7 +96,7 @@ fn connect_with_work(node: &mut TestNode, id: u64, relay_txs: bool, work: Work) 
 }
 
 /// Connects a pool peer claiming genesis work.
-fn pool_peer(node: &mut TestNode, id: u64) -> PeerId {
+fn pool_peer<S: Storage>(node: &mut Node<S, FixedTargetRules>, id: u64) -> PeerId {
     connect_with_work(node, id, true, Work(1));
     PeerId(id)
 }
@@ -194,7 +199,11 @@ fn block_with_gas(parent: BlockHash, txs: &[&Transaction], nonce: u64, gas: u128
     }
 }
 
-fn announce(node: &mut TestNode, peer: PeerId, block: &RelayedBlock) -> Vec<Action> {
+fn announce<S: Storage>(
+    node: &mut Node<S, FixedTargetRules>,
+    peer: PeerId,
+    block: &RelayedBlock,
+) -> Vec<Action> {
     node.handle_message(peer, Message::BlockAnnounce(block.clone()), NOW);
     node.drain_actions()
 }
@@ -933,6 +942,225 @@ fn a_block_with_a_missing_transaction_is_pending_until_it_arrives() {
     );
     assert!(node.pool().is_empty(), "included, so not in the pool");
     assert_eq!(balance(&node, 2), FUNDS + 100);
+}
+
+/// The reply of a peer that does not hold `tx`.
+fn not_found(tx: &Transaction) -> Message {
+    Message::Txs(TxsReply {
+        txs: vec![],
+        not_found: vec![tx.tx_hash()],
+    })
+}
+
+#[test]
+fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_was_given_up() {
+    let mut node = new_node();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let actions = announce(&mut node, first, &block);
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
+    // The first peer forwarded the block before it held the transaction, as peers do. No
+    // other peer has announced the block yet, so the request is given up.
+    node.handle_message(first, not_found(&tx), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert!(node.pending().contains(block.hash()));
+
+    // The second peer announces the same block: it is asked for what is still missing.
+    let actions = announce(&mut node, second, &block);
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
+    node.handle_message(second, txs_reply(&[&tx]), NOW);
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.pending().is_empty());
+}
+
+/// [`MemoryStorage`] that counts the reads of the transaction table.
+#[derive(Default)]
+struct CountingStorage {
+    inner: MemoryStorage,
+    num_tx_reads: std::cell::Cell<usize>,
+}
+
+impl CountingStorage {
+    fn count_tx_read(&self) {
+        self.num_tx_reads.set(self.num_tx_reads.get() + 1);
+    }
+}
+
+impl Storage for CountingStorage {
+    fn write(&mut self, ops: Vec<WriteOp>) {
+        self.inner.write(ops);
+    }
+    fn tx(&self, tx_id: TxHash) -> Option<Transaction> {
+        self.count_tx_read();
+        self.inner.tx(tx_id)
+    }
+    fn has_tx(&self, tx_id: TxHash) -> bool {
+        self.count_tx_read();
+        self.inner.has_tx(tx_id)
+    }
+    fn pool_members(&self) -> Vec<(TxHash, u64)> {
+        self.inner.pool_members()
+    }
+    fn tx_ids(&self) -> Vec<TxHash> {
+        self.inner.tx_ids()
+    }
+    fn header(&self, block_hash: BlockHash) -> Option<StoredHeader> {
+        self.inner.header(block_hash)
+    }
+    fn headers(&self) -> Vec<(BlockHash, StoredHeader)> {
+        self.inner.headers()
+    }
+    fn block_txs(&self, block_hash: BlockHash) -> Option<Vec<TxHash>> {
+        self.inner.block_txs(block_hash)
+    }
+    fn blocks_including(&self, tx_id: TxHash) -> Vec<BlockHash> {
+        self.inner.blocks_including(tx_id)
+    }
+    fn main_chain_at(&self, height: Height) -> Option<BlockHash> {
+        self.inner.main_chain_at(height)
+    }
+    fn tip(&self) -> Option<ChainTip> {
+        self.inner.tip()
+    }
+    fn account(&self, address: Address) -> AccountRecord {
+        self.inner.account(address)
+    }
+    fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
+        self.inner.block_undo(block_hash)
+    }
+    fn bans(&self) -> Vec<(IpAddr, u64)> {
+        self.inner.bans()
+    }
+}
+
+#[test]
+fn a_repeated_announcement_of_a_pending_block_reads_no_storage() {
+    let mut node = Node::new(
+        funded(&[(1, FUNDS), (2, FUNDS)]),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    node.drain_actions();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let (tx, other_tx) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 1, 100));
+    let block = block_on(node.tip().hash, &[&tx, &other_tx], 1);
+    let actions = announce(&mut node, first, &block);
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![Message::GetTxs(vec![tx.tx_hash(), other_tx.tx_hash()])]
+    );
+    let num_tx_reads = node.storage().num_tx_reads.get();
+
+    // The same peer again, and another one: the requests are in flight, so the second peer
+    // becomes a fallback. Neither message makes the node look a missing transaction up.
+    assert_eq!(announce(&mut node, first, &block), vec![]);
+    assert_eq!(announce(&mut node, second, &block), vec![]);
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+
+    // With the requests given up, an announcement asks again, still without a lookup.
+    node.tick(NOW + node.config().request_timeout_secs);
+    node.tick(NOW + 2 * node.config().request_timeout_secs);
+    node.drain_actions();
+    let num_tx_reads = node.storage().num_tx_reads.get();
+    node.handle_message(
+        first,
+        Message::BlockAnnounce(block.clone()),
+        NOW + 2 * node.config().request_timeout_secs,
+    );
+    let mut asked = messages_to(&node.drain_actions(), first);
+    assert_eq!(asked.len(), 1);
+    let Some(Message::GetTxs(mut asked_tx_ids)) = asked.pop() else {
+        panic!("the node asks the announcer for the missing transactions");
+    };
+    asked_tx_ids.sort();
+    let mut missing_tx_ids = vec![tx.tx_hash(), other_tx.tx_hash()];
+    missing_tx_ids.sort();
+    assert_eq!(asked_tx_ids, missing_tx_ids);
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+}
+
+#[test]
+fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_timed_out() {
+    let mut node = new_node();
+    let timeout = node.config().request_timeout_secs;
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    announce(&mut node, first, &block);
+    // The first peer never answers, and the request is dropped: nobody else to ask.
+    node.tick(NOW + timeout);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    node.handle_message(second, Message::BlockAnnounce(block.clone()), NOW + timeout);
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
+    node.handle_message(second, txs_reply(&[&tx]), NOW + timeout);
+    assert_eq!(node.tip().hash, block.hash());
+}
+
+#[test]
+fn a_header_sync_asks_for_the_missing_transactions_of_a_block_that_is_already_pending() {
+    let mut node = new_node();
+    let first = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(genesis, &[&tx], 1);
+    let child = block_on(block.hash(), &[], 2);
+    announce(&mut node, first, &block);
+    node.handle_message(first, not_found(&tx), NOW);
+    node.drain_actions();
+
+    // A peer with the longer chain connects. Its headers cover the pending block, which is
+    // known, and its child, which is not.
+    connect_with_work(&mut node, 2, true, Work(3));
+    let second = PeerId(2);
+    node.handle_message(
+        second,
+        Message::Headers(vec![block.header, child.header]),
+        NOW,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![
+            Message::GetTxs(vec![tx.tx_hash()]),
+            Message::GetBlockTxIds(vec![child.hash()]),
+        ]
+    );
+    node.handle_message(second, tx_ids_reply(std::slice::from_ref(&child)), NOW);
+    node.handle_message(second, txs_reply(&[&tx]), NOW);
+    assert_eq!(node.tip().hash, child.hash());
+    assert!(node.pending().is_empty());
+    assert!(node.is_synced());
+}
+
+#[test]
+fn an_announcer_of_a_pending_block_becomes_a_fallback_while_a_request_is_in_flight() {
+    let mut node = new_node();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    announce(&mut node, first, &block);
+    // The request to the first peer is still in flight: the second is not asked as well.
+    let actions = announce(&mut node, second, &block);
+    assert_eq!(messages_to(&actions, second), vec![]);
+    // The same peer announcing twice changes nothing either.
+    let actions = announce(&mut node, first, &block);
+    assert_eq!(messages_to(&actions, first), vec![]);
+    node.handle_message(first, not_found(&tx), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
 }
 
 #[test]
