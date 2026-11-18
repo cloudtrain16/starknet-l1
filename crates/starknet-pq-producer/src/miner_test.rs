@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::producer::Template;
@@ -26,7 +28,7 @@ fn template(target: Target) -> Template {
 fn rules(target: Target) -> FixedTargetRules {
     FixedTargetRules {
         target,
-        base_price: BasePriceRule::constant(1),
+        base_price: BasePriceRule::constant(NonZeroU64::MIN),
         reward: 1,
     }
 }

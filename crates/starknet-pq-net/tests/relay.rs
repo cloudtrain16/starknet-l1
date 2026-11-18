@@ -3,6 +3,7 @@
 //! everywhere, and a late joiner syncs the chain headers-first.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -88,7 +89,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
 fn rules() -> FixedTargetRules {
     FixedTargetRules {
         target: Target::EASIEST,
-        base_price: BasePriceRule::constant(1),
+        base_price: BasePriceRule::constant(NonZeroU64::MIN),
         reward: REWARD,
     }
 }

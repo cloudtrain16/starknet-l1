@@ -2,6 +2,7 @@
 //! genesis header, the genesis accounts and their keys, the `NodeConfig` and the consensus
 //! rules. Every number here is provisional.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ledger_core::{BLOCK_GAS_LIMIT, Encode, GAS_MAX, SigningKey};
@@ -227,7 +228,9 @@ impl ChainParams {
         DevnetRules {
             start_target: self.target(),
             difficulty_adjustment: self.difficulty_adjustment(),
-            base_price: BasePriceRule::constant(BASE_PRICE),
+            base_price: BasePriceRule::constant(
+                NonZeroU64::new(BASE_PRICE).expect("the devnet's base price is positive"),
+            ),
             reward: BLOCK_REWARD,
         }
     }

@@ -207,7 +207,7 @@ fn the_rules_are_the_network_s_target_adjustment_base_price_and_reward() {
         DevnetRules {
             start_target: Target(u128::MAX / 10),
             difficulty_adjustment: None,
-            base_price: BasePriceRule::constant(BASE_PRICE),
+            base_price: BasePriceRule::constant(NonZeroU64::new(BASE_PRICE).unwrap()),
             reward: BLOCK_REWARD,
         }
     );

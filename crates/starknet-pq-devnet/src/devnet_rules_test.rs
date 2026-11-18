@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use starknet_pq_p2p::storage::BlockStatus;
 use starknet_pq_p2p::units::{Height, Work};
 
@@ -11,7 +13,7 @@ fn rules(difficulty_adjustment: Option<DifficultyAdjustment>) -> DevnetRules {
     DevnetRules {
         start_target: START_TARGET,
         difficulty_adjustment,
-        base_price: BasePriceRule::constant(3),
+        base_price: BasePriceRule::constant(NonZeroU64::new(3).unwrap()),
         reward: 1_000_000,
     }
 }
