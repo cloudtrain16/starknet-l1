@@ -60,6 +60,7 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
             blocks_disconnected: 15,
             txs_connected: 70,
             txs_disconnected: 16,
+            stored_block_scans: 3,
         },
         waiting_size: 13,
         blocks_dropped: 14,

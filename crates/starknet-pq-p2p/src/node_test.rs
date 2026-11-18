@@ -2299,6 +2299,73 @@ fn a_failed_switch_returns_to_the_first_seen_block_when_the_rest_of_the_branch_t
 }
 
 #[test]
+fn fork_choice_searches_the_stored_blocks_only_in_the_first_fork_choice_after_a_start() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    // Extensions of the tip, a block that ties with it, and a branch that becomes heavier:
+    // each time, the block just stored is the only one that can beat the tip.
+    let first = block_on(genesis, &[], 1);
+    let second = block_on(first.hash(), &[], 2);
+    let tie = block_on(first.hash(), &[], 3);
+    let heavier = block_on(tie.hash(), &[], 4);
+    for (block, tip_after) in [
+        (&first, first.hash()),
+        (&second, second.hash()),
+        (&tie, second.hash()),
+        (&heavier, heavier.hash()),
+    ] {
+        announce(&mut node, peer, block);
+        assert_eq!(node.tip().hash, tip_after);
+    }
+    assert_eq!(node.metrics().reorgs, 1);
+    // The one search is the first fork choice after the start.
+    assert_eq!(node.metrics().stored_block_scans, 1);
+
+    // A branch from genesis that ties with the chain at three blocks, then a fourth block
+    // that fails state validation (a nonce its account does not have). The switch fails
+    // part of the way and the node is back where it stood, with no search: nothing stored
+    // had more work than the block it stood on, and a tie goes to that block.
+    let side_a = block_on(genesis, &[], 11);
+    let side_b = block_on(side_a.hash(), &[], 12);
+    let side_c = block_on(side_b.hash(), &[], 13);
+    let bad = transaction(1, 9, 2, 2, 100);
+    let invalid = block_on(side_c.hash(), &[&bad], 14);
+    for block in [&side_a, &side_b, &side_c, &invalid] {
+        announce(&mut node, peer, block);
+    }
+    node.handle_message(peer, txs_reply(&[&bad]), NOW);
+    node.drain_actions();
+    assert!(node.chain().is_invalid(invalid.hash()));
+    assert_eq!(node.tip().hash, heavier.hash());
+    assert_eq!(node.metrics().state_invalid_blocks, 1);
+    assert_eq!(node.metrics().stored_block_scans, 1);
+
+    // After a restart the tip is not known to be the best stored block: a stop between
+    // storing a block and connecting it would have left a better one behind. So the first
+    // fork choice searches, and here it searches again when the switch it starts fails.
+    let mut node: TestNode = Node::new(node.config().clone(), node.into_storage(), rules(), NOW);
+    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    let bad_again = transaction(1, 8, 2, 2, 100);
+    let invalid_again = block_on(side_c.hash(), &[&bad_again], 15);
+    announce(&mut node, peer, &invalid_again);
+    node.handle_message(peer, txs_reply(&[&bad_again]), NOW);
+    node.drain_actions();
+    assert!(node.chain().is_invalid(invalid_again.hash()));
+    assert_eq!(node.tip().hash, heavier.hash());
+    assert_eq!(node.metrics().stored_block_scans, 2);
+
+    // From then on the tip is known to be the best, and nothing searches.
+    let next = block_on(heavier.hash(), &[], 5);
+    let after = block_on(next.hash(), &[], 6);
+    announce(&mut node, peer, &next);
+    announce(&mut node, peer, &after);
+    assert_eq!(node.tip().hash, after.hash());
+    assert_eq!(node.metrics().stored_block_scans, 2);
+}
+
+#[test]
 fn a_valid_block_reaches_pool_peers_even_if_an_invalid_one_was_first_at_its_height() {
     let mut node = new_node();
     let (first, second, observer) = (

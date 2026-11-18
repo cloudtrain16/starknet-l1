@@ -114,12 +114,16 @@ fn best_block_requires_strictly_more_work_to_leave_the_tip() {
     let fork_parent = index.main_chain_at(Height(3)).unwrap();
     // Side chain of 2 blocks with the same total work as the main chain: a tie stays.
     let side = extend(&mut index, fork_parent, 2, 100, 1, false);
+    assert!(!index.beats_tip(side[1]));
+    assert!(!index.beats_tip(tip));
+    assert!(!index.beats_tip(BlockHash::from([9; 32])));
     // Fork choice that begins on the tip names the tip as the block it prefers.
     assert_eq!(index.best_block(None), tip);
     assert_eq!(index.best_block(Some(tip)), tip);
     // One more side block: more work, so it is the best.
     let more = extend(&mut index, side[1], 1, 200, 1, false);
     assert_eq!(index.best_block(None), more[0]);
+    assert!(index.beats_tip(more[0]));
     let reorg = index.path_to(more[0]).unwrap();
     assert_eq!(
         reorg.disconnect,
@@ -169,7 +173,9 @@ fn invalid_blocks_and_their_descendants_leave_fork_choice() {
     let light = extend(&mut index, genesis_hash, 1, 200, 4, false);
     assert_eq!(index.best_block(None), heavy[2]);
     // b fails: b and c are marked, a stays valid.
+    assert!(index.beats_tip(heavy[2]));
     assert_eq!(index.mark_invalid(heavy[1]), vec![heavy[1], heavy[2]]);
+    assert!(!index.beats_tip(heavy[2]), "marked invalid");
     assert!(index.is_invalid(heavy[2]));
     assert!(!index.is_invalid(heavy[0]));
     assert_eq!(index.mark_invalid(heavy[1]), vec![]);

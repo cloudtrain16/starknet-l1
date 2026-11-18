@@ -131,6 +131,10 @@ pub struct NodeMetrics {
     pub txs_connected: u64,
     /// Transactions of the blocks counted in `blocks_disconnected`.
     pub txs_disconnected: u64,
+    /// Times fork choice looked at every stored block. It does so only in the first fork
+    /// choice after a start: once to begin with, and once more for each block that fails state
+    /// validation in it.
+    pub stored_block_scans: u64,
 }
 
 /// Why a transaction is in neither the pool nor the waiting cache (design §4.4 steps 4 and
@@ -281,6 +285,10 @@ pub struct Node<S, R> {
     /// may have risen, so the whole pool is checked again (design §5.3 E6).
     undone_since_tip_change: bool,
     producer: Option<ProducerState>,
+    /// Whether the tip is known to be the best stored block (design §4.5 step 10). It is
+    /// after every fork choice; it is not at a start, since a stop between storing a block and
+    /// connecting it leaves a better block behind.
+    tip_is_best_stored_block: bool,
     metrics: NodeMetrics,
     actions: Vec<Action>,
 }
@@ -359,6 +367,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             touched: BTreeSet::new(),
             undone_since_tip_change: false,
             producer,
+            tip_is_best_stored_block: false,
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
         };
@@ -728,7 +737,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .or_insert(block_hash);
         // We validated it ourselves: it goes to all peers once it is connected.
         self.relay.insert(block_hash, Relay::NotForwarded);
-        self.activate_best_chain(now);
+        self.activate_best_chain(block_hash, now);
         if self.chain.is_on_main_chain(block_hash) {
             Ok(block_hash)
         } else {
@@ -1458,7 +1467,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }]);
         self.chain.insert(block_hash, stored);
 
-        self.activate_best_chain(now);
+        self.activate_best_chain(block_hash, now);
         self.pending_resolved(block_hash, now);
 
         for child in self.pending.take_children(block_hash) {
@@ -1595,16 +1604,32 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// validating the state of every block it connects (design §4.6). A block that fails is
     /// marked invalid with its descendants and fork choice runs again over all stored chains;
     /// it ends because every round marks at least one block.
-    fn activate_best_chain(&mut self, now: u64) {
+    ///
+    /// `stored_block` is the block just stored, the reason fork choice runs. The tip was the
+    /// best stored block when fork choice last ended, so `stored_block` is the only one that
+    /// can beat it now, and the stored blocks are not searched. If a block of its branch then
+    /// fails, the node goes back to where it stood, again without a search: nothing else had
+    /// more work, and the failed block takes `stored_block` with it. Only the first fork
+    /// choice after a start searches, when the tip is not yet known to be the best.
+    fn activate_best_chain(&mut self, stored_block: BlockHash, now: u64) {
         let start = self.chain.tip().hash;
         let mut moved = false;
         let mut reorged = false;
         let mut connected = Vec::new();
-        loop {
-            let best = self.chain.best_block(Some(start));
-            let Some(path) = self.chain.path_to(best) else {
-                break;
-            };
+        let tip_was_best_stored_block = self.tip_is_best_stored_block;
+        let mut best = if !tip_was_best_stored_block {
+            self.best_stored_block(start)
+        } else if self.chain.beats_tip(stored_block) {
+            stored_block
+        } else {
+            start
+        };
+        debug_assert_eq!(
+            best,
+            self.chain.best_block(Some(start)),
+            "the block just stored and the tip are the only candidates"
+        );
+        while let Some(path) = self.chain.path_to(best) {
             reorged |= !path.disconnect.is_empty();
             moved |= !path.disconnect.is_empty();
             for block_hash in path.disconnect {
@@ -1623,7 +1648,25 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             if !failed {
                 break;
             }
+            best = if tip_was_best_stored_block {
+                // The switch was to the branch of `stored_block`. The failed block is marked
+                // invalid with its descendants, `stored_block` among them. What is left of
+                // the branch was stored before and did not beat `start` then, and a tie goes
+                // to `start` (original design §4.6).
+                debug_assert_eq!(
+                    start,
+                    self.chain.best_block(Some(start)),
+                    "after a failed switch the block the node stood on is the best again"
+                );
+                start
+            } else {
+                // The first fork choice after a start: the search may have chosen a branch
+                // other than that of `stored_block`, and what the failed block left of it,
+                // or a third branch, can still beat `start`. So the search runs again.
+                self.best_stored_block(start)
+            };
         }
+        self.tip_is_best_stored_block = true;
         if !moved {
             return;
         }
@@ -1651,6 +1694,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
         }
         self.tip_changed(new_tip, now);
+    }
+
+    /// The best stored block by a search of all of them, preferring `stood_on` among equals
+    /// ([`ChainIndex::best_block`]).
+    fn best_stored_block(&mut self, stood_on: BlockHash) -> BlockHash {
+        self.metrics.stored_block_scans += 1;
+        self.chain.best_block(Some(stood_on))
     }
 
     /// The transactions of a stored block, in block order.

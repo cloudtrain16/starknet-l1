@@ -148,11 +148,20 @@ impl ChainIndex {
         marked
     }
 
+    /// Whether `block_hash` is a stored block, not marked invalid, with strictly more total
+    /// work than the tip (design §4.5 step 10: a tie stays).
+    pub fn beats_tip(&self, block_hash: BlockHash) -> bool {
+        self.blocks.get(&block_hash).is_some_and(|stored| {
+            stored.status != BlockStatus::StateInvalid && stored.total_work > self.tip.total_work
+        })
+    }
+
     /// The stored block with the most total work on a chain with no invalid block (design
-    /// §4.5 step 10). Among equals: `prefer` if it is one of them, else the tip if it is one
-    /// of them, else the lowest hash. `prefer` is the block the node stood on when fork choice
-    /// began: a switch that failed part of the way has moved the tip, and only strictly more
-    /// work keeps the node off the block it stood on (original design §4.6).
+    /// §4.5 step 10). It looks at every stored block, so fork choice calls it only in the
+    /// first fork choice after a start. Among equals: `prefer` if it is one of them, else the
+    /// tip if it is one of them, else the lowest hash. `prefer` is the block the node stood
+    /// on when fork choice began: a switch that failed part of the way has moved the tip, and
+    /// only strictly more work keeps the node off the block it stood on (original design §4.6).
     pub fn best_block(&self, prefer: Option<BlockHash>) -> BlockHash {
         let rank = |hash: BlockHash| {
             if Some(hash) == prefer {
