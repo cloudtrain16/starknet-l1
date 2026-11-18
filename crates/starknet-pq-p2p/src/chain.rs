@@ -149,13 +149,15 @@ impl ChainIndex {
     }
 
     /// The stored block with the most total work on a chain with no invalid block (design
-    /// §4.5 step 10). Among equals: the tip if it is one of them, else `prefer` if it is one
-    /// of them, else the lowest hash.
+    /// §4.5 step 10). Among equals: `prefer` if it is one of them, else the tip if it is one
+    /// of them, else the lowest hash. `prefer` is the block the node stood on when fork choice
+    /// began: a switch that failed part of the way has moved the tip, and only strictly more
+    /// work keeps the node off the block it stood on (original design §4.6).
     pub fn best_block(&self, prefer: Option<BlockHash>) -> BlockHash {
         let rank = |hash: BlockHash| {
-            if hash == self.tip.hash {
+            if Some(hash) == prefer {
                 0u8
-            } else if Some(hash) == prefer {
+            } else if hash == self.tip.hash {
                 1
             } else {
                 2

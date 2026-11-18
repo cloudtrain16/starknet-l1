@@ -1972,6 +1972,35 @@ fn a_fork_that_fails_state_validation_is_abandoned_for_the_old_chain() {
 }
 
 #[test]
+fn a_failed_switch_returns_to_the_first_seen_block_when_the_rest_of_the_branch_ties_with_it() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let first_seen = block_on(genesis, &[], 1);
+    announce(&mut node, peer, &first_seen);
+    let competitor = block_on(genesis, &[], 11);
+    announce(&mut node, peer, &competitor);
+    assert_eq!(node.tip().hash, first_seen.hash(), "a tie stays");
+
+    // A block on the competitor gives its branch more work, so the node switches: it applies
+    // the competitor, and the block on it fails (a nonce the account does not have).
+    let bad = transaction(1, 9, 2, 2, 100);
+    let invalid = block_on(competitor.hash(), &[&bad], 12);
+    announce(&mut node, peer, &invalid);
+    node.handle_message(peer, txs_reply(&[&bad]), NOW);
+    node.drain_actions();
+    assert!(node.chain().is_invalid(invalid.hash()));
+    assert!(!node.chain().is_invalid(competitor.hash()));
+    // What is left of the branch ties with the block the node stood on: it goes back to it,
+    // since only strictly more work moves it (original design §4.6).
+    assert_eq!(node.tip().hash, first_seen.hash());
+    assert!(node.chain().is_on_main_chain(first_seen.hash()));
+    assert!(!node.chain().is_on_main_chain(competitor.hash()));
+    assert_eq!(node.metrics().state_invalid_blocks, 1);
+    assert_eq!(node.metrics().reorgs, 0);
+}
+
+#[test]
 fn a_valid_block_reaches_pool_peers_even_if_an_invalid_one_was_first_at_its_height() {
     let mut node = new_node();
     let (first, second, observer) = (

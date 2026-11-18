@@ -114,8 +114,9 @@ fn best_block_requires_strictly_more_work_to_leave_the_tip() {
     let fork_parent = index.main_chain_at(Height(3)).unwrap();
     // Side chain of 2 blocks with the same total work as the main chain: a tie stays.
     let side = extend(&mut index, fork_parent, 2, 100, 1, false);
+    // Fork choice that begins on the tip names the tip as the block it prefers.
     assert_eq!(index.best_block(None), tip);
-    assert_eq!(index.best_block(Some(side[1])), tip);
+    assert_eq!(index.best_block(Some(tip)), tip);
     // One more side block: more work, so it is the best.
     let more = extend(&mut index, side[1], 1, 200, 1, false);
     assert_eq!(index.best_block(None), more[0]);
@@ -175,12 +176,17 @@ fn invalid_blocks_and_their_descendants_leave_fork_choice() {
     // Now the best is the lighter branch (work 5) over the tip (3) and a (3).
     assert_eq!(index.best_block(None), light[0]);
     index.mark_invalid(light[0]);
-    // The tip and a tie at work 3: the tip wins; standing elsewhere, the preferred one does.
-    assert_eq!(index.best_block(Some(heavy[0])), tip);
+    // The tip and a tie at work 3: the tip wins over a block that is not preferred, and the
+    // preferred one wins over the tip, wherever the node stands.
+    assert_eq!(index.best_block(None), tip);
+    assert_eq!(index.best_block(Some(heavy[0])), heavy[0]);
+    // A switch that failed part of the way leaves the node on the other block: the block it
+    // stood on before is the preferred one and wins the tie; with no preference the tip does.
     index.disconnect_tip();
     index.disconnect_tip();
     index.connect(heavy[0]);
-    assert_eq!(index.best_block(Some(tip)), heavy[0]);
+    assert_eq!(index.best_block(Some(tip)), tip);
+    assert_eq!(index.best_block(None), heavy[0]);
     index.disconnect_tip();
     assert_eq!(index.best_block(Some(tip)), tip);
     assert!(!index.is_invalid(BlockHash::from([9; 32])));
