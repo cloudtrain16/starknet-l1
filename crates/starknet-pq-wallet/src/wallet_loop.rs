@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ledger_core::Transaction;
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
+use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::node::{Placement, SubmitOutcome};
 use starknet_pq_p2p::units::PeerId;
 use tokio::task::JoinHandle;
@@ -112,9 +113,13 @@ pub fn spawn(
         let mut ticker = tokio::time::interval(interval);
         let mut next_account = 0usize;
         let mut num_peers = 0usize;
+        let mut refreshed_at_tip = None;
         loop {
             ticker.tick().await;
-            if refresh(&handle, &wallet).await.is_err() {
+            if refresh(&handle, &wallet, &mut refreshed_at_tip)
+                .await
+                .is_err()
+            {
                 break;
             }
             let Ok(num_peers_now) = handle.num_peers().await else {
@@ -231,8 +236,22 @@ fn lock(wallet: &SharedWallet) -> std::sync::MutexGuard<'_, Wallet> {
     wallet.lock().expect("the wallet lock is never poisoned")
 }
 
-/// Reads every account's record from the node's state into the wallet.
-async fn refresh(handle: &NodeHandle, wallet: &SharedWallet) -> Result<(), ServiceStopped> {
+/// Reads every account's record from the node's state into the wallet, unless the node's tip
+/// is still `refreshed_at_tip`, the one the records were last read at: a record at the tip
+/// changes only when the tip does. A round on an unchanged tip then asks the node one thing,
+/// not one per account.
+///
+/// The tip is read before the records. If it moves while they are read, the next round sees
+/// another tip and reads them again.
+async fn refresh(
+    handle: &NodeHandle,
+    wallet: &SharedWallet,
+    refreshed_at_tip: &mut Option<BlockHash>,
+) -> Result<(), ServiceStopped> {
+    let tip = handle.tip().await?.hash;
+    if *refreshed_at_tip == Some(tip) {
+        return Ok(());
+    }
     let addresses: Vec<_> = {
         let wallet = lock(wallet);
         (0..wallet.num_accounts())
@@ -243,6 +262,7 @@ async fn refresh(handle: &NodeHandle, wallet: &SharedWallet) -> Result<(), Servi
         let record = handle.account(address).await?;
         lock(wallet).observe(account, record, now_secs());
     }
+    *refreshed_at_tip = Some(tip);
     Ok(())
 }
 
