@@ -170,11 +170,22 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
         }
     }
     assert_eq!(target_at(1), genesis_target);
-    // The first blocks came milliseconds apart where a second is asked for, so the first
-    // adjustment tightened the target as far as one adjustment goes: to a third here, since
-    // the three intervals it is measured over cannot count as less than a whole second. No
-    // adjustment moves the target by more than four times.
-    assert_eq!(target_at(5).0, genesis_target.0 / 3);
+    // The first period is measured over the three intervals from its first block to its last.
+    // Its target is the genesis target scaled by the seconds those timestamps span over the
+    // three asked for, and by no less than a third, since a span cannot count as less than a
+    // whole second. The blocks come milliseconds apart, so the span is a second or less on a
+    // fast machine, but it is two when the blocks straddle two changes of the second, as on a
+    // loaded one: the test reads the span instead of assuming it. No adjustment moves the
+    // target by more than four times.
+    let timestamp_at = |height: u64| by_height[height as usize].header.timestamp;
+    let first_period_span_secs = timestamp_at(PERIOD_BLOCKS).saturating_sub(timestamp_at(1));
+    let first_period_secs = first_period_span_secs.clamp(1, 3 * 4);
+    assert_eq!(
+        target_at(5).0,
+        genesis_target.0 * u128::from(first_period_secs) / 3,
+        "the first period's timestamps span {first_period_span_secs} s, counted as \
+         {first_period_secs} s"
+    );
     for period_start in [5, 9, 13, 17] {
         let (before, after) = (target_at(period_start - 1).0, target_at(period_start).0);
         assert!(
