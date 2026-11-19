@@ -1323,22 +1323,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             );
             return BlockOutcome::Rejected;
         }
-        let expected_target = self
-            .rules
-            .next_target(&parent, &|hash| self.block_view(hash));
-        if header.difficulty_target != expected_target {
-            self.disconnect(peer, DisconnectReason::WrongTarget, now);
-            return BlockOutcome::Rejected;
-        }
-        if !header
-            .difficulty_target
-            .is_met_by(&self.rules.pow_hash(&header))
-        {
-            self.disconnect(peer, DisconnectReason::InvalidProofOfWork, now);
-            return BlockOutcome::Rejected;
-        }
-        if header.base_price != self.rules.next_base_price(&parent.header) {
-            self.disconnect(peer, DisconnectReason::WrongBasePrice, now);
+        if let Err(reason) = self.check_header(&header, &parent, &|hash| self.block_view(hash)) {
+            self.disconnect(peer, reason, now);
             return BlockOutcome::Rejected;
         }
         // The IDs themselves are read only now: hashing them and looking for a repeat grow with
@@ -2034,6 +2020,33 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.send(peer, Message::BlockTxIds(reply));
     }
 
+    /// The checks of a header that need its parent and nothing of its transactions: the
+    /// target its ancestors prescribe, the proof of work against that target, and the base
+    /// price (design §4.5 step 3, §3.5 step 1). `ancestor` resolves the headers before
+    /// `parent`, for a difficulty rule that looks at several blocks. A failure is the reason
+    /// to disconnect the peer that sent the header. One function for a relayed block and for
+    /// a header of a sync, so that the two cannot come to disagree.
+    fn check_header(
+        &self,
+        header: &BlockHeader,
+        parent: &StoredHeader,
+        ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
+    ) -> Result<(), DisconnectReason> {
+        if header.difficulty_target != self.rules.next_target(parent, ancestor) {
+            return Err(DisconnectReason::WrongTarget);
+        }
+        if !header
+            .difficulty_target
+            .is_met_by(&self.rules.pow_hash(header))
+        {
+            return Err(DisconnectReason::InvalidProofOfWork);
+        }
+        if header.base_price != self.rules.next_base_price(&parent.header) {
+            return Err(DisconnectReason::WrongBasePrice);
+        }
+        Ok(())
+    }
+
     /// Headers a peer's sync holds: queued, awaiting their ID lists, or pending blocks.
     fn sync_backlog(&self, peer: PeerId) -> usize {
         let queued = self.peers.get(&peer).map_or(0, |state| {
@@ -2043,8 +2056,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Design §3.5 steps 1–3: the headers must chain from a block we know, and each must
-    /// carry the prescribed target and meet it. They are queued until their transaction-ID
-    /// lists are fetched (step 4).
+    /// pass [`Self::check_header`]: the prescribed target, the proof of work against it and
+    /// the base price its parent prescribes. They are queued until their transaction-ID lists
+    /// are fetched (step 4).
     fn on_headers(&mut self, peer: PeerId, headers: Vec<BlockHeader>, now: u64) {
         // The peer's headers not yet turned into blocks, for the first link and for the
         // ancestor lookups of the difficulty rule.
@@ -2081,18 +2095,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
                 return;
             };
-            let expected_target = self.rules.next_target(&parent, &|hash| {
+            let header_check = self.check_header(&header, &parent, &|hash| {
                 views.get(&hash).copied().or_else(|| self.block_view(hash))
             });
-            if header.difficulty_target != expected_target {
-                self.disconnect(peer, DisconnectReason::WrongTarget, now);
-                return;
-            }
-            if !header
-                .difficulty_target
-                .is_met_by(&self.rules.pow_hash(&header))
-            {
-                self.disconnect(peer, DisconnectReason::InvalidProofOfWork, now);
+            if let Err(reason) = header_check {
+                self.disconnect(peer, reason, now);
                 return;
             }
             let block_hash = header.hash();

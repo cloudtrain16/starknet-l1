@@ -2790,6 +2790,23 @@ fn synced_headers_are_checked_for_their_target_before_anything_is_fetched() {
 }
 
 #[test]
+fn synced_headers_are_checked_for_their_base_price_before_anything_is_fetched() {
+    let mut node = new_node();
+    // The peer claims exactly the work of the one block it then shows.
+    connect_with_work(&mut node, 1, true, Work(2));
+    let mut block = block_on(node.tip().hash, &[], 1);
+    block.header.base_price += 1;
+    node.handle_message(PeerId(1), Message::Headers(vec![block.header]), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(
+        disconnects(&actions),
+        vec![(PeerId(1), DisconnectReason::WrongBasePrice)]
+    );
+    // The ID list of a block whose header fails is never asked for.
+    assert_eq!(messages_to(&actions, PeerId(1)), vec![]);
+}
+
+#[test]
 fn headers_that_do_not_chain_disconnect_the_peer() {
     let mut node = new_node();
     connect_with_work(&mut node, 1, true, Work(4));
