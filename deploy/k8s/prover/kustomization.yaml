@@ -1,0 +1,14 @@
+# The prover, on its own: it needs its own image and a large node, so a devnet runs without it
+# unless asked. Applied after the devnet, in the same namespace, whose `spq-network` ConfigMap it
+# reads:
+#
+#   kubectl apply -n <namespace> -k deploy/k8s/prover
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - prover.yaml
+images:
+  # Point at the pushed image: `kustomize edit set image spq-prover=<registry>/spq-prover:<tag>`.
+  - name: spq-prover
+    newName: spq-prover
+    newTag: latest

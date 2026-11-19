@@ -41,3 +41,13 @@ data:
   # about 0.4 seconds each, which 141 a minute nearly fills.
   TXS_PER_BLOCK: "141"
   SPLIT_ACCOUNTS: "true"
+  # Prover only (deploy/k8s/prover): where a range closes, N, K and D of design section 8.7. A
+  # block here holds more payments than RANGE_TXS, so a range is usually one block, whose proof
+  # of 173 KB stands for 141 signatures of 7.9 KB; RANGE_BLOCKS closes a range of empty blocks
+  # within an hour.
+  RANGE_TXS: "96"
+  RANGE_BLOCKS: "60"
+  PROOF_DEPTH: "6"
+  # Prover and syncing nodes: "true" for the insecure test format, which needs 3.4 GB in place
+  # of 12.7 for the prover and has no security. The prover and every syncing node must agree.
+  INSECURE_TEST_PROOFS: "false"

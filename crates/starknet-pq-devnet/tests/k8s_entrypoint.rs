@@ -207,6 +207,10 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
             "METRICS_PORT",
             "TXS_PER_BLOCK",
             "SPLIT_ACCOUNTS",
+            "RANGE_TXS",
+            "RANGE_BLOCKS",
+            "PROOF_DEPTH",
+            "INSECURE_TEST_PROOFS",
         ]
     );
     let mut wallet_env = vec![("ROLE", "wallet")];

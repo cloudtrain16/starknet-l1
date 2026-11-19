@@ -4,7 +4,7 @@
 #
 #   kubectl apply -n <namespace> -f pod-monitoring.yaml
 #
-# The samples carry the labels `namespace` and `pod` (producer-0, wallet-0, …).
+# The samples carry the labels `namespace` and `pod` (producer-0, wallet-0, prover-0, …).
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
 metadata:
@@ -14,7 +14,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [spq-producer, spq-wallet]
+        values: [spq-producer, spq-wallet, spq-prover, spq-syncer]
   endpoints:
     - port: metrics
       path: /metrics
