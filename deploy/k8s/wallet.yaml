@@ -72,10 +72,19 @@ spec:
               memory: 512Mi
             limits:
               memory: 2Gi
+          # The port opens once the node is up: it derives the funded accounts' keys and reads
+          # its chain back from its volume first, which takes longer as the chain grows (2.5 to
+          # 3 minutes at height 1,790 on dev-01 on 2026-11-19), and longer still when redb
+          # repairs the file after a kill (5 minutes). Until then the pod is not ready and the
+          # liveness probe waits; after 15 minutes the kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
           livenessProbe:
             tcpSocket:
               port: p2p
-            initialDelaySeconds: 60
             periodSeconds: 30
           volumeMounts:
             - name: data

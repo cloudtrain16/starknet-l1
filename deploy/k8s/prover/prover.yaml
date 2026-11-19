@@ -81,11 +81,18 @@ spec:
               memory: 14Gi
             limits:
               memory: 16Gi
+          # The port opens once the node is up: it builds the verifier's and the prover's
+          # circuits and reads its chain and its proofs back from its volume first, which takes
+          # longer as the chain grows. Until then the pod is not ready and the liveness probe
+          # waits; after 15 minutes the kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
           livenessProbe:
             tcpSocket:
               port: p2p
-            # The verifier's and the prover's circuits are built before the node listens.
-            initialDelaySeconds: 120
             periodSeconds: 30
           volumeMounts:
             - name: data
