@@ -71,6 +71,11 @@ jobs:
     defaults:
       run:
         working-directory: prover
+    env:
+      # AVX2, which every GitHub-hosted x86 runner has: stwo compiles its AVX2 code for the field
+      # and the FFT only when the target has it. Not `native`, since the cache moves between
+      # runners of different CPUs.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from prover/rust-toolchain.toml
@@ -84,7 +89,12 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo nextest run --workspace --all-targets --locked
+      # The tests that prove are #[ignore]d, since each takes minutes here: pull requests skip
+      # them, and the merge queue runs them, so main never takes a change that fails one.
+      - name: cargo nextest run (the tests that prove only in the merge queue)
+        env:
+          RUN_IGNORED: ${{ github.event_name == 'merge_group' && 'all' || 'default' }}
+        run: cargo nextest run --workspace --all-targets --locked --run-ignored "$RUN_IGNORED"
       - run: cargo test --doc --workspace --locked
       - run: cargo deny --locked check
 

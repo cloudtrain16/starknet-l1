@@ -1,6 +1,6 @@
 //! The worker proves the live range's blocks, skips those of ranges opened before, and fails a
 //! range with a transaction it cannot prove rather than prove the range without it; under the
-//! insecure test format, so it proves in seconds.
+//! insecure test format, so it proves in seconds on a laptop.
 
 use circuit_proofs::{AuthorizationVerifier, ProveError, TxSender};
 use fakes::FakeTxGenerator;
@@ -10,6 +10,7 @@ use crate::proof_format::ProofFormat;
 use crate::proving_worker::{ProvingWorker, WorkerStopped};
 
 #[tokio::test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 async fn test_the_worker_proves_the_live_range_only() {
     let config = ProofFormat::InsecureTest.config();
     let verifier = AuthorizationVerifier::new(&config).expect("the format's config builds");

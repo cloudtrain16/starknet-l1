@@ -1,6 +1,7 @@
-//! Recursive authorization proofs end to end, under a small config so they prove in seconds: one
-//! signature per leaf, a 2^19-row trace and 4 FRI queries, which is no security at all but the
-//! same circuits, tree and checks as the standard config.
+//! Recursive authorization proofs end to end, under a small config so they prove in seconds on a
+//! laptop: one signature per leaf, a 2^19-row trace and 4 FRI queries, which is no security at all
+//! but the same circuits, tree and checks as the standard config. On a CI runner each takes
+//! minutes, so they are ignored there except in the merge queue.
 //!
 //! Three transactions make three leaves: the first two fold, and the third is carried up and
 //! folded with that fold. The proof verifies for exactly their `(tx_hash, sender)` list, in
@@ -28,6 +29,7 @@ use stwo::core::fri::FriConfig;
 const TRACE_ROOT_OFFSET: usize = 16;
 
 #[test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 fn test_a_proof_verifies_for_its_own_list_only() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
@@ -97,6 +99,7 @@ fn test_a_proof_verifies_for_its_own_list_only() {
 }
 
 #[test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 fn test_one_transaction_is_a_leaf_folded_with_itself() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
@@ -114,28 +117,10 @@ fn test_one_transaction_is_a_leaf_folded_with_itself() {
 }
 
 #[test]
-fn test_a_last_leaf_is_filled_and_another_config_refuses_the_proof() {
-    // Two signatures per leaf: three transactions make the leaves [a, b] and [c, c].
-    let config = small_config(2, 1 << 20);
-    let prover = AuthorizationProver::new(&config).expect("the config fits");
-    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
-    let transactions = signed(3);
-    let list: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
-    let proof = prover
-        .prove(&transactions)
-        .expect("all three are authorized");
-    assert_eq!(verifier.verify(&proof, &list), Ok(()));
-    // A verifier of another config, here one signature per leaf on a smaller trace, rejects it.
-    let one_per_leaf = AuthorizationVerifier::new(&small_config(1, 1 << 19)).expect("fits");
-    assert_eq!(
-        one_per_leaf.verify(&proof, &list),
-        Err(VerifyError::Rejected)
-    );
-}
-
-#[test]
-fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof() {
-    // Two signatures per leaf: three transactions make the leaves [a, b] and [c, c].
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
+fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_config_refuses_it() {
+    // Two signatures per leaf: three transactions make the leaves [a, b] and [c, c], so the
+    // last leaf is filled with its last transaction.
     let config = small_config(2, 1 << 20);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
     let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
@@ -186,6 +171,13 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof() {
     assert!(
         pushed == at_once,
         "the pushed proof differs from the one proven at once"
+    );
+
+    // A verifier of another config, here one signature per leaf on a smaller trace, rejects it.
+    let one_per_leaf = AuthorizationVerifier::new(&small_config(1, 1 << 19)).expect("fits");
+    assert_eq!(
+        one_per_leaf.verify(&pushed, &list),
+        Err(VerifyError::Rejected)
     );
 }
 

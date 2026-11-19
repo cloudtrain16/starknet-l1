@@ -118,6 +118,7 @@ async fn accounts(process: &DevnetProducer) -> Vec<AccountRecord> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
     // Each builds both circuits of the format's tree: seconds.
     let (verifier, worker) = tokio::task::spawn_blocking(|| {

@@ -69,11 +69,21 @@ debug = true
 [profile.dev.package.starknet-pq-metrics]
 debug = true
 
+# The leaf circuit is built gate by gate here, about 4,000 BLAKE2s compressions per signature:
+# optimized, a test that builds a circuit runs about twice as fast, and one that proves about a
+# fifth faster.
+[profile.dev.package.circuit_proofs]
+opt-level = 3
+
 # Proving is slow unoptimized; the proving repo builds these at opt-level 3 in tests too.
 [profile.dev.package.circuit-prover]
 opt-level = 3
 
 [profile.dev.package.stwo]
+opt-level = 3
+# The lookup arguments of every component are combined in its generic code: unoptimized, about a
+# tenth of a proof's time.
+[profile.dev.package.stwo-constraint-framework]
 opt-level = 3
 [profile.dev.package.circuits]
 opt-level = 3

@@ -12,6 +12,7 @@ use crate::proof_format::{INSECURE_TEST_PROOF_FORMAT, ProofFormat};
 use crate::stwo_verifier::StwoProofVerifier;
 
 #[test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 fn test_the_verifier_accepts_a_proof_for_its_own_pairs_only() {
     let format = ProofFormat::InsecureTest;
     let verifier = StwoProofVerifier::new(format).expect("the format's config builds");
