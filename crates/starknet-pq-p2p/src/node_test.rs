@@ -1450,6 +1450,37 @@ fn a_template_for_the_same_block_is_not_built_from_storage_again() {
 }
 
 #[test]
+fn an_announced_block_reads_each_listed_transaction_from_storage_once() {
+    let mut node = Node::new(
+        funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    // One transaction the node holds, in its pool, and two it does not.
+    let held = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &held);
+    let (missing, other_missing) = (transaction(2, 0, 2, 1, 100), transaction(3, 0, 2, 1, 100));
+    let block = block_on(node.tip().hash, &[&held, &missing, &other_missing], 1);
+    let num_tx_reads = node.storage().num_tx_reads.get();
+
+    let actions = announce(&mut node, peer, &block);
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetTxs(vec![
+            missing.tx_hash(),
+            other_missing.tx_hash()
+        ])]
+    );
+    assert!(node.pending().contains(block.hash()));
+    // One read for each of the three: it gives the data of the one held, for the rules that
+    // read it, and shows the other two to be missing.
+    assert_eq!(node.storage().num_tx_reads.get() - num_tx_reads, 3);
+}
+
+#[test]
 fn a_repeated_announcement_of_a_pending_block_reads_no_storage() {
     let mut node = Node::new(
         funded(&[(1, FUNDS), (2, FUNDS)]),

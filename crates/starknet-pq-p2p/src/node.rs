@@ -1352,33 +1352,25 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return cap_outcome;
         }
 
-        // Step 4: checks with the transactions already held; a failure is invalid, no penalty.
-        if let Err(failure) = self.check_block_rules(&header, &block.tx_ids, false) {
-            debug_assert_ne!(failure, BlockRuleFailure::MissingTx);
-            self.mark_invalid(block_hash);
-            return BlockOutcome::Rejected;
-        }
-
-        // Step 5: missing transactions. One held only in `waiting` counts as held, and is
-        // written to `txs` now so that it outlives `waiting_ttl` while the block is around.
-        let mut missing: Vec<TxHash> = Vec::new();
-        let mut hold = Vec::new();
-        for tx_id in &block.tx_ids {
-            if self.storage.has_tx(*tx_id) {
-                continue;
+        // Steps 4 and 5 in one pass, so that each listed transaction is looked up once. Step 4:
+        // the rules that can be checked with the transactions already held; a failure is
+        // invalid, no penalty. Step 5: the missing transactions. One held only in `waiting`
+        // counts as held, and is written to `txs` now so that it outlives `waiting_ttl` while
+        // the block is around.
+        let (hold, missing) = match self.check_held_and_find_missing(&header, &block.tx_ids) {
+            Ok(held_and_missing) => held_and_missing,
+            Err(failure) => {
+                debug_assert_ne!(failure, BlockRuleFailure::MissingTx);
+                self.mark_invalid(block_hash);
+                return BlockOutcome::Rejected;
             }
-            match self.waiting.get(*tx_id) {
-                Some(transaction) => hold.push(WriteOp::PutTx {
-                    transaction: transaction.clone(),
-                }),
-                None => missing.push(*tx_id),
-            }
-        }
+        };
         if !hold.is_empty() {
             self.storage.write(hold);
         }
         if origin == BlockOrigin::Announce && !missing.is_empty() {
-            self.request_txs(peer, missing.clone(), now);
+            // Just found missing: nothing to look up again.
+            self.request_txs_not_held(peer, missing.clone(), now);
         }
 
         // Step 6: forward to pool peers if first at its height. A block the chain already has
@@ -1454,7 +1446,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let height = pending.height;
         let tx_ids = pending.tx_ids.clone();
         let valid = parent.status != BlockStatus::StateInvalid
-            && self.check_block_rules(&header, &tx_ids, true).is_ok();
+            && self.check_block_rules(&header, &tx_ids).is_ok();
         if !valid {
             self.drop_pending_subtree(block_hash, true, now);
             return;
@@ -1505,36 +1497,54 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// The stateless rules that read a block's transactions (design §4.1): the second half of
-    /// the Price rule and the Amount rule, over the transactions held (`require_all` false:
-    /// §4.5 step 4) or over the whole block (`require_all` true: step 9). The Gas rule needs
-    /// the state, so it waits for state validation; only the header's `gas` against the limit
-    /// is checked here.
+    /// The stateless rules that read a block's transactions (design §4.1), over the whole
+    /// block (§4.5 step 9): the second half of the Price rule and the Amount rule, with every
+    /// transaction held. The Gas rule needs the state, so it waits for state validation; only
+    /// the header's `gas` against the limit is checked here.
     fn check_block_rules(
         &self,
         header: &BlockHeader,
         tx_ids: &[TxHash],
-        require_all: bool,
     ) -> Result<(), BlockRuleFailure> {
         if header.gas > self.config.block_gas_limit {
             return Err(BlockRuleFailure::GasAboveLimit);
         }
         for tx_id in tx_ids {
             let Some(transaction) = self.held_tx(*tx_id) else {
-                if require_all {
-                    return Err(BlockRuleFailure::MissingTx);
-                }
-                continue;
+                return Err(BlockRuleFailure::MissingTx);
             };
-            let body: &TxBody = &transaction.body;
-            if *body.price < u128::from(header.base_price) {
-                return Err(BlockRuleFailure::PriceBelowBase);
-            }
-            if !body.has_positive_amounts() {
-                return Err(BlockRuleFailure::NonPositiveAmount);
-            }
+            check_tx_rules(header, &transaction.body)?;
         }
         Ok(())
+    }
+
+    /// The rules of [`Self::check_block_rules`] over the transactions held (design §4.5 step 4)
+    /// and, from the same lookups, what step 5 needs: the writes that put the transactions
+    /// held only in `waiting` into `txs`, and the IDs of the transactions not held, in the
+    /// block's order. Each listed transaction costs one storage read.
+    fn check_held_and_find_missing(
+        &self,
+        header: &BlockHeader,
+        tx_ids: &[TxHash],
+    ) -> Result<(Vec<WriteOp>, Vec<TxHash>), BlockRuleFailure> {
+        if header.gas > self.config.block_gas_limit {
+            return Err(BlockRuleFailure::GasAboveLimit);
+        }
+        let mut hold = Vec::new();
+        let mut missing = Vec::new();
+        for tx_id in tx_ids {
+            if let Some(stored) = self.storage.tx(*tx_id) {
+                check_tx_rules(header, &stored.body)?;
+            } else if let Some(waiting) = self.waiting.get(*tx_id) {
+                check_tx_rules(header, &waiting.body)?;
+                hold.push(WriteOp::PutTx {
+                    transaction: waiting.clone(),
+                });
+            } else {
+                missing.push(*tx_id);
+            }
+        }
+        Ok((hold, missing))
     }
 
     /// Records that `block_hash` failed stateless validation (design §4.5 steps 4 and 9).
@@ -2578,6 +2588,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.rebuild_template(now, false);
         }
     }
+}
+
+/// The stateless rules one transaction of a block must meet (design §4.1): the second half of
+/// the Price rule and the Amount rule.
+fn check_tx_rules(header: &BlockHeader, body: &TxBody) -> Result<(), BlockRuleFailure> {
+    if *body.price < u128::from(header.base_price) {
+        return Err(BlockRuleFailure::PriceBelowBase);
+    }
+    if !body.has_positive_amounts() {
+        return Err(BlockRuleFailure::NonPositiveAmount);
+    }
+    Ok(())
 }
 
 /// Whether `new` is above `old` by at least `bump_percent` percent, and strictly above it:
