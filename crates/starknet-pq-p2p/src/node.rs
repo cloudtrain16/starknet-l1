@@ -16,7 +16,7 @@ use crate::executor::{Executor, GasLimits, StateFailure, TxStateCheck};
 use crate::hash::{Address, AuthorizationDigest, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
 use crate::message::{
-    BlockTxIds, BlockTxIdsReply, GetHeaders, Handshake, MAX_BLOCKS_PER_TX_IDS_REQUEST,
+    BlockTxIds, BlockTxIdsReply, Channel, GetHeaders, Handshake, MAX_BLOCKS_PER_TX_IDS_REQUEST,
     MAX_TX_IDS_PER_ANNOUNCE, MAX_TX_IDS_PER_REQUEST, Message, TxsReply,
 };
 use crate::peer::{Direction, InFlightRequest, Peer};
@@ -327,6 +327,10 @@ pub struct Node<S, R> {
     tip_is_best_stored_block: bool,
     metrics: NodeMetrics,
     actions: Vec<Action>,
+    /// For each peer, the index in `actions` of the last message queued to its control
+    /// connection since the actions were last drained: an announcement or a request of
+    /// transactions joins it when it is of the same kind ([`Self::send`]).
+    last_control_send: HashMap<PeerId, usize>,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -407,6 +411,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             tip_is_best_stored_block: false,
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
+            last_control_send: HashMap::new(),
         };
         // The pool: its members are checked against the state again; no authorization is
         // verified.
@@ -537,6 +542,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Takes the actions emitted since the last call, in order.
     pub fn drain_actions(&mut self) -> Vec<Action> {
+        self.last_control_send.clear();
         std::mem::take(&mut self.actions)
     }
 
@@ -2657,6 +2663,25 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 state.known_inventory.insert(hash);
             }
         }
+        if message.channel() == Channel::Control {
+            // A transaction announcement or request joins the one queued just before it on the
+            // peer's control connection, up to the list's limit (design §2, "One message for
+            // many IDs"). One event can announce or ask for many transactions one at a time: a
+            // reply of a block's transactions puts each in the pool, and a peer that goes away
+            // hands each of its requests to a fallback. One message per transaction fills the
+            // peer's send queue, and the service drops a peer whose queue is full. Only
+            // consecutive messages join, so the order stays as sent: proofs are asked for
+            // before bodies (§8.4).
+            if let Some(&index) = self.last_control_send.get(&peer)
+                && let Some(Action::Send {
+                    message: queued, ..
+                }) = self.actions.get_mut(index)
+                && append_tx_ids(queued, &message)
+            {
+                return;
+            }
+            self.last_control_send.insert(peer, self.actions.len());
+        }
         self.actions.push(Action::Send { peer, message });
     }
 
@@ -2754,6 +2779,27 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.rebuild_template(now, false);
         }
     }
+}
+
+/// Appends the IDs of `message` to `queued` when both are transaction announcements, or both
+/// transaction requests, and the IDs fit under the kind's limit ([`MAX_TX_IDS_PER_ANNOUNCE`],
+/// [`MAX_TX_IDS_PER_REQUEST`]). Returns whether they were appended; `queued` is unchanged
+/// otherwise.
+fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
+    let (queued_ids, tx_ids, limit) = match (queued, message) {
+        (Message::TxAnnounce(queued_ids), Message::TxAnnounce(tx_ids)) => {
+            (queued_ids, tx_ids, MAX_TX_IDS_PER_ANNOUNCE)
+        }
+        (Message::GetTxs(queued_ids), Message::GetTxs(tx_ids)) => {
+            (queued_ids, tx_ids, MAX_TX_IDS_PER_REQUEST)
+        }
+        _ => return false,
+    };
+    if queued_ids.len() + tx_ids.len() > limit {
+        return false;
+    }
+    queued_ids.extend_from_slice(tx_ids);
+    true
 }
 
 /// The stateless rules one transaction of a block must meet (design §4.1): the second half of

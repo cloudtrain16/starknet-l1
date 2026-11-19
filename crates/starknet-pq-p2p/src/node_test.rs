@@ -970,6 +970,198 @@ fn requests_fall_back_on_not_found_timeout_and_disconnect() {
     );
 }
 
+/// A node where accounts 1 to `count` hold [`FUNDS`] each, whose blocks and pool have room for
+/// a transaction from each of them.
+fn node_with_senders(count: u8) -> TestNode {
+    let accounts: Vec<(u8, u128)> = (1..=count).map(|seed| (seed, FUNDS)).collect();
+    let mut config = funded(&accounts);
+    config.block_gas_limit = u64::from(count) * one_transfer_gas_creating();
+    config.max_txs_per_block = usize::from(count);
+    config.pool_limits.max_txs = usize::from(count);
+    node_with(config)
+}
+
+/// A payment from each of accounts 1 to `count` to the next account, the last paying account 1.
+fn payment_from_each(count: u8) -> Vec<Transaction> {
+    (1..=count)
+        .map(|from| transaction(from, 0, 2, from % count + 1, 100))
+        .collect()
+}
+
+/// The ID lists of the `GetTxs` among `messages`, in order; panics on any other message.
+fn requested_ids(messages: Vec<Message>) -> Vec<Vec<TxHash>> {
+    messages
+        .into_iter()
+        .map(|message| match message {
+            Message::GetTxs(tx_ids) => tx_ids,
+            other => panic!("expected GetTxs, got {other:?}"),
+        })
+        .collect()
+}
+
+/// The transactions of `txs` with the IDs `tx_ids`, in the order of `tx_ids`.
+fn with_ids<'a>(txs: &'a [Transaction], tx_ids: &[TxHash]) -> Vec<&'a Transaction> {
+    tx_ids
+        .iter()
+        .map(|tx_id| {
+            txs.iter()
+                .find(|tx| tx.tx_hash() == *tx_id)
+                .expect("an ID of one of the transactions")
+        })
+        .collect()
+}
+
+/// A synthetic transaction ID, distinct for each `index`.
+fn synthetic_tx_id(index: u16) -> TxHash {
+    let mut bytes = [0; 32];
+    bytes[..2].copy_from_slice(&index.to_be_bytes());
+    TxHash(Digest(bytes))
+}
+
+#[test]
+fn a_reply_that_pools_many_transactions_announces_them_to_a_peer_in_one_message() {
+    // A block's transactions that arrive before the rest of the block enter the pool, and are
+    // announced. When a node catches up, every reply of its sync is such a batch: announced
+    // one message per transaction, they filled the other peers' send queues on the devnet and
+    // the node was dropped by all of them.
+    let mut node = node_with_senders(40);
+    let (source, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let txs = payment_from_each(40);
+    let block = block_on(node.tip().hash, &txs.iter().collect::<Vec<_>>(), 1);
+    let requests = requested_ids(messages_to(&announce(&mut node, source, &block), source));
+    assert_eq!(
+        requests.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![32, 8],
+        "asked of the announcer in requests of up to 32"
+    );
+
+    // The first reply's 32 transactions enter the pool while the block waits for the rest,
+    // and go to the other pool peer in one announcement, in the order they arrived.
+    node.handle_message(source, txs_reply(&with_ids(&txs, &requests[0])), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(node.pool().len(), 32);
+    assert_eq!(
+        messages_to(&actions, other),
+        vec![Message::TxAnnounce(requests[0].clone())]
+    );
+
+    // The second reply's first 7 enter the pool the same way and go in one announcement; its
+    // last completes the block, which joins the chain with every transaction it lists.
+    node.handle_message(source, txs_reply(&with_ids(&txs, &requests[1])), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(
+        messages_to(&actions, other),
+        vec![Message::TxAnnounce(requests[1][..7].to_vec())]
+    );
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.pool().is_empty());
+}
+
+#[test]
+fn requests_handed_to_a_fallback_together_go_in_full_messages() {
+    let mut node = node_with_senders(40);
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx_ids: Vec<TxHash> = payment_from_each(40)
+        .iter()
+        .map(Transaction::tx_hash)
+        .collect();
+    node.handle_message(first, Message::TxAnnounce(tx_ids.clone()), NOW);
+    assert_eq!(
+        requested_ids(messages_to(&node.drain_actions(), first)),
+        vec![tx_ids[..32].to_vec(), tx_ids[32..].to_vec()]
+    );
+    node.handle_message(second, Message::TxAnnounce(tx_ids.clone()), NOW);
+    assert!(
+        node.drain_actions().is_empty(),
+        "the second announcer is a fallback"
+    );
+
+    // The first announcer goes away: its 40 requests move to the fallback one by one, and go
+    // out in a request of 32 and one of 8.
+    node.peer_disconnected(first, NOW);
+    let requests = requested_ids(messages_to(&node.drain_actions(), second));
+    assert_eq!(
+        requests.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![32, 8]
+    );
+    let requested: HashSet<TxHash> = requests.into_iter().flatten().collect();
+    assert_eq!(requested, tx_ids.into_iter().collect::<HashSet<_>>());
+}
+
+#[test]
+fn consecutive_announcements_and_requests_to_a_peer_join_up_to_their_limits_in_order() {
+    let mut node = new_node();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx_ids: Vec<TxHash> = (0..1_030).map(synthetic_tx_id).collect();
+
+    // 1,030 announcements to one peer, one at a time: a message of 1,024 IDs and one of the
+    // other 6. An announcement to another peer in between goes in that peer's own message.
+    for (index, tx_id) in tx_ids.iter().enumerate() {
+        node.send(first, Message::TxAnnounce(vec![*tx_id]));
+        if index == 0 {
+            node.send(second, Message::TxAnnounce(vec![*tx_id]));
+        }
+    }
+    let actions = node.drain_actions();
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![
+            Message::TxAnnounce(tx_ids[..MAX_TX_IDS_PER_ANNOUNCE].to_vec()),
+            Message::TxAnnounce(tx_ids[MAX_TX_IDS_PER_ANNOUNCE..].to_vec()),
+        ]
+    );
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::TxAnnounce(vec![tx_ids[0]])]
+    );
+
+    // Requests join up to 32 IDs. A message on the bulk connection in between does not end
+    // the join; another kind on the control connection does, so the order stays as sent.
+    for tx_id in &tx_ids[..33] {
+        node.send(first, Message::GetTxs(vec![*tx_id]));
+    }
+    let reply = Message::Txs(TxsReply {
+        txs: vec![],
+        not_found: vec![tx_ids[40]],
+    });
+    node.send(first, reply.clone());
+    node.send(first, Message::GetTxs(vec![tx_ids[33]]));
+    let get_headers = Message::GetHeaders(GetHeaders {
+        locator: vec![node.tip().hash],
+        stop_hash: None,
+    });
+    node.send(first, get_headers.clone());
+    node.send(first, Message::GetTxs(vec![tx_ids[34]]));
+    node.send(first, Message::TxAnnounce(vec![tx_ids[35]]));
+    assert_eq!(
+        messages_to(&node.drain_actions(), first),
+        vec![
+            Message::GetTxs(tx_ids[..MAX_TX_IDS_PER_REQUEST].to_vec()),
+            Message::GetTxs(tx_ids[32..34].to_vec()),
+            reply,
+            get_headers,
+            Message::GetTxs(vec![tx_ids[34]]),
+            Message::TxAnnounce(vec![tx_ids[35]]),
+        ]
+    );
+
+    // Draining ends every join: an announcement after it starts a message of its own, even
+    // where the drained one stood first.
+    node.send(first, Message::TxAnnounce(vec![tx_ids[36]]));
+    node.drain_actions();
+    node.send(second, Message::TxAnnounce(vec![tx_ids[37]]));
+    node.send(first, Message::TxAnnounce(vec![tx_ids[38]]));
+    let actions = node.drain_actions();
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::TxAnnounce(vec![tx_ids[37]])]
+    );
+    assert_eq!(
+        messages_to(&actions, first),
+        vec![Message::TxAnnounce(vec![tx_ids[38]])]
+    );
+}
+
 #[test]
 fn a_local_submission_is_placed_and_announced() {
     let mut node = new_node();
@@ -2786,14 +2978,15 @@ fn a_new_node_syncs_headers_then_id_lists_then_transactions() {
     node.handle_message(source, Message::Headers(vec![]), NOW);
     assert!(node.drain_actions().is_empty());
 
-    // The ID lists: every block is pending, and the transactions are asked for block by block.
+    // The ID lists: every block is pending, and the transactions are asked for block by block,
+    // in chain order, in one request while they fit in one.
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     assert_eq!(
         messages_to(&node.drain_actions(), source),
-        vec![
-            Message::GetTxs(vec![first_tx.tx_hash()]),
-            Message::GetTxs(vec![third_tx.tx_hash()]),
-        ]
+        vec![Message::GetTxs(vec![
+            first_tx.tx_hash(),
+            third_tx.tx_hash()
+        ])]
     );
     assert_eq!(node.pending().len(), 3);
 
