@@ -6,7 +6,7 @@
 //! replacement margin never gets here: it is refused before its authorization is verified.
 //! Memory only, bounded, and short-lived; never a source for the block the node builds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::hash::{Address, TxHash};
 use crate::transaction::Transaction;
@@ -26,20 +26,22 @@ pub struct WaitingTx {
     pub received: u64,
 }
 
-/// sender → nonce → the set of its waiting transactions with that nonce.
+/// The waiting transactions by ID, and the IDs of each sender's. Nothing reads them in nonce
+/// order: the one caller that takes a sender's transactions sorts them itself.
 #[derive(Debug)]
 pub struct Waiting {
     limits: WaitingLimits,
-    by_sender: HashMap<Address, BTreeMap<u64, Vec<WaitingTx>>>,
-    index: HashMap<TxHash, (Address, u64)>,
+    by_id: HashMap<TxHash, WaitingTx>,
+    /// Sender → the IDs of its waiting transactions. A sender with none has no entry.
+    by_sender: HashMap<Address, Vec<TxHash>>,
 }
 
 impl Waiting {
     pub fn new(limits: WaitingLimits) -> Self {
         Self {
             limits,
+            by_id: HashMap::new(),
             by_sender: HashMap::new(),
-            index: HashMap::new(),
         }
     }
 
@@ -48,25 +50,19 @@ impl Waiting {
     }
 
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.by_id.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.by_id.is_empty()
     }
 
     pub fn contains(&self, tx_id: TxHash) -> bool {
-        self.index.contains_key(&tx_id)
+        self.by_id.contains_key(&tx_id)
     }
 
     pub fn get(&self, tx_id: TxHash) -> Option<&Transaction> {
-        let (sender, nonce) = self.index.get(&tx_id)?;
-        self.by_sender
-            .get(sender)?
-            .get(nonce)?
-            .iter()
-            .map(|waiting| &waiting.transaction)
-            .find(|transaction| transaction.tx_hash() == tx_id)
+        self.by_id.get(&tx_id).map(|waiting| &waiting.transaction)
     }
 
     /// Whether `sender` has any waiting transaction.
@@ -83,61 +79,52 @@ impl Waiting {
     /// cache is full.
     pub fn insert(&mut self, transaction: Transaction, received: u64) -> bool {
         let tx_id = transaction.tx_hash();
-        if self.index.contains_key(&tx_id) || self.index.len() >= self.limits.max_txs {
+        if self.by_id.contains_key(&tx_id) || self.by_id.len() >= self.limits.max_txs {
             return false;
         }
-        let (sender, nonce) = (transaction.body.sender, *transaction.body.nonce);
-        self.index.insert(tx_id, (sender, nonce));
         self.by_sender
-            .entry(sender)
+            .entry(transaction.body.sender)
             .or_default()
-            .entry(nonce)
-            .or_default()
-            .push(WaitingTx {
+            .push(tx_id);
+        self.by_id.insert(
+            tx_id,
+            WaitingTx {
                 transaction,
                 received,
-            });
+            },
+        );
         true
     }
 
     pub fn remove(&mut self, tx_id: TxHash) -> Option<WaitingTx> {
-        let (sender, nonce) = self.index.remove(&tx_id)?;
-        let nonces = self.by_sender.get_mut(&sender)?;
-        let same_nonce = nonces.get_mut(&nonce)?;
-        let position = same_nonce
-            .iter()
-            .position(|waiting| waiting.transaction.tx_hash() == tx_id)?;
-        let removed = same_nonce.remove(position);
-        if same_nonce.is_empty() {
-            nonces.remove(&nonce);
-        }
-        if nonces.is_empty() {
-            self.by_sender.remove(&sender);
+        let removed = self.by_id.remove(&tx_id)?;
+        let sender = removed.transaction.body.sender;
+        if let Some(tx_ids) = self.by_sender.get_mut(&sender) {
+            tx_ids.retain(|waiting_id| *waiting_id != tx_id);
+            if tx_ids.is_empty() {
+                self.by_sender.remove(&sender);
+            }
         }
         Some(removed)
     }
 
-    /// Removes and returns every waiting transaction of `sender`, in nonce order.
+    /// Removes and returns every waiting transaction of `sender`, in no particular order.
     pub fn take_sender(&mut self, sender: Address) -> Vec<WaitingTx> {
-        let Some(nonces) = self.by_sender.remove(&sender) else {
-            return Vec::new();
-        };
-        let taken: Vec<WaitingTx> = nonces.into_values().flatten().collect();
-        for waiting in &taken {
-            self.index.remove(&waiting.transaction.tx_hash());
-        }
-        taken
+        self.by_sender
+            .remove(&sender)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|tx_id| self.by_id.remove(&tx_id))
+            .collect()
     }
 
     /// Drops every entry received before `cutoff` (design §5.3 E6, Age). Returns how many.
     pub fn drop_received_before(&mut self, cutoff: u64) -> usize {
         let old: Vec<TxHash> = self
-            .by_sender
-            .values()
-            .flat_map(BTreeMap::values)
-            .flatten()
-            .filter(|waiting| waiting.received < cutoff)
-            .map(|waiting| waiting.transaction.tx_hash())
+            .by_id
+            .iter()
+            .filter(|(_, waiting)| waiting.received < cutoff)
+            .map(|(tx_id, _)| *tx_id)
             .collect();
         for tx_id in &old {
             self.remove(*tx_id);
