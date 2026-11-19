@@ -344,7 +344,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let bans = storage
             .bans()
             .into_iter()
-            .filter(|(_, banned_at)| banned_at.saturating_add(config.ban_duration_secs) > now)
+            .filter(|(_, banned_at)| Self::ban_end(&config, *banned_at) > now)
             .collect();
         let mut node = Self {
             executor: Executor::new(config.account_cache_size),
@@ -468,7 +468,29 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     pub fn is_banned(&self, ip: IpAddr, now: u64) -> bool {
         self.bans
             .get(&ip)
-            .is_some_and(|banned_at| banned_at.saturating_add(self.config.ban_duration_secs) > now)
+            .is_some_and(|banned_at| Self::ban_end(&self.config, *banned_at) > now)
+    }
+
+    /// The bans that last beyond `now`, sorted by IP, each with the time it ends at, in
+    /// seconds since the Unix epoch and exclusive: the IP is banned at every time before it.
+    /// After a start these are the bans loaded from storage (design §5.3 E9 step 4), which
+    /// whoever dials and accepts connections for the node has to be told, since
+    /// [`Action::Ban`] is emitted only when a ban is made.
+    pub fn active_bans(&self, now: u64) -> Vec<(IpAddr, u64)> {
+        let mut active_bans: Vec<(IpAddr, u64)> = self
+            .bans
+            .iter()
+            .map(|(ip, banned_at)| (*ip, Self::ban_end(&self.config, *banned_at)))
+            .filter(|(_, ban_end)| *ban_end > now)
+            .collect();
+        active_bans.sort();
+        active_bans
+    }
+
+    /// The first second at which a ban made at `banned_at` no longer holds: the one rule for
+    /// when a ban ends, for the bans loaded at a start and for those made since.
+    const fn ban_end(config: &NodeConfig, banned_at: u64) -> u64 {
+        banned_at.saturating_add(config.ban_duration_secs)
     }
 
     /// Whether no peer is mid-sync (design §3.7): the node mines only then.
@@ -2525,7 +2547,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.actions.push(Action::Ban {
             peer,
             ip,
-            until: now.saturating_add(self.config.ban_duration_secs),
+            until: Self::ban_end(&self.config, now),
         });
         self.remove_peer(peer, now);
     }

@@ -90,7 +90,7 @@ pub struct PeerManager {
     dialing: BTreeSet<SocketAddr>,
     outbound: BTreeSet<SocketAddr>,
     inbound: BTreeSet<SocketAddr>,
-    /// IP → seconds since the Unix epoch until which it is banned.
+    /// IP → the first second since the Unix epoch at which it is no longer banned.
     bans: HashMap<IpAddr, u64>,
 }
 
@@ -148,9 +148,16 @@ impl PeerManager {
 
     /// Offers a discovered address. Known, connected, dialing or banned addresses are ignored.
     pub fn add_candidate(&mut self, addr: SocketAddr, now: u64) {
+        if !self.is_banned(addr.ip(), now) {
+            self.insert_candidate(addr);
+        }
+    }
+
+    /// Makes `addr` a candidate to dial now, unless it is one already, is connected or is
+    /// being dialed.
+    fn insert_candidate(&mut self, addr: SocketAddr) {
         if self.is_connected(addr)
             || self.dialing.contains(&addr)
-            || self.is_banned(addr.ip(), now)
             || self.candidates.contains_key(&addr)
         {
             return;
@@ -165,12 +172,13 @@ impl PeerManager {
     }
 
     /// Names a static peer: dialed now, unless it is connected or being dialed, even if it was
-    /// waiting out a backoff as a discovered address.
-    pub fn add_static_peer(&mut self, addr: SocketAddr, now: u64) {
+    /// waiting out a backoff as a discovered address. One whose IP is banned is kept and
+    /// dialed when the ban ends: [`Self::next_dials`] passes over it until then.
+    pub fn add_static_peer(&mut self, addr: SocketAddr) {
         self.static_peers.insert(addr);
         self.taken_back.remove(&addr);
         self.candidates.remove(&addr);
-        self.add_candidate(addr, now);
+        self.insert_candidate(addr);
     }
 
     /// Addresses to dial now to fill the outbound slots; each is marked dialing until
@@ -255,10 +263,15 @@ impl PeerManager {
         self.inbound.remove(&addr);
     }
 
-    /// Bans `ip` until `until` (seconds since the Unix epoch) and drops its candidates.
+    /// Bans `ip` until `until`, in seconds since the Unix epoch and exclusive: the IP is
+    /// banned at every time before `until` and may be dialed and accepted at `until` itself.
+    /// Drops its discovered candidates. A static peer on that IP stays a candidate, so that it is dialed again
+    /// when the ban ends: nothing else would offer it again.
     pub fn ban(&mut self, ip: IpAddr, until: u64) {
         self.bans.insert(ip, until);
-        self.candidates.retain(|addr, _| addr.ip() != ip);
+        let static_peers = &self.static_peers;
+        self.candidates
+            .retain(|addr, _| addr.ip() != ip || static_peers.contains(addr));
     }
 }
 
@@ -308,7 +321,7 @@ mod tests {
     #[test]
     fn a_static_peer_is_dialed_again_at_a_short_interval_and_never_forgotten() {
         let mut manager = manager(8, 8);
-        manager.add_static_peer(addr(1, 1), 0);
+        manager.add_static_peer(addr(1, 1));
         assert_eq!(manager.next_dials(0), vec![(addr(1, 1), 0)]);
         // Far more failures than forget a discovered address.
         for failures in 1..=20 {
@@ -327,8 +340,8 @@ mod tests {
     #[test]
     fn a_removed_static_peer_is_not_dialed_again() {
         let mut manager = manager(8, 8);
-        manager.add_static_peer(addr(1, 1), 0);
-        manager.add_static_peer(addr(2, 1), 0);
+        manager.add_static_peer(addr(1, 1));
+        manager.add_static_peer(addr(2, 1));
         manager.remove_static_peer(addr(1, 1));
         assert!(!manager.is_static_peer(addr(1, 1)));
         assert_eq!(dial_addrs(&mut manager, 0), vec![addr(2, 1)]);
@@ -346,7 +359,7 @@ mod tests {
     #[test]
     fn a_static_peer_removed_while_connected_is_forgotten_when_the_connection_closes() {
         let mut manager = manager(8, 8);
-        manager.add_static_peer(addr(1, 1), 0);
+        manager.add_static_peer(addr(1, 1));
         assert_eq!(dial_addrs(&mut manager, 0), vec![addr(1, 1)]);
         // Removed during the dial, which then succeeds: the connection stays.
         manager.remove_static_peer(addr(1, 1));
@@ -357,7 +370,7 @@ mod tests {
         assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
 
         // Removed while connected, the same.
-        manager.add_static_peer(addr(2, 1), 0);
+        manager.add_static_peer(addr(2, 1));
         assert_eq!(dial_addrs(&mut manager, 0), vec![addr(2, 1)]);
         manager.dial_succeeded(addr(2, 1));
         manager.remove_static_peer(addr(2, 1));
@@ -365,11 +378,11 @@ mod tests {
         assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
 
         // Named again before the connection closes: it is a static peer again and redialed.
-        manager.add_static_peer(addr(3, 1), 0);
+        manager.add_static_peer(addr(3, 1));
         assert_eq!(dial_addrs(&mut manager, 0), vec![addr(3, 1)]);
         manager.dial_succeeded(addr(3, 1));
         manager.remove_static_peer(addr(3, 1));
-        manager.add_static_peer(addr(3, 1), 50);
+        manager.add_static_peer(addr(3, 1));
         manager.disconnected(addr(3, 1), 100);
         assert_eq!(dial_addrs(&mut manager, 104), vec![]);
         assert_eq!(dial_addrs(&mut manager, 105), vec![addr(3, 1)]);
@@ -382,13 +395,13 @@ mod tests {
         assert_eq!(dial_addrs(&mut manager, 0), vec![addr(1, 1)]);
         manager.dial_failed(addr(1, 1), 0, 1);
         assert_eq!(dial_addrs(&mut manager, 1), vec![]);
-        manager.add_static_peer(addr(1, 1), 1);
+        manager.add_static_peer(addr(1, 1));
         assert_eq!(dial_addrs(&mut manager, 1), vec![addr(1, 1)]);
         // Named again while it is being dialed, or connected: nothing more to dial.
-        manager.add_static_peer(addr(1, 1), 1);
+        manager.add_static_peer(addr(1, 1));
         assert_eq!(dial_addrs(&mut manager, 1), vec![]);
         manager.dial_succeeded(addr(1, 1));
-        manager.add_static_peer(addr(1, 1), 1);
+        manager.add_static_peer(addr(1, 1));
         assert_eq!(dial_addrs(&mut manager, 1), vec![]);
     }
 
@@ -467,6 +480,32 @@ mod tests {
         manager.add_candidate(addr(3, 1), 50);
         manager.ban(addr(3, 1).ip(), 100);
         assert_eq!(manager.num_candidates(), 0);
+    }
+
+    #[test]
+    fn a_static_peer_named_while_its_ip_is_banned_is_dialed_when_the_ban_ends() {
+        let mut manager = manager(8, 8);
+        // As after a restart: the ban is known before the configured peers are named.
+        manager.ban(addr(1, 1).ip(), 100);
+        manager.add_static_peer(addr(1, 1));
+        assert_eq!(dial_addrs(&mut manager, 0), vec![]);
+        assert_eq!(dial_addrs(&mut manager, 99), vec![]);
+        assert_eq!(dial_addrs(&mut manager, 100), vec![addr(1, 1)]);
+    }
+
+    #[test]
+    fn a_ban_drops_the_discovered_candidates_of_the_ip_and_keeps_its_static_peer() {
+        let mut manager = manager(8, 8);
+        manager.add_static_peer(addr(1, 1));
+        manager.add_candidate(addr(1, 2), 0);
+        manager.add_candidate(addr(2, 1), 0);
+        manager.ban(addr(1, 1).ip(), 100);
+        assert_eq!(manager.num_candidates(), 2);
+        // The other IP is dialed at once, the static peer when the ban ends, and the
+        // discovered address of the banned IP never.
+        assert_eq!(dial_addrs(&mut manager, 99), vec![addr(2, 1)]);
+        assert_eq!(dial_addrs(&mut manager, 100), vec![addr(1, 1)]);
+        assert_eq!(dial_addrs(&mut manager, 10_000), vec![]);
     }
 
     #[test]

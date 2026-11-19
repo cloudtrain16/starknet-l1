@@ -1,0 +1,131 @@
+//! A ban outlives a restart (design §4.8, §5.3 E9 step 4): a node started on a storage
+//! that holds a ban does not dial the banned address while the ban lasts, even when the
+//! address is one of its configured peers.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU64;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use starknet_pq_net::service::{NodeHandle, ServiceConfig, start};
+use starknet_pq_net::transport::NoSessionAuth;
+use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::config::NodeConfig;
+use starknet_pq_p2p::hash::{Address, BlockHash};
+use starknet_pq_p2p::merkle::tx_list_root;
+use starknet_pq_p2p::node::Node;
+use starknet_pq_p2p::pool::PoolLimits;
+use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
+use starknet_pq_p2p::storage::{MemoryStorage, Storage, WriteOp};
+use starknet_pq_p2p::transaction::SignatureScheme;
+use starknet_pq_p2p::units::{NetworkId, ProtocolVersion, Target};
+use starknet_pq_p2p::waiting::WaitingLimits;
+use tokio::net::TcpListener;
+
+const NETWORK: NetworkId = NetworkId(7);
+const BAN_DURATION_SECS: u64 = 3_600;
+const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// How often the service looks for addresses to dial.
+const TICK_INTERVAL: Duration = Duration::from_millis(20);
+
+fn node_config() -> NodeConfig {
+    NodeConfig {
+        network: NETWORK,
+        relay_txs: true,
+        min_version: ProtocolVersion::V1,
+        max_version: ProtocolVersion::V1,
+        genesis: BlockHeader {
+            parent_hash: BlockHash::default(),
+            tx_list_commitment: tx_list_root(&[]),
+            gas: 0,
+            base_price: 1,
+            reward_address: Address::default(),
+            timestamp: 1_700_000_000,
+            difficulty_target: Target::EASIEST,
+            nonce: 0,
+        },
+        genesis_accounts: Vec::new(),
+        signature_scheme: SignatureScheme::MlDsa44,
+        block_gas_limit: 10_000_000,
+        gas_max: 1_000_000,
+        max_txs_per_block: 64,
+        max_headers_per_reply: 100,
+        max_pending_headers_per_peer: 200,
+        max_blocks_in_flight_per_peer: 4,
+        max_pending_blocks_per_peer: 64,
+        block_interval_secs: 10,
+        pending_forget_intervals: 6,
+        pool_limits: PoolLimits {
+            max_txs: 100,
+            max_bytes: 1 << 24,
+        },
+        pool_tx_ttl_secs: 3_600,
+        replace_bump_percent: 10,
+        waiting_limits: WaitingLimits {
+            max_txs: 100,
+            ttl_secs: 60,
+        },
+        account_cache_size: 1_024,
+        ban_duration_secs: BAN_DURATION_SECS,
+        request_timeout_secs: 5,
+        invalid_cache_size: 64,
+        known_inventory_size: 256,
+        producer: None,
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs()
+}
+
+/// Starts a node on a storage in which localhost was banned at `banned_at`, as a node that
+/// banned it and was then restarted.
+async fn start_with_localhost_banned_at(banned_at: u64) -> NodeHandle {
+    let mut storage = MemoryStorage::new();
+    storage.write(vec![WriteOp::PutBan {
+        ip: LOCALHOST,
+        banned_at,
+    }]);
+    let rules = FixedTargetRules {
+        target: Target::EASIEST,
+        base_price: BasePriceRule::constant(NonZeroU64::MIN),
+        reward: 1,
+    };
+    let node = Node::new(node_config(), storage, rules, now_secs());
+    let mut config = ServiceConfig::new(NETWORK, None);
+    config.tick_interval = TICK_INTERVAL;
+    let (handle, _service_task) = start(node, config, NoSessionAuth).await.unwrap();
+    handle
+}
+
+#[tokio::test]
+async fn a_node_started_with_a_stored_ban_does_not_dial_the_banned_address() {
+    let handle = start_with_localhost_banned_at(now_secs()).await;
+    let banned_peer = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+    handle
+        .add_static_peer(banned_peer.local_addr().unwrap())
+        .await
+        .unwrap();
+    // A fixed wait, to show that something does not happen: no connection arrives in the time
+    // of many ticks, where the node below, whose ban has ended, dials in one or two.
+    let dialed = tokio::time::timeout(TICK_INTERVAL * 25, banned_peer.accept()).await;
+    assert!(dialed.is_err(), "the node dialed an address it has banned");
+}
+
+#[tokio::test]
+async fn a_node_started_with_a_ban_that_has_ended_dials_the_address() {
+    let ended_ban = now_secs() - BAN_DURATION_SECS - 1;
+    let handle = start_with_localhost_banned_at(ended_ban).await;
+    let peer = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+    handle
+        .add_static_peer(peer.local_addr().unwrap())
+        .await
+        .unwrap();
+    let dialed = tokio::time::timeout(Duration::from_secs(20), peer.accept()).await;
+    assert!(
+        dialed.is_ok(),
+        "the node did not dial a peer whose ban ended"
+    );
+}

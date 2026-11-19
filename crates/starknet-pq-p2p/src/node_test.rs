@@ -367,6 +367,47 @@ fn an_invalid_authorization_bans_the_peer_and_the_next_announcer_is_asked() {
 }
 
 #[test]
+fn a_restarted_node_reports_the_bans_that_still_last_with_the_time_each_ends_at() {
+    let mut node = new_node();
+    let ban_duration_secs = node.config().ban_duration_secs;
+    // Two bans, the second one hundred seconds after the first.
+    for (id, sender, banned_at) in [(1, 1, NOW), (2, 2, NOW + 100)] {
+        let liar = pool_peer(&mut node, id);
+        let tx = transaction(sender, 0, 2, 3, 100);
+        node.handle_message(liar, Message::TxAnnounce(vec![tx.tx_hash()]), banned_at);
+        let forged = forged(sender, tx.body.clone());
+        node.handle_message(liar, txs_reply(&[&forged]), banned_at);
+        assert_eq!(bans(&node.drain_actions()), vec![liar]);
+    }
+    let (first_ban_end, second_ban_end) = (NOW + ban_duration_secs, NOW + 100 + ban_duration_secs);
+    assert_eq!(
+        node.active_bans(NOW + 100),
+        vec![(ip(1), first_ban_end), (ip(2), second_ban_end)]
+    );
+
+    // A restart at the second the first ban ends: the node made no ban since it started, so
+    // it emitted no `Action::Ban`, and the ban that still lasts is known only from here.
+    let restarted = Node::new(
+        node.config().clone(),
+        node.into_storage(),
+        rules(),
+        first_ban_end,
+    );
+    assert_eq!(
+        restarted.active_bans(first_ban_end),
+        vec![(ip(2), second_ban_end)]
+    );
+    assert!(!restarted.is_banned(ip(1), first_ban_end));
+    assert!(restarted.is_banned(ip(2), second_ban_end - 1));
+    assert!(!restarted.is_banned(ip(2), second_ban_end));
+    assert_eq!(
+        restarted.active_bans(second_ban_end - 1),
+        vec![(ip(2), second_ban_end)]
+    );
+    assert_eq!(restarted.active_bans(second_ban_end), vec![]);
+}
+
+#[test]
 fn the_rest_of_a_reply_from_a_banned_peer_is_ignored() {
     let mut node = new_node();
     let (liar, honest) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));

@@ -345,10 +345,16 @@ where
     let (inbound_tx, inbound_rx) = mpsc::channel(1024);
     let (links_tx, links_rx) = mpsc::channel(64);
     let message_stats = Arc::new(MessageStats::default());
+    // The node loaded its bans from storage; the manager, which chooses whom to dial and whom
+    // to let in, starts with none and hears of a ban only when it is made.
+    let mut manager = PeerManager::new(config.peer_manager);
+    for (ip, until) in node.active_bans(now_secs()) {
+        manager.ban(ip, until);
+    }
     let service = Service {
         node,
         config,
-        manager: PeerManager::new(config.peer_manager),
+        manager,
         authenticator: Arc::new(authenticator),
         next_peer_id: 1,
         peers: HashMap::new(),
@@ -463,7 +469,7 @@ where
                 self.refill_dials();
             }
             Command::AddStaticPeer(addr) => {
-                self.manager.add_static_peer(addr, now);
+                self.manager.add_static_peer(addr);
                 self.refill_dials();
             }
             Command::Tip(reply) => {
