@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use starknet_pq_devnet::chain_params::{ChainParams, GENESIS_TIMESTAMP};
 use starknet_pq_devnet::devnet_producer::{
-    DevnetConfig, RunExtras, STORAGE_FILE_NAME, TaskStopped, run, run_with,
+    DevnetConfig, RunExtras, STORAGE_FILE_NAME, TaskStopped, launch, run, run_with,
 };
 use starknet_pq_devnet::metrics_endpoint::{MAX_CONCURRENT_SCRAPES, MAX_REQUEST_BYTES, Role};
 use starknet_pq_p2p::transaction::SignatureScheme;
@@ -48,6 +48,14 @@ impl Printed {
             .lines()
             .find_map(|line| line.strip_prefix("metrics on ")?.parse().ok())
     }
+
+    /// The address in the `listening on` line, once it is printed.
+    fn listen_addr(&self) -> Option<SocketAddr> {
+        let printed = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix("listening on ")?.parse().ok())
+    }
 }
 
 /// A node alone on its network that does not mine: its chain stays at genesis.
@@ -67,6 +75,8 @@ fn relay_config() -> DevnetConfig {
         },
         relay_txs: true,
         producer_id: None,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
         seed: 1,
@@ -421,10 +431,20 @@ async fn wait_for_metrics_addr(printed: &Printed) -> SocketAddr {
     }
 }
 
-/// Scrapes the producer until it mined three blocks, then checks what the chain's figures
-/// say about them.
-async fn scrape_a_producer_on_disk(printed: Printed, storage_file: std::path::PathBuf) {
+/// Starts a miner for the producer of `config`, scrapes the producer until it has three
+/// blocks, then checks what the chain's figures say about them.
+async fn scrape_a_producer_on_disk(
+    printed: Printed,
+    storage_file: std::path::PathBuf,
+    config: DevnetConfig,
+) {
     let metrics_addr = wait_for_metrics_addr(&printed).await;
+    let listen_addr = printed
+        .listen_addr()
+        .expect("`listening on` is printed before `metrics on`");
+    let miner = launch(&config.miner_of_network(1, vec![listen_addr]))
+        .await
+        .unwrap();
     let started = Instant::now();
     let exposition = loop {
         let exposition = scrape(metrics_addr).await;
@@ -464,6 +484,12 @@ async fn scrape_a_producer_on_disk(printed: Printed, storage_file: std::path::Pa
     );
     // Read together with the height.
     assert_eq!(number("spq_chain_own_blocks"), height);
+    // The producer hashed nothing: the miner sealed its blocks.
+    assert_eq!(number("spq_miner_hashes_total"), 0);
+    assert_eq!(number("spq_miner_seals_sent_total"), 0);
+    let sealing = miner.status().await.unwrap().miner.unwrap();
+    assert!(sealing.seals_sent >= height, "{sealing} at {height}");
+    assert!(sealing.hashes >= sealing.seals_sent, "{sealing}");
     assert_eq!(
         sample(
             &exposition,
@@ -493,6 +519,6 @@ async fn a_mining_producer_on_disk_reports_its_blocks_and_its_storage() {
     let mut out = printed.clone();
     tokio::select! {
         stopped = run(&config, &mut out) => panic!("the process stopped: {:?}", stopped.map(|_| ())),
-        () = scrape_a_producer_on_disk(printed, storage_file) => {}
+        () = scrape_a_producer_on_disk(printed, storage_file, config.clone()) => {}
     }
 }

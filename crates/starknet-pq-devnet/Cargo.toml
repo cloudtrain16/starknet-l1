@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The spq-devnet binary: one block producer of a StarknetPQ development network, the block producer library with the devnet's parameters, funded accounts and signed fabricated transactions"
+description = "The spq-devnet binary: one block producer, miner or wallet of a StarknetPQ development network, the block producer library with the devnet's parameters, funded accounts and signed fabricated transactions"
 
 [[bin]]
 name = "spq-devnet"
@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 starknet-pq-metrics = { path = "../starknet-pq-metrics" }
+starknet-pq-miner = { path = "../starknet-pq-miner" }
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-producer = { path = "../starknet-pq-producer" }
 starknet-pq-storage = { path = "../starknet-pq-storage" }

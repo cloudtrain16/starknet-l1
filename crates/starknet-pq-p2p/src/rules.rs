@@ -1,30 +1,25 @@
-//! What the design leaves out of scope, as a trait the node is given: the PoW function and the
-//! difficulty adjustment (design §6 "a `pow_hash(header)` interface, compared against the
-//! target"), the base-price rule (original design §3.3) and the block reward (design §6.4). A
-//! transaction's signature and gas are the ledger crate's.
+//! What the design leaves out of scope, as a trait the node is given: the difficulty adjustment
+//! and the chain ID of the merge-mined proof of work (design §6.1), the base-price rule (original design
+//! §3.3) and the block reward (design §6.4). A transaction's signature and gas are the ledger
+//! crate's.
 
 use std::fmt;
 use std::num::NonZeroU64;
 
 use crate::block::BlockHeader;
-use crate::hash::{BlockHash, Digest, DomainTag, ledger_hash};
+use crate::hash::BlockHash;
+use crate::seal::ChainId;
 use crate::storage::StoredHeader;
 use crate::units::Target;
-use ledger_core::Encode;
-
-/// Domain tag of the default PoW hash: `H(tag, header encoding)`.
-pub const POW_TAG: DomainTag = DomainTag::new("SNPQ/POW/v0");
 
 /// Denominator of the base-price steps: a step of 1000 is a factor of 2 per block.
 pub const PRICE_STEP_PER_MILLE: u64 = 1_000;
 
 /// The consensus rules the peer protocol defers to.
 pub trait ConsensusRules {
-    /// The hash compared against the target. The default is `H(POW_TAG, header)`; the real
-    /// PoW function replaces it.
-    fn pow_hash(&self, header: &BlockHeader) -> Digest {
-        ledger_hash(POW_TAG, &[&header.encode()])
-    }
+    /// The ID that fixes this chain's slot in a miner's aux Merkle tree: a seal is checked
+    /// against it ([`crate::seal::Seal::check`]).
+    fn chain_id(&self) -> ChainId;
 
     /// The target a child of `parent` must carry (the Work rule). `ancestor` resolves the
     /// parent's ancestors, for adjustments that look at several blocks.
@@ -223,6 +218,7 @@ impl BasePriceRule {
 /// enough for a testnet whose difficulty adjustment is not decided yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedTargetRules {
+    pub chain_id: ChainId,
     pub target: Target,
     pub base_price: BasePriceRule,
     /// The reward minted per block (design §6.4): constant.
@@ -230,6 +226,10 @@ pub struct FixedTargetRules {
 }
 
 impl ConsensusRules for FixedTargetRules {
+    fn chain_id(&self) -> ChainId {
+        self.chain_id
+    }
+
     fn next_target(
         &self,
         _parent: &StoredHeader,
@@ -251,9 +251,12 @@ impl ConsensusRules for FixedTargetRules {
 pub(crate) mod test_support {
     use super::*;
 
+    pub const TEST_CHAIN_ID: ChainId = ChainId(0x5350);
+
     /// Rules for tests: the easiest target, a constant base price of 1, a reward of a million.
     pub fn rules() -> FixedTargetRules {
         FixedTargetRules {
+            chain_id: TEST_CHAIN_ID,
             target: Target::EASIEST,
             base_price: BasePriceRule::constant(NonZeroU64::MIN),
             reward: 1_000_000,

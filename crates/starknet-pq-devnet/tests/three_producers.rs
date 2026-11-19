@@ -1,5 +1,6 @@
-//! Three producers on localhost mine one chain: their tips converge, every main-chain block
-//! was mined by one of them, more than one producer's blocks survive, the fabricated
+//! Three producers on localhost, with one miner that seals for all of them, make one chain:
+//! their tips converge, every main-chain block is one of theirs, more than one producer's
+//! blocks survive, the fabricated
 //! transactions a wallet node sends end up in blocks on all of them, and applying those blocks
 //! leaves all of them with the same account state.
 
@@ -12,9 +13,8 @@ use starknet_pq_p2p::storage::{AccountRecord, ChainTip};
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{Height, NetworkId};
 
-/// Expected hashes per block per producer. Tests run unoptimized, where a thread hashes
-/// a few hundred thousand headers per second, so three producers find a block every few
-/// hundred milliseconds between them.
+/// Expected hashes per block. Tests run unoptimized but for the hash itself, so the miner's
+/// one thread finds a block within a few hundred milliseconds.
 const TEST_DIFFICULTY: u64 = 100_000;
 /// Blocks every producer must see on the main chain before the checks. The chance that one
 /// producer mined all of them is about `3 · 3^-20`.
@@ -41,6 +41,8 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval: producer_id.is_none().then_some(Duration::from_millis(100)),
         // Each account's payments go to one of the wallet's two producers only.
         split_accounts: producer_id.is_none(),
@@ -103,16 +105,22 @@ async fn three_producers_converge_on_one_chain_and_one_state() {
     let producer_2 = launch(&config(vec![addr_0, addr_1], Some(3)))
         .await
         .unwrap();
+    let addr_2 = producer_2.handle().local_addr().unwrap();
     let producers = [producer_0, producer_1, producer_2];
+    // Candidates are not relayed: the miner is connected to every producer.
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(1, vec![addr_0, addr_1, addr_2]))
+        .await
+        .unwrap();
     // The wallet reaches the network through two of the producers; the third learns the
     // transactions from them.
     let wallet = launch(&config(vec![addr_0, addr_1], None)).await.unwrap();
 
     wait_for("full mesh", || async {
-        producers[0].handle().num_peers().await.unwrap() == 3
-            && producers[1].handle().num_peers().await.unwrap() == 3
-            && producers[2].handle().num_peers().await.unwrap() == 2
+        producers[0].handle().num_peers().await.unwrap() == 4
+            && producers[1].handle().num_peers().await.unwrap() == 4
+            && producers[2].handle().num_peers().await.unwrap() == 3
             && wallet.handle().num_peers().await.unwrap() == 2
+            && miner.handle().num_peers().await.unwrap() == 3
     })
     .await;
     wait_for("tips agreeing at the target height", || {
@@ -188,10 +196,7 @@ async fn three_producers_converge_on_one_chain_and_one_state() {
         "{wallet_status}"
     );
     assert!(wallet_stats.balance > 0, "{wallet_status}");
-    assert_eq!(
-        wallet_status.producer.blocks_found, 0,
-        "a wallet does not mine"
-    );
+    assert_eq!(wallet_status.miner, None, "a wallet does not mine");
     assert!(wallet_status.to_string().contains("| wallet: accounts="));
     // Every producer pooled the wallet's transactions, the one it is not connected to included.
     for producer in &producers {
@@ -199,18 +204,24 @@ async fn three_producers_converge_on_one_chain_and_one_state() {
         assert_eq!(status.wallet, None);
         assert!(status.producer.txs_pooled > 0, "{status}");
     }
+    // The producers hashed nothing; the miner sealed every block of the chain, and more when
+    // two candidates were sealed on one tip.
+    let mut own_blocks = 0;
     for producer in &producers {
         let status = producer.status().await.unwrap();
-        assert!(
-            status.producer.blocks_found >= status.producer.own_in_chain,
-            "{status}"
-        );
-        assert!(
-            status.producer.hashes >= status.producer.blocks_found,
-            "{status}"
-        );
+        assert_eq!(status.miner, None, "{status}");
+        own_blocks += status.producer.own_in_chain;
     }
+    let miner_status = miner.status().await.unwrap();
+    let sealing = miner_status.miner.expect("the process runs a miner");
+    assert!(sealing.seals_sent >= own_blocks, "{miner_status}");
+    assert!(own_blocks >= TARGET_HEIGHT.0, "{own_blocks}");
+    assert!(sealing.hashes >= sealing.seals_sent, "{miner_status}");
+    assert!(sealing.jobs_started >= sealing.seals_sent, "{miner_status}");
+    assert_eq!(miner_status.producer.own_in_chain, 0);
+    assert!(miner_status.to_string().contains("| miner: sealed="));
     wallet.shutdown().await;
+    miner.shutdown().await;
     for producer in producers {
         producer.shutdown().await;
     }

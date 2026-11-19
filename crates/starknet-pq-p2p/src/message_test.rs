@@ -1,6 +1,6 @@
 use super::*;
 use crate::authorization_proof::{ProofBytes, STANDARD_PROOF_FORMAT, TxSender};
-use crate::block::test_support::header;
+use crate::block::test_support::{header, relayed, sealed};
 use crate::transaction::test_support::transaction;
 use ledger_core::decode_exact;
 
@@ -22,9 +22,10 @@ fn sample_proof() -> AuthorizationProof {
 
 fn sample_handshake() -> Handshake {
     Handshake {
-        version: ProtocolVersion::V1,
+        version: ProtocolVersion::V3,
         network: NetworkId(7),
         relay_txs: true,
+        seals_candidates: false,
         tip: BlockHash::from([3; 32]),
         work: Work(1234),
     }
@@ -32,14 +33,15 @@ fn sample_handshake() -> Handshake {
 
 #[test]
 fn every_message_round_trips() {
-    let block = RelayedBlock {
-        header: header(BlockHash::from([1; 32]), 5),
-        tx_ids: vec![TxHash::from([2; 32]), TxHash::from([3; 32])],
-    };
+    let block = relayed(
+        header(BlockHash::from([1; 32]), 5),
+        vec![TxHash::from([2; 32]), TxHash::from([3; 32])],
+    );
     let messages = vec![
         Message::Handshake(sample_handshake()),
         Message::Handshake(Handshake {
             relay_txs: false,
+            seals_candidates: true,
             ..sample_handshake()
         }),
         Message::TxAnnounce(vec![TxHash::from([4; 32]), TxHash::from([5; 32])]),
@@ -58,7 +60,7 @@ fn every_message_round_trips() {
             locator: vec![BlockHash::from([7; 32]), BlockHash::from([8; 32])],
             stop_hash: Some(BlockHash::from([9; 32])),
         }),
-        Message::Headers(vec![block.header, block.header]),
+        Message::Headers(vec![sealed(block.header), sealed(block.header)]),
         Message::Headers(vec![]),
         Message::GetBlockTxIds(vec![block.hash()]),
         Message::BlockTxIds(BlockTxIdsReply {
@@ -71,8 +73,13 @@ fn every_message_round_trips() {
         Message::GetAuthorizationProofs(BlockHash::from([10; 32])),
         Message::AuthorizationProofs(vec![]),
         Message::AuthorizationProofs(vec![sample_proof(), sample_proof()]),
+        Message::Candidate(block.header),
+        Message::CandidateSeal(CandidateSeal {
+            block_hash: block.hash(),
+            seal: block.seal.clone(),
+        }),
     ];
-    let mut kinds_seen = [false; 11];
+    let mut kinds_seen = [false; 13];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -86,7 +93,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 11]);
+    assert_eq!(kinds_seen, [true; 13]);
 }
 
 #[test]
@@ -105,7 +112,13 @@ fn kinds_are_named_in_tag_order() {
             "BlockTxIds",
             "GetAuthorizationProofs",
             "AuthorizationProofs",
+            "Candidate",
+            "CandidateSeal",
         ]
+    );
+    assert_eq!(
+        Message::Candidate(header(BlockHash::from([1; 32]), 5)).kind(),
+        11
     );
     assert_eq!(Message::Txs(TxsReply::default()).name(), "Txs");
     assert_eq!(Message::Txs(TxsReply::default()).kind(), 3);
@@ -114,10 +127,10 @@ fn kinds_are_named_in_tag_order() {
 #[test]
 fn unknown_tags_are_rejected() {
     assert_eq!(
-        decode_exact::<Message>(&[11]),
+        decode_exact::<Message>(&[13]),
         Err(DecodeError::UnknownTag {
             type_name: "Message",
-            tag: 11
+            tag: 13
         })
     );
     let mut bytes = vec![Message::GET_HEADERS_TAG];
@@ -140,6 +153,53 @@ fn unknown_tags_are_rejected() {
             tag: 2
         })
     );
+    let mut bytes = Message::Handshake(sample_handshake()).encode();
+    bytes[1 + 2 + 8 + 1] = 2;
+    assert_eq!(
+        decode_exact::<Message>(&bytes),
+        Err(DecodeError::UnknownTag {
+            type_name: "Handshake.seals_candidates",
+            tag: 2
+        })
+    );
+}
+
+#[test]
+fn the_handshake_flags_are_one_byte_each_after_the_network() {
+    let bytes = Message::Handshake(Handshake {
+        relay_txs: false,
+        seals_candidates: true,
+        ..sample_handshake()
+    })
+    .encode();
+    assert_eq!(bytes[1 + 2 + 8..1 + 2 + 8 + 2], [0, 1]);
+    assert_eq!(bytes.len(), 1 + 2 + 8 + 2 + 32 + 16);
+}
+
+#[test]
+fn the_candidate_messages_have_fixed_bounds_and_fail_when_cut() {
+    let block = relayed(header(BlockHash::from([1; 32]), 5), vec![]);
+    let candidate = Message::Candidate(block.header).encode();
+    assert_eq!(candidate.len(), CANDIDATE_BYTES);
+    assert_eq!(CANDIDATE_BYTES, 1 + 136);
+    assert_eq!(MAX_CANDIDATE_SEAL_BYTES, 1 + 32 + 18_492);
+    let candidate_seal = Message::CandidateSeal(CandidateSeal {
+        block_hash: block.hash(),
+        seal: block.seal.clone(),
+    })
+    .encode();
+    assert!(candidate_seal.len() <= MAX_CANDIDATE_SEAL_BYTES);
+    for encoded in [candidate, candidate_seal] {
+        for len in 1..encoded.len() {
+            assert!(
+                matches!(
+                    decode_exact::<Message>(&encoded[..len]),
+                    Err(DecodeError::UnexpectedEnd { .. })
+                ),
+                "cut to {len} bytes"
+            );
+        }
+    }
 }
 
 #[test]
@@ -213,7 +273,39 @@ fn only_payloads_use_the_bulk_channel() {
         Message::Headers(vec![]),
         Message::GetBlockTxIds(vec![]),
         Message::GetAuthorizationProofs(BlockHash::from([1; 32])),
+        Message::Candidate(header(BlockHash::from([1; 32]), 5)),
     ] {
         assert_eq!(message.channel(), Channel::Control, "{}", message.name());
     }
+}
+
+#[test]
+fn the_sealed_messages_fit_a_frame_at_their_largest() {
+    assert_eq!(Seal::MAX_ENCODED_BYTES, 18_492);
+    assert_eq!(MAX_HEADERS_REPLY_BYTES, 1 + 4 + 2_000 * (136 + 18_492));
+    assert_eq!(MAX_BLOCK_ANNOUNCE_BYTES, 1 + 136 + 18_492 + 4 + 16_384 * 32);
+    assert_eq!(MAX_MESSAGE_BYTES, 67_108_864);
+}
+
+#[test]
+fn a_headers_reply_over_the_cap_is_rejected() {
+    let mut bytes = vec![Message::HEADERS_TAG];
+    (MAX_HEADERS_PER_MESSAGE as u32 + 1).encode_to(&mut bytes);
+    assert_eq!(
+        decode_exact::<Message>(&bytes),
+        Err(DecodeError::LengthOverCap {
+            type_name: "Headers",
+            len: MAX_HEADERS_PER_MESSAGE as u64 + 1,
+            cap: MAX_HEADERS_PER_MESSAGE,
+        })
+    );
+}
+
+#[test]
+fn a_headers_reply_cut_inside_a_seal_is_rejected() {
+    let encoded = Message::Headers(vec![sealed(header(BlockHash::from([1; 32]), 5))]).encode();
+    assert!(matches!(
+        decode_exact::<Message>(&encoded[..encoded.len() - 1]),
+        Err(DecodeError::UnexpectedEnd { .. })
+    ));
 }

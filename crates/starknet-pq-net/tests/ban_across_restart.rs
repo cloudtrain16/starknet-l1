@@ -15,6 +15,7 @@ use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::node::Node;
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
+use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::{MemoryStorage, Storage, WriteOp};
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{NetworkId, ProtocolVersion, Target};
@@ -31,8 +32,8 @@ fn node_config() -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs: true,
-        min_version: ProtocolVersion::V1,
-        max_version: ProtocolVersion::V1,
+        min_version: ProtocolVersion::V3,
+        max_version: ProtocolVersion::V3,
         genesis: BlockHeader {
             parent_hash: BlockHash::default(),
             tx_list_commitment: tx_list_root(&[]),
@@ -41,7 +42,6 @@ fn node_config() -> NodeConfig {
             reward_address: Address::default(),
             timestamp: 1_700_000_000,
             difficulty_target: Target::EASIEST,
-            nonce: 0,
         },
         genesis_accounts: Vec::new(),
         signature_scheme: SignatureScheme::MlDsa44,
@@ -70,6 +70,7 @@ fn node_config() -> NodeConfig {
         invalid_cache_size: 64,
         known_inventory_size: 256,
         producer: None,
+        miner: None,
     }
 }
 
@@ -89,6 +90,7 @@ async fn start_with_localhost_banned_at(banned_at: u64) -> NodeHandle {
         banned_at,
     }]);
     let rules = FixedTargetRules {
+        chain_id: ChainId(0x5350),
         target: Target::EASIEST,
         base_price: BasePriceRule::constant(NonZeroU64::MIN),
         reward: 1,

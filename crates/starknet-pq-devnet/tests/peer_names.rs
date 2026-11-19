@@ -25,6 +25,8 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         },
         relay_txs: true,
         producer_id,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
         seed: 1,
@@ -39,7 +41,11 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_given_by_name_is_resolved_and_dialed() {
     let producer = launch(&config(Some(1), vec![])).await.unwrap();
-    let port = producer.handle().local_addr().unwrap().port();
+    let producer_addr = producer.handle().local_addr().unwrap();
+    let port = producer_addr.port();
+    let miner = launch(&config(None, vec![]).miner_of_network(1, vec![producer_addr]))
+        .await
+        .unwrap();
     // `localhost` may resolve to an IPv6 address too, where nothing listens: the IPv4 one
     // connects all the same. The second name does not resolve at all and is only retried.
     let names = vec![
@@ -61,5 +67,6 @@ async fn a_peer_given_by_name_is_resolved_and_dialed() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     follower.shutdown().await;
+    miner.shutdown().await;
     producer.shutdown().await;
 }

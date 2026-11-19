@@ -1,6 +1,7 @@
 //! Block headers and blocks as relayed (design §6.1, §2.0).
 
 use crate::hash::{Address, BlockHash, Digest, DomainTag, TxHash, ledger_hash};
+use crate::seal::Seal;
 use crate::units::Target;
 use ledger_core::{Decode, DecodeError, Encode, Reader, decode_list, encode_list};
 
@@ -11,8 +12,8 @@ pub const BLOCK_HASH_TAG: DomainTag = DomainTag::new("SNPQ/BLOCK/v0");
 /// far below it.
 pub const MAX_TXS_PER_BLOCK_WIRE: usize = 16_384;
 
-/// A block header (design §6.1). Proof of work is over its encoding. It says nothing about the
-/// state: there is no state root.
+/// A block header (design §6.1). Its proof of work is a [`Seal`] that commits to its hash and
+/// travels beside it. It says nothing about the state: there is no state root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockHeader {
     pub parent_hash: BlockHash,
@@ -27,14 +28,14 @@ pub struct BlockHeader {
     /// Seconds since the Unix epoch.
     pub timestamp: u64,
     pub difficulty_target: Target,
-    pub nonce: u64,
 }
 
 impl BlockHeader {
     /// Encoded size, in bytes.
-    pub const ENCODED_BYTES: usize = 32 + 32 + 8 + 8 + 32 + 8 + 16 + 8;
+    pub const ENCODED_BYTES: usize = 32 + 32 + 8 + 8 + 32 + 8 + 16;
 
-    /// The block hash: `H(BLOCK_HASH_TAG, encoding)`.
+    /// The block hash: `H(BLOCK_HASH_TAG, encoding)`. It does not cover the seal, so a block is
+    /// the same block under any seal.
     pub fn hash(&self) -> BlockHash {
         BlockHash(ledger_hash(BLOCK_HASH_TAG, &[&self.encode()]))
     }
@@ -49,7 +50,6 @@ impl Encode for BlockHeader {
         self.reward_address.encode_to(out);
         self.timestamp.encode_to(out);
         self.difficulty_target.encode_to(out);
-        self.nonce.encode_to(out);
     }
 }
 
@@ -63,16 +63,49 @@ impl Decode for BlockHeader {
             reward_address: Address::decode_from(reader)?,
             timestamp: reader.read_u64()?,
             difficulty_target: Target::decode_from(reader)?,
-            nonce: reader.read_u64()?,
         })
     }
 }
 
-/// A block as relayed: its header and the ordered IDs of its transactions, whose payloads
-/// travel separately (design §2.0).
+/// A header with its proof of work, as header sync carries it (design §3.1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SealedHeader {
+    pub header: BlockHeader,
+    pub seal: Seal,
+}
+
+impl SealedHeader {
+    /// Largest encoded size, in bytes.
+    pub const MAX_ENCODED_BYTES: usize = BlockHeader::ENCODED_BYTES + Seal::MAX_ENCODED_BYTES;
+
+    pub fn hash(&self) -> BlockHash {
+        self.header.hash()
+    }
+}
+
+impl Encode for SealedHeader {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.header.encode_to(out);
+        self.seal.encode_to(out);
+    }
+}
+
+impl Decode for SealedHeader {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            header: BlockHeader::decode_from(reader)?,
+            seal: Seal::decode_from(reader)?,
+        })
+    }
+}
+
+/// A block as relayed: its header, its seal and the ordered IDs of its transactions, whose
+/// payloads travel separately (design §2.0).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RelayedBlock {
     pub header: BlockHeader,
+    /// Boxed: a seal is larger than the rest of the block's fixed part.
+    pub seal: Box<Seal>,
     pub tx_ids: Vec<TxHash>,
 }
 
@@ -85,6 +118,7 @@ impl RelayedBlock {
 impl Encode for RelayedBlock {
     fn encode_to(&self, out: &mut Vec<u8>) {
         self.header.encode_to(out);
+        self.seal.encode_to(out);
         encode_list(&self.tx_ids, out);
     }
 }
@@ -93,6 +127,7 @@ impl Decode for RelayedBlock {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             header: BlockHeader::decode_from(reader)?,
+            seal: Box::new(Seal::decode_from(reader)?),
             tx_ids: decode_list(reader, "RelayedBlock.tx_ids", MAX_TXS_PER_BLOCK_WIRE)?,
         })
     }
@@ -101,19 +136,51 @@ impl Decode for RelayedBlock {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use crate::bitcoin_job::BitcoinJob;
 
     /// A header on `parent_hash` with an empty transaction list, base price 1 and the easiest
-    /// target; `nonce` tells siblings apart.
-    pub fn header(parent_hash: BlockHash, nonce: u64) -> BlockHeader {
+    /// target; `salt` tells siblings apart, through the reward address.
+    pub fn header(parent_hash: BlockHash, salt: u64) -> BlockHeader {
+        let mut reward_address = [0u8; 32];
+        reward_address[..8].copy_from_slice(&salt.to_le_bytes());
         BlockHeader {
             parent_hash,
             tx_list_commitment: crate::merkle::tx_list_root(&[]),
             gas: 0,
             base_price: 1,
-            reward_address: Address::default(),
+            reward_address: Address::from(reward_address),
             timestamp: 1_700_000_000,
             difficulty_target: Target::EASIEST,
-            nonce,
+        }
+    }
+
+    /// A seal of `header` that meets the easiest target; `extra_nonce` tells seals of one
+    /// header apart.
+    pub fn seal_with_extra_nonce(header: &BlockHeader, extra_nonce: u64) -> Seal {
+        BitcoinJob::new(&header.hash(), header.reward_address, extra_nonce)
+            .expect("a commitment without the magic")
+            .seal(0)
+    }
+
+    /// A seal of `header` that meets the easiest target.
+    pub fn seal(header: &BlockHeader) -> Seal {
+        seal_with_extra_nonce(header, 0)
+    }
+
+    /// `header` with [`seal`].
+    pub fn sealed(header: BlockHeader) -> SealedHeader {
+        SealedHeader {
+            header,
+            seal: seal(&header),
+        }
+    }
+
+    /// The block of `header` and `tx_ids` as relayed, with [`seal`].
+    pub fn relayed(header: BlockHeader, tx_ids: Vec<TxHash>) -> RelayedBlock {
+        RelayedBlock {
+            header,
+            seal: Box::new(seal(&header)),
+            tx_ids,
         }
     }
 }

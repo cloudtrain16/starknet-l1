@@ -38,7 +38,7 @@ fn figures_are_kept_per_kind_and_direction() {
 
 #[test]
 fn there_is_an_entry_for_every_kind_of_message() {
-    assert_eq!(NUM_MESSAGE_KINDS, 11);
+    assert_eq!(NUM_MESSAGE_KINDS, 13);
     assert_eq!(
         MessageStats::default().snapshot().len(),
         Message::KIND_NAMES.len()

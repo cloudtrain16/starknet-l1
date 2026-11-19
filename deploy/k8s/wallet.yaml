@@ -1,4 +1,4 @@
-# The wallet: one pod that follows the chain without mining, holds the keys of the funded
+# The wallet: one pod that follows the chain without producing blocks, holds the keys of the funded
 # accounts and pays between them. Run exactly one per network: two would sign different
 # transactions for the same accounts and nonces.
 apiVersion: v1

@@ -1,6 +1,6 @@
 //! The pod entrypoint (`deploy/k8s/entrypoint.sh`) builds command lines the binary accepts:
-//! producer <i> mines as number i + 1 and dials the producers before it by name, and the
-//! wallet dials all of them.
+//! producer <i> produces as number i + 1 and dials the producers before it by name, and a
+//! miner and the wallet dial all of them.
 
 use std::path::PathBuf;
 use std::process::Command as Process;
@@ -97,6 +97,47 @@ fn the_wallet_pod_dials_every_producer_and_splits_its_accounts() {
 }
 
 #[test]
+fn a_miner_pod_seals_under_its_own_number_and_dials_every_producer() {
+    let miner = parsed(&[("ROLE", "miner"), ("POD_NAME", "miner-0")]);
+    assert_eq!(miner.miner_id, Some(1));
+    assert_eq!(miner.producer_id, None);
+    assert!(!miner.relay_txs && miner.payment_interval.is_none());
+    // The binary's default.
+    assert_eq!(miner.job_refresh, Duration::from_secs(5));
+    assert_eq!(miner.seed, 2026);
+    assert_eq!(
+        miner.peer_names,
+        vec![
+            "producer-0.producers:9000",
+            "producer-1.producers:9000",
+            "producer-2.producers:9000"
+        ]
+    );
+    assert_eq!(miner.listen, "0.0.0.0:9000".parse().unwrap());
+    assert_eq!(miner.data_dir, Some("/data".into()));
+    assert_eq!(miner.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
+    // The same network as the producers it seals for.
+    let producer = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-0")]);
+    assert_eq!(miner.params, producer.params);
+
+    // A second replica is another miner, with its own address and its own draws.
+    let third = parsed(&[
+        ("ROLE", "miner"),
+        ("POD_NAME", "miner-2"),
+        ("JOB_REFRESH_SECS", "30"),
+    ]);
+    assert_eq!(third.miner_id, Some(3));
+    assert_eq!(third.seed, 2028);
+    assert_eq!(third.job_refresh, Duration::from_secs(30));
+    assert_eq!(third.peer_names, miner.peer_names);
+
+    // Outside a StatefulSet there is one miner.
+    assert_eq!(parsed(&[("ROLE", "miner")]).miner_id, Some(1));
+    let unnumbered = entrypoint(&[("ROLE", "miner"), ("POD_NAME", "miner")]);
+    assert!(unnumbered.unwrap_err().contains("does not end in a number"));
+}
+
+#[test]
 fn every_pod_serves_metrics_unless_the_port_is_zero() {
     let wallet = parsed(&[("ROLE", "wallet")]);
     assert_eq!(wallet.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
@@ -105,6 +146,7 @@ fn every_pod_serves_metrics_unless_the_port_is_zero() {
     for role in [
         &[("ROLE", "wallet")][..],
         &[("ROLE", "producer"), ("POD_NAME", "producer-1")],
+        &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
     ] {
         let mut env = role.to_vec();
         env.push(("METRICS_PORT", "0"));
@@ -123,12 +165,40 @@ fn the_manifests_agree_on_the_metrics_port() {
         std::fs::read_to_string(path).unwrap()
     };
     assert!(manifest("config.yaml").contains("\n  METRICS_PORT: \"9464\"\n"));
-    for pods in ["producers.yaml", "wallet.yaml"] {
+    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml"] {
         let pods = manifest(pods);
         assert!(pods.contains("            - name: metrics\n              containerPort: 9464\n"));
         assert!(pods.contains("        prometheus.io/port: \"9464\"\n"));
     }
     assert!(manifest("pod-monitoring.yaml").contains("    - port: metrics\n"));
+}
+
+/// A manifest that is not in the kustomization is not deployed, and a pod whose label is not
+/// in the pod monitoring is not scraped.
+#[test]
+fn every_kind_of_pod_is_deployed_and_scraped() {
+    let manifest = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/k8s")
+            .join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let kustomization = manifest("kustomization.yaml");
+    for (pods, role, app) in [
+        ("producers.yaml", "producer", "spq-producer"),
+        ("miner.yaml", "miner", "spq-miner"),
+        ("wallet.yaml", "wallet", "spq-wallet"),
+    ] {
+        assert!(kustomization.contains(&format!("\n  - {pods}\n")), "{pods}");
+        let pods = manifest(pods);
+        assert!(pods.contains(&format!(
+            "            - name: ROLE\n              value: {role}\n"
+        )));
+        assert!(pods.contains(&format!("        app: {app}\n")));
+    }
+    assert!(manifest("pod-monitoring.yaml").contains(
+        "        values: [spq-producer, spq-miner, spq-wallet, spq-prover, spq-syncer]\n"
+    ));
 }
 
 #[test]
@@ -142,9 +212,12 @@ fn the_network_s_block_interval_accounts_and_start_difficulty_reach_every_pod() 
     producer_env.extend(settings);
     let mut wallet_env = vec![("ROLE", "wallet")];
     wallet_env.extend(settings);
+    let mut miner_env = vec![("ROLE", "miner"), ("POD_NAME", "miner-0")];
+    miner_env.extend(settings);
     let (producer, wallet) = (parsed(&producer_env), parsed(&wallet_env));
-    // Both are of the same network.
+    // All are of the same network.
     assert_eq!(producer.params, wallet.params);
+    assert_eq!(producer.params, parsed(&miner_env).params);
     assert_eq!(producer.params.block_interval_secs, 60);
     assert_eq!(producer.params.num_funded_accounts, 300);
     assert_eq!(producer.params.difficulty, 5000);
@@ -158,7 +231,7 @@ fn the_network_s_block_interval_accounts_and_start_difficulty_reach_every_pod() 
     let default = parsed(&[("ROLE", "wallet"), ("DIFFICULTY", "")]);
     assert_eq!(default.params.block_interval_secs, 10);
     assert_eq!(default.params.num_funded_accounts, 256);
-    assert_eq!(default.params.difficulty, 75_000_000);
+    assert_eq!(default.params.difficulty, 90_000_000);
     assert_eq!(default.payment_interval, Some(Duration::from_secs(2)));
 }
 
@@ -227,6 +300,13 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     assert!(wallet.split_accounts);
     assert_eq!(wallet.peer_names.len(), 3);
     assert_eq!(wallet.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
+    // The miner pod takes the same file: the wallet's entries do not disturb it.
+    let mut miner_env = vec![("ROLE", "miner"), ("POD_NAME", "miner-0")];
+    miner_env.extend(entries.iter().copied());
+    let miner = parsed(&miner_env);
+    assert_eq!(miner.params, wallet.params);
+    assert_eq!(miner.miner_id, Some(1));
+    assert_eq!(miner.peer_names.len(), 3);
 }
 
 #[test]

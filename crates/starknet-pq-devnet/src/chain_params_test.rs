@@ -28,7 +28,6 @@ fn genesis_differs_per_network_and_carries_the_target_and_no_transactions() {
     assert_eq!(genesis_7.base_price, BASE_PRICE);
     assert_eq!(genesis_7.tx_list_commitment, tx_list_root(&[]));
     assert_eq!(genesis_7.gas, 0);
-    assert_eq!(genesis_7.nonce, 0);
     assert_eq!(params(7, 10).genesis(), genesis_7);
 }
 
@@ -205,6 +204,7 @@ fn the_rules_are_the_network_s_target_adjustment_base_price_and_reward() {
     assert_eq!(
         fixed.rules(),
         DevnetRules {
+            chain_id: ChainId(0x5350),
             start_target: Target(u128::MAX / 10),
             difficulty_adjustment: None,
             base_price: BasePriceRule::constant(NonZeroU64::new(BASE_PRICE).unwrap()),
@@ -246,4 +246,20 @@ fn a_transaction_stays_in_the_pool_an_hour_or_sixty_intervals() {
     assert_eq!(pool_ttl(61), 3_660);
     assert_eq!(pool_ttl(600), 36_000);
     assert_eq!(pool_ttl(86_400), 5_184_000);
+}
+
+#[test]
+fn a_miner_address_holds_the_id_and_is_no_producers_reward_address() {
+    let mut expected = [0u8; 32];
+    expected[0] = b'm';
+    expected[31] = 3;
+    assert_eq!(miner_address(3), Address::from(expected));
+    for id in [0, 1, 3, u64::MAX] {
+        assert_eq!(miner_address(id).encode()[0], b'm');
+        assert_eq!(reward_address(id).encode()[0], 0);
+    }
+    // A node is a miner only when it is given a miner's address.
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let config = params(7, 10).node_config(accounts.genesis_accounts(), false, None);
+    assert_eq!(config.miner, None);
 }

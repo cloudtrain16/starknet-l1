@@ -3,6 +3,7 @@ use ledger_core::{Amount, Digest, Nonce, SigningKey};
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
 };
+use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::storage::{BlockStatus, MemoryStorage};
 use starknet_pq_p2p::units::{Target, Work};
@@ -31,16 +32,16 @@ fn transaction(sender: u8, nonce: u64) -> Transaction {
     }
 }
 
-fn block(parent_hash: BlockHash, height: u64, nonce: u64) -> (BlockHash, StoredHeader) {
+/// A block on `parent_hash`; `salt` tells siblings apart, through the reward address.
+fn block(parent_hash: BlockHash, height: u64, salt: u8) -> (BlockHash, StoredHeader) {
     let header = BlockHeader {
         parent_hash,
         tx_list_commitment: Digest::default(),
         gas: 0,
         base_price: 1,
-        reward_address: Address::default(),
+        reward_address: Address::from([salt; 32]),
         timestamp: 1_700_000_000,
         difficulty_target: Target::EASIEST,
-        nonce,
     };
     let stored = StoredHeader {
         header,
@@ -49,6 +50,13 @@ fn block(parent_hash: BlockHash, height: u64, nonce: u64) -> (BlockHash, StoredH
         status: BlockStatus::Stored,
     };
     (header.hash(), stored)
+}
+
+/// A seal of `stored`'s block.
+fn seal_of(stored: &StoredHeader) -> Seal {
+    BitcoinJob::new(&stored.header.hash(), stored.header.reward_address, 0)
+        .unwrap()
+        .seal(0)
 }
 
 fn tip_of(block_hash: BlockHash, stored: &StoredHeader) -> ChainTip {
@@ -94,6 +102,7 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutBlock {
                 block_hash: genesis_hash,
                 stored: genesis,
+                seal: None,
                 tx_ids: vec![],
             },
             WriteOp::ConnectTip {
@@ -135,11 +144,13 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutBlock {
                 block_hash: first_hash,
                 stored: first,
+                seal: Some(Box::new(seal_of(&first))),
                 tx_ids: vec![id_a, id_b],
             },
             WriteOp::PutBlock {
                 block_hash: side_hash,
                 stored: side,
+                seal: Some(Box::new(seal_of(&side))),
                 tx_ids: vec![id_b, id_c],
             },
         ],
@@ -173,6 +184,7 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutBlock {
                 block_hash: second_hash,
                 stored: second,
+                seal: Some(Box::new(seal_of(&second))),
                 tx_ids: vec![],
             },
             WriteOp::ConnectTip {
@@ -243,12 +255,21 @@ struct TxContents {
     proven_by: Option<BlockHash>,
 }
 
+/// What the tables hold of one stored block.
+#[derive(Debug, PartialEq, Eq)]
+struct BlockRows {
+    block_hash: BlockHash,
+    header: Option<StoredHeader>,
+    seal: Option<Seal>,
+    tx_ids: Option<Vec<TxHash>>,
+}
+
 /// Everything the trait reads, in a comparable order.
 #[derive(Debug, PartialEq, Eq)]
 struct Contents {
     txs: Vec<TxContents>,
     pool_members: Vec<(TxHash, u64)>,
-    headers: Vec<(BlockHash, Option<StoredHeader>, Option<Vec<TxHash>>)>,
+    blocks: Vec<BlockRows>,
     /// The undo record of every stored block, `None` for a block that has none.
     block_undos: Vec<Option<BlockUndo>>,
     main_chain: Vec<Option<BlockHash>>,
@@ -282,22 +303,23 @@ fn contents(storage: &impl Storage) -> Contents {
         .collect();
     let mut pool_members = storage.pool_members();
     pool_members.sort();
-    let mut headers: Vec<_> = storage
+    let mut blocks: Vec<_> = storage
         .headers()
         .into_iter()
         .map(|(block_hash, stored)| {
             assert_eq!(storage.header(block_hash), Some(stored));
-            (
+            BlockRows {
                 block_hash,
-                storage.header(block_hash),
-                storage.block_txs(block_hash),
-            )
+                header: storage.header(block_hash),
+                seal: storage.seal(block_hash),
+                tx_ids: storage.block_txs(block_hash),
+            }
         })
         .collect();
-    headers.sort_by_key(|(block_hash, ..)| *block_hash);
-    let block_undos = headers
+    blocks.sort_by_key(|block| block.block_hash);
+    let block_undos = blocks
         .iter()
-        .map(|(block_hash, ..)| storage.block_undo(*block_hash))
+        .map(|block| storage.block_undo(block.block_hash))
         .collect();
     let mut bans = storage.bans();
     bans.sort();
@@ -312,7 +334,7 @@ fn contents(storage: &impl Storage) -> Contents {
     Contents {
         txs,
         pool_members,
-        headers,
+        blocks,
         block_undos,
         main_chain: (0..4)
             .map(|height| storage.main_chain_at(Height(height)))
@@ -351,7 +373,7 @@ fn every_write_reads_back_as_from_the_memory_storage() {
     let end = contents(&on_disk);
     assert_eq!(end.tip.unwrap().height, Height(1));
     assert_eq!(end.main_chain.iter().flatten().count(), 2);
-    assert_eq!(end.headers.len(), 4);
+    assert_eq!(end.blocks.len(), 4);
     assert_eq!(end.bans.len(), 2);
     // The first transaction stays proven, the second was verified by its signature, the third
     // is deleted; one proof is left.
@@ -462,23 +484,66 @@ fn a_file_another_process_holds_open_is_refused() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    let directory = TempDir::new().unwrap();
-    let path = directory.path().join("chain.redb");
-    {
-        let database = Database::create(&path).unwrap();
-        let transaction = database.begin_write().unwrap();
-        transaction
-            .open_table(CHAIN_META)
-            .unwrap()
-            .insert(FORMAT_VERSION_KEY, 1_u64.to_be_bytes().as_slice())
-            .unwrap();
-        transaction.commit().unwrap();
+    assert_eq!(FORMAT_VERSION, 3);
+    // Version 2 had the proof of work in the header row and no `seals` table.
+    for other_version in [1_u64, 2, 4] {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("chain.redb");
+        {
+            let database = Database::create(&path).unwrap();
+            let transaction = database.begin_write().unwrap();
+            transaction
+                .open_table(CHAIN_META)
+                .unwrap()
+                .insert(FORMAT_VERSION_KEY, other_version.to_be_bytes().as_slice())
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+        let error = RedbStorage::open(&path).unwrap_err();
+        assert!(
+            matches!(&error, OpenError::FormatVersion { found } if *found == other_version.to_be_bytes()),
+            "{error}"
+        );
     }
-    let error = RedbStorage::open(&path).unwrap_err();
-    assert!(
-        matches!(&error, OpenError::FormatVersion { found } if *found == 1_u64.to_be_bytes()),
-        "{error}"
-    );
+}
+
+#[test]
+fn a_seal_is_stored_with_its_block_and_outlives_a_reopen() {
+    let directory = TempDir::new().unwrap();
+    let (genesis_hash, genesis) = block(BlockHash::default(), 0, 0);
+    let (first_hash, first) = block(genesis_hash, 1, 0);
+    let mut storage = open(&directory);
+    storage.write(vec![
+        WriteOp::PutBlock {
+            block_hash: genesis_hash,
+            stored: genesis,
+            seal: None,
+            tx_ids: vec![],
+        },
+        WriteOp::PutBlock {
+            block_hash: first_hash,
+            stored: first,
+            seal: Some(Box::new(seal_of(&first))),
+            tx_ids: vec![],
+        },
+    ]);
+    // A status change rewrites the header row and leaves the seal alone.
+    storage.write(vec![WriteOp::SetBlockStatus {
+        block_hash: first_hash,
+        status: BlockStatus::StateInvalid,
+    }]);
+    let check = |storage: &RedbStorage| {
+        assert_eq!(storage.seal(first_hash), Some(seal_of(&first)));
+        assert_eq!(storage.seal(genesis_hash), None);
+        assert_eq!(storage.seal(BlockHash::from([0xee; 32])), None);
+        assert_eq!(
+            storage.header(first_hash).map(|stored| stored.status),
+            Some(BlockStatus::StateInvalid)
+        );
+    };
+    check(&storage);
+    drop(storage);
+    check(&open(&directory));
 }
 
 #[test]

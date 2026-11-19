@@ -3394,6 +3394,7 @@ version = "0.1.0"
 dependencies = [
  "ledger_core",
  "starknet-pq-metrics",
+ "starknet-pq-miner",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "starknet-pq-producer",
@@ -3425,6 +3426,16 @@ name = "starknet-pq-metrics"
 version = "0.1.0"
 
 [[package]]
+name = "starknet-pq-miner"
+version = "0.1.0"
+dependencies = [
+ "starknet-pq-net",
+ "starknet-pq-p2p",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "starknet-pq-net"
 version = "0.1.0"
 dependencies = [
@@ -3441,6 +3452,7 @@ name = "starknet-pq-p2p"
 version = "0.1.0"
 dependencies = [
  "ledger_core",
+ "sha2 0.11.1",
 ]
 
 [[package]]

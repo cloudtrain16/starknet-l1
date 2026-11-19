@@ -17,6 +17,7 @@ fn run_without_flags_is_the_default_relay_node() {
     let config = default_config();
     assert_eq!(config.listen, addr("127.0.0.1:0"));
     assert_eq!(config.producer_id, None);
+    assert_eq!(config.miner_id, None);
     assert_eq!(config.params.difficulty, DEFAULT_DIFFICULTY);
     assert_eq!(config.params.network, DEFAULT_NETWORK);
     assert_eq!(config.params.scheme, SignatureScheme::SlhBlake2s128s);
@@ -79,6 +80,8 @@ fn every_flag_applies() {
             },
             relay_txs: true,
             producer_id: Some(3),
+            miner_id: None,
+            job_refresh: Duration::from_secs(5),
             payment_interval: None,
             split_accounts: false,
             seed: DEFAULT_SEED,
@@ -374,6 +377,79 @@ fn wallet_is_a_node_without_a_pool_that_sends_payments() {
         parse(&["wallet", "--txs-per-block", "0"]),
         Err(CliError::OutOfRange { .. })
     ));
+}
+
+#[test]
+fn miner_is_a_node_without_a_pool_that_seals() {
+    let Ok(Command::Run(config)) = parse(&["miner", "--peer", "127.0.0.1:9000"]) else {
+        panic!("not a miner");
+    };
+    assert!(!config.relay_txs);
+    assert_eq!(config.producer_id, None);
+    assert_eq!(config.payment_interval, None);
+    assert_eq!(config.miner_id, Some(1));
+    assert_eq!(config.job_refresh, Duration::from_secs(5));
+    assert_eq!(config.seed, DEFAULT_SEED);
+    assert_eq!(config.peers, vec![addr("127.0.0.1:9000")]);
+
+    let Ok(Command::Run(config)) = parse(&[
+        "miner",
+        "--miner",
+        "4",
+        "--job-refresh-secs",
+        "30",
+        "--seed",
+        "7",
+    ]) else {
+        panic!("not a miner");
+    };
+    assert_eq!(config.miner_id, Some(4));
+    assert_eq!(config.job_refresh, Duration::from_secs(30));
+    assert_eq!(config.seed, 7);
+}
+
+#[test]
+fn the_miner_flags_are_a_miners_and_the_other_roles_flags_are_not() {
+    for command in ["run", "wallet"] {
+        for flag in ["--miner", "--job-refresh-secs"] {
+            assert_eq!(
+                parse(&[command, flag, "1"]),
+                Err(CliError::UnknownFlag(flag.to_string())),
+                "{command} {flag}"
+            );
+        }
+    }
+    for flag in ["--producer", "--txs-per-block"] {
+        assert_eq!(
+            parse(&["miner", flag, "1"]),
+            Err(CliError::UnknownFlag(flag.to_string())),
+            "miner {flag}"
+        );
+    }
+    assert_eq!(
+        parse(&["miner", "--split-accounts"]),
+        Err(CliError::UnknownFlag("--split-accounts".to_string()))
+    );
+    assert_eq!(
+        parse(&["miner", "--miner", "0"]),
+        Err(CliError::OutOfRange {
+            flag: "--miner".to_string(),
+            min: 1,
+            max: u64::MAX,
+            value: "0".to_string(),
+        })
+    );
+    for out_of_range in ["0", "3601"] {
+        assert_eq!(
+            parse(&["miner", "--job-refresh-secs", out_of_range]),
+            Err(CliError::OutOfRange {
+                flag: "--job-refresh-secs".to_string(),
+                min: 1,
+                max: 3_600,
+                value: out_of_range.to_string(),
+            })
+        );
+    }
 }
 
 #[test]

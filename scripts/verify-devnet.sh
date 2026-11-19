@@ -2,9 +2,10 @@
 # Smoke test of the real binary, for a developer or an agent before a commit. Not run by CI:
 # the flows it covers have tests of their own in crates/starknet-pq-devnet/tests.
 #
-# Starts two block producers and a wallet on localhost, in memory, and checks from their
-# metrics endpoints that the chain grows, the wallet's payments are included, both producers
-# are on the same tip, and no process judged a signature or a block invalid. Prints one line
+# Starts two block producers, a miner that seals for both and a wallet on localhost, in memory,
+# and checks from their metrics endpoints that the chain grows, the miner sealed its blocks, the
+# wallet's payments are included, both producers are on the same tip, and no process judged a
+# signature or a block invalid. Prints one line
 # per step, so a failure names the step that failed, and then the last lines of every log.
 # A process of this run that exits fails the run at once, so the figures read always come
 # from the processes started here, never from an earlier run still holding the ports.
@@ -42,12 +43,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Blocks about every second on a development machine; the difficulty adjustment is off so the
-# pace does not change during the run.
-common=(--network 4242 --difficulty 3000000 --fixed-difficulty --block-interval-secs 1
+# Blocks about every second on a development machine, where the miner's one thread computes
+# about 9 million hashes a second; the difficulty adjustment is off so the pace does not change
+# during the run.
+common=(--network 4242 --difficulty 9000000 --fixed-difficulty --block-interval-secs 1
     --funded-accounts 16 --status-secs 2 --run-secs "$run_secs")
-names=(producer-0 producer-1 wallet)
-metrics_ports=("$((base_port + 100))" "$((base_port + 101))" "$((base_port + 199))")
+names=(producer-0 producer-1 wallet miner)
+metrics_ports=("$((base_port + 100))" "$((base_port + 101))" "$((base_port + 199))"
+    "$((base_port + 198))")
 
 "$node_bin" run --listen "127.0.0.1:$base_port" --producer 1 \
     --metrics-listen "127.0.0.1:${metrics_ports[0]}" "${common[@]}" \
@@ -62,6 +65,12 @@ pids+=($!)
     --txs-per-block 4 \
     --metrics-listen "127.0.0.1:${metrics_ports[2]}" "${common[@]}" \
     >"$log_dir/wallet.log" 2>&1 &
+pids+=($!)
+# Candidates are not relayed: the miner dials both producers.
+"$node_bin" miner --listen "127.0.0.1:$((base_port + 98))" --peer "127.0.0.1:$base_port" \
+    --peer "127.0.0.1:$((base_port + 1))" \
+    --metrics-listen "127.0.0.1:${metrics_ports[3]}" "${common[@]}" \
+    >"$log_dir/miner.log" 2>&1 &
 pids+=($!)
 
 # metric <process index> <metric name, with labels if it has any>: the sample's value, or
@@ -84,7 +93,7 @@ fail() {
 # Fails the run if a process this script started is no longer running.
 require_all_running() {
     local index
-    for index in 0 1 2; do
+    for index in 0 1 2 3; do
         if ! kill -0 "${pids[$index]}" 2>/dev/null; then
             fail "$1 (${names[$index]} exited)"
         fi
@@ -114,23 +123,33 @@ step() {
 all_answer() {
     seen=""
     local index height answered=0
-    for index in 0 1 2; do
+    for index in 0 1 2 3; do
         height=$(metric "$index" spq_chain_height)
         seen+="${names[$index]}=${height:-no answer} "
         [ -n "$height" ] && answered=$((answered + 1))
     done
-    [ "$answered" -eq 3 ]
+    [ "$answered" -eq 4 ]
 }
 
 chain_grows() {
     seen=""
     local index height reached=0
-    for index in 0 1 2; do
+    for index in 0 1 2 3; do
         height=$(metric "$index" spq_chain_height)
         seen+="${names[$index]} height=${height:-?} "
         [ "${height:-0}" -ge "$target_height" ] && reached=$((reached + 1))
     done
-    [ "$reached" -eq 3 ]
+    [ "$reached" -eq 4 ]
+}
+
+# Every block needed a seal from the miner, the only process that hashes.
+miner_sealed() {
+    local sent hashes producer_hashes
+    sent=$(metric 3 spq_miner_seals_sent_total)
+    hashes=$(metric 3 spq_miner_hashes_total)
+    producer_hashes=$(metric 0 spq_miner_hashes_total)
+    seen="miner seals sent=${sent:-?} hashes=${hashes:-?}, producer-0 hashes=${producer_hashes:-?}"
+    [ "${sent:-0}" -ge "$target_height" ] && [ "${producer_hashes:-1}" -eq 0 ]
 }
 
 payments_included() {
@@ -156,7 +175,7 @@ producers_agree() {
 nothing_invalid() {
     seen=""
     local index name value total=0
-    for index in 0 1 2; do
+    for index in 0 1 2 3; do
         for name in spq_signatures_invalid_total \
             'spq_blocks_invalid_total{validation="stateless"}' \
             'spq_blocks_invalid_total{validation="state"}'; do
@@ -168,12 +187,13 @@ nothing_invalid() {
             total=$((total + value))
         done
     done
-    seen="invalid signatures and blocks on the three processes: $total"
+    seen="invalid signatures and blocks on the four processes: $total"
     [ "$total" -eq 0 ]
 }
 
 step "every process answers on its metrics endpoint" all_answer
 step "the chain reaches height $target_height on every process" chain_grows
+step "the miner sealed the chain's blocks and the producers hashed nothing" miner_sealed
 step "the wallet's payments are included in blocks" payments_included
 step "both producers are on the same tip" producers_agree
 step "no signature or block was judged invalid" nothing_invalid

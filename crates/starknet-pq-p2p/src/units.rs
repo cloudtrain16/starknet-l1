@@ -87,8 +87,9 @@ impl Decode for Work {
     }
 }
 
-/// A proof-of-work target: a header's PoW hash meets it when the hash's first 16 bytes, as a
-/// big-endian integer, are at most the target. Larger targets are easier.
+/// A proof-of-work target: a seal's PoW digest ([`crate::seal::Seal::pow_digest`]) meets it
+/// when the digest's first 16 bytes, as a big-endian integer, are at most the target. Larger
+/// targets are easier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Target(pub u128);
 
@@ -96,10 +97,10 @@ impl Target {
     /// Every hash meets it.
     pub const EASIEST: Self = Self(u128::MAX);
 
-    /// Whether `pow_hash` meets this target.
-    pub fn is_met_by(self, pow_hash: &Digest) -> bool {
+    /// Whether `pow_digest` meets this target.
+    pub fn is_met_by(self, pow_digest: &Digest) -> bool {
         let mut prefix = [0u8; 16];
-        prefix.copy_from_slice(&pow_hash.as_bytes()[..16]);
+        prefix.copy_from_slice(&pow_digest.as_bytes()[..16]);
         u128::from_be_bytes(prefix) <= self.0
     }
 
@@ -146,8 +147,10 @@ impl Decode for NetworkId {
 pub struct ProtocolVersion(pub u16);
 
 impl ProtocolVersion {
-    /// The first protocol version.
-    pub const V1: Self = Self(1);
+    /// Block candidates sent to miner peers, which answer with seals; a `Handshake` says
+    /// whether its sender is a miner. Version 2 had the seal beside the header and no miner
+    /// peers; version 1 had the proof of work in the header, as a nonce.
+    pub const V3: Self = Self(3);
 }
 
 impl Encode for ProtocolVersion {

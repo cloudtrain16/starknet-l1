@@ -13,6 +13,7 @@ use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
 };
+use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
@@ -21,6 +22,7 @@ use starknet_pq_p2p::message::Message;
 use starknet_pq_p2p::node::{Node, OwnProofRefused, Placement, Refusal, SubmitOutcome};
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
+use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::MemoryStorage;
 use starknet_pq_p2p::transaction::{
     Amount, Nonce, SignatureScheme, Transaction, Transfer, Transfers, TxBody, tx_gas,
@@ -44,7 +46,6 @@ fn genesis() -> BlockHeader {
         reward_address: Address::default(),
         timestamp: 1_700_000_000,
         difficulty_target: Target::EASIEST,
-        nonce: 0,
     }
 }
 
@@ -52,8 +53,8 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs,
-        min_version: ProtocolVersion::V1,
-        max_version: ProtocolVersion::V1,
+        min_version: ProtocolVersion::V3,
+        max_version: ProtocolVersion::V3,
         genesis: genesis(),
         genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
         signature_scheme: SignatureScheme::MlDsa44,
@@ -86,11 +87,13 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
             maturity_secs: 0,
             rebuild_interval_secs: 1,
         }),
+        miner: None,
     }
 }
 
 fn rules() -> FixedTargetRules {
     FixedTargetRules {
+        chain_id: ChainId(0x5350),
         target: Target::EASIEST,
         base_price: BasePriceRule::constant(NonZeroU64::MIN),
         reward: REWARD,
@@ -210,7 +213,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     );
     assert_eq!(producer.waiting_size().await.unwrap(), 0);
 
-    // The producer's template picks the transaction up; mining it (every nonce meets the
+    // The producer's template picks the transaction up; sealing it (every seal meets the
     // easiest target) yields a block announced to both peers, which validate and apply it.
     let template = loop {
         match producer_events.recv().await.unwrap() {
@@ -220,11 +223,15 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
             _ => {}
         }
     };
-    let mined = BlockHeader {
-        nonce: 1,
-        ..template.header
-    };
-    let block_hash = producer.own_block_found(mined).await.unwrap().unwrap();
+    let mined = template.header;
+    let seal = BitcoinJob::new(&mined.hash(), mined.reward_address, 0)
+        .unwrap()
+        .seal(0);
+    let block_hash = producer
+        .own_block_found(mined, seal.clone())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(producer.tip().await.unwrap().hash, block_hash);
     let stored = producer.header(block_hash).await.unwrap().unwrap();
     assert_eq!(stored.height, Height(1));
@@ -282,6 +289,8 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
         assert_eq!(*payer.nonce, 1);
         let producer_account = node.account(Address::from([1; 32])).await.unwrap();
         assert_eq!(*producer_account.balance, REWARD + 2 * gas);
+        // Every node keeps the block with the seal it travelled with.
+        assert_eq!(node.seal(block_hash).await.unwrap(), Some(seal.clone()));
     }
     // The block took the transaction out of the pools and used its nonce. Now the wallet sends
     // the next nonce, which is relayed like the first.

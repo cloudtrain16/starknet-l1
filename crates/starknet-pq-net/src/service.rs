@@ -19,6 +19,7 @@ use starknet_pq_p2p::node::{
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::ConsensusRules;
+use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{AccountRecord, ChainTip, Storage, StoredHeader};
 use starknet_pq_p2p::transaction::Transaction;
 use starknet_pq_p2p::units::{Height, NetworkId, PeerId};
@@ -69,7 +70,8 @@ impl ServiceConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeEvent {
     TipChanged(ChainTip),
-    /// The template to mine; `None` stops the nonce search.
+    /// The producer's template changed: its header went to the miner peers as a block
+    /// candidate. `None` when block production stopped.
     Template(Option<Template>),
     PeerConnected {
         peer: PeerId,
@@ -80,6 +82,9 @@ pub enum NodeEvent {
         peer: PeerId,
         addr: SocketAddr,
     },
+    /// A miner's block candidates changed: all it may seal now, one per peer, in peer-ID
+    /// order. Empty when the tip changed.
+    BlockCandidates(Vec<(PeerId, BlockHeader)>),
 }
 
 /// The service stopped, so the handle's request could not be served.
@@ -105,8 +110,12 @@ enum Command {
     RebroadcastTransaction(TxHash, oneshot::Sender<bool>),
     OwnBlockFound(
         BlockHeader,
+        Box<Seal>,
         oneshot::Sender<Result<BlockHash, OwnBlockError>>,
     ),
+    BlockCandidates(oneshot::Sender<Vec<(PeerId, BlockHeader)>>),
+    SubmitSeal(PeerId, BlockHash, Box<Seal>, oneshot::Sender<bool>),
+    Seal(BlockHash, oneshot::Sender<Option<Seal>>),
     AddCandidate(SocketAddr),
     AddStaticPeer(SocketAddr),
     Tip(oneshot::Sender<ChainTip>),
@@ -207,13 +216,38 @@ impl NodeHandle {
             .await
     }
 
-    /// Reports a header the miner found for the current template.
+    /// Reports a seal of `header`, a block candidate this producer announced on its tip: what
+    /// a miner peer's `CandidateSeal` does, from the process itself.
     pub async fn own_block_found(
         &self,
         header: BlockHeader,
+        seal: Seal,
     ) -> Result<Result<BlockHash, OwnBlockError>, ServiceStopped> {
-        self.ask(|reply| Command::OwnBlockFound(header, reply))
+        self.ask(|reply| Command::OwnBlockFound(header, Box::new(seal), reply))
             .await
+    }
+
+    /// The block candidates a miner may seal now, one per peer, in peer-ID order. Empty on a
+    /// node that is not a miner.
+    pub async fn block_candidates(&self) -> Result<Vec<(PeerId, BlockHeader)>, ServiceStopped> {
+        self.ask(Command::BlockCandidates).await
+    }
+
+    /// Sends `seal` for the block `block_hash` to `peer`, and to nobody else, if the miner
+    /// still holds that candidate from it. Returns whether it was sent.
+    pub async fn submit_seal(
+        &self,
+        peer: PeerId,
+        block_hash: BlockHash,
+        seal: Seal,
+    ) -> Result<bool, ServiceStopped> {
+        self.ask(|reply| Command::SubmitSeal(peer, block_hash, Box::new(seal), reply))
+            .await
+    }
+
+    /// The seal a stored block came with; `None` for genesis and for a block not stored.
+    pub async fn seal(&self, block_hash: BlockHash) -> Result<Option<Seal>, ServiceStopped> {
+        self.ask(|reply| Command::Seal(block_hash, reply)).await
     }
 
     /// Offers an address to dial, e.g. a bootnode or a discovered peer.
@@ -503,8 +537,17 @@ where
             Command::RebroadcastTransaction(tx_id, reply) => {
                 let _ = reply.send(self.node.rebroadcast_transaction(tx_id));
             }
-            Command::OwnBlockFound(header, reply) => {
-                let _ = reply.send(self.node.own_block_found(header, now));
+            Command::OwnBlockFound(header, seal, reply) => {
+                let _ = reply.send(self.node.own_block_found(header, *seal, now));
+            }
+            Command::BlockCandidates(reply) => {
+                let _ = reply.send(self.node.block_candidates());
+            }
+            Command::SubmitSeal(peer, block_hash, seal, reply) => {
+                let _ = reply.send(self.node.submit_seal(peer, block_hash, *seal));
+            }
+            Command::Seal(block_hash, reply) => {
+                let _ = reply.send(self.node.storage().seal(block_hash));
             }
             Command::AddCandidate(addr) => {
                 self.manager.add_candidate(addr, now);
@@ -755,6 +798,9 @@ where
                 }
                 Action::TipChanged(tip) => {
                     let _ = self.events.send(NodeEvent::TipChanged(tip));
+                }
+                Action::BlockCandidates(candidates) => {
+                    let _ = self.events.send(NodeEvent::BlockCandidates(candidates));
                 }
             }
         }

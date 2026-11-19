@@ -5,6 +5,7 @@ kind: Kustomization
 resources:
   - config.yaml
   - producers.yaml
+  - miner.yaml
   - wallet.yaml
 images:
   # Point at the pushed image: `kustomize edit set image spq-devnet=<registry>/spq-devnet:<tag>`.

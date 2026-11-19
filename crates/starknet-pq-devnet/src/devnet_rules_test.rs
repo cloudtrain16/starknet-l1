@@ -11,6 +11,7 @@ const EASED_TARGET: Target = Target(u128::MAX / 5);
 
 fn rules(difficulty_adjustment: Option<DifficultyAdjustment>) -> DevnetRules {
     DevnetRules {
+        chain_id: ChainId(0x5350),
         start_target: START_TARGET,
         difficulty_adjustment,
         base_price: BasePriceRule::constant(NonZeroU64::new(3).unwrap()),
@@ -29,7 +30,6 @@ fn stored(height: u64, target: Target) -> StoredHeader {
             reward_address: starknet_pq_p2p::hash::Address::default(),
             timestamp: 1_000 + 60 * height,
             difficulty_target: target,
-            nonce: 0,
         },
         height: Height(height),
         total_work: Work::ZERO,

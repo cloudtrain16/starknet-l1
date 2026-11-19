@@ -1,13 +1,12 @@
-//! One block producer as a process: the service with its peers, the miner for a producer and the chain
-//! watch, with the status that sums them up. The consensus rules and the
-//! `NodeConfig` (genesis included) are the caller's.
+//! One block producer as a process: the service with its peers and the chain watch, with the
+//! status that sums them up. The consensus rules and the `NodeConfig` (genesis included) are the
+//! caller's. A producer seals nothing: its block candidates go to the miners among its peers.
 
 use core::fmt;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, ServiceStopped, start};
@@ -28,7 +27,6 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::chain_watch::{ChainBlock, ChainWatch};
-use crate::miner::{self, MinerStats};
 
 /// Where the producer listens and whom it dials.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +48,6 @@ const RESOLVE_WARN_EVERY: u32 = 12;
 pub struct RunningProducer {
     pub handle: NodeHandle,
     reward_address: Option<Address>,
-    miner_stats: Arc<MinerStats>,
     chain_watch: Arc<Mutex<ChainWatch>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -63,16 +60,13 @@ pub struct Status {
     pub num_peers: usize,
     /// Transactions in the pool, waiting for a block.
     pub pool_size: usize,
-    /// Own blocks the producer accepted.
-    pub blocks_found: u64,
-    /// Own blocks still on the main chain.
+    /// Own blocks on the main chain.
     pub own_in_chain: u64,
     pub num_reorgs: u64,
     pub max_reorg_depth: u64,
     pub blocks_with_txs: u64,
     /// Transactions that entered the pool.
     pub txs_pooled: u64,
-    pub hashes: u64,
 }
 
 impl fmt::Display for Status {
@@ -80,20 +74,17 @@ impl fmt::Display for Status {
         let tip = self.tip.to_string();
         write!(
             formatter,
-            "h={} tip={} peers={} pool={} mined={} in-chain={} stale={} reorgs={} (max depth {}) \
-             blocks-with-txs={} txs-pooled={} hashes={}",
+            "h={} tip={} peers={} pool={} in-chain={} reorgs={} (max depth {}) \
+             blocks-with-txs={} txs-pooled={}",
             self.height,
             &tip[..12],
             self.num_peers,
             self.pool_size,
-            self.blocks_found,
             self.own_in_chain,
-            self.blocks_found.saturating_sub(self.own_in_chain),
             self.num_reorgs,
             self.max_reorg_depth,
             self.blocks_with_txs,
             self.txs_pooled,
-            self.hashes,
         )
     }
 }
@@ -101,8 +92,8 @@ impl fmt::Display for Status {
 /// Why a producer could not be launched or stopped early.
 #[derive(Debug)]
 pub enum RunError {
-    /// The listen socket could not be bound, the miner thread could not be started, or the
-    /// status could not be written.
+    /// The listen socket could not be bound, a thread could not be started, or the status
+    /// could not be written.
     Io(io::Error),
     /// The producer service stopped on its own.
     Stopped,
@@ -162,13 +153,13 @@ pub struct ProofVerification {
 }
 
 /// Starts the service on `run.listen` with a producer of `config` on `storage`, dials
-/// `run.peers`, and starts the chain watch and, when `config.producer` is set, the miner under
-/// `rules`. A `storage` that already holds a chain is continued from its tip and state.
+/// `run.peers`, and starts the chain watch. A `storage` that already holds a chain is continued
+/// from its tip and state.
 ///
 /// # Errors
 ///
-/// The listen socket could not be bound, the miner thread could not be started, or the
-/// service stopped before the peers were offered to it.
+/// The listen socket could not be bound, or the service stopped before the peers were offered
+/// to it.
 pub async fn launch_on_storage<S, R>(
     config: NodeConfig,
     storage: S,
@@ -201,7 +192,7 @@ where
 {
     let reward_address = config.producer.map(|producer| producer.reward_address);
     let network = config.network;
-    let mut node = Node::new(config, storage, rules.clone(), now_secs());
+    let mut node = Node::new(config, storage, rules, now_secs());
     if let Some(proofs) = proofs {
         node = node.with_authorization_proofs(proofs.verifier, proofs.settings);
     }
@@ -231,7 +222,6 @@ where
     for peer in &run.peers {
         handle.add_static_peer(*peer).await?;
     }
-    let miner_stats = Arc::new(MinerStats::default());
     let chain_watch = Arc::new(Mutex::new(ChainWatch::from_main_chain(stored_chain)));
     let mut tasks = vec![
         service_task,
@@ -239,13 +229,6 @@ where
     ];
     if !run.peer_names.is_empty() {
         tasks.push(spawn_peer_resolver(handle.clone(), run.peer_names.clone()));
-    }
-    if reward_address.is_some() {
-        tasks.push(miner::spawn(
-            handle.clone(),
-            rules,
-            Arc::clone(&miner_stats),
-        )?);
     }
     let listen = handle
         .local_addr()
@@ -266,13 +249,12 @@ where
             network = network.0,
             height = start_tip.height.0,
             tip = %short(start_tip.hash),
-            "started without mining"
+            "started without producing blocks"
         ),
     }
     Ok(RunningProducer {
         handle,
         reward_address,
-        miner_stats,
         chain_watch,
         tasks,
     })
@@ -344,8 +326,8 @@ fn spawn_event_log(
 ) -> JoinHandle<()> {
     let mut events = handle.subscribe();
     tokio::spawn(async move {
-        // Whether the producer had a template to mine at the last template event.
-        let mut mining = true;
+        // Whether the producer had a template to announce at the last template event.
+        let mut producing = true;
         // An event taken out of the channel while skipping through a burst of tip changes.
         let mut taken = None;
         loop {
@@ -374,10 +356,14 @@ fn spawn_event_log(
                     }
                     log_tip(&handle, &chain_watch, reward_address, tip).await;
                     if let Some(template) = template {
-                        log_template(template.as_ref(), &mut mining);
+                        log_template(template.as_ref(), &mut producing);
                     }
                 }
-                Ok(NodeEvent::Template(template)) => log_template(template.as_ref(), &mut mining),
+                Ok(NodeEvent::Template(template)) => {
+                    log_template(template.as_ref(), &mut producing);
+                }
+                // A miner's candidates are its sealing loop's to log.
+                Ok(NodeEvent::BlockCandidates(_)) => {}
                 Ok(NodeEvent::PeerConnected {
                     peer,
                     addr,
@@ -430,7 +416,7 @@ async fn log_tip(
         .await
         .unwrap_or(None)
         .unwrap_or(0);
-    let miner = match handle.header(tip.hash).await.unwrap_or(None) {
+    let producer = match handle.header(tip.hash).await.unwrap_or(None) {
         Some(stored) if Some(stored.header.reward_address) == reward_address => "own".to_string(),
         Some(stored) => short_address(stored.header.reward_address),
         None => "unknown".to_string(),
@@ -439,20 +425,22 @@ async fn log_tip(
     if switch.dropped > 0 {
         info!(
             target: "producer::chain",
-            height, %tip, dropped = switch.dropped, added, txs, %miner, "reorg"
+            height, %tip, dropped = switch.dropped, added, txs, %producer, "reorg"
         );
     } else {
-        info!(target: "producer::chain", height, %tip, added, txs, %miner, "new tip");
+        info!(target: "producer::chain", height, %tip, added, txs, %producer, "new tip");
     }
 }
 
-/// Logs when mining stops for lack of a template (the producer is syncing) and when it
-/// starts again, once each; `mining` is the state at the last call.
-fn log_template(template: Option<&Template>, mining: &mut bool) {
+/// Logs when block production stops for lack of a template (the producer is syncing) and when
+/// it starts again, once each; `producing` is the state at the last call.
+fn log_template(template: Option<&Template>, producing: &mut bool) {
     match template {
-        None if *mining => info!(target: "producer::chain", "mining paused: no template"),
-        Some(template) if !*mining => {
-            info!(target: "producer::chain", height = %template.height, "mining resumed");
+        None if *producing => {
+            info!(target: "producer::chain", "block production paused: no template");
+        }
+        Some(template) if !*producing => {
+            info!(target: "producer::chain", height = %template.height, "block production resumed");
         }
         Some(template) => debug!(
             target: "producer::chain",
@@ -462,7 +450,7 @@ fn log_template(template: Option<&Template>, mining: &mut bool) {
         ),
         None => {}
     }
-    *mining = template.is_some();
+    *producing = template.is_some();
 }
 
 impl RunningProducer {
@@ -482,7 +470,6 @@ impl RunningProducer {
             tip: tip.hash,
             num_peers,
             pool_size,
-            blocks_found: self.miner_stats.blocks_found.load(Ordering::Relaxed),
             own_in_chain: self
                 .reward_address
                 .map_or(0, |address| chain_watch.blocks_by(address)),
@@ -490,7 +477,6 @@ impl RunningProducer {
             max_reorg_depth: chain_watch.max_reorg_depth(),
             blocks_with_txs: chain_watch.blocks_with_txs(),
             txs_pooled: metrics.txs_pooled,
-            hashes: self.miner_stats.hashes.load(Ordering::Relaxed),
         })
     }
 

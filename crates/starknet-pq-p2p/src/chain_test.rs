@@ -247,6 +247,7 @@ fn from_storage_rebuilds_blocks_and_main_chain() {
         ops.push(WriteOp::PutBlock {
             block_hash: *hash,
             stored: *stored,
+            seal: None,
             tx_ids: vec![],
         });
     }

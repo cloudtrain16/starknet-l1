@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(180);
-/// Expected hashes per block: about a block a second between two unoptimized miners, slow
+/// Expected hashes per block: about a block a second for the one unoptimized miner, slow
 /// enough for processes that print their status once a second to be seen on the same tip.
-const DIFFICULTY: &str = "1000000";
+const DIFFICULTY: &str = "500000";
 
 /// What a process printed last.
 #[derive(Clone, Debug, Default)]
@@ -194,6 +194,15 @@ fn producer(
     Process::start("run", data_dir, run, &flags)
 }
 
+/// A miner that dials `producers` and seals their candidates.
+fn miner(data_dir: &Path, producers: &[SocketAddr]) -> Process {
+    let mut flags = Vec::new();
+    for producer in producers {
+        flags.extend(["--peer".to_string(), producer.to_string()]);
+    }
+    Process::start("miner", data_dir, 0, &flags)
+}
+
 #[test]
 fn killed_producers_come_back_from_disk_and_the_network_converges() {
     let directory = TempDir::new().unwrap();
@@ -204,6 +213,9 @@ fn killed_producers_come_back_from_disk_and_the_network_converges() {
     let first_addr = first.listen();
     let second = producer(&dir("second"), 0, 2, any_port, &[first_addr]);
     let second_addr = second.listen();
+    // One miner for both producers. It is never killed: it dials a producer that comes back
+    // on its address again.
+    let _miner = miner(&dir("miner"), &[first_addr, second_addr]);
     // The wallet knows only the first producer.
     let wallet = Process::start(
         "wallet",
@@ -277,6 +289,7 @@ fn a_terminated_producer_stops_cleanly_and_continues_on_the_next_run() {
     let any_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
     let first_run = producer(&data_dir, 0, 1, any_port, &[]);
+    let _miner = miner(&directory.path().join("miner"), &[first_run.listen()]);
     wait_for("the first blocks", || {
         (first_run.height() >= 3).then_some(())
     });

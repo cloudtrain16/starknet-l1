@@ -5,19 +5,20 @@
 //! in as seconds since the Unix epoch, so the machine is deterministic and testable.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 use crate::authorization_proof::ProofDefect;
-use crate::block::{BlockHeader, RelayedBlock};
+use crate::block::{BlockHeader, RelayedBlock, SealedHeader};
 use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
 use crate::executor::{Executor, GasLimits, StateFailure, TxStateCheck};
 use crate::hash::{Address, AuthorizationDigest, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
 use crate::message::{
-    BlockTxIds, BlockTxIdsReply, Channel, GetHeaders, Handshake, MAX_BLOCKS_PER_TX_IDS_REQUEST,
-    MAX_TX_IDS_PER_ANNOUNCE, MAX_TX_IDS_PER_REQUEST, Message, TxsReply,
+    BlockTxIds, BlockTxIdsReply, CandidateSeal, Channel, GetHeaders, Handshake,
+    MAX_BLOCKS_PER_TX_IDS_REQUEST, MAX_TX_IDS_PER_ANNOUNCE, MAX_TX_IDS_PER_REQUEST, Message,
+    TxsReply,
 };
 use crate::peer::{Direction, InFlightRequest, Peer};
 use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
@@ -28,6 +29,7 @@ use crate::producer::{
 };
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
+use crate::seal::Seal;
 use crate::storage::{AccountRecord, BlockStatus, ChainTip, Storage, StoredHeader, WriteOp};
 use crate::transaction::{
     Amount, Nonce, Transaction, TxBody, authorization_digest, size_bytes, tx_min_gas,
@@ -43,6 +45,11 @@ pub use proof_sync::OwnProofRefused;
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
 const FIRST_SEEN_RETENTION: u64 = 64;
+
+/// Most block candidates a producer remembers on one tip, the oldest forgotten first. Each
+/// template rebuild makes a new candidate, since the timestamp is part of the block hash; a seal
+/// for a forgotten one is ignored.
+pub const MAX_REMEMBERED_CANDIDATES: usize = 16;
 
 /// Why the node closed a connection (design §4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +102,7 @@ pub enum DisconnectReason {
     },
 }
 
-/// What the transport must do (design §2: what a node sends; §4.8: penalties; §6.5: mining).
+/// What the transport must do (design §2: what a node sends; §4.8: penalties; §6.5: block production).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Send {
@@ -113,9 +120,13 @@ pub enum Action {
         ip: IpAddr,
         until: u64,
     },
-    /// Mine this template from now on; `None` stops the nonce search.
+    /// The producer's template changed; a new one was sent to the miner peers as a block
+    /// candidate. `None` when block production stops.
     Template(Option<Template>),
     TipChanged(ChainTip),
+    /// A miner's block candidates changed: these are all it may seal now, one per peer, in
+    /// peer-ID order. Empty when the tip changed.
+    BlockCandidates(Vec<(PeerId, BlockHeader)>),
 }
 
 /// Counters the design asks for or that tests read.
@@ -220,7 +231,7 @@ enum NotAdmitted {
 pub enum OwnBlockError {
     /// The node has no template: it is not a producer, or is syncing.
     NoTemplate,
-    /// The header is not the current template with a nonce and timestamp.
+    /// The header is not a block candidate this producer announced on the current tip.
     NotTheTemplate,
     ProofOfWorkNotMet,
     /// The block did not join the chain: its state validation failed, which a template built
@@ -278,13 +289,16 @@ struct Offer {
 #[derive(Debug)]
 struct ProducerState {
     template: Option<Template>,
-    /// The template mining last stopped on, kept until the next one is built: mining that
+    /// The template block production last stopped on, kept until the next one is built: production that
     /// resumes on the same tip with the same transactions needs the same block.
     stopped_template: Option<Template>,
     /// When the last template was emitted.
     last_rebuild: u64,
     /// The pool changed; rebuild at the next allowed time.
     dirty: bool,
+    /// The templates emitted on the current tip, oldest first, at most
+    /// [`MAX_REMEMBERED_CANDIDATES`]: the block candidates a seal may come back for.
+    announced: VecDeque<Template>,
 }
 
 /// The node state machine. `S` is the storage, `R` holds the consensus rules the protocol
@@ -357,6 +371,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                             total_work: tip.total_work,
                             status: BlockStatus::Stored,
                         },
+                        seal: None,
                         tx_ids: vec![],
                     },
                     WriteOp::ConnectTip { tip },
@@ -380,6 +395,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             stopped_template: None,
             last_rebuild: 0,
             dirty: false,
+            announced: VecDeque::new(),
         });
         let bans = storage
             .bans()
@@ -499,7 +515,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.peers.len()
     }
 
-    /// The current template, if the node is mining.
+    /// The current template, if the node is producing blocks.
     pub fn template(&self) -> Option<&Template> {
         self.producer
             .as_ref()
@@ -535,7 +551,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         banned_at.saturating_add(config.ban_duration_secs)
     }
 
-    /// Whether no peer is mid-sync (design §3.7): the node mines only then.
+    /// Whether no peer is mid-sync (design §3.7): the node produces blocks only then.
     pub fn is_synced(&self) -> bool {
         self.peers.values().all(|peer| !peer.is_syncing())
     }
@@ -570,6 +586,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 version: self.config.max_version,
                 network: self.config.network,
                 relay_txs: self.config.relay_txs,
+                seals_candidates: self.config.miner.is_some(),
                 tip: tip.hash,
                 work: tip.total_work,
             }),
@@ -609,6 +626,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             Message::BlockTxIds(reply) => self.on_block_tx_ids(peer, reply, now),
             Message::GetAuthorizationProofs(after) => self.on_get_authorization_proofs(peer, after),
             Message::AuthorizationProofs(proofs) => self.on_authorization_proofs(peer, proofs, now),
+            Message::Candidate(header) => self.on_candidate(peer, header, now),
+            Message::CandidateSeal(candidate_seal) => {
+                self.on_candidate_seal(peer, candidate_seal, now);
+            }
         }
         self.ask_again_after_dropped_proofs();
     }
@@ -616,7 +637,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// The clock: request timeouts, forgetting pending blocks, the pool's and the waiting
     /// cache's time limits, template refresh.
     pub fn tick(&mut self, now: u64) {
-        // A peer that owes a sync reply keeps the node from mining (design §3.7), so it is
+        // A peer that owes a sync reply keeps the node from producing blocks (design §3.7), so it is
         // given up on, in the order of the peer IDs.
         let mut overdue_peers: Vec<PeerId> = self
             .peers
@@ -772,24 +793,61 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         true
     }
 
-    /// The miner found `header` meeting the template's target (design §6.5, "own block found").
+    /// `seal` seals `header`, a block candidate this producer announced on the current tip
+    /// (design §6.5, "own block found"): the local entry of what a miner peer's `CandidateSeal`
+    /// does.
     pub fn own_block_found(
         &mut self,
         header: BlockHeader,
+        seal: Seal,
         now: u64,
     ) -> Result<BlockHash, OwnBlockError> {
-        let template = self.template().cloned().ok_or(OwnBlockError::NoTemplate)?;
-        if !template.produced(&header) {
-            return Err(OwnBlockError::NotTheTemplate);
+        if self.template().is_none() {
+            return Err(OwnBlockError::NoTemplate);
         }
-        if !header
-            .difficulty_target
-            .is_met_by(&self.rules.pow_hash(&header))
+        let block_hash = header.hash();
+        let template = self
+            .announced_candidate(block_hash)
+            .ok_or(OwnBlockError::NotTheTemplate)?;
+        if seal
+            .check(&block_hash, self.rules.chain_id(), header.difficulty_target)
+            .is_err()
         {
             return Err(OwnBlockError::ProofOfWorkNotMet);
         }
+        self.store_own_block(template, seal, now)
+    }
+
+    /// The template of the block candidate `block_hash`, if this producer announced it on the
+    /// current tip and still remembers it.
+    fn announced_candidate(&self, block_hash: BlockHash) -> Option<Template> {
+        let tip_hash = self.chain.tip().hash;
+        self.producer
+            .as_ref()?
+            .announced
+            .iter()
+            .find(|template| {
+                template.header.parent_hash == tip_hash && template.header.hash() == block_hash
+            })
+            .cloned()
+    }
+
+    /// Stores the block of `template`, a candidate on the current tip, with `seal`, which the
+    /// caller checked, and makes it the tip.
+    fn store_own_block(
+        &mut self,
+        template: Template,
+        seal: Seal,
+        now: u64,
+    ) -> Result<BlockHash, OwnBlockError> {
+        let header = template.header;
         let block_hash = header.hash();
         let tip = self.chain.tip();
+        // A second seal of a block that is stored and did not become the tip: its state
+        // validation failed, and another seal does not change that.
+        if self.chain.contains(block_hash) {
+            return Err(OwnBlockError::NotConnected);
+        }
         let stored = StoredHeader {
             header,
             height: template.height,
@@ -799,6 +857,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.storage.write(vec![WriteOp::PutBlock {
             block_hash,
             stored,
+            seal: Some(Box::new(seal)),
             tx_ids: template.tx_ids,
         }]);
         self.chain.insert(block_hash, stored);
@@ -813,6 +872,116 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         } else {
             Err(OwnBlockError::NotConnected)
         }
+    }
+
+    /// A miner peer sealed a block candidate (design §6.5). A candidate this producer no longer
+    /// remembers is ignored: the tip moved since, or the seal is late. The seal verifies
+    /// itself, so it is taken from any peer.
+    fn on_candidate_seal(&mut self, peer: PeerId, candidate_seal: CandidateSeal, now: u64) {
+        let CandidateSeal { block_hash, seal } = candidate_seal;
+        let Some(template) = self.announced_candidate(block_hash) else {
+            return;
+        };
+        // The block hash does not cover the seal: a seal that fails says nothing about the
+        // candidate, which another seal may still complete.
+        if seal
+            .check(
+                &block_hash,
+                self.rules.chain_id(),
+                template.header.difficulty_target,
+            )
+            .is_err()
+        {
+            self.disconnect(peer, DisconnectReason::InvalidProofOfWork, now);
+            return;
+        }
+        // A failure here is the node's own: its template did not pass state validation.
+        let _ = self.store_own_block(template, *seal, now);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A miner's block candidates (design §6.5)
+    // ---------------------------------------------------------------------------------------
+
+    /// The block candidates this miner may seal: the newest of each peer that extends the tip,
+    /// in peer-ID order.
+    pub fn block_candidates(&self) -> Vec<(PeerId, BlockHeader)> {
+        let mut candidates: Vec<(PeerId, BlockHeader)> = self
+            .peers
+            .iter()
+            .filter_map(|(peer, state)| state.candidate.map(|header| (*peer, header)))
+            .collect();
+        candidates.sort_by_key(|(peer, _)| *peer);
+        candidates
+    }
+
+    /// Sends `seal` for the block `block_hash` to `peer`, and to nobody else, if that is still
+    /// the candidate the miner holds from it. Returns whether it was sent.
+    pub fn submit_seal(&mut self, peer: PeerId, block_hash: BlockHash, seal: Seal) -> bool {
+        let holds_candidate = self
+            .peers
+            .get(&peer)
+            .and_then(|state| state.candidate)
+            .is_some_and(|header| header.hash() == block_hash);
+        if holds_candidate {
+            self.send(
+                peer,
+                Message::CandidateSeal(CandidateSeal {
+                    block_hash,
+                    seal: Box::new(seal),
+                }),
+            );
+        }
+        holds_candidate
+    }
+
+    /// A producer's block candidate. Only a miner that is not syncing keeps it, and only if it
+    /// extends the tip; one for another parent is a race with a block on its way, not a fault.
+    /// The checks are a header's without its seal: the miner never sees the transactions.
+    fn on_candidate(&mut self, peer: PeerId, header: BlockHeader, now: u64) {
+        if self.config.miner.is_none() || !self.is_synced() {
+            return;
+        }
+        let tip = self.chain.tip();
+        if header.parent_hash != tip.hash {
+            return;
+        }
+        let parent = *self.chain.get(tip.hash).expect("tip is stored");
+        let header_check =
+            self.check_header_without_seal(&header, &parent, &|hash| self.block_view(hash));
+        if let Err(reason) = header_check {
+            self.disconnect(peer, reason, now);
+            return;
+        }
+        let state = self.peers.get_mut(&peer).expect("a handshaken peer");
+        if state.candidate != Some(header) {
+            state.candidate = Some(header);
+            self.emit_candidates();
+        }
+    }
+
+    fn emit_candidates(&mut self) {
+        let candidates = self.block_candidates();
+        self.actions.push(Action::BlockCandidates(candidates));
+    }
+
+    /// Sends the block candidate `header` to `peers`.
+    fn send_candidate(&mut self, peers: Vec<PeerId>, header: BlockHeader) {
+        for peer in peers {
+            self.send(peer, Message::Candidate(header));
+        }
+    }
+
+    /// Handshaken miner peers, in id order.
+    fn miner_peers(&self) -> Vec<PeerId> {
+        let mut peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.is_handshaken() && peer.seals_candidates)
+            .map(|(id, _)| *id)
+            .collect();
+        peers.sort();
+        peers
     }
 
     // ---------------------------------------------------------------------------------------
@@ -847,6 +1016,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         let state = self.peers.get_mut(&peer).expect("checked above");
         state.relay_txs = Some(handshake.relay_txs);
+        state.seals_candidates = handshake.seals_candidates;
         state.version = Some(agreed);
         state.claimed_tip = Some(handshake.tip);
         state.claimed_work = handshake.work;
@@ -854,6 +1024,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.request_headers(peer, now);
             // Mining stops while a sync is under way (design §3.7).
             self.rebuild_template(now, false);
+        }
+        if handshake.seals_candidates
+            && let Some(template) = self.template()
+        {
+            let header = template.header;
+            self.send_candidate(vec![peer], header);
         }
     }
 
@@ -1478,7 +1654,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             );
             return BlockOutcome::Rejected;
         }
-        if let Err(reason) = self.check_header(&header, &parent, &|hash| self.block_view(hash)) {
+        let header_check =
+            self.check_header(&header, &block.seal, &parent, &|hash| self.block_view(hash));
+        if let Err(reason) = header_check {
             self.disconnect(peer, reason, now);
             return BlockOutcome::Rejected;
         }
@@ -1562,6 +1740,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             block_hash,
             PendingBlock {
                 header,
+                seal: block.seal,
                 tx_ids: block.tx_ids,
                 height,
                 total_work,
@@ -1618,6 +1797,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.storage.write(vec![WriteOp::PutBlock {
             block_hash,
             stored,
+            seal: Some(pending.seal),
             tx_ids,
         }]);
         self.chain.insert(block_hash, stored);
@@ -1644,10 +1824,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// A stored block as relayed.
+    /// A stored block other than genesis as relayed.
     fn relayed(&self, block_hash: BlockHash) -> RelayedBlock {
         RelayedBlock {
             header: self.chain.get(block_hash).expect("a stored block").header,
+            seal: Box::new(
+                self.storage
+                    .seal(block_hash)
+                    .expect("every stored block but genesis has a seal"),
+            ),
             tx_ids: self.storage.block_txs(block_hash).unwrap_or_default(),
         }
     }
@@ -2054,6 +2239,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if new_tip {
             self.actions.push(Action::TipChanged(tip));
         }
+        // A miner's candidates were for the tip before.
+        let mut candidate_dropped = false;
+        for state in self.peers.values_mut() {
+            candidate_dropped |= state.candidate.take().is_some();
+        }
+        if candidate_dropped {
+            self.emit_candidates();
+        }
         self.rebuild_template(now, true);
     }
 
@@ -2165,7 +2358,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.disconnect(peer, DisconnectReason::UnknownLocator, now);
             return;
         };
-        let headers: Vec<BlockHeader> = self
+        // The blocks after a fork point: genesis, which has no seal, is never among them.
+        let headers: Vec<SealedHeader> = self
             .chain
             .main_chain_after(
                 fork_point,
@@ -2173,7 +2367,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.config.max_headers_per_reply,
             )
             .into_iter()
-            .map(|hash| self.chain.get(hash).expect("on main chain").header)
+            .map(|hash| SealedHeader {
+                header: self.chain.get(hash).expect("on main chain").header,
+                seal: self
+                    .storage
+                    .seal(hash)
+                    .expect("every stored block but genesis has a seal"),
+            })
             .collect();
         self.send(peer, Message::Headers(headers));
     }
@@ -2199,12 +2399,47 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The checks of a header that need its parent and nothing of its transactions: the
-    /// target its ancestors prescribe, the proof of work against that target, and the base
-    /// price (design §4.5 step 3, §3.5 step 1). `ancestor` resolves the headers before
+    /// target its ancestors prescribe, `seal` as that target's worth of work on the header, and
+    /// the base price (design §4.5 step 3, §3.5 step 1). The block hash does not cover the
+    /// seal, so a seal that fails says nothing about the block: the caller must not mark the
+    /// block invalid for it. `ancestor` resolves the headers before
     /// `parent`, for a difficulty rule that looks at several blocks. A failure is the reason
     /// to disconnect the peer that sent the header. One function for a relayed block and for
     /// a header of a sync, so that the two cannot come to disagree.
     fn check_header(
+        &self,
+        header: &BlockHeader,
+        seal: &Seal,
+        parent: &StoredHeader,
+        ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
+    ) -> Result<(), DisconnectReason> {
+        self.check_target(header, parent, ancestor)?;
+        if seal
+            .check(
+                &header.hash(),
+                self.rules.chain_id(),
+                header.difficulty_target,
+            )
+            .is_err()
+        {
+            return Err(DisconnectReason::InvalidProofOfWork);
+        }
+        self.check_base_price(header, parent)
+    }
+
+    /// [`Self::check_header`] for a block candidate, which has no seal yet: the same checks in
+    /// the same order, but for the work.
+    fn check_header_without_seal(
+        &self,
+        header: &BlockHeader,
+        parent: &StoredHeader,
+        ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
+    ) -> Result<(), DisconnectReason> {
+        self.check_target(header, parent, ancestor)?;
+        self.check_base_price(header, parent)
+    }
+
+    fn check_target(
         &self,
         header: &BlockHeader,
         parent: &StoredHeader,
@@ -2213,12 +2448,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if header.difficulty_target != self.rules.next_target(parent, ancestor) {
             return Err(DisconnectReason::WrongTarget);
         }
-        if !header
-            .difficulty_target
-            .is_met_by(&self.rules.pow_hash(header))
-        {
-            return Err(DisconnectReason::InvalidProofOfWork);
-        }
+        Ok(())
+    }
+
+    fn check_base_price(
+        &self,
+        header: &BlockHeader,
+        parent: &StoredHeader,
+    ) -> Result<(), DisconnectReason> {
         if header.base_price != self.rules.next_base_price(&parent.header) {
             return Err(DisconnectReason::WrongBasePrice);
         }
@@ -2237,7 +2474,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// pass [`Self::check_header`]: the prescribed target, the proof of work against it and
     /// the base price its parent prescribes. They are queued until their transaction-ID lists
     /// are fetched (step 4).
-    fn on_headers(&mut self, peer: PeerId, headers: Vec<BlockHeader>, now: u64) {
+    fn on_headers(&mut self, peer: PeerId, headers: Vec<SealedHeader>, now: u64) {
         // The peer's headers not yet turned into blocks, for the first link and for the
         // ancestor lookups of the difficulty rule.
         let mut views: HashMap<BlockHash, StoredHeader> = {
@@ -2259,7 +2496,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut previous: Option<StoredHeader> = None;
         let mut last_received: Option<StoredHeader> = None;
         let mut cap_reached = false;
-        for header in headers {
+        for SealedHeader { header, seal } in headers {
             let parent = match previous {
                 Some(previous) => {
                     (header.parent_hash == previous.header.hash()).then_some(previous)
@@ -2273,7 +2510,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
                 return;
             };
-            let header_check = self.check_header(&header, &parent, &|hash| {
+            let header_check = self.check_header(&header, &seal, &parent, &|hash| {
                 views.get(&hash).copied().or_else(|| self.block_view(hash))
             });
             if let Err(reason) = header_check {
@@ -2303,6 +2540,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             state.best_header_work = state.best_header_work.max(view.total_work);
             if !known {
                 state.header_queue.push_back(view);
+                state.queued_seals.insert(block_hash, seal);
             }
             last_received = Some(view);
         }
@@ -2372,19 +2610,38 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .collect();
         while let Some(queued) = expected.pop_front() {
             let header = queued.header;
-            let Some(tx_ids) = lists.remove(&header.hash()) else {
+            let block_hash = header.hash();
+            let Some(tx_ids) = lists.remove(&block_hash) else {
                 // The peer no longer holds the block: its chain changed. Start over from our
                 // locator.
                 self.abandon_header_queue(peer);
                 self.request_headers(peer, now);
                 break;
             };
-            match self.on_block(
+            let queued_seal = self
+                .peers
+                .get(&peer)
+                .and_then(|state| state.queued_seals.get(&block_hash).cloned());
+            let Some(seal) = queued_seal else {
+                // The header was queued twice and its first copy already became a block.
+                continue;
+            };
+            let outcome = self.on_block(
                 peer,
-                RelayedBlock { header, tx_ids },
+                RelayedBlock {
+                    header,
+                    seal: Box::new(seal),
+                    tx_ids,
+                },
                 BlockOrigin::Sync,
                 now,
-            ) {
+            );
+            if !matches!(outcome, BlockOutcome::PendingCapReached)
+                && let Some(state) = self.peers.get_mut(&peer)
+            {
+                state.queued_seals.remove(&block_hash);
+            }
+            match outcome {
                 BlockOutcome::Known | BlockOutcome::Accepted => {}
                 BlockOutcome::Rejected => {
                     // Its descendants cannot be valid either.
@@ -2417,6 +2674,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if let Some(state) = self.peers.get_mut(&peer) {
             state.header_queue.clear();
             state.tx_ids_in_flight.clear();
+            state.queued_seals.clear();
             state.headers_paused = false;
             state.last_header = None;
         }
@@ -2523,11 +2781,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Builds the next template and emits it if it changed, or if `force` (a new tip or
-    /// timestamp). Emits `Template(None)` when mining must stop.
+    /// timestamp). Emits `Template(None)` when block production must stop.
     ///
     /// The selection is made again every time; the block's gas and the root of its ID list
     /// are read and computed only when the tip or the selection changed, since they are
-    /// functions of the two alone. A clock tick, and mining that resumes after a peer's sync,
+    /// functions of the two alone. A clock tick, and block production that resumes after a peer's sync,
     /// then cost no storage read.
     fn rebuild_template(&mut self, now: u64, force: bool) {
         let Some(producer_config) = self.config.producer else {
@@ -2616,14 +2874,32 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let producer = self.producer.as_mut().expect("checked above");
         producer.dirty = false;
         if changed || force {
-            if template.is_some() {
+            producer
+                .announced
+                .retain(|announced| announced.header.parent_hash == tip.hash);
+            let mut candidate = None;
+            if let Some(template) = &template {
                 producer.stopped_template = None;
-                producer.template.clone_from(&template);
-            } else if let Some(stopped_template) = producer.template.take() {
-                producer.stopped_template = Some(stopped_template);
+                producer.template = Some(template.clone());
+                if !producer.announced.contains(template) {
+                    if producer.announced.len() == MAX_REMEMBERED_CANDIDATES {
+                        producer.announced.pop_front();
+                    }
+                    producer.announced.push_back(template.clone());
+                    candidate = Some(template.header);
+                }
+            } else {
+                producer.announced.clear();
+                if let Some(stopped_template) = producer.template.take() {
+                    producer.stopped_template = Some(stopped_template);
+                }
             }
             producer.last_rebuild = now;
             self.actions.push(Action::Template(template));
+            if let Some(header) = candidate {
+                let miner_peers = self.miner_peers();
+                self.send_candidate(miner_peers, header);
+            }
         }
     }
 
@@ -2761,8 +3037,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Forgets a peer: its in-flight requests move to their fallbacks.
     fn remove_peer(&mut self, peer: PeerId, now: u64) {
-        if self.peers.remove(&peer).is_none() {
+        let Some(removed) = self.peers.remove(&peer) else {
             return;
+        };
+        if removed.candidate.is_some() {
+            self.emit_candidates();
         }
         self.proofs_forget_peer(peer);
         let mut to_retry = Vec::new();

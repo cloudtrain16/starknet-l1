@@ -61,6 +61,8 @@ fn config(
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval,
         split_accounts: false,
         seed: 3,
@@ -131,6 +133,10 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
     .unwrap();
     let producer = launch(&config(vec![], Some(1), None)).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
+    // A producer does no proof of work: the miner seals its blocks.
+    let miner = launch(&config(vec![], None, None).miner_of_network(1, vec![producer_addr]))
+        .await
+        .unwrap();
     let prover = launch_with(
         &config(vec![producer_addr], None, None),
         verification(verifier),
@@ -142,8 +148,8 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
         .await
         .unwrap();
 
-    // A few payments; then the wallet stops, the producer includes what it got and mines two
-    // more blocks, and stops too.
+    // A few payments; then the wallet stops, the producer includes what it got and has two
+    // more blocks sealed, and stops too, with its miner.
     wait_for("the wallet sending three payments", || async {
         let status = wallet.status().await.unwrap();
         status.wallet.is_some_and(|stats| stats.sent >= 3)
@@ -160,6 +166,7 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
         producer.handle().tip().await.unwrap().height >= final_height
     })
     .await;
+    miner.shutdown().await;
     producer.shutdown().await;
     wait_for("the prover's node reaching the last blocks", || async {
         prover.handle().tip().await.unwrap().height >= final_height

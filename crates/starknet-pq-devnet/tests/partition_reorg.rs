@@ -5,6 +5,7 @@
 //!
 //! The partition is made deterministic by shutting the first producer down before the
 //! second one is started, so the follower's chain stands still while the heavier one grows.
+//! Each side has its own miner, connected to that side's producer alone.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
         seed: 2,
@@ -85,6 +88,9 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     // chain.
     let first_producer = launch(&config(vec![], Some(FIRST_PRODUCER))).await.unwrap();
     let first_addr = first_producer.handle().local_addr().unwrap();
+    let first_miner = launch(&config(vec![], None).miner_of_network(1, vec![first_addr]))
+        .await
+        .unwrap();
     let follower = launch(&config(vec![first_addr], None)).await.unwrap();
     let wallet = launch(&DevnetConfig {
         relay_txs: false,
@@ -99,9 +105,10 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     })
     .await;
 
-    // Partition: the wallet and the first producer go away and the follower's chain stands
-    // still.
+    // Partition: the wallet, the first producer and its miner go away and the follower's chain
+    // stands still.
     wallet.shutdown().await;
+    first_miner.shutdown().await;
     first_producer.shutdown().await;
     wait_for("the follower losing its peer", || async {
         follower.handle().num_peers().await.unwrap() == 0
@@ -136,6 +143,9 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         .await
         .unwrap();
     let second_addr = second_producer.handle().local_addr().unwrap();
+    let second_miner = launch(&config(vec![], None).miner_of_network(2, vec![second_addr]))
+        .await
+        .unwrap();
     wait_for("the second producer's lead", || async {
         second_producer.chain_watch().await.height() >= stale_height.plus(LEAD)
     })
@@ -190,7 +200,6 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         switched_status.producer.pool_size <= usize::try_from(PARAMS.num_funded_accounts).unwrap(),
         "{switched_status}"
     );
-    assert_eq!(switched_status.producer.blocks_found, 0);
     assert_eq!(switched_status.producer.own_in_chain, 0);
 
     // From then on the follower tracks the second producer without further switches.
@@ -204,5 +213,6 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     assert_eq!(follower.chain_watch().await.num_reorgs(), 1);
 
     follower.shutdown().await;
+    second_miner.shutdown().await;
     second_producer.shutdown().await;
 }

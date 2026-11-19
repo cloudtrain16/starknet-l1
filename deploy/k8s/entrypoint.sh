@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer or the wallet
-# (`spq-devnet`, in the devnet image), or the prover or a node that syncs with its proofs
+# Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner or the
+# wallet (`spq-devnet`, in the devnet image), or the prover or a node that syncs with its proofs
 # (`spq-prover`, in the prover image, prover/Dockerfile).
 #
 # Producers are the pods of one StatefulSet, so producer <i> is reachable by the others at
 # <PRODUCER_PREFIX>-<i>.<PEER_DOMAIN>:<PORT>, whatever its address is after a restart. Producer
-# <i> dials the producers before it; the wallet and the prover dial all of them. A syncing node
-# dials the prover only, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PORT>, so that every block it
-# fetches comes after the prover's proofs (design section 8.4).
+# <i> dials the producers before it; a miner, the wallet and the prover dial all of them. A
+# syncing node dials the prover only, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PORT>, so that every
+# block it fetches comes after the prover's proofs (design section 8.4).
 #
 # Environment:
-#   ROLE              producer | wallet | prover | sync
-#   POD_NAME          (producer) the pod's name; its ordinal + 1 is the producer number
+#   ROLE              producer | miner | wallet | prover | sync
+#   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's or the
+#                     miner's number. A miner without it is miner 1
 #   PRODUCERS         number of producers in the network
 #   NETWORK, SCHEME   the network's id and signature scheme, the same in every process
 #   BLOCK_INTERVAL_SECS  the block interval the network holds (default 10), the same in every
@@ -27,6 +28,8 @@
 #   STATUS_SECS       seconds between status lines (default 30)
 #   METRICS_PORT      the port that answers GET /metrics for Prometheus (default 9464); 0 for
 #                     no metrics endpoint
+#   JOB_REFRESH_SECS  (miner) seconds after which the candidate to seal is drawn again
+#                     (default: the binary's)
 #   TXS_PER_BLOCK     (wallet) payments per block interval (default 5)
 #   SPLIT_ACCOUNTS    (wallet) true: each account's payments go to one producer (default true)
 #   RANGE_TXS, RANGE_BLOCKS, PROOF_DEPTH
@@ -41,7 +44,7 @@
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
 set -euo pipefail
 
-role=${ROLE:?ROLE must be producer, wallet, prover or sync}
+role=${ROLE:?ROLE must be producer, miner, wallet, prover or sync}
 producers=${PRODUCERS:?PRODUCERS must be the number of producers}
 network=${NETWORK:?NETWORK must be the network id}
 scheme=${SCHEME:?SCHEME must be the signature scheme}
@@ -96,6 +99,24 @@ producer)
         peer "$i"
     done
     ;;
+miner)
+    pod=${POD_NAME:-miner-0}
+    ordinal=${pod##*-}
+    if ! [[ "$ordinal" =~ ^[0-9]+$ ]]; then
+        echo "pod $pod does not end in a number: the miner's number is its ordinal + 1" >&2
+        exit 1
+    fi
+    command=miner
+    # Its own draws: two miners with one seed would seal the same candidates.
+    args+=(--miner "$((ordinal + 1))" --seed "$((2026 + ordinal))")
+    if [ -n "${JOB_REFRESH_SECS:-}" ]; then
+        args+=(--job-refresh-secs "$JOB_REFRESH_SECS")
+    fi
+    # Candidates are not relayed: a miner is connected to every producer.
+    for ((i = 0; i < producers; i++)); do
+        peer "$i"
+    done
+    ;;
 wallet)
     command=wallet
     # A configuration from before payments were counted per block would otherwise run at
@@ -136,7 +157,7 @@ sync)
     args+=(--peer "${PROVER_PREFIX:-prover}-0.${PROVER_DOMAIN:-provers}:$port")
     ;;
 *)
-    echo "ROLE must be producer, wallet, prover or sync, got $role" >&2
+    echo "ROLE must be producer, miner, wallet, prover or sync, got $role" >&2
     exit 1
     ;;
 esac

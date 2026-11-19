@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::block::BlockHeader;
 use crate::hash::{BlockHash, TxHash};
+use crate::seal::Seal;
 use crate::units::{Height, PeerId, Work};
 
 /// How a block reached the node.
@@ -23,6 +24,8 @@ pub enum BlockOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingBlock {
     pub header: BlockHeader,
+    /// The seal the block arrived with, checked on arrival.
+    pub seal: Box<Seal>,
     pub tx_ids: Vec<TxHash>,
     pub height: Height,
     /// Work of the chain ending at this block, from its ancestors' targets.

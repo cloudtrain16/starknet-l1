@@ -1,9 +1,10 @@
-//! The consensus rules of a development network: the placeholder proof of work at a target
-//! that is fixed or adjusted, a constant base price and a constant block reward.
+//! The consensus rules of a development network: the devnet's chain ID, a target that is
+//! fixed or adjusted, a constant base price and a constant block reward.
 
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::rules::{BasePriceRule, ConsensusRules};
+use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::StoredHeader;
 use starknet_pq_p2p::units::Target;
 
@@ -12,6 +13,7 @@ use crate::difficulty_adjustment::DifficultyAdjustment;
 /// What the peer protocol defers to on a devnet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DevnetRules {
+    pub chain_id: ChainId,
     /// The genesis block's target.
     pub start_target: Target,
     /// How the target follows the block times; `None` keeps every block at `start_target`.
@@ -22,6 +24,10 @@ pub struct DevnetRules {
 }
 
 impl ConsensusRules for DevnetRules {
+    fn chain_id(&self) -> ChainId {
+        self.chain_id
+    }
+
     fn next_target(
         &self,
         parent: &StoredHeader,

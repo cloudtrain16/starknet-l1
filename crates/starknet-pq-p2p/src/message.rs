@@ -6,8 +6,9 @@
 use crate::authorization_proof::{
     AuthorizationProof, MAX_AUTHORIZATION_PROOF_ENCODED_BYTES, MAX_AUTHORIZATION_PROOFS_PER_REPLY,
 };
-use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock};
+use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock, SealedHeader};
 use crate::hash::{BlockHash, TxHash};
+use crate::seal::Seal;
 use crate::transaction::{MAX_TRANSACTION_BYTES, Transaction};
 use crate::units::{NetworkId, ProtocolVersion, Work};
 use ledger_core::{Decode, DecodeError, Encode, Reader, decode_list, encode_list};
@@ -46,6 +47,9 @@ pub struct Handshake {
     /// Whether the sender wants transaction announcements: it keeps a transaction pool (a pool
     /// peer). Not a permission: any peer may send transactions.
     pub relay_txs: bool,
+    /// Whether the sender is a miner: it wants the block candidates of producers and answers
+    /// with seals (a miner peer).
+    pub seals_candidates: bool,
     /// The hash of the sender's best block.
     pub tip: BlockHash,
     /// Total work of the sender's chain up to `tip`, unverified until its headers are checked.
@@ -57,8 +61,18 @@ impl Encode for Handshake {
         self.version.encode_to(out);
         self.network.encode_to(out);
         out.push(u8::from(self.relay_txs));
+        out.push(u8::from(self.seals_candidates));
         self.tip.encode_to(out);
         self.work.encode_to(out);
+    }
+}
+
+/// Reads a flag named `type_name`: one byte, 0 or 1.
+fn decode_flag(reader: &mut Reader<'_>, type_name: &'static str) -> Result<bool, DecodeError> {
+    match reader.read_u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        tag => Err(DecodeError::UnknownTag { type_name, tag }),
     }
 }
 
@@ -67,18 +81,34 @@ impl Decode for Handshake {
         Ok(Self {
             version: ProtocolVersion::decode_from(reader)?,
             network: NetworkId::decode_from(reader)?,
-            relay_txs: match reader.read_u8()? {
-                0 => false,
-                1 => true,
-                tag => {
-                    return Err(DecodeError::UnknownTag {
-                        type_name: "Handshake.relay_txs",
-                        tag,
-                    });
-                }
-            },
+            relay_txs: decode_flag(reader, "Handshake.relay_txs")?,
+            seals_candidates: decode_flag(reader, "Handshake.seals_candidates")?,
             tip: BlockHash::decode_from(reader)?,
             work: Work::decode_from(reader)?,
+        })
+    }
+}
+
+/// A miner's answer to a `Candidate`: the proof of work it found for that block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateSeal {
+    /// The hash of the candidate header the seal is for.
+    pub block_hash: BlockHash,
+    pub seal: Box<Seal>,
+}
+
+impl Encode for CandidateSeal {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.block_hash.encode_to(out);
+        self.seal.encode_to(out);
+    }
+}
+
+impl Decode for CandidateSeal {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            block_hash: BlockHash::decode_from(reader)?,
+            seal: Box::new(Seal::decode_from(reader)?),
         })
     }
 }
@@ -214,8 +244,9 @@ pub enum Message {
     Txs(TxsReply),
     BlockAnnounce(RelayedBlock),
     GetHeaders(GetHeaders),
-    /// At most [`MAX_HEADERS_PER_MESSAGE`] headers, without their transaction-ID lists.
-    Headers(Vec<BlockHeader>),
+    /// At most [`MAX_HEADERS_PER_MESSAGE`] headers, each with its seal, without their
+    /// transaction-ID lists.
+    Headers(Vec<SealedHeader>),
     /// At most [`MAX_BLOCKS_PER_TX_IDS_REQUEST`] block hashes.
     GetBlockTxIds(Vec<BlockHash>),
     BlockTxIds(BlockTxIdsReply),
@@ -225,6 +256,11 @@ pub enum Message {
     /// At most [`MAX_AUTHORIZATION_PROOFS_PER_REPLY`] proofs, in chain order; empty from a node
     /// without a proof verifier.
     AuthorizationProofs(Vec<AuthorizationProof>),
+    /// The header of the block a producer wants sealed, sent to its miner peers only and
+    /// never relayed: it carries no work.
+    Candidate(BlockHeader),
+    /// Sent by a miner to the peer whose candidate it sealed, and to nobody else.
+    CandidateSeal(CandidateSeal),
 }
 
 impl Message {
@@ -239,6 +275,8 @@ impl Message {
     const BLOCK_TX_IDS_TAG: u8 = 8;
     const GET_AUTHORIZATION_PROOFS_TAG: u8 = 9;
     const AUTHORIZATION_PROOFS_TAG: u8 = 10;
+    const CANDIDATE_TAG: u8 = 11;
+    const CANDIDATE_SEAL_TAG: u8 = 12;
 
     /// The connection this message travels on.
     pub const fn channel(&self) -> Channel {
@@ -249,7 +287,7 @@ impl Message {
     }
 
     /// The names of the kinds of message, at each kind's [`Self::kind`].
-    pub const KIND_NAMES: [&'static str; 11] = [
+    pub const KIND_NAMES: [&'static str; 13] = [
         "Handshake",
         "TxAnnounce",
         "GetTxs",
@@ -261,6 +299,8 @@ impl Message {
         "BlockTxIds",
         "GetAuthorizationProofs",
         "AuthorizationProofs",
+        "Candidate",
+        "CandidateSeal",
     ];
 
     /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
@@ -277,6 +317,8 @@ impl Message {
             Self::BlockTxIds(_) => Self::BLOCK_TX_IDS_TAG,
             Self::GetAuthorizationProofs(_) => Self::GET_AUTHORIZATION_PROOFS_TAG,
             Self::AuthorizationProofs(_) => Self::AUTHORIZATION_PROOFS_TAG,
+            Self::Candidate(_) => Self::CANDIDATE_TAG,
+            Self::CandidateSeal(_) => Self::CANDIDATE_SEAL_TAG,
         }) as usize
     }
 
@@ -333,6 +375,14 @@ impl Encode for Message {
                 out.push(Self::AUTHORIZATION_PROOFS_TAG);
                 encode_list(proofs, out);
             }
+            Self::Candidate(header) => {
+                out.push(Self::CANDIDATE_TAG);
+                header.encode_to(out);
+            }
+            Self::CandidateSeal(candidate_seal) => {
+                out.push(Self::CANDIDATE_SEAL_TAG);
+                candidate_seal.encode_to(out);
+            }
         }
     }
 }
@@ -367,6 +417,8 @@ impl Decode for Message {
                 "AuthorizationProofs",
                 MAX_AUTHORIZATION_PROOFS_PER_REPLY,
             )?),
+            Self::CANDIDATE_TAG => Self::Candidate(BlockHeader::decode_from(reader)?),
+            Self::CANDIDATE_SEAL_TAG => Self::CandidateSeal(CandidateSeal::decode_from(reader)?),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Message",
@@ -380,9 +432,10 @@ impl Decode for Message {
 /// Longest encoded `Txs` reply, in bytes.
 pub const MAX_TXS_REPLY_BYTES: usize =
     1 + 4 + MAX_TX_IDS_PER_REQUEST * MAX_TRANSACTION_BYTES + 4 + MAX_TX_IDS_PER_REQUEST * 32;
-/// Longest encoded `Headers` reply, in bytes.
+/// Longest encoded `Headers` reply, in bytes: every seal at its largest, about 37 MB. A seal a
+/// simulated miner makes is under 250 bytes.
 pub const MAX_HEADERS_REPLY_BYTES: usize =
-    1 + 4 + MAX_HEADERS_PER_MESSAGE * BlockHeader::ENCODED_BYTES;
+    1 + 4 + MAX_HEADERS_PER_MESSAGE * SealedHeader::MAX_ENCODED_BYTES;
 /// Longest encoded `BlockTxIds` reply, in bytes.
 pub const MAX_BLOCK_TX_IDS_REPLY_BYTES: usize = 1
     + 4
@@ -391,13 +444,19 @@ pub const MAX_BLOCK_TX_IDS_REPLY_BYTES: usize = 1
     + MAX_BLOCKS_PER_TX_IDS_REQUEST * 32;
 /// Longest encoded `BlockAnnounce`, in bytes.
 pub const MAX_BLOCK_ANNOUNCE_BYTES: usize =
-    1 + BlockHeader::ENCODED_BYTES + 4 + MAX_TXS_PER_BLOCK_WIRE * 32;
+    1 + BlockHeader::ENCODED_BYTES + Seal::MAX_ENCODED_BYTES + 4 + MAX_TXS_PER_BLOCK_WIRE * 32;
+/// Encoded size of a `Candidate`, in bytes.
+pub const CANDIDATE_BYTES: usize = 1 + BlockHeader::ENCODED_BYTES;
+/// Longest encoded `CandidateSeal`, in bytes.
+pub const MAX_CANDIDATE_SEAL_BYTES: usize = 1 + 32 + Seal::MAX_ENCODED_BYTES;
 
 /// Longest encoded `AuthorizationProofs` reply, in bytes.
 pub const MAX_AUTHORIZATION_PROOFS_REPLY_BYTES: usize =
     1 + 4 + MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_ENCODED_BYTES;
 
 // Every message's worst case fits one frame.
+const _: () = assert!(CANDIDATE_BYTES <= MAX_MESSAGE_BYTES);
+const _: () = assert!(MAX_CANDIDATE_SEAL_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_TXS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_HEADERS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_TX_IDS_REPLY_BYTES <= MAX_MESSAGE_BYTES);

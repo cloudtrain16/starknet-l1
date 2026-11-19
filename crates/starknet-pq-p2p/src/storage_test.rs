@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
 use crate::authorization_proof::AuthorizationProof;
-use crate::block::test_support::header;
+use crate::block::test_support::{header, seal};
 use crate::transaction::test_support::{address, transaction};
 use crate::transaction::{Amount, Nonce};
 
@@ -69,15 +69,21 @@ fn blocks_reverse_index_and_status() {
         WriteOp::PutBlock {
             block_hash: hash_a,
             stored: block_a,
+            seal: Some(Box::new(seal(&block_a.header))),
             tx_ids: vec![first, second],
         },
         WriteOp::PutBlock {
             block_hash: hash_b,
             stored: block_b,
+            seal: None,
             tx_ids: vec![second],
         },
     ]);
     assert_eq!(storage.header(hash_a), Some(block_a));
+    // A seal is kept with its block; a block written without one, as genesis is, has none.
+    assert_eq!(storage.seal(hash_a), Some(seal(&block_a.header)));
+    assert_eq!(storage.seal(hash_b), None);
+    assert_eq!(storage.seal(BlockHash::from([9; 32])), None);
     assert_eq!(storage.block_txs(hash_a), Some(vec![first, second]));
     assert_eq!(storage.blocks_including(first), vec![hash_a]);
     let mut including = storage.blocks_including(second);

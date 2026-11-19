@@ -1,4 +1,4 @@
-//! Block templates (design §6): the header a producer puts proof of work on, and how its
+//! Block templates (design §6): the header a miner seals with proof of work, and how its
 //! transactions are chosen.
 
 use core::cmp::Reverse;
@@ -9,8 +9,8 @@ use crate::merkle::tx_list_root;
 use crate::storage::ChainTip;
 use crate::units::{Height, Target};
 
-/// The next block a producer mines: the header with `nonce` 0, and the transaction list the
-/// header's commitment covers.
+/// The next block a producer wants sealed: the header, and the transaction list the header's
+/// commitment covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     pub height: Height,
@@ -38,14 +38,13 @@ impl Template {
         })
     }
 
-    /// Whether `other` mines the same block up to the fields the search varies: everything
-    /// but `timestamp` and `nonce`.
+    /// Whether `other` is the same block up to its `timestamp`.
     pub fn same_block(&self, other: &Self) -> bool {
         self.tx_ids == other.tx_ids
             && Self::fixed_fields(&self.header) == Self::fixed_fields(&other.header)
     }
 
-    /// Whether `header` is this template with some nonce and timestamp.
+    /// Whether `header` is this template with some timestamp.
     pub fn produced(&self, header: &BlockHeader) -> bool {
         Self::fixed_fields(&self.header) == Self::fixed_fields(header)
     }
@@ -53,7 +52,6 @@ impl Template {
     fn fixed_fields(header: &BlockHeader) -> BlockHeader {
         BlockHeader {
             timestamp: 0,
-            nonce: 0,
             ..*header
         }
     }
@@ -150,7 +148,6 @@ pub fn build_template_with(
         reward_address: inputs.reward_address,
         timestamp: inputs.timestamp,
         difficulty_target: inputs.target,
-        nonce: 0,
     };
     Template {
         height: inputs.parent.height + 1,

@@ -12,6 +12,7 @@ use starknet_pq_p2p::hash::{Address, BlockHash, DomainTag, ledger_hash};
 use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::BasePriceRule;
+use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{NetworkId, ProtocolVersion, Target};
 use starknet_pq_p2p::waiting::WaitingLimits;
@@ -25,6 +26,9 @@ pub const FUNDED_KEY_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-ACCOUNT/v0");
 /// Domain tag of the digest of a network's genesis accounts in [`network_params`].
 pub const GENESIS_ACCOUNTS_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-GENESIS-ACCOUNTS/v0");
 
+/// The devnets' slot in a miner's aux Merkle tree ("SP"). No other merge-mined chain is known
+/// to use it.
+pub const CHAIN_ID: ChainId = ChainId(0x5350);
 pub const BASE_PRICE: u64 = 1;
 /// The reward minted per block, on top of the priority fees of its transactions.
 pub const BLOCK_REWARD: u128 = 1_000_000;
@@ -189,7 +193,6 @@ impl ChainParams {
             reward_address: reward_address(self.network.0),
             timestamp: GENESIS_TIMESTAMP,
             difficulty_target: self.target(),
-            nonce: 0,
         }
     }
 
@@ -226,6 +229,7 @@ impl ChainParams {
 
     pub const fn rules(&self) -> DevnetRules {
         DevnetRules {
+            chain_id: CHAIN_ID,
             start_target: self.target(),
             difficulty_adjustment: self.difficulty_adjustment(),
             base_price: BasePriceRule::constant(
@@ -247,8 +251,8 @@ impl ChainParams {
         NodeConfig {
             network: self.network,
             relay_txs,
-            min_version: ProtocolVersion::V1,
-            max_version: ProtocolVersion::V1,
+            min_version: ProtocolVersion::V3,
+            max_version: ProtocolVersion::V3,
             genesis: self.genesis(),
             genesis_accounts,
             signature_scheme: self.scheme,
@@ -279,6 +283,7 @@ impl ChainParams {
             invalid_cache_size: 1_024,
             known_inventory_size: 4_096,
             producer,
+            miner: None,
         }
     }
 
@@ -297,6 +302,15 @@ impl ChainParams {
 pub fn reward_address(producer_id: u64) -> Address {
     let mut bytes = [0; 32];
     bytes[24..].copy_from_slice(&producer_id.to_be_bytes());
+    Address::from(bytes)
+}
+
+/// The address the miner numbered `miner_id` puts in its seals: an `m` in the first byte, which
+/// no reward address has, and the id in the last eight bytes, big-endian.
+pub fn miner_address(miner_id: u64) -> Address {
+    let mut bytes = [0; 32];
+    bytes[0] = b'm';
+    bytes[24..].copy_from_slice(&miner_id.to_be_bytes());
     Address::from(bytes)
 }
 

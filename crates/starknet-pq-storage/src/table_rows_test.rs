@@ -15,7 +15,6 @@ fn stored_header(status: BlockStatus) -> StoredHeader {
             reward_address: Address::from([11; 32]),
             timestamp: 12,
             difficulty_target: Target(13),
-            nonce: 14,
         },
         height: Height(15),
         total_work: Work(u128::MAX - 16),

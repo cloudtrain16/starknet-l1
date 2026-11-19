@@ -31,7 +31,6 @@ impl Chain {
                 reward_address: Address::default(),
                 timestamp: GENESIS_TIMESTAMP,
                 difficulty_target: target,
-                nonce: 0,
             },
             height: Height::GENESIS,
             total_work: Work::ZERO,

@@ -8,6 +8,7 @@ use crate::authorization_proof::{
     ProofDefect, ProofRejected, STANDARD_PROOF_FORMAT, TxSender,
 };
 use crate::block::RelayedBlock;
+use crate::block::test_support::sealed;
 use crate::hash::BlockHash;
 use crate::message::{GetHeaders, Message, TxsReply};
 use crate::node::tests::{
@@ -98,7 +99,7 @@ fn proof_of(
 fn headers_from(node: &mut TestNode, id: u64, blocks: &[RelayedBlock]) -> (PeerId, Vec<Message>) {
     connect_with_work(node, id, true, Work(4));
     let source = PeerId(id);
-    let headers = blocks.iter().map(|block| block.header).collect();
+    let headers = blocks.iter().map(|block| sealed(block.header)).collect();
     node.handle_message(source, Message::Headers(headers), NOW);
     (source, messages_to(&node.drain_actions(), source))
 }
@@ -813,7 +814,10 @@ fn a_reply_that_opens_with_a_held_proof_still_extends_the_chain_with_the_rest() 
         NOW,
     );
     // The second serves all six blocks and answers its request with both proofs.
-    let headers = second_page.iter().map(|block| block.header).collect();
+    let headers = second_page
+        .iter()
+        .map(|block| sealed(block.header))
+        .collect();
     node.handle_message(second_peer, Message::Headers(headers), NOW);
     node.drain_actions();
     node.handle_message(
@@ -934,7 +938,7 @@ fn a_proof_of_a_branch_a_finished_sync_left_behind_is_dropped_before_the_next_re
     for nonce in 11..13 {
         branch.push(block_on(branch.last().unwrap().hash(), &[], nonce));
     }
-    let headers = branch.iter().map(|block| block.header).collect();
+    let headers = branch.iter().map(|block| sealed(block.header)).collect();
     node.handle_message(source, Message::Headers(headers), NOW);
     let proof = proof_of(genesis, &branch, &[], &[]);
     node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
@@ -948,8 +952,8 @@ fn a_proof_of_a_branch_a_finished_sync_left_behind_is_dropped_before_the_next_re
     );
     // A heavier peer's next page asks from genesis, not from the branch's end.
     connect_with_work(&mut node, 2, true, Work(5));
-    let mut longer: Vec<_> = main.iter().map(|block| block.header).collect();
-    longer.push(block_on(main[2].hash(), &[], 4).header);
+    let mut longer: Vec<_> = main.iter().map(|block| sealed(block.header)).collect();
+    longer.push(sealed(block_on(main[2].hash(), &[], 4).header));
     node.handle_message(PeerId(2), Message::Headers(longer), NOW);
     assert_eq!(
         proof_requests(messages_to(&node.drain_actions(), PeerId(2))),

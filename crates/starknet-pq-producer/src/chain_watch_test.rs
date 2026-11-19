@@ -22,7 +22,6 @@ impl Headers {
             reward_address: Address::default(),
             timestamp: 1,
             difficulty_target: Target::EASIEST,
-            nonce: 0,
         };
         let mut headers = HashMap::new();
         headers.insert(
@@ -51,9 +50,9 @@ impl Headers {
             reward_address: Address::from([producer; 32]),
             gas,
             timestamp,
-            // Every added block gets a nonce of its own, so that two children of one parent
-            // with the same producer and gas are two blocks.
-            nonce: u64::try_from(self.0.len()).unwrap(),
+            // Every added block gets a transaction-list commitment of its own, so that two
+            // children of one parent with the same producer and gas are two blocks.
+            tx_list_commitment: Digest([u8::try_from(self.0.len()).unwrap(); 32]),
             ..parent_stored.header
         };
         let hash = header.hash();

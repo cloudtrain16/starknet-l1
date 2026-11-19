@@ -1,6 +1,7 @@
 use super::test_support::rules;
 use super::*;
 use crate::block::test_support::header;
+use crate::seal::ChainId;
 use crate::storage::BlockStatus;
 use crate::units::{Height, Work};
 
@@ -206,12 +207,10 @@ fn the_reward_is_constant() {
 }
 
 #[test]
-fn default_pow_hash_is_the_domain_separated_header_hash() {
-    let rules = rules();
-    let block = header(BlockHash::default(), 3);
-    assert_eq!(
-        rules.pow_hash(&block),
-        ledger_hash(POW_TAG, &[&block.encode()])
-    );
-    assert_ne!(rules.pow_hash(&block), block.hash().0);
+fn fixed_target_rules_name_their_chain() {
+    let rules = FixedTargetRules {
+        chain_id: ChainId(7),
+        ..rules()
+    };
+    assert_eq!(rules.chain_id(), ChainId(7));
 }

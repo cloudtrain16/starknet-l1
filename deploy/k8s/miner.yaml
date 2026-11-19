@@ -1,0 +1,98 @@
+# The miner: a pod that follows the chain, takes the block candidates of every producer and
+# seals one at a time with proof of work. It is the only pod that hashes: without it the
+# producers make no blocks. More replicas are more miners (miner-0, miner-1, …), each with its
+# own address in the seals and its own draws; the difficulty adjustment takes their hash rate in
+# at the next period.
+apiVersion: v1
+kind: Service
+metadata:
+  name: miner
+spec:
+  clusterIP: None
+  selector:
+    app: spq-miner
+  ports:
+    - name: p2p
+      port: 9000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: miner
+spec:
+  serviceName: miner
+  replicas: 1
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: spq-miner
+  template:
+    metadata:
+      labels:
+        app: spq-miner
+      # For a Prometheus that finds its targets by annotation. Google Managed Prometheus
+      # does not read these: it takes pod-monitoring.yaml.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      # The volumes are pd-balanced Persistent Disks, from the default storage class
+      # (standard-rwo), which N4 machines cannot attach; GKE clusters may have N4 node pools.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/machine-family
+                    operator: NotIn
+                    values: [n4]
+      containers:
+        - name: miner
+          image: spq-devnet
+          env:
+            - name: ROLE
+              value: miner
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+            # Keep equal to METRICS_PORT in config.yaml.
+            - name: metrics
+              containerPort: 9464
+          resources:
+            # Sealing keeps one core busy; the rest is for the network and for validating the
+            # chain. With less than a full core for the hashing the blocks come slower until
+            # the difficulty follows. Not measured on a cluster.
+            requests:
+              cpu: "2"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi

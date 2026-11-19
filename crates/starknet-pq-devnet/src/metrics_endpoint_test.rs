@@ -5,6 +5,7 @@ use starknet_pq_producer::runner::Status;
 use starknet_pq_wallet::wallet::{INCLUSION_BOUNDS_MS, SIGNING_BOUNDS_MS, WalletStats};
 
 use super::*;
+use crate::devnet_producer::MinerStatus;
 
 fn tip() -> BlockHash {
     let mut bytes = [0xff; 32];
@@ -37,15 +38,14 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
                 tip: tip(),
                 num_peers: 3,
                 pool_size: 4,
-                blocks_found: 11,
                 own_in_chain: 10,
                 num_reorgs: 2,
                 max_reorg_depth: 5,
                 blocks_with_txs: 21,
                 txs_pooled: 59,
-                hashes: 123_456_789,
             },
             wallet,
+            miner: None,
         },
         node: NodeMetrics {
             signatures_verified: 61,
@@ -129,6 +129,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (0, 0),
         (0, 0),
+        (0, 0),
+        (0, 0),
     ];
     let bytes = [
         (0, 0),
@@ -136,6 +138,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (160_000, 168_000),
         (6_000, 6_200),
+        (0, 0),
+        (0, 0),
         (0, 0),
         (0, 0),
         (0, 0),
@@ -207,7 +211,6 @@ fn tip_header() -> BlockHeader {
         timestamp: 1_794_753_000,
         // 300 million expected hashes: four times where the chain started.
         difficulty_target: Target(u128::MAX / 300_000_000),
-        nonce: 0,
     }
 }
 
@@ -245,8 +248,10 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
         "spq_chain_reorgs_total 2",
         "spq_chain_blocks_dropped_total 14",
         "spq_chain_reorg_max_depth 5",
-        "spq_miner_blocks_found_total 11",
-        "spq_miner_hashes_total 123456789",
+        "spq_miner_seals_sent_total 0",
+        "spq_miner_seals_stale_total 0",
+        "spq_miner_jobs_started_total 0",
+        "spq_miner_hashes_total 0",
         "spq_peers 3",
         "spq_pool_txs 4",
         "spq_waiting_txs 13",
@@ -286,6 +291,32 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
     .to_vec();
     expected.extend(message_samples());
     assert_eq!(samples(&exposition), expected);
+}
+
+#[test]
+fn a_miner_exposes_its_seals_its_jobs_and_its_hashes() {
+    let mut snapshot = snapshot(None, Some(tip_header()));
+    snapshot.status.miner = Some(MinerStatus {
+        seals_sent: 11,
+        seals_stale: 17,
+        jobs_started: 19,
+        hashes: 123_456_789,
+    });
+    let exposition = render(&info(Role::Miner), &snapshot);
+    let samples = samples(&exposition);
+    for expected in [
+        "spq_info{network=\"7\",scheme=\"SLH-BLAKE2s-128s\",role=\"miner\"} 1",
+        "spq_miner_seals_sent_total 11",
+        "spq_miner_seals_stale_total 17",
+        "spq_miner_jobs_started_total 19",
+        "spq_miner_hashes_total 123456789",
+    ] {
+        assert!(samples.contains(&expected), "{expected} in {samples:?}");
+    }
+    assert_eq!(
+        snapshot.status.to_string().rsplit_once(" | ").unwrap().1,
+        "miner: sealed=11 stale=17 jobs=19 hashes=123456789"
+    );
 }
 
 #[test]
@@ -364,9 +395,9 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 26 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet, and
+    // 28 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet, and
     // 3 of authorization proofs.
-    assert_eq!(num_metrics, 26 + 8 + 9 + 2 + 3);
+    assert_eq!(num_metrics, 28 + 8 + 9 + 2 + 3);
 }
 
 #[test]
@@ -435,6 +466,7 @@ fn a_wallet_adds_its_figures_and_a_missing_tip_header_drops_its_three() {
 #[test]
 fn roles_are_named_in_the_info_metric() {
     assert_eq!(Role::Producer.name(), "producer");
+    assert_eq!(Role::Miner.name(), "miner");
     assert_eq!(Role::Relay.name(), "relay");
     assert_eq!(Role::Wallet.name(), "wallet");
 }

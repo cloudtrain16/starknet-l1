@@ -73,10 +73,11 @@ spec:
             - name: metrics
               containerPort: 9464
           resources:
-            # Mining keeps one core busy; the rest is for the network and validation. Without
-            # a full core per producer the hash rates differ and so does who mines.
+            # A producer does no proof of work (the miner does): the core is for the network,
+            # signature verification and execution. Not measured on a cluster since the miner
+            # took the hashing over; with it a producer asked for 2.
             requests:
-              cpu: "2"
+              cpu: "1"
               memory: 512Mi
             limits:
               memory: 2Gi

@@ -18,15 +18,20 @@ use crate::devnet_producer::DevnetConfig;
 use crate::fake_payments::MIN_PAYMENT_INTERVAL;
 
 /// Expected hashes per block at the start when `--difficulty` is not given: about 10 seconds
-/// for three producers of 2.5 million hashes per second each (one optimized thread on a 2026
-/// laptop).
-pub const DEFAULT_DIFFICULTY: u64 = 75_000_000;
+/// for one miner of 9 million SHA-256d hashes per second (one optimized thread, measured on
+/// 2026-11-19). Producers do not hash, so their number does not count.
+pub const DEFAULT_DIFFICULTY: u64 = 90_000_000;
 pub const DEFAULT_NETWORK: NetworkId = NetworkId(1);
 /// Hash-based, like the rest of the design.
 pub const DEFAULT_SCHEME: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 pub const DEFAULT_SEED: u64 = 2026;
 pub const DEFAULT_STATUS_SECS: u64 = 5;
 pub const MAX_STATUS_SECS: u64 = 3_600;
+pub const DEFAULT_MINER_ID: u64 = 1;
+/// Half the default block interval: a miner changes candidate about once more per block than
+/// the candidates themselves make it.
+pub const DEFAULT_JOB_REFRESH_SECS: u64 = 5;
+pub const MAX_JOB_REFRESH_SECS: u64 = 3_600;
 
 /// Payments a wallet sends per block interval when `--txs-per-block` is not given.
 pub const DEFAULT_WALLET_TXS_PER_BLOCK: u64 = 5;
@@ -42,13 +47,24 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--difficulty N] [--fixed-difficulty] [--scheme NAME] [--network N]
                       [--funded-accounts N] [--metrics-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose]
+       spq-devnet miner [--listen ADDR] [--peer ADDR]... [--miner N] [--job-refresh-secs N]
+                      [--seed N] [--data-dir DIR] [--block-interval-secs N] [--difficulty N]
+                      [--fixed-difficulty] [--scheme NAME] [--network N] [--funded-accounts N]
+                      [--metrics-listen ADDR] [--status-secs N] [--run-secs N] [--verbose]
 
 `run` runs one block producer of a StarknetPQ development network: the real producer (relay,
-sync, templates, mining, signature verification, execution) with the devnet's parameters.
+sync, templates, signature verification, execution) with the devnet's parameters. A producer
+does no proof of work: it sends its block candidates to the miners it is connected to, and has
+a block once one of them sends back a seal. A network without a miner makes no blocks.
 
-`wallet` runs the network's wallet: a node that follows the chain without mining, holds the
-keys of the accounts the genesis state funds, sends signed payments between them to the
-producers it is connected to, and tracks their balances and nonces. Run one per network.
+`miner` runs a miner: a node that follows the chain, takes the block candidates of the
+producers it is connected to, and seals one of them at a time, drawn at random, with SHA-256d
+work on a simulated Bitcoin block header. It is paid nothing. Connect it to every producer:
+candidates are not relayed.
+
+`wallet` runs the network's wallet: a node that follows the chain without producing blocks,
+holds the keys of the accounts the genesis state funds, sends signed payments between them to
+the producers it is connected to, and tracks their balances and nonces. Run one per network.
 
 Every process of a network must be started with the same --network, --block-interval-secs,
 --difficulty, --fixed-difficulty, --scheme and --funded-accounts.
@@ -58,15 +74,20 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --peer ADDR           a peer to dial, as ip:port or as host:port (a name is resolved again
                         every few seconds, so a peer whose address changes is found again);
                         repeatable. A peer that is not up yet is dialed again until it is
-  --producer N          (run) mine, with the reward address made from N (1 or more); without
-                        it the process only relays
+  --producer N          (run) produce blocks, with the reward address made from N (1 or more);
+                        without it the process only relays
+  --miner N             (miner) the miner's number, which the address in its seals is made from
+                        (1 or more, default 1)
+  --job-refresh-secs N  (miner) seconds after which the candidate to seal is drawn again while
+                        the candidates stand, 1 to 3600 (default 5)
   --txs-per-block N     (wallet) payments to send per block interval, 1 to 1024 (default 5),
                         spread evenly over it and at most 6000 a minute. A block holds at
                         most one payment per funded account, and about 565 by its gas
   --split-accounts      (wallet) announce each account's payments to one producer only, the
                         accounts dealt out over the connected producers; the other producers
                         learn them from that one. Without it, to all connected producers
-  --seed N              (wallet) seed of the fabricated payments (default 2026)
+  --seed N              (wallet) seed of the fabricated payments; (miner) seed of the draws
+                        (default 2026)
   --data-dir DIR        keep the chain, the state and the pool in DIR and continue from them
                         on the next run; without it they are in memory and every run starts
                         from genesis. One directory per process
@@ -74,9 +95,9 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
                         the block interval, 1 to 86400 (default 10). Every 60 blocks the
                         difficulty is set again from the time they took, so as to hold it,
                         and the timeouts are multiples of it
-  --difficulty N        expected hashes per block at the start, 1 or more (default 75000000).
-                        The adjustment corrects it; a value near producers x hash rate x
-                        block interval starts at the right pace
+  --difficulty N        expected hashes per block at the start, 1 or more (default 90000000).
+                        The adjustment corrects it; a value near miners x hash rate x block
+                        interval starts at the right pace
   --fixed-difficulty    keep the difficulty at --difficulty: no adjustment. The block interval
                         is then what the hash rate gives, and --block-interval-secs should
                         be set to it
@@ -95,7 +116,7 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Run a block producer, or a wallet.
+    /// Run a block producer, a miner or a wallet.
     Run(Box<DevnetConfig>),
     /// Print the usage text.
     Help,
@@ -188,6 +209,8 @@ pub fn default_config() -> DevnetConfig {
         },
         relay_txs: true,
         producer_id: None,
+        miner_id: None,
+        job_refresh: Duration::from_secs(DEFAULT_JOB_REFRESH_SECS),
         payment_interval: None,
         split_accounts: false,
         seed: DEFAULT_SEED,
@@ -217,16 +240,21 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
     let Some((command, flags)) = args.split_first() else {
         return Err(CliError::MissingCommand);
     };
-    let wallet = match command.as_str() {
-        "run" => false,
-        "wallet" => true,
+    let process = match command.as_str() {
+        "run" => Process::Producer,
+        "wallet" => Process::Wallet,
+        "miner" => Process::Miner,
         "help" | "--help" | "-h" => return Ok(Command::Help),
         other => return Err(CliError::UnknownCommand(other.to_string())),
     };
+    let (wallet, miner) = (process == Process::Wallet, process == Process::Miner);
     let mut config = default_config();
-    if wallet {
-        // A wallet's node does not keep a pool of other people's transactions.
+    if wallet || miner {
+        // Neither a wallet's node nor a miner's keeps a pool of other people's transactions.
         config.relay_txs = false;
+    }
+    if miner {
+        config.miner_id = Some(DEFAULT_MINER_ID);
     }
     let mut txs_per_block = DEFAULT_WALLET_TXS_PER_BLOCK;
     let mut flags = flags.iter();
@@ -251,7 +279,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         let run_flag = match flag.as_str() {
             "--listen" => RunFlag::Listen,
             "--peer" => RunFlag::Peer,
-            "--producer" if !wallet => RunFlag::Producer,
+            "--producer" if process == Process::Producer => RunFlag::Producer,
+            "--miner" if miner => RunFlag::Miner,
+            "--job-refresh-secs" if miner => RunFlag::JobRefreshSecs,
             "--data-dir" => RunFlag::DataDir,
             "--difficulty" => RunFlag::Difficulty,
             "--scheme" => RunFlag::Scheme,
@@ -259,7 +289,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--network" => RunFlag::Network,
             "--funded-accounts" => RunFlag::FundedAccounts,
             "--block-interval-secs" => RunFlag::BlockIntervalSecs,
-            "--seed" if wallet => RunFlag::Seed,
+            "--seed" if wallet || miner => RunFlag::Seed,
             "--metrics-listen" => RunFlag::MetricsListen,
             "--status-secs" => RunFlag::StatusSecs,
             "--run-secs" => RunFlag::RunSecs,
@@ -277,6 +307,11 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             },
             RunFlag::Producer => {
                 config.producer_id = Some(parse_in_range(flag, value, 1, u64::MAX)?)
+            }
+            RunFlag::Miner => config.miner_id = Some(parse_in_range(flag, value, 1, u64::MAX)?),
+            RunFlag::JobRefreshSecs => {
+                config.job_refresh =
+                    Duration::from_secs(parse_in_range(flag, value, 1, MAX_JOB_REFRESH_SECS)?);
             }
             RunFlag::DataDir => config.data_dir = Some(PathBuf::from(value)),
             RunFlag::Difficulty => {
@@ -336,11 +371,21 @@ pub fn payment_interval(txs_per_block: u64, block_interval_secs: u64) -> Duratio
         .max(MIN_PAYMENT_INTERVAL)
 }
 
-/// The flags `run` and `wallet` take with a value.
+/// What a command runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Process {
+    Producer,
+    Wallet,
+    Miner,
+}
+
+/// The flags the commands take with a value.
 enum RunFlag {
     Listen,
     Peer,
     Producer,
+    Miner,
+    JobRefreshSecs,
     DataDir,
     Difficulty,
     Scheme,

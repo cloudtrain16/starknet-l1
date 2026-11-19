@@ -18,6 +18,7 @@ pub use ledger_core::AccountRecord;
 use crate::authorization_proof::AuthorizationProof;
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
+use crate::seal::Seal;
 use crate::transaction::Transaction;
 use crate::units::{Height, Work};
 
@@ -83,11 +84,13 @@ pub enum WriteOp {
     DeletePoolMember {
         tx_id: TxHash,
     },
-    /// A block that passed stateless validation: `headers`, `block_txs` and the `tx_blocks`
-    /// reverse index.
+    /// A block that passed stateless validation: `headers`, `seals`, `block_txs` and the
+    /// `tx_blocks` reverse index.
     PutBlock {
         block_hash: BlockHash,
         stored: StoredHeader,
+        /// The block's proof of work; `None` for genesis alone, which has none.
+        seal: Option<Box<Seal>>,
         tx_ids: Vec<TxHash>,
     },
     /// `headers[block_hash].status = status` (design §5.3 E8).
@@ -166,6 +169,9 @@ pub trait Storage {
 
     fn header(&self, block_hash: BlockHash) -> Option<StoredHeader>;
 
+    /// The seal a stored block was written with; `None` for genesis and for a block not stored.
+    fn seal(&self, block_hash: BlockHash) -> Option<Seal>;
+
     /// Every stored block, current chain and side chains, in no particular order.
     fn headers(&self) -> Vec<(BlockHash, StoredHeader)>;
 
@@ -205,6 +211,7 @@ pub struct MemoryStorage {
     authorization_proofs: HashMap<BlockHash, AuthorizationProof>,
     pool_members: HashMap<TxHash, u64>,
     headers: HashMap<BlockHash, StoredHeader>,
+    seals: HashMap<BlockHash, Seal>,
     block_txs: HashMap<BlockHash, Vec<TxHash>>,
     tx_blocks: HashMap<TxHash, HashSet<BlockHash>>,
     main_chain: BTreeMap<Height, BlockHash>,
@@ -262,12 +269,16 @@ impl Storage for MemoryStorage {
                 WriteOp::PutBlock {
                     block_hash,
                     stored,
+                    seal,
                     tx_ids,
                 } => {
                     for tx_id in &tx_ids {
                         self.tx_blocks.entry(*tx_id).or_default().insert(block_hash);
                     }
                     self.headers.insert(block_hash, stored);
+                    if let Some(seal) = seal {
+                        self.seals.insert(block_hash, *seal);
+                    }
                     self.block_txs.insert(block_hash, tx_ids);
                 }
                 WriteOp::SetBlockStatus { block_hash, status } => {
@@ -334,6 +345,10 @@ impl Storage for MemoryStorage {
 
     fn header(&self, block_hash: BlockHash) -> Option<StoredHeader> {
         self.headers.get(&block_hash).copied()
+    }
+
+    fn seal(&self, block_hash: BlockHash) -> Option<Seal> {
+        self.seals.get(&block_hash).cloned()
     }
 
     fn headers(&self) -> Vec<(BlockHash, StoredHeader)> {

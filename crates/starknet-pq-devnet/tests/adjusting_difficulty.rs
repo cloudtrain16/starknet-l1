@@ -47,6 +47,8 @@ fn config(params: ChainParams, peers: Vec<SocketAddr>, producer_id: Option<u64>)
         params,
         relay_txs: true,
         producer_id,
+        miner_id: None,
+        job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
         seed: 1,
@@ -143,6 +145,11 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
         ..config(PARAMS, vec![], Some(1))
     };
     let producer = launch(&producer_config).await.unwrap();
+    // The miner checks every candidate's target under the same rule before it seals it.
+    let miner_config = |producer_addr| producer_config.miner_of_network(1, vec![producer_addr]);
+    let miner = launch(&miner_config(producer.handle().local_addr().unwrap()))
+        .await
+        .unwrap();
     wait_for("four periods", || async {
         height(&producer).await >= TARGET_HEIGHT
     })
@@ -199,9 +206,11 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     // Stopped and started again, the producer continues its chain from its data directory:
     // the headers the rule reads are the stored ones. It mines on until the difficulty has
     // caught up with it and an adjustment follows the time a period really took.
+    miner.shutdown().await;
     producer.shutdown().await;
     let producer = launch(&producer_config).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
+    let miner = launch(&miner_config(producer_addr)).await.unwrap();
     let stored_tip = producer.handle().tip().await.unwrap();
     assert!(stored_tip.height >= TARGET_HEIGHT);
     assert_eq!(
@@ -281,5 +290,6 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
 
     fixed.shutdown().await;
     joiner.shutdown().await;
+    miner.shutdown().await;
     producer.shutdown().await;
 }

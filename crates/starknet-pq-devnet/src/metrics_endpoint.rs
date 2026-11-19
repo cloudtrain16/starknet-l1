@@ -36,9 +36,11 @@ const HEAD_END: &[u8] = b"\r\n\r\n";
 /// What the process is in its network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Mines blocks.
+    /// Produces blocks.
     Producer,
-    /// Relays and validates without mining.
+    /// Seals the block candidates of producers.
+    Miner,
+    /// Relays and validates without producing blocks.
     Relay,
     /// Follows the chain and sends payments.
     Wallet,
@@ -51,6 +53,7 @@ impl Role {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Producer => "producer",
+            Self::Miner => "miner",
             Self::Relay => "relay",
             Self::Wallet => "wallet",
             Self::Prover => "prover",
@@ -321,15 +324,28 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         status.max_reorg_depth,
     );
 
+    // Zero on a process that is not a miner.
+    let miner = snapshot.status.miner;
     out.counter(
-        "spq_miner_blocks_found_total",
-        "Own blocks the producer accepted.",
-        status.blocks_found,
+        "spq_miner_seals_sent_total",
+        "Seals a miner found and sent to the producer whose block candidate they seal.",
+        miner.map_or(0, |miner| miner.seals_sent),
+    );
+    out.counter(
+        "spq_miner_seals_stale_total",
+        "Seals a miner found after the candidate was gone: the tip changed, or its producer \
+         replaced it or left.",
+        miner.map_or(0, |miner| miner.seals_stale),
+    );
+    out.counter(
+        "spq_miner_jobs_started_total",
+        "Times a miner drew a block candidate to seal.",
+        miner.map_or(0, |miner| miner.jobs_started),
     );
     out.counter(
         "spq_miner_hashes_total",
-        "Proof-of-work hashes computed.",
-        status.hashes,
+        "Proof-of-work hashes a miner computed.",
+        miner.map_or(0, |miner| miner.hashes),
     );
 
     out.gauge("spq_peers", "Connected peers.", status.num_peers);

@@ -22,13 +22,14 @@ use core::fmt;
 use std::net::IpAddr;
 use std::path::Path;
 
-use ledger_core::encoding::{DecodeError, Encode, Reader, decode_exact};
+use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
 use ledger_core::{AccountRecord, Transaction};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
 use starknet_pq_p2p::authorization_proof::AuthorizationProof;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
+use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{BlockUndo, ChainTip, Storage, StoredHeader, WriteOp};
 use starknet_pq_p2p::units::Height;
 use tracing::error;
@@ -44,6 +45,8 @@ type HashKey = &'static [u8; 32];
 const TXS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("txs");
 const POOL_MEMBERS: TableDefinition<HashKey, u64> = TableDefinition::new("pool_members");
 const HEADERS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("headers");
+/// A block's seal, in its protocol encoding. Genesis has no row.
+const SEALS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("seals");
 const BLOCK_TXS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_txs");
 const TX_BLOCKS: MultimapTableDefinition<HashKey, HashKey> =
     MultimapTableDefinition::new("tx_blocks");
@@ -63,7 +66,7 @@ const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-pub const FORMAT_VERSION: u64 = 2;
+pub const FORMAT_VERSION: u64 = 3;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]
@@ -160,6 +163,7 @@ impl RedbStorage {
             transaction.open_table(TXS)?;
             transaction.open_table(POOL_MEMBERS)?;
             transaction.open_table(HEADERS)?;
+            transaction.open_table(SEALS)?;
             transaction.open_table(BLOCK_TXS)?;
             transaction.open_multimap_table(TX_BLOCKS)?;
             transaction.open_table(MAIN_CHAIN)?;
@@ -197,6 +201,7 @@ impl RedbStorage {
             let mut txs = transaction.open_table(TXS)?;
             let mut pool_members = transaction.open_table(POOL_MEMBERS)?;
             let mut headers = transaction.open_table(HEADERS)?;
+            let mut seals = transaction.open_table(SEALS)?;
             let mut block_txs = transaction.open_table(BLOCK_TXS)?;
             let mut tx_blocks = transaction.open_multimap_table(TX_BLOCKS)?;
             let mut main_chain = transaction.open_table(MAIN_CHAIN)?;
@@ -231,10 +236,14 @@ impl RedbStorage {
                     WriteOp::PutBlock {
                         block_hash,
                         stored,
+                        seal,
                         tx_ids,
                     } => {
                         for tx_id in &tx_ids {
                             tx_blocks.insert(tx_id.as_bytes(), block_hash.as_bytes())?;
+                        }
+                        if let Some(seal) = seal {
+                            seals.insert(block_hash.as_bytes(), seal.encode().as_slice())?;
                         }
                         headers.insert(
                             block_hash.as_bytes(),
@@ -512,6 +521,10 @@ impl Storage for RedbStorage {
             block_hash.as_bytes(),
             decode_stored_header,
         )
+    }
+
+    fn seal(&self, block_hash: BlockHash) -> Option<Seal> {
+        self.row(SEALS, "seals", block_hash.as_bytes(), Seal::decode_from)
     }
 
     fn headers(&self) -> Vec<(BlockHash, StoredHeader)> {

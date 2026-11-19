@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Runs a development network of block producers on localhost: N producers (default 3), a
-# wallet that sends signed payments to the first WALLET_PEERS of them (the others learn the
-# transactions from those), and after a minute a late joiner that only relays.
+# Runs a development network of block producers on localhost: N producers (default 3), MINERS
+# miners that each dial every producer and seal their block candidates, a wallet that sends
+# signed payments to the first WALLET_PEERS of the producers (the others learn the transactions
+# from those), and after a minute a late joiner that only relays.
 # With PROVER=1 also a prover (`spq-prover prove`, design section 8.7), and the late joiner is
 # a node that syncs from the prover alone with its proofs (`spq-prover sync`), so that it takes
 # the proven ranges without verifying their signatures; it keeps its chain in memory, even with
 # DATA_DIR, so every run syncs it from genesis.
-# Each producer logs to devnet-logs/producer-<i>.log, the wallet to devnet-logs/wallet.log and
-# the prover to devnet-logs/prover.log (status lines and logs together).
+# Each producer logs to devnet-logs/producer-<i>.log, each miner to devnet-logs/miner-<i>.log,
+# the wallet to devnet-logs/wallet.log and the prover to devnet-logs/prover.log (status lines
+# and logs together).
 #
 #   scripts/devnet.sh [N]
 #
 # Environment: BLOCK_INTERVAL_SECS (the block interval the difficulty is adjusted to, default
-# 10), DIFFICULTY (expected hashes per block at the start, default 75000000), BASE_PORT (default
+# 10), DIFFICULTY (expected hashes per block at the start, default 90000000 for one miner; the
+# adjustment corrects it for more), MINERS (default 1; 0 makes no blocks), BASE_PORT (default
 # 9000), RUN_SECS (0 = until this script is interrupted, default 0), LATE_JOINER_AFTER_SECS
 # (default 60, 0 for none), TXS_PER_BLOCK (payments the wallet sends per block interval,
 # default 5, 0 for no wallet), WALLET_PEERS (producers the wallet connects to, default 1), SPLIT_ACCOUNTS (1: the
@@ -35,7 +38,8 @@
 set -euo pipefail
 
 count=${1:-3}
-difficulty=${DIFFICULTY:-75000000}
+difficulty=${DIFFICULTY:-90000000}
+miner_count=${MINERS:-1}
 base_port=${BASE_PORT:-9000}
 run_secs=${RUN_SECS:-0}
 prover=${PROVER:-0}
@@ -101,6 +105,22 @@ for ((i = 0; i < count; i++)); do
         peers+=(--peer "127.0.0.1:$((base_port + i - 1))")
     fi
     start_node "$i" "$((i + 1))" ${peers[@]+"${peers[@]}"}
+done
+
+for ((i = 0; i < miner_count; i++)); do
+    miner_args=(miner --listen "127.0.0.1:$((base_port + 80 + i))" --network "$network" \
+        --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
+        --run-secs "$run_secs" --miner "$((i + 1))" --seed "$((2026 + i))")
+    # Candidates are not relayed: a miner dials every producer.
+    for ((j = 0; j < count; j++)); do
+        miner_args+=(--peer "127.0.0.1:$((base_port + j))")
+    done
+    if [ -n "$data_dir" ]; then
+        miner_args+=(--data-dir "$data_dir/miner-$i")
+    fi
+    "$node_bin" "${miner_args[@]}" >"devnet-logs/miner-$i.log" 2>&1 &
+    pids+=($!)
+    echo "miner-$i: pid ${pids[-1]} on 127.0.0.1:$((base_port + 80 + i)), sealing for $count producer(s)"
 done
 
 if [ "$txs_per_block" -gt 0 ]; then

@@ -78,7 +78,6 @@ fn template_header_fields_come_from_inputs() {
     assert_eq!(header.reward_address, Address::from([5; 32]));
     assert_eq!(header.timestamp, 1_700_000_123);
     assert_eq!(header.difficulty_target, Target(99));
-    assert_eq!(header.nonce, 0);
     let empty = build_template(inputs(), vec![], 0);
     assert_eq!(empty.header.gas, 0);
     assert_eq!(empty.header.tx_list_commitment, tx_list_root(&[]));
@@ -129,7 +128,6 @@ fn same_block_and_produced_ignore_timestamp_and_nonce() {
     let other = build_template(inputs(), ids(&[2]), 30);
     assert!(!template.same_block(&other));
     let mined = BlockHeader {
-        nonce: 77,
         timestamp: 5,
         ..template.header
     };

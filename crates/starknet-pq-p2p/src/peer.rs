@@ -1,11 +1,13 @@
 //! What the node remembers about each connected peer, and the transaction requests in flight
 //! (design §5.2: `in_flight`, `known_inventory`; §3.5: per-peer sync state).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 
+use crate::block::BlockHeader;
 use crate::hash::{BlockHash, Digest};
 use crate::recent::RecentSet;
+use crate::seal::Seal;
 use crate::storage::StoredHeader;
 use crate::units::{PeerId, ProtocolVersion, Work};
 
@@ -24,6 +26,12 @@ pub struct Peer {
     /// Whether the peer wants transaction announcements (a pool peer). Set by its `Handshake`;
     /// `None` until then.
     pub relay_txs: Option<bool>,
+    /// Whether the peer is a miner: it is sent this node's block candidates. Set by its
+    /// `Handshake`.
+    pub seals_candidates: bool,
+    /// The newest block candidate the peer sent that extends this node's tip. Kept only by a
+    /// miner.
+    pub candidate: Option<BlockHeader>,
     /// The protocol version agreed with the peer.
     pub version: Option<ProtocolVersion>,
     pub claimed_tip: Option<BlockHash>,
@@ -50,6 +58,9 @@ pub struct Peer {
     pub header_queue: VecDeque<StoredHeader>,
     /// Headers whose transaction-ID lists were requested with `GetBlockTxIds`, in chain order.
     pub tx_ids_in_flight: VecDeque<StoredHeader>,
+    /// The seals of the headers in `header_queue` and `tx_ids_in_flight`, by block hash: a
+    /// queued header becomes a block with the seal it came with.
+    pub queued_seals: HashMap<BlockHash, Seal>,
     /// Seconds since the Unix epoch by which the `GetBlockTxIds` in flight must be answered.
     /// Read only while `tx_ids_in_flight` is not empty.
     pub tx_ids_deadline: u64,
@@ -66,6 +77,8 @@ impl Peer {
             ip,
             direction,
             relay_txs: None,
+            seals_candidates: false,
+            candidate: None,
             version: None,
             claimed_tip: None,
             claimed_work: Work::ZERO,
@@ -78,6 +91,7 @@ impl Peer {
             last_header: None,
             header_queue: VecDeque::new(),
             tx_ids_in_flight: VecDeque::new(),
+            queued_seals: HashMap::new(),
             tx_ids_deadline: 0,
             sync_queue: VecDeque::new(),
             sync_in_flight: BTreeSet::new(),
@@ -96,7 +110,7 @@ impl Peer {
     }
 
     /// Whether the peer owes a `Headers` or a `BlockTxIds` reply whose deadline is `now` or
-    /// earlier. A node waits for these replies before it mines again, so a peer must not be
+    /// earlier. A node waits for these replies before it produces blocks again, so a peer must not be
     /// able to withhold one forever.
     pub fn is_sync_reply_overdue(&self, now: u64) -> bool {
         (self.headers_in_flight && self.headers_deadline <= now)

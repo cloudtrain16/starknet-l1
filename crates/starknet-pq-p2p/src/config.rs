@@ -11,10 +11,10 @@ use crate::transaction::SignatureScheme;
 use crate::units::{NetworkId, ProtocolVersion};
 use crate::waiting::WaitingLimits;
 
-/// Block-production settings; `None` for a node that does not mine.
+/// Block-production settings; `None` for a node that produces no blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProducerConfig {
-    /// The account the block reward is minted into, named in every header this producer mines
+    /// The account the block reward is minted into, named in every header this producer builds
     /// (design §6.4).
     pub reward_address: Address,
     /// A transaction is mature, and so goes into a template, this many seconds after it
@@ -23,6 +23,14 @@ pub struct ProducerConfig {
     /// Templates are rebuilt for new transactions at most once per this many seconds, and the
     /// timestamp is refreshed at least this often (design §6.5).
     pub rebuild_interval_secs: u64,
+}
+
+/// A miner's settings; `None` for a node that seals nobody's blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinerConfig {
+    /// The address named in every seal this miner makes. The work covers it; the protocol pays
+    /// it nothing.
+    pub miner_address: Address,
 }
 
 /// Everything a node needs besides its storage and rules.
@@ -82,6 +90,10 @@ pub struct NodeConfig {
     /// Capacity of each peer's `known_inventory`.
     pub known_inventory_size: usize,
     pub producer: Option<ProducerConfig>,
+    /// Set on a miner: the node tells its peers so in its `Handshake`, and keeps the block
+    /// candidates they send it. A node may be both a producer and a miner; its own candidates
+    /// then still reach it only through another miner peer, never directly.
+    pub miner: Option<MinerConfig>,
 }
 
 /// A configuration the node cannot run with.
@@ -195,8 +207,8 @@ pub(crate) mod test_support {
         NodeConfig {
             network: NetworkId(1),
             relay_txs: true,
-            min_version: ProtocolVersion::V1,
-            max_version: ProtocolVersion::V1,
+            min_version: ProtocolVersion::V3,
+            max_version: ProtocolVersion::V3,
             genesis: header(Default::default(), 0),
             genesis_accounts: Vec::new(),
             signature_scheme: crate::transaction::test_support::TEST_SCHEME,
@@ -225,6 +237,7 @@ pub(crate) mod test_support {
             invalid_cache_size: 16,
             known_inventory_size: 64,
             producer: None,
+            miner: None,
         }
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::block::test_support::header;
+use crate::block::test_support::{header, seal};
 
 fn block_hash(byte: u8) -> BlockHash {
     BlockHash::from([byte; 32])
@@ -10,8 +10,10 @@ fn tx_id(byte: u8) -> TxHash {
 }
 
 fn block(parent: BlockHash, missing: &[TxHash], received: u64, peer: u64) -> PendingBlock {
+    let header = header(parent, received);
     PendingBlock {
-        header: header(parent, received),
+        header,
+        seal: Box::new(seal(&header)),
         tx_ids: missing.to_vec(),
         height: Height(1),
         total_work: Work(1),

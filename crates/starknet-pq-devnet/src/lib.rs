@@ -1,4 +1,5 @@
-//! `spq-devnet`: one process of a StarknetPQ development network, a block producer or a wallet.
+//! `spq-devnet`: one process of a StarknetPQ development network, a block producer, a miner or a
+//! wallet.
 //!
 //! The real block producer is the `starknet-pq-producer` library. This crate is everything a development
 //! network adds around it, none of which belongs in a real block producer:
@@ -13,9 +14,9 @@
 //! - [`devnet_rules`]: the consensus rules made of the above.
 //! - [`fake_payments`]: fabricated payments between the funded accounts, which the devnet's
 //!   wallet signs and sends in place of real users.
-//! - [`devnet_producer`]: the block producer library composed with the above, or a wallet's
-//!   node (the `starknet-pq-wallet` library on a node that does not mine), and the run loop of
-//!   the binary.
+//! - [`devnet_producer`]: the block producer library composed with the above, or a miner's
+//!   node or a wallet's (the `starknet-pq-miner` or the `starknet-pq-wallet` library on a node
+//!   that produces no blocks), and the run loop of the binary.
 //! - [`metrics_endpoint`]: the process's figures in the Prometheus text format, served over
 //!   HTTP for a monitoring system.
 //! - [`cli`]: the command line.

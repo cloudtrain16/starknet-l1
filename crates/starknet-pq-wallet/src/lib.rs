@@ -1,6 +1,6 @@
 //! A StarknetPQ wallet, as a library on top of a node.
 //!
-//! The wallet's process runs a node that follows the chain like any other, without mining and
+//! The wallet's process runs a node that follows the chain like any other, without producing blocks and
 //! without asking peers for their transactions. The node validates and applies every block, so
 //! its state holds the balance and the nonce of every account; the wallet reads its own
 //! accounts from it and needs no bookkeeping of its own beyond the transactions it sent.

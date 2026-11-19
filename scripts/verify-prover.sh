@@ -3,8 +3,8 @@
 # before a commit that touches the prover or the protocol's proof sync. Not run by CI: the flow
 # has an in-process test of its own (prover/crates/prover_node/tests/prove_and_sync.rs).
 #
-# Starts a block producer, a wallet and a prover (`spq-prover prove`, insecure test proofs
-# unless STANDARD_PROOFS=1) on localhost, in memory. Once the prover has proven two ranges with transactions, it starts a
+# Starts a block producer, a miner that seals its blocks, a wallet and a prover (`spq-prover
+# prove`, insecure test proofs unless STANDARD_PROOFS=1) on localhost, in memory. Once the prover has proven two ranges with transactions, it starts a
 # node that syncs from the prover alone (`spq-prover sync`), and checks from the metrics
 # endpoints that it takes the proven transactions on their proofs, reaches the producer's tip,
 # and that no process judged a signature or a block invalid. Prints one line per step, so a
@@ -57,28 +57,36 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Blocks about every second on a development machine, with the difficulty adjustment off;
+# Blocks about every second on a development machine, where the miner's one thread computes
+# about 9 million SHA-256d hashes a second, with the difficulty adjustment off;
 # SLH-BLAKE2s-128s, the scheme the proofs cover, is the binaries' default.
-common=(--network 4343 --difficulty 3000000 --fixed-difficulty --block-interval-secs 1
+common=(--network 4343 --difficulty 9000000 --fixed-difficulty --block-interval-secs 1
     --funded-accounts 16 --status-secs 2 --run-secs "$run_secs")
-names=(producer wallet prover syncer)
+names=(producer wallet prover miner syncer)
 metrics_ports=("$((base_port + 100))" "$((base_port + 199))" "$((base_port + 198))"
-    "$((base_port + 101))")
+    "$((base_port + 197))" "$((base_port + 101))")
 
 "$node_bin" run --listen "127.0.0.1:$base_port" --producer 1 \
     --metrics-listen "127.0.0.1:${metrics_ports[0]}" "${common[@]}" \
     >"$log_dir/producer.log" 2>&1 &
-pids+=($!)
+pids[0]=$!
+# A producer does no proof of work: without the miner there are no blocks to prove. It starts
+# before the wallet, or the payments sent before the first block would all be in that block
+# and make the first range several times the size the check asks for, and as slow to prove.
+"$node_bin" miner --listen "127.0.0.1:$((base_port + 97))" --peer "127.0.0.1:$base_port" \
+    --metrics-listen "127.0.0.1:${metrics_ports[3]}" "${common[@]}" \
+    >"$log_dir/miner.log" 2>&1 &
+pids[3]=$!
 "$node_bin" wallet --listen "127.0.0.1:$((base_port + 99))" --peer "127.0.0.1:$base_port" \
     --txs-per-block 2 \
     --metrics-listen "127.0.0.1:${metrics_ports[1]}" "${common[@]}" \
     >"$log_dir/wallet.log" 2>&1 &
-pids+=($!)
+pids[1]=$!
 "$prover_bin" prove --listen "127.0.0.1:$((base_port + 98))" --peer "127.0.0.1:$base_port" \
     ${proof_format[@]+"${proof_format[@]}"} --range-txs "$range_txs" --range-blocks 1024 --depth 2 \
     --metrics-listen "127.0.0.1:${metrics_ports[2]}" "${common[@]}" \
     >"$log_dir/prover.log" 2>&1 &
-pids+=($!)
+pids[2]=$!
 touch "$log_dir/syncer.log"
 
 # metric <process index> <metric name, with labels if it has any>: the sample's value, or
@@ -158,8 +166,8 @@ proven_txs_floor=$((target_ranges * range_txs))
 
 took_proofs() {
     local proofs authorized
-    proofs=$(metric 3 spq_authorization_proofs_verified_total)
-    authorized=$(metric 3 spq_txs_authorized_by_proof_total)
+    proofs=$(metric 4 spq_authorization_proofs_verified_total)
+    authorized=$(metric 4 spq_txs_authorized_by_proof_total)
     seen="syncer proofs verified=${proofs:-?} transactions taken on a proof=${authorized:-?}"
     [ "${proofs:-0}" -ge "$target_ranges" ] && [ "${authorized:-0}" -ge "$proven_txs_floor" ]
 }
@@ -167,13 +175,13 @@ took_proofs() {
 # Two samples of one process are not atomic, so the tip is read as (height, hash prefix) and
 # compared only when both report the same height.
 syncer_on_the_tip() {
-    local height_0 height_3 tip_0 tip_3
+    local height_0 height_4 tip_0 tip_4
     height_0=$(metric 0 spq_chain_height)
     tip_0=$(metric 0 spq_chain_tip_hash_prefix)
-    height_3=$(metric 3 spq_chain_height)
-    tip_3=$(metric 3 spq_chain_tip_hash_prefix)
-    seen="producer height=${height_0:-?} tip=${tip_0:-?}, syncer height=${height_3:-?} tip=${tip_3:-?}"
-    [ -n "$tip_0" ] && [ "$height_0" = "$height_3" ] && [ "$tip_0" = "$tip_3" ]
+    height_4=$(metric 4 spq_chain_height)
+    tip_4=$(metric 4 spq_chain_tip_hash_prefix)
+    seen="producer height=${height_0:-?} tip=${tip_0:-?}, syncer height=${height_4:-?} tip=${tip_4:-?}"
+    [ -n "$tip_0" ] && [ "$height_0" = "$height_4" ] && [ "$tip_0" = "$tip_4" ]
 }
 
 nothing_invalid() {
@@ -191,7 +199,7 @@ nothing_invalid() {
             total=$((total + value))
         done
     done
-    seen="invalid signatures and blocks on the four processes: $total"
+    seen="invalid signatures and blocks on the five processes: $total"
     [ "$total" -eq 0 ]
 }
 
@@ -200,7 +208,7 @@ step "the prover proves $target_ranges ranges of $range_txs transactions or more
 
 # From the prover alone: blocks fetched from the producer could come before the proofs.
 "$prover_bin" sync --listen "127.0.0.1:$((base_port + 1))" --peer "127.0.0.1:$((base_port + 98))" \
-    ${proof_format[@]+"${proof_format[@]}"} --metrics-listen "127.0.0.1:${metrics_ports[3]}" "${common[@]}" \
+    ${proof_format[@]+"${proof_format[@]}"} --metrics-listen "127.0.0.1:${metrics_ports[4]}" "${common[@]}" \
     >"$log_dir/syncer.log" 2>&1 &
 pids+=($!)
 
