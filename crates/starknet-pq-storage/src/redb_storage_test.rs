@@ -1,5 +1,8 @@
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{Amount, Digest, Nonce, SigningKey};
+use starknet_pq_p2p::authorization_proof::{
+    AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
+};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::storage::{BlockStatus, MemoryStorage};
 use starknet_pq_p2p::units::{Target, Work};
@@ -64,9 +67,20 @@ fn account(balance: u128, nonce: u64) -> AccountRecord {
     }
 }
 
+/// A proof of the range `(after, last)` holding `tx_id`, sent by `sender`.
+fn proof(after: BlockHash, last: BlockHash, tx_id: TxHash, sender: Address) -> AuthorizationProof {
+    AuthorizationProof {
+        format: STANDARD_PROOF_FORMAT,
+        after,
+        last,
+        blocks: vec![vec![TxSender { tx_id, sender }], vec![]],
+        proof: ProofBytes::new(vec![0x5a; 64]).unwrap(),
+    }
+}
+
 /// Writes that between them use every op: a chain of two blocks with transactions and their
 /// undo records, a side block marked invalid, a reorg of one block, pool changes, accounts and
-/// bans.
+/// bans, then authorization proofs and the transactions they authorized.
 fn writes() -> Vec<Vec<WriteOp>> {
     let (tx_a, tx_b, tx_c) = (transaction(1, 0), transaction(2, 0), transaction(3, 0));
     let (id_a, id_b, id_c) = (tx_a.tx_hash(), tx_b.tx_hash(), tx_c.tx_hash());
@@ -187,13 +201,52 @@ fn writes() -> Vec<Vec<WriteOp>> {
             },
             WriteOp::DeleteTx { tx_id: id_c },
         ],
+        // Authorization proofs, and transactions a proof authorized: one stays proven, one is
+        // verified by its signature afterwards, one is deleted.
+        vec![
+            WriteOp::PutAuthorizationProof {
+                proof: proof(genesis_hash, first_hash, id_a, address_a),
+            },
+            WriteOp::PutAuthorizationProof {
+                proof: proof(first_hash, second_hash, id_b, address_b),
+            },
+            WriteOp::PutProvenTx {
+                transaction: transaction(1, 0),
+                after: genesis_hash,
+            },
+            WriteOp::PutProvenTx {
+                transaction: transaction(2, 0),
+                after: first_hash,
+            },
+            WriteOp::PutProvenTx {
+                transaction: transaction(3, 0),
+                after: first_hash,
+            },
+        ],
+        vec![
+            WriteOp::PutTx {
+                transaction: transaction(2, 0),
+            },
+            WriteOp::DeleteTx { tx_id: id_c },
+            WriteOp::DeleteAuthorizationProof { after: first_hash },
+        ],
     ]
+}
+
+/// What the trait reads of one transaction.
+#[derive(Debug, PartialEq, Eq)]
+struct TxContents {
+    tx_id: TxHash,
+    row: Option<Transaction>,
+    held: bool,
+    blocks_including: Vec<BlockHash>,
+    proven_by: Option<BlockHash>,
 }
 
 /// Everything the trait reads, in a comparable order.
 #[derive(Debug, PartialEq, Eq)]
 struct Contents {
-    txs: Vec<(TxHash, Option<Transaction>, bool, Vec<BlockHash>)>,
+    txs: Vec<TxContents>,
     pool_members: Vec<(TxHash, u64)>,
     headers: Vec<(BlockHash, Option<StoredHeader>, Option<Vec<TxHash>>)>,
     /// The undo record of every stored block, `None` for a block that has none.
@@ -202,6 +255,8 @@ struct Contents {
     tip: Option<ChainTip>,
     accounts: Vec<AccountRecord>,
     bans: Vec<(IpAddr, u64)>,
+    /// Every stored proof by its `after`, each also read by key.
+    authorization_proofs: Vec<AuthorizationProof>,
 }
 
 fn contents(storage: &impl Storage) -> Contents {
@@ -216,7 +271,13 @@ fn contents(storage: &impl Storage) -> Contents {
             let mut blocks = storage.blocks_including(tx_id);
             blocks.sort();
             assert_eq!(storage.has_tx(tx_id), tx_ids.contains(&tx_id));
-            (tx_id, storage.tx(tx_id), storage.has_tx(tx_id), blocks)
+            TxContents {
+                tx_id,
+                row: storage.tx(tx_id),
+                held: storage.has_tx(tx_id),
+                blocks_including: blocks,
+                proven_by: storage.proven_by(tx_id),
+            }
         })
         .collect();
     let mut pool_members = storage.pool_members();
@@ -240,6 +301,14 @@ fn contents(storage: &impl Storage) -> Contents {
         .collect();
     let mut bans = storage.bans();
     bans.sort();
+    let mut authorization_proofs = storage.authorization_proofs();
+    authorization_proofs.sort_by_key(|proof| proof.after);
+    for proof in &authorization_proofs {
+        assert_eq!(
+            storage.authorization_proof(proof.after).as_ref(),
+            Some(proof)
+        );
+    }
     Contents {
         txs,
         pool_members,
@@ -254,6 +323,7 @@ fn contents(storage: &impl Storage) -> Contents {
             .map(|transaction| storage.account(transaction.body.sender))
             .collect(),
         bans,
+        authorization_proofs,
     }
 }
 
@@ -283,6 +353,43 @@ fn every_write_reads_back_as_from_the_memory_storage() {
     assert_eq!(end.main_chain.iter().flatten().count(), 2);
     assert_eq!(end.headers.len(), 4);
     assert_eq!(end.bans.len(), 2);
+    // The first transaction stays proven, the second was verified by its signature, the third
+    // is deleted; one proof is left.
+    let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
+    let proven: Vec<Option<BlockHash>> = end.txs.iter().map(|tx| tx.proven_by).collect();
+    assert_eq!(proven, vec![Some(genesis_hash), None, None]);
+    let afters: Vec<BlockHash> = end
+        .authorization_proofs
+        .iter()
+        .map(|proof| proof.after)
+        .collect();
+    assert_eq!(afters, vec![genesis_hash]);
+}
+
+#[test]
+fn transactions_read_in_one_go_are_those_read_one_by_one_in_order() {
+    let directory = TempDir::new().unwrap();
+    let mut on_disk = open(&directory);
+    let (held, other, never_written) = (transaction(1, 0), transaction(2, 0), transaction(3, 0));
+    on_disk.write(vec![
+        WriteOp::PutTx {
+            transaction: held.clone(),
+        },
+        WriteOp::PutTx {
+            transaction: other.clone(),
+        },
+    ]);
+    let tx_ids = [
+        other.tx_hash(),
+        never_written.tx_hash(),
+        held.tx_hash(),
+        other.tx_hash(),
+    ];
+    assert_eq!(
+        on_disk.txs(&tx_ids),
+        vec![Some(other.clone()), None, Some(held), Some(other)]
+    );
+    assert_eq!(on_disk.txs(&[]), vec![]);
 }
 
 #[test]
@@ -322,6 +429,27 @@ fn a_write_is_applied_in_order() {
     ]);
     assert!(storage.has_tx(tx_id));
     assert_eq!(storage.pool_members(), vec![(tx_id, 2)]);
+}
+
+#[test]
+fn a_deleted_proof_is_synced_and_an_added_one_is_not() {
+    // A deleted proof is one the node judged wrong or gave up on: a crash must not bring it
+    // back to be served (design §8.5). An added one lost to a crash is fetched again.
+    let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
+    let (first_hash, _) = block(genesis_hash, 1, 0);
+    let transaction = transaction(1, 0);
+    let added = proof(
+        genesis_hash,
+        first_hash,
+        transaction.tx_hash(),
+        transaction.body.sender,
+    );
+    assert!(!must_survive_a_crash(&WriteOp::PutAuthorizationProof {
+        proof: added
+    }));
+    assert!(must_survive_a_crash(&WriteOp::DeleteAuthorizationProof {
+        after: genesis_hash
+    }));
 }
 
 #[test]
@@ -381,4 +509,34 @@ fn a_file_that_is_not_a_database_is_refused() {
     .unwrap();
     let error = RedbStorage::open(&path).unwrap_err();
     assert!(matches!(error, OpenError::Database(_)), "{error}");
+}
+
+#[test]
+fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_kept() {
+    let directory = TempDir::new().unwrap();
+    let mut all_writes = writes();
+    let proof_writes = all_writes.split_off(all_writes.len() - 2);
+    let mut in_memory = MemoryStorage::new();
+    {
+        let mut on_disk = open(&directory);
+        for ops in &all_writes {
+            on_disk.write(ops.clone());
+            in_memory.write(ops.clone());
+        }
+        // A file of this format version from before the proof tables has neither of them.
+        let transaction = on_disk.database.begin_write().unwrap();
+        assert!(transaction.delete_table(AUTHORIZATION_PROOFS).unwrap());
+        assert!(transaction.delete_table(PROVEN_TXS).unwrap());
+        transaction.commit().unwrap();
+    }
+    let mut reopened = open(&directory);
+    assert_eq!(contents(&reopened), contents(&in_memory));
+    assert_eq!(reopened.authorization_proofs(), vec![]);
+    // The tables it gained take the proof writes.
+    for ops in proof_writes {
+        reopened.write(ops.clone());
+        in_memory.write(ops);
+    }
+    assert_eq!(contents(&reopened), contents(&in_memory));
+    assert_eq!(reopened.authorization_proofs().len(), 1);
 }

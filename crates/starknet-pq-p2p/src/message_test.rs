@@ -1,7 +1,24 @@
 use super::*;
+use crate::authorization_proof::{ProofBytes, STANDARD_PROOF_FORMAT, TxSender};
 use crate::block::test_support::header;
 use crate::transaction::test_support::transaction;
 use ledger_core::decode_exact;
+
+fn sample_proof() -> AuthorizationProof {
+    AuthorizationProof {
+        format: STANDARD_PROOF_FORMAT,
+        after: BlockHash::from([10; 32]),
+        last: BlockHash::from([11; 32]),
+        blocks: vec![
+            vec![TxSender {
+                tx_id: TxHash::from([12; 32]),
+                sender: crate::hash::Address::from([13; 32]),
+            }],
+            vec![],
+        ],
+        proof: ProofBytes::new(vec![14; 100]).expect("under the cap"),
+    }
+}
 
 fn sample_handshake() -> Handshake {
     Handshake {
@@ -51,8 +68,11 @@ fn every_message_round_trips() {
             }],
             not_found: vec![BlockHash::from([9; 32])],
         }),
+        Message::GetAuthorizationProofs(BlockHash::from([10; 32])),
+        Message::AuthorizationProofs(vec![]),
+        Message::AuthorizationProofs(vec![sample_proof(), sample_proof()]),
     ];
-    let mut kinds_seen = [false; 9];
+    let mut kinds_seen = [false; 11];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -66,7 +86,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 9]);
+    assert_eq!(kinds_seen, [true; 11]);
 }
 
 #[test]
@@ -83,6 +103,8 @@ fn kinds_are_named_in_tag_order() {
             "Headers",
             "GetBlockTxIds",
             "BlockTxIds",
+            "GetAuthorizationProofs",
+            "AuthorizationProofs",
         ]
     );
     assert_eq!(Message::Txs(TxsReply::default()).name(), "Txs");
@@ -92,10 +114,10 @@ fn kinds_are_named_in_tag_order() {
 #[test]
 fn unknown_tags_are_rejected() {
     assert_eq!(
-        decode_exact::<Message>(&[9]),
+        decode_exact::<Message>(&[11]),
         Err(DecodeError::UnknownTag {
             type_name: "Message",
-            tag: 9
+            tag: 11
         })
     );
     let mut bytes = vec![Message::GET_HEADERS_TAG];
@@ -135,7 +157,7 @@ fn empty_input_and_truncated_handshake_fail() {
 
 #[test]
 fn list_caps_are_enforced() {
-    let cases: [(u8, &'static str, usize); 5] = [
+    let cases: [(u8, &'static str, usize); 6] = [
         (
             Message::TX_ANNOUNCE_TAG,
             "TxAnnounce",
@@ -152,6 +174,11 @@ fn list_caps_are_enforced() {
             Message::GET_BLOCK_TX_IDS_TAG,
             "GetBlockTxIds",
             MAX_BLOCKS_PER_TX_IDS_REQUEST,
+        ),
+        (
+            Message::AUTHORIZATION_PROOFS_TAG,
+            "AuthorizationProofs",
+            MAX_AUTHORIZATION_PROOFS_PER_REPLY,
         ),
     ];
     for (tag, what, max) in cases {
@@ -175,12 +202,17 @@ fn only_payloads_use_the_bulk_channel() {
         Message::BlockTxIds(BlockTxIdsReply::default()).channel(),
         Channel::Bulk
     );
+    assert_eq!(
+        Message::AuthorizationProofs(vec![]).channel(),
+        Channel::Bulk
+    );
     for message in [
         Message::Handshake(sample_handshake()),
         Message::TxAnnounce(vec![]),
         Message::GetTxs(vec![]),
         Message::Headers(vec![]),
         Message::GetBlockTxIds(vec![]),
+        Message::GetAuthorizationProofs(BlockHash::from([1; 32])),
     ] {
         assert_eq!(message.channel(), Channel::Control, "{}", message.name());
     }

@@ -60,6 +60,9 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
             blocks_disconnected: 15,
             txs_connected: 70,
             txs_disconnected: 16,
+            authorization_proofs_verified: 17,
+            authorization_proofs_dropped: 18,
+            txs_authorized_by_proof: 19,
             stored_block_scans: 3,
         },
         waiting_size: 13,
@@ -124,6 +127,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (0, 0),
         (0, 0),
+        (0, 0),
+        (0, 0),
     ];
     let bytes = [
         (0, 0),
@@ -131,6 +136,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (160_000, 168_000),
         (6_000, 6_200),
+        (0, 0),
+        (0, 0),
         (0, 0),
         (0, 0),
         (0, 0),
@@ -248,6 +255,9 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
         "spq_txs_refused_total 12",
         "spq_signatures_verified_total 61",
         "spq_signatures_invalid_total 6",
+        "spq_txs_authorized_by_proof_total 19",
+        "spq_authorization_proofs_verified_total 17",
+        "spq_authorization_proofs_dropped_total 18",
         "spq_blocks_invalid_total{validation=\"stateless\"} 7",
         "spq_blocks_invalid_total{validation=\"state\"} 8",
         "spq_chain_blocks_connected_total 33",
@@ -354,8 +364,9 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 26 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet.
-    assert_eq!(num_metrics, 26 + 8 + 9 + 2);
+    // 26 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet, and
+    // 3 of authorization proofs.
+    assert_eq!(num_metrics, 26 + 8 + 9 + 2 + 3);
 }
 
 #[test]

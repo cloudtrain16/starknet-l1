@@ -3,6 +3,9 @@
 //! `NotFound` travels inside the `Txs` and `BlockTxIds` replies. Each message is a tag byte
 //! followed by its fields.
 
+use crate::authorization_proof::{
+    AuthorizationProof, MAX_AUTHORIZATION_PROOF_ENCODED_BYTES, MAX_AUTHORIZATION_PROOFS_PER_REPLY,
+};
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock};
 use crate::hash::{BlockHash, TxHash};
 use crate::transaction::{MAX_TRANSACTION_BYTES, Transaction};
@@ -216,6 +219,12 @@ pub enum Message {
     /// At most [`MAX_BLOCKS_PER_TX_IDS_REQUEST`] block hashes.
     GetBlockTxIds(Vec<BlockHash>),
     BlockTxIds(BlockTxIdsReply),
+    /// The chained proofs of the replier's chain from the one whose `after` is this hash on
+    /// (design §8.3).
+    GetAuthorizationProofs(BlockHash),
+    /// At most [`MAX_AUTHORIZATION_PROOFS_PER_REPLY`] proofs, in chain order; empty from a node
+    /// without a proof verifier.
+    AuthorizationProofs(Vec<AuthorizationProof>),
 }
 
 impl Message {
@@ -228,17 +237,19 @@ impl Message {
     const HEADERS_TAG: u8 = 6;
     const GET_BLOCK_TX_IDS_TAG: u8 = 7;
     const BLOCK_TX_IDS_TAG: u8 = 8;
+    const GET_AUTHORIZATION_PROOFS_TAG: u8 = 9;
+    const AUTHORIZATION_PROOFS_TAG: u8 = 10;
 
     /// The connection this message travels on.
     pub const fn channel(&self) -> Channel {
         match self {
-            Self::Txs(_) | Self::BlockTxIds(_) => Channel::Bulk,
+            Self::Txs(_) | Self::BlockTxIds(_) | Self::AuthorizationProofs(_) => Channel::Bulk,
             _ => Channel::Control,
         }
     }
 
     /// The names of the kinds of message, at each kind's [`Self::kind`].
-    pub const KIND_NAMES: [&'static str; 9] = [
+    pub const KIND_NAMES: [&'static str; 11] = [
         "Handshake",
         "TxAnnounce",
         "GetTxs",
@@ -248,6 +259,8 @@ impl Message {
         "Headers",
         "GetBlockTxIds",
         "BlockTxIds",
+        "GetAuthorizationProofs",
+        "AuthorizationProofs",
     ];
 
     /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
@@ -262,6 +275,8 @@ impl Message {
             Self::Headers(_) => Self::HEADERS_TAG,
             Self::GetBlockTxIds(_) => Self::GET_BLOCK_TX_IDS_TAG,
             Self::BlockTxIds(_) => Self::BLOCK_TX_IDS_TAG,
+            Self::GetAuthorizationProofs(_) => Self::GET_AUTHORIZATION_PROOFS_TAG,
+            Self::AuthorizationProofs(_) => Self::AUTHORIZATION_PROOFS_TAG,
         }) as usize
     }
 
@@ -310,6 +325,14 @@ impl Encode for Message {
                 out.push(Self::BLOCK_TX_IDS_TAG);
                 reply.encode_to(out);
             }
+            Self::GetAuthorizationProofs(after) => {
+                out.push(Self::GET_AUTHORIZATION_PROOFS_TAG);
+                after.encode_to(out);
+            }
+            Self::AuthorizationProofs(proofs) => {
+                out.push(Self::AUTHORIZATION_PROOFS_TAG);
+                encode_list(proofs, out);
+            }
         }
     }
 }
@@ -336,6 +359,14 @@ impl Decode for Message {
                 MAX_BLOCKS_PER_TX_IDS_REQUEST,
             )?),
             Self::BLOCK_TX_IDS_TAG => Self::BlockTxIds(BlockTxIdsReply::decode_from(reader)?),
+            Self::GET_AUTHORIZATION_PROOFS_TAG => {
+                Self::GetAuthorizationProofs(BlockHash::decode_from(reader)?)
+            }
+            Self::AUTHORIZATION_PROOFS_TAG => Self::AuthorizationProofs(decode_list(
+                reader,
+                "AuthorizationProofs",
+                MAX_AUTHORIZATION_PROOFS_PER_REPLY,
+            )?),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Message",
@@ -362,11 +393,16 @@ pub const MAX_BLOCK_TX_IDS_REPLY_BYTES: usize = 1
 pub const MAX_BLOCK_ANNOUNCE_BYTES: usize =
     1 + BlockHeader::ENCODED_BYTES + 4 + MAX_TXS_PER_BLOCK_WIRE * 32;
 
+/// Longest encoded `AuthorizationProofs` reply, in bytes.
+pub const MAX_AUTHORIZATION_PROOFS_REPLY_BYTES: usize =
+    1 + 4 + MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_ENCODED_BYTES;
+
 // Every message's worst case fits one frame.
 const _: () = assert!(MAX_TXS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_HEADERS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_TX_IDS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_ANNOUNCE_BYTES <= MAX_MESSAGE_BYTES);
+const _: () = assert!(MAX_AUTHORIZATION_PROOFS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 
 #[cfg(test)]
 #[path = "message_test.rs"]

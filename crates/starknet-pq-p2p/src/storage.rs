@@ -15,6 +15,7 @@ use std::net::IpAddr;
 
 pub use ledger_core::AccountRecord;
 
+use crate::authorization_proof::AuthorizationProof;
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::transaction::Transaction;
@@ -61,9 +62,15 @@ pub struct BlockUndo {
 /// One write to the tables. A [`Storage::write`] applies its operations in order, atomically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
-    /// `txs[transaction.tx_hash()] = transaction`: a verified transaction.
+    /// `txs[transaction.tx_hash()] = transaction`: a transaction whose signature verified.
     PutTx {
         transaction: Transaction,
+    },
+    /// `txs[transaction.tx_hash()] = transaction`, authorized by the proof keyed by `after`
+    /// (design §8.6): its signature was not verified.
+    PutProvenTx {
+        transaction: Transaction,
+        after: BlockHash,
     },
     DeleteTx {
         tx_id: TxHash,
@@ -119,6 +126,14 @@ pub enum WriteOp {
         ip: IpAddr,
         banned_at: u64,
     },
+    /// `authorization_proofs[proof.after] = proof` (design §8.6, E11).
+    PutAuthorizationProof {
+        proof: AuthorizationProof,
+    },
+    /// Deletes `authorization_proofs[after]` (design §8.6, E12).
+    DeleteAuthorizationProof {
+        after: BlockHash,
+    },
 }
 
 /// The node's tables (design §5.1).
@@ -128,10 +143,20 @@ pub trait Storage {
 
     fn tx(&self, tx_id: TxHash) -> Option<Transaction>;
 
-    /// Whether `txs` holds the transaction: the valid verdict on its authorization (design
-    /// §4.0). An invalid verdict is kept in memory instead, keyed by the transaction hash and
-    /// the hash of the authorization bytes that failed.
+    /// [`Self::tx`] of each of `tx_ids`, in their order, for a caller that reads many at once:
+    /// an implementation on disk reads them in one go.
+    fn txs(&self, tx_ids: &[TxHash]) -> Vec<Option<Transaction>> {
+        tx_ids.iter().map(|tx_id| self.tx(*tx_id)).collect()
+    }
+
+    /// Whether `txs` holds the transaction: the verdict that it is authorized (design §4.0),
+    /// by its signature or by a proof. An invalid verdict is kept in memory instead, keyed by
+    /// the transaction hash and the hash of the authorization bytes that failed.
     fn has_tx(&self, tx_id: TxHash) -> bool;
+
+    /// The `after` of the proof that authorized the `txs` row of `tx_id`; `None` for a row
+    /// authorized by its signature, or no row (design §8.6).
+    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash>;
 
     /// Every `pool_members` entry with its `first_seen`.
     fn pool_members(&self) -> Vec<(TxHash, u64)>;
@@ -162,12 +187,22 @@ pub trait Storage {
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo>;
 
     fn bans(&self) -> Vec<(IpAddr, u64)>;
+
+    /// The proof keyed by `after` (design §8.6).
+    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof>;
+
+    /// Every stored proof, in no particular order.
+    fn authorization_proofs(&self) -> Vec<AuthorizationProof>;
 }
 
 /// The tables in process memory. Lost on exit.
 #[derive(Debug, Default)]
 pub struct MemoryStorage {
     txs: HashMap<TxHash, Transaction>,
+    /// `tx_id` → the `after` of the proof that authorized it; absent for a row authorized by
+    /// its signature.
+    proven_txs: HashMap<TxHash, BlockHash>,
+    authorization_proofs: HashMap<BlockHash, AuthorizationProof>,
     pool_members: HashMap<TxHash, u64>,
     headers: HashMap<BlockHash, StoredHeader>,
     block_txs: HashMap<BlockHash, Vec<TxHash>>,
@@ -205,10 +240,18 @@ impl Storage for MemoryStorage {
         for op in ops {
             match op {
                 WriteOp::PutTx { transaction } => {
-                    self.txs.insert(transaction.tx_hash(), transaction);
+                    let tx_id = transaction.tx_hash();
+                    self.proven_txs.remove(&tx_id);
+                    self.txs.insert(tx_id, transaction);
+                }
+                WriteOp::PutProvenTx { transaction, after } => {
+                    let tx_id = transaction.tx_hash();
+                    self.proven_txs.insert(tx_id, after);
+                    self.txs.insert(tx_id, transaction);
                 }
                 WriteOp::DeleteTx { tx_id } => {
                     self.txs.remove(&tx_id);
+                    self.proven_txs.remove(&tx_id);
                 }
                 WriteOp::PutPoolMember { tx_id, first_seen } => {
                     self.pool_members.insert(tx_id, first_seen);
@@ -256,6 +299,12 @@ impl Storage for MemoryStorage {
                 WriteOp::PutBan { ip, banned_at } => {
                     self.bans.insert(ip, banned_at);
                 }
+                WriteOp::PutAuthorizationProof { proof } => {
+                    self.authorization_proofs.insert(proof.after, proof);
+                }
+                WriteOp::DeleteAuthorizationProof { after } => {
+                    self.authorization_proofs.remove(&after);
+                }
             }
         }
     }
@@ -266,6 +315,10 @@ impl Storage for MemoryStorage {
 
     fn has_tx(&self, tx_id: TxHash) -> bool {
         self.txs.contains_key(&tx_id)
+    }
+
+    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+        self.proven_txs.get(&tx_id).copied()
     }
 
     fn pool_members(&self) -> Vec<(TxHash, u64)> {
@@ -322,6 +375,14 @@ impl Storage for MemoryStorage {
             .iter()
             .map(|(ip, banned_at)| (*ip, *banned_at))
             .collect()
+    }
+
+    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
+        self.authorization_proofs.get(&after).cloned()
+    }
+
+    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
+        self.authorization_proofs.values().cloned().collect()
     }
 }
 

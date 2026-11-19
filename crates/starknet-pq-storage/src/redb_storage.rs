@@ -1,10 +1,15 @@
 //! [`Storage`] in a redb database file.
 //!
 //! One [`Storage::write`] call is one redb write transaction, so it is applied whole or not at
-//! all, also across a crash. A write that changes the chain or the account state is synced to
-//! disk before the call returns. A write that only changes the transaction pool or the bans is
-//! not: it reaches the disk with the next synced write, and a crash before that loses it, which
-//! costs a pooled transaction its place and nothing else.
+//! all, also across a crash. A write that changes the chain or the account state, or deletes an
+//! authorization proof, is synced to disk before the call returns. A write that only changes the
+//! transaction pool or the bans, adds an authorization proof, or holds a transaction taken on
+//! one, is not: it reaches the disk with the next synced write, and a crash before that loses
+//! it, which costs a pooled transaction its place, or a proof or a proven body a fetch again
+//! (the restart rebuilds the pairs of the proofs it holds), and nothing else. Any block written
+//! later is synced, and with it the rows its transactions were held in. A deleted proof is one
+//! the node judged wrong or gave up on (design §8.5); back after a crash, it would be served
+//! again.
 //!
 //! redb is enough for the demo's load: one writer, tens of writes a second, few deletes. A
 //! production network may want another engine (for example RocksDB, for its write throughput
@@ -22,6 +27,7 @@ use ledger_core::{AccountRecord, Transaction};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
+use starknet_pq_p2p::authorization_proof::AuthorizationProof;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::storage::{BlockUndo, ChainTip, Storage, StoredHeader, WriteOp};
 use starknet_pq_p2p::units::Height;
@@ -46,6 +52,12 @@ const ACCOUNTS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("accounts
 const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
+/// `after` → the encoded proof (design §8.6). A file written before it gains it empty.
+const AUTHORIZATION_PROOFS: TableDefinition<HashKey, &[u8]> =
+    TableDefinition::new("authorization_proofs");
+/// `tx_id` → the `after` of the proof that authorized the `txs` row; no row for one authorized
+/// by its signature (design §8.6). A file written before it gains it empty.
+const PROVEN_TXS: TableDefinition<HashKey, HashKey> = TableDefinition::new("proven_txs");
 
 const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
@@ -154,6 +166,8 @@ impl RedbStorage {
             transaction.open_table(ACCOUNTS)?;
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
+            transaction.open_table(AUTHORIZATION_PROOFS)?;
+            transaction.open_table(PROVEN_TXS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             let stored = chain_meta
                 .get(FORMAT_VERSION_KEY)?
@@ -173,7 +187,7 @@ impl RedbStorage {
 
     fn try_write(&self, ops: Vec<WriteOp>) -> Result<(), redb::Error> {
         let mut transaction = self.database.begin_write()?;
-        let durability = if ops.iter().any(changes_chain_or_state) {
+        let durability = if ops.iter().any(must_survive_a_crash) {
             Durability::Immediate
         } else {
             Durability::None
@@ -190,16 +204,23 @@ impl RedbStorage {
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
             let mut bans = transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
+            let mut authorization_proofs = transaction.open_table(AUTHORIZATION_PROOFS)?;
+            let mut proven_txs = transaction.open_table(PROVEN_TXS)?;
             for op in ops {
                 match op {
                     WriteOp::PutTx { transaction } => {
-                        txs.insert(
-                            transaction.tx_hash().as_bytes(),
-                            transaction.encode().as_slice(),
-                        )?;
+                        let tx_id = transaction.tx_hash();
+                        proven_txs.remove(tx_id.as_bytes())?;
+                        txs.insert(tx_id.as_bytes(), transaction.encode().as_slice())?;
+                    }
+                    WriteOp::PutProvenTx { transaction, after } => {
+                        let tx_id = transaction.tx_hash();
+                        proven_txs.insert(tx_id.as_bytes(), after.as_bytes())?;
+                        txs.insert(tx_id.as_bytes(), transaction.encode().as_slice())?;
                     }
                     WriteOp::DeleteTx { tx_id } => {
                         txs.remove(tx_id.as_bytes())?;
+                        proven_txs.remove(tx_id.as_bytes())?;
                     }
                     WriteOp::PutPoolMember { tx_id, first_seen } => {
                         pool_members.insert(tx_id.as_bytes(), first_seen)?;
@@ -260,6 +281,13 @@ impl RedbStorage {
                     WriteOp::PutBan { ip, banned_at } => {
                         bans.insert(ban_key(ip).as_str(), banned_at)?;
                     }
+                    WriteOp::PutAuthorizationProof { proof } => {
+                        authorization_proofs
+                            .insert(proof.after.as_bytes(), proof.encode().as_slice())?;
+                    }
+                    WriteOp::DeleteAuthorizationProof { after } => {
+                        authorization_proofs.remove(after.as_bytes())?;
+                    }
                 }
             }
         }
@@ -285,6 +313,19 @@ impl RedbStorage {
     ) -> Result<Option<Vec<u8>>, redb::Error> {
         let table = self.database.begin_read()?.open_table(table)?;
         Ok(table.get(key)?.map(|row| row.value().to_vec()))
+    }
+
+    fn try_rows(
+        &self,
+        table: TableDefinition<HashKey, &[u8]>,
+        keys: impl Iterator<Item = [u8; 32]>,
+    ) -> Result<Vec<Option<Vec<u8>>>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(table)?;
+        let mut rows = Vec::new();
+        for key in keys {
+            rows.push(table.get(&key)?.map(|row| row.value().to_vec()));
+        }
+        Ok(rows)
     }
 
     fn try_has_row(
@@ -349,6 +390,25 @@ impl RedbStorage {
         Ok(table.get(TIP_KEY)?.map(|row| row.value().to_vec()))
     }
 
+    fn try_proven_by(&self, tx_id: TxHash) -> Result<Option<BlockHash>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(PROVEN_TXS)?;
+        Ok(table
+            .get(tx_id.as_bytes())?
+            .map(|after| BlockHash::from(*after.value())))
+    }
+
+    fn try_authorization_proofs(&self) -> Result<Vec<Vec<u8>>, redb::Error> {
+        let table = self
+            .database
+            .begin_read()?
+            .open_table(AUTHORIZATION_PROOFS)?;
+        let mut proofs = Vec::new();
+        for row in table.iter()? {
+            proofs.push(row?.1.value().to_vec());
+        }
+        Ok(proofs)
+    }
+
     fn try_bans(&self) -> Result<Vec<(String, u64)>, redb::Error> {
         let table = self.database.begin_read()?.open_table(BANS)?;
         let mut bans = Vec::new();
@@ -360,21 +420,27 @@ impl RedbStorage {
     }
 }
 
-/// Whether the op changes the chain or the account state, as opposed to the pool and the bans.
-const fn changes_chain_or_state(op: &WriteOp) -> bool {
+/// Whether a write holding the op is synced to disk before it returns: one that changes the
+/// chain or the account state, or deletes an authorization proof, which a crash must not bring
+/// back to be served again. The pool, the bans, an added proof and a body taken on one cost only
+/// a fetch when lost.
+const fn must_survive_a_crash(op: &WriteOp) -> bool {
     match op {
         WriteOp::PutTx { .. }
+        | WriteOp::PutProvenTx { .. }
         | WriteOp::DeleteTx { .. }
         | WriteOp::PutPoolMember { .. }
         | WriteOp::DeletePoolMember { .. }
-        | WriteOp::PutBan { .. } => false,
+        | WriteOp::PutBan { .. }
+        | WriteOp::PutAuthorizationProof { .. } => false,
         WriteOp::PutBlock { .. }
         | WriteOp::SetBlockStatus { .. }
         | WriteOp::ConnectTip { .. }
         | WriteOp::DisconnectTip { .. }
         | WriteOp::PutAccount { .. }
         | WriteOp::PutBlockUndo { .. }
-        | WriteOp::DeleteBlockUndo { .. } => true,
+        | WriteOp::DeleteBlockUndo { .. }
+        | WriteOp::DeleteAuthorizationProof { .. } => true,
     }
 }
 
@@ -412,8 +478,23 @@ impl Storage for RedbStorage {
             .map(|bytes| or_abort("txs", decode_exact(&bytes)))
     }
 
+    /// One read transaction for all of `tx_ids`.
+    fn txs(&self, tx_ids: &[TxHash]) -> Vec<Option<Transaction>> {
+        or_abort(
+            "txs",
+            self.try_rows(TXS, tx_ids.iter().map(|tx_id| *tx_id.as_bytes())),
+        )
+        .into_iter()
+        .map(|row| row.map(|bytes| or_abort("txs", decode_exact(&bytes))))
+        .collect()
+    }
+
     fn has_tx(&self, tx_id: TxHash) -> bool {
         or_abort("txs", self.try_has_row(TXS, tx_id.as_bytes()))
+    }
+
+    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+        or_abort("proven_txs", self.try_proven_by(tx_id))
     }
 
     fn pool_members(&self) -> Vec<(TxHash, u64)> {
@@ -477,6 +558,21 @@ impl Storage for RedbStorage {
         or_abort("bans", self.try_bans())
             .into_iter()
             .map(|(ip, banned_at)| (or_abort("bans", ip.parse()), banned_at))
+            .collect()
+    }
+
+    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
+        or_abort(
+            "authorization_proofs",
+            self.try_row(AUTHORIZATION_PROOFS, after.as_bytes()),
+        )
+        .map(|bytes| or_abort("authorization_proofs", decode_exact(&bytes)))
+    }
+
+    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
+        or_abort("authorization_proofs", self.try_authorization_proofs())
+            .iter()
+            .map(|bytes| or_abort("authorization_proofs", decode_exact(bytes)))
             .collect()
     }
 }

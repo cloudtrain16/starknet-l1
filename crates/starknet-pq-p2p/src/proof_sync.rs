@@ -1,0 +1,765 @@
+//! Sync with authorization proofs (design §8.3 to §8.6): asking peers for proofs, checking and
+//! storing them, accepting the bodies they cover for the pending blocks that list them without
+//! verifying their signatures (any other body of a covered pair is verified as usual), serving
+//! them, and dropping them on a reorg. Part of [`Node`]; only a node whose caller supplied a
+//! verifier does any of it.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::authorization_proof::{
+    AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier,
+    MAX_AUTHORIZATION_PROOFS_PER_REPLY, ProofDefect,
+};
+use crate::block::BlockHeader;
+use crate::hash::{Address, BlockHash, TxHash};
+use crate::merkle::tx_list_root;
+use crate::message::Message;
+use crate::node::{DisconnectReason, Node};
+use crate::rules::ConsensusRules;
+use crate::storage::{Storage, StoredHeader, WriteOp};
+use crate::transaction::Transaction;
+use crate::units::{Height, PeerId};
+
+/// One proof of the node's chain of proofs: its range, the height of its last block, and the
+/// peer that served it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProofLink {
+    after: BlockHash,
+    last: BlockHash,
+    last_height: Height,
+    /// `proof_sources` (design §5.2): disconnected if a body shows the proof is of other pairs.
+    /// `None` for the node's own proof, or one held since a restart. Memory only.
+    source: Option<PeerId>,
+}
+
+/// What a node that verifies proofs keeps besides its tables.
+pub(crate) struct ProofSync {
+    verifier: Box<dyn AuthorizationProofVerifier + Send>,
+    settings: AuthorizationProofSettings,
+    /// The proofs the node holds, chained from genesis, in chain order.
+    links: Vec<ProofLink>,
+    /// `proven_senders` (design §5.2): the pairs of held proofs whose bodies have not arrived.
+    proven_senders: HashMap<TxHash, (Address, BlockHash)>,
+    /// Peers asked for proofs whose reply has not arrived, with the `after` each was asked
+    /// from.
+    requested: HashMap<PeerId, BlockHash>,
+    /// Peers not asked because `proven_senders` was full: asked once bodies free room.
+    deferred: HashSet<PeerId>,
+    /// Proofs were dropped since the node last asked every peer: the end of its chain of
+    /// proofs moved back, and every peer is asked again from there once the event is handled.
+    dropped_since_asked: bool,
+}
+
+/// The headers the connected peers' syncs hold, keyed by hash. A header's hash is computed, not
+/// stored, so one of these is built per proof check or walk; looking each step up in the queues
+/// would hash every queued header again at every step.
+struct SyncedHeaders {
+    /// Every connected peer's `header_queue`, `tx_ids_in_flight` and `last_header`.
+    views: HashMap<BlockHash, StoredHeader>,
+    /// Each connected peer's `header_queue` and `tx_ids_in_flight`.
+    queued: HashMap<PeerId, HashSet<BlockHash>>,
+}
+
+impl ProofSync {
+    /// The end of the chain of proofs: the last proof's `last`, or `genesis` while it holds
+    /// none. The `after` the node asks from, and the one a proof must extend.
+    fn end(&self, genesis: BlockHash) -> BlockHash {
+        self.links.last().map_or(genesis, |link| link.last)
+    }
+}
+
+/// What checking a proof found.
+enum ProofCheck {
+    /// Its range is not on the node's chain, or not known yet: ignored (design §8.4 step 2).
+    NotOnChain,
+    Defect(ProofDefect),
+    /// It passed; the sender of the body the node holds of each pair, in pair order, `None`
+    /// for a pair whose body has not arrived.
+    Valid {
+        held_senders: Vec<Option<Address>>,
+    },
+}
+
+impl<S: Storage, R: ConsensusRules> Node<S, R> {
+    /// Makes this node verify, store and serve authorization proofs with `verifier` (design
+    /// §8), rebuilding the proofs it held from storage (design §5.3 E9).
+    ///
+    /// # Panics
+    ///
+    /// If `settings.max_proofs_per_reply` is not 1 to [`MAX_AUTHORIZATION_PROOFS_PER_REPLY`], or
+    /// `settings.max_proven_senders` is 0, which would hold back every request for good.
+    pub fn with_authorization_proofs(
+        mut self,
+        verifier: Box<dyn AuthorizationProofVerifier + Send>,
+        settings: AuthorizationProofSettings,
+    ) -> Self {
+        assert!(
+            (1..=MAX_AUTHORIZATION_PROOFS_PER_REPLY).contains(&settings.max_proofs_per_reply),
+            "max_proofs_per_reply must be 1..={MAX_AUTHORIZATION_PROOFS_PER_REPLY}"
+        );
+        assert!(
+            settings.max_proven_senders >= 1,
+            "max_proven_senders must be at least 1"
+        );
+        let mut proofs = ProofSync {
+            verifier,
+            settings,
+            links: Vec::new(),
+            proven_senders: HashMap::new(),
+            requested: HashMap::new(),
+            deferred: HashSet::new(),
+            dropped_since_asked: false,
+        };
+        let mut after = self.chain.genesis_hash();
+        let mut after_height = Height::GENESIS;
+        let mut visited = HashSet::from([after]);
+        while let Some(proof) = self.storage.authorization_proof(after) {
+            // A stored proof was checked to hold a block and to extend the chain of proofs, so
+            // its `last` is new; the guard keeps a damaged table, whose proofs could name each
+            // other in a cycle, from looping. One of another format was checked by another
+            // verifier, a run with other settings on the same files: it is not this node's to
+            // trust or serve, and the chain of proofs ends before it.
+            if proof.blocks.is_empty()
+                || proof.format != proofs.verifier.format()
+                || !visited.insert(proof.last)
+            {
+                break;
+            }
+            let last_height = after_height + range_len(&proof);
+            let held_senders = self.held_senders(&proof);
+            for (pair, held_sender) in proof.blocks.iter().flatten().zip(held_senders) {
+                if held_sender.is_none() {
+                    proofs
+                        .proven_senders
+                        .insert(pair.tx_id, (pair.sender, proof.after));
+                }
+            }
+            proofs.links.push(ProofLink {
+                after,
+                last: proof.last,
+                last_height,
+                source: None,
+            });
+            after = proof.last;
+            after_height = last_height;
+        }
+        self.proofs = Some(proofs);
+        self
+    }
+
+    /// The sender of the body the node holds of each of `proof`'s pairs, in pair order: from
+    /// `txs`, read in one go since a range has up to thousands of pairs, or from `waiting`.
+    /// `None` for a pair whose body the node does not hold.
+    fn held_senders(&self, proof: &AuthorizationProof) -> Vec<Option<Address>> {
+        let tx_ids: Vec<TxHash> = proof
+            .blocks
+            .iter()
+            .flatten()
+            .map(|pair| pair.tx_id)
+            .collect();
+        self.storage
+            .txs(&tx_ids)
+            .into_iter()
+            .zip(&tx_ids)
+            .map(|(stored, tx_id)| {
+                stored
+                    .map(|transaction| transaction.body.sender)
+                    .or_else(|| {
+                        self.waiting
+                            .get(*tx_id)
+                            .map(|transaction| transaction.body.sender)
+                    })
+            })
+            .collect()
+    }
+
+    /// Design §8.4 step 1: drops the proofs of abandoned headers, then asks `peer` for the
+    /// proofs past the end of the node's own, unless a request to it is open or enough proven
+    /// bodies are still to come.
+    pub(crate) fn request_proofs(&mut self, peer: PeerId) {
+        if self.proofs.is_none() {
+            return;
+        }
+        self.drop_abandoned_proofs();
+        self.send_proof_request(peer);
+    }
+
+    /// [`Self::request_proofs`] once the proofs of abandoned headers are dropped.
+    fn send_proof_request(&mut self, peer: PeerId) {
+        let genesis = self.chain.genesis_hash();
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        if proofs.requested.contains_key(&peer) {
+            return;
+        }
+        if proofs.proven_senders.len() >= proofs.settings.max_proven_senders {
+            proofs.deferred.insert(peer);
+            return;
+        }
+        proofs.deferred.remove(&peer);
+        let after = proofs.end(genesis);
+        proofs.requested.insert(peer, after);
+        self.send(peer, Message::GetAuthorizationProofs(after));
+    }
+
+    /// Design §8.4 step 1, after proofs were dropped (a reorg, a body of another sender,
+    /// abandoned headers): asks every handshaken peer again from the end the node's chain of
+    /// proofs moved back to, since a peer whose reply extended nothing is otherwise not asked
+    /// until its next headers. Called once an event is handled, never in the middle of a
+    /// switch, whose target branch is not yet the current chain.
+    pub(crate) fn ask_again_after_dropped_proofs(&mut self) {
+        if !self
+            .proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.dropped_since_asked)
+        {
+            return;
+        }
+        let mut peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_handshaken())
+            .map(|(peer, _)| *peer)
+            .collect();
+        peers.sort();
+        // The proofs of abandoned headers go once, before every request names the end.
+        self.drop_abandoned_proofs();
+        for peer in peers {
+            self.send_proof_request(peer);
+        }
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.dropped_since_asked = false;
+        }
+    }
+
+    /// Design §8.3: the chained proofs from the one whose `after` is `after` on, while their
+    /// ranges are stored on the current chain. Empty from a node without a verifier.
+    pub(crate) fn on_get_authorization_proofs(&mut self, peer: PeerId, after: BlockHash) {
+        let mut reply = Vec::new();
+        if let Some(proofs) = &self.proofs
+            && let Some(start) = proofs.links.iter().position(|link| link.after == after)
+        {
+            for link in &proofs.links[start..] {
+                if reply.len() == proofs.settings.max_proofs_per_reply
+                    || !self.chain.is_on_main_chain(link.last)
+                {
+                    break;
+                }
+                match self.storage.authorization_proof(link.after) {
+                    Some(proof) => reply.push(proof),
+                    None => break,
+                }
+            }
+        }
+        self.send(peer, Message::AuthorizationProofs(reply));
+    }
+
+    /// Design §8.4 steps 2 and 3: checks each proof in order and keeps those that extend the
+    /// node's chain of proofs. A reply not asked for, or to a node without a verifier, is
+    /// ignored.
+    pub(crate) fn on_authorization_proofs(
+        &mut self,
+        peer: PeerId,
+        reply: Vec<AuthorizationProof>,
+        now: u64,
+    ) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        let Some(asked_from) = proofs.requested.remove(&peer) else {
+            return;
+        };
+        let mut num_accepted = 0;
+        // The peers' syncs do not change while the reply is handled.
+        let synced = self.synced_headers();
+        for proof in reply {
+            let genesis = self.chain.genesis_hash();
+            let proofs = self.proofs.as_ref().expect("checked above");
+            // A range the node holds a proof of already: peers asked at once answer from the
+            // same start, so a later reply often opens with proofs an earlier one gave.
+            if proofs
+                .links
+                .iter()
+                .any(|link| link.after == proof.after && link.last == proof.last)
+            {
+                continue;
+            }
+            if proof.after != proofs.end(genesis) {
+                break;
+            }
+            match self.check_proof(&synced, peer, &proof) {
+                ProofCheck::NotOnChain => break,
+                ProofCheck::Defect(defect) => {
+                    self.disconnect(
+                        peer,
+                        DisconnectReason::InvalidAuthorizationProof { defect },
+                        now,
+                    );
+                    return;
+                }
+                ProofCheck::Valid { held_senders } => {
+                    self.keep_proof(peer, proof, &held_senders);
+                    num_accepted += 1;
+                }
+            }
+        }
+        // The peer is asked again from the end of the node's chain of proofs if that end is not
+        // where it was asked from: this reply extended it, or another peer's did meanwhile (so
+        // this one opened with proofs the node took from it), or a drop moved it back.
+        let genesis = self.chain.genesis_hash();
+        let end = self.proofs.as_ref().map(|proofs| proofs.end(genesis));
+        if num_accepted > 0 || end != Some(asked_from) {
+            self.request_proofs(peer);
+        }
+    }
+
+    /// Design §8.4 step 2: whether `proof`'s range lies on the node's chain, and the checks that
+    /// follow, in order: the format, one entry per block, each block's commitment, each pair
+    /// against the body the node holds of it (step 4's sender check, before any verifying),
+    /// and the proof.
+    fn check_proof(
+        &self,
+        synced: &SyncedHeaders,
+        peer: PeerId,
+        proof: &AuthorizationProof,
+    ) -> ProofCheck {
+        let Some(headers) = self.range_headers(synced, peer, proof) else {
+            return ProofCheck::NotOnChain;
+        };
+        let proofs = self
+            .proofs
+            .as_ref()
+            .expect("only a node with a verifier checks proofs");
+        let format = proofs.verifier.format();
+        if proof.format != format {
+            return ProofCheck::Defect(ProofDefect::Format {
+                found: proof.format,
+            });
+        }
+        let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
+            return ProofCheck::Defect(ProofDefect::BlockCount);
+        };
+        for (pairs, header) in proof.blocks.iter().zip(&headers) {
+            let tx_ids: Vec<TxHash> = pairs.iter().map(|pair| pair.tx_id).collect();
+            if tx_list_root(&tx_ids) != header.tx_list_commitment {
+                return ProofCheck::Defect(ProofDefect::Commitment);
+            }
+        }
+        // A body the node holds already shows whether the pair names its sender.
+        let held_senders = self.held_senders(proof);
+        if proof
+            .blocks
+            .iter()
+            .flatten()
+            .zip(&held_senders)
+            .any(|(pair, held_sender)| held_sender.is_some_and(|sender| sender != pair.sender))
+        {
+            return ProofCheck::Defect(ProofDefect::SenderMismatch);
+        }
+        let tx_senders = proof.tx_senders();
+        if tx_senders.is_empty() {
+            return if proof.proof.is_empty() {
+                ProofCheck::Valid { held_senders }
+            } else {
+                ProofCheck::Defect(ProofDefect::ProofForEmptyRange)
+            };
+        }
+        match proofs.verifier.verify(&tx_senders, proof.proof.as_slice()) {
+            Ok(()) => ProofCheck::Valid { held_senders },
+            Err(_) => ProofCheck::Defect(ProofDefect::Rejected),
+        }
+    }
+
+    /// The headers of `proof`'s range, oldest first, walked back from `last` to `after`.
+    /// `None` if the range is not on the node's chain for `peer` ([`Self::on_chain_for`]) or a
+    /// header of it is not known yet. `Some(None)` if the range does not have one block per
+    /// entry of `blocks`.
+    fn range_headers(
+        &self,
+        synced: &SyncedHeaders,
+        peer: PeerId,
+        proof: &AuthorizationProof,
+    ) -> Option<Option<Vec<BlockHeader>>> {
+        if !self.on_chain_for(synced, peer, proof.last) {
+            return None;
+        }
+        let mut headers = Vec::new();
+        let mut block_hash = proof.last;
+        while block_hash != proof.after {
+            if headers.len() == proof.blocks.len() {
+                return Some(None);
+            }
+            let header = self.known_header(synced, block_hash)?.header;
+            block_hash = header.parent_hash;
+            headers.push(header);
+        }
+        if headers.len() != proof.blocks.len() {
+            return Some(None);
+        }
+        headers.reverse();
+        Some(Some(headers))
+    }
+
+    /// Whether `block_hash` lies on the node's chain for a proof `peer` served (design §8.4
+    /// step 2): on the current chain, pending, a header of `peer`'s sync, or, while that sync
+    /// is under way, an ancestor of the last header it sent, which covers a stored side chain
+    /// the peer serves as the heavier one. Every ancestor of such a block is on the same chain.
+    /// A finished sync's last header says nothing of where the node is going: a reorg may have
+    /// left it on a losing branch.
+    fn on_chain_for(&self, synced: &SyncedHeaders, peer: PeerId, block_hash: BlockHash) -> bool {
+        if self.chain.is_on_main_chain(block_hash) || self.pending.contains(block_hash) {
+            return true;
+        }
+        let Some(state) = self.peers.get(&peer) else {
+            return false;
+        };
+        if synced
+            .queued
+            .get(&peer)
+            .is_some_and(|queued| queued.contains(&block_hash))
+        {
+            return true;
+        }
+        let sync_under_way = state.headers_in_flight
+            || state.headers_paused
+            || !state.header_queue.is_empty()
+            || !state.tx_ids_in_flight.is_empty();
+        if !sync_under_way {
+            return false;
+        }
+        let (Some(target), Some(mut current)) =
+            (self.known_header(synced, block_hash), state.last_header)
+        else {
+            return false;
+        };
+        loop {
+            if current.header.hash() == block_hash {
+                return true;
+            }
+            if current.height <= target.height {
+                return false;
+            }
+            match self.known_header(synced, current.header.parent_hash) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// E11: stores a checked proof and the pairs whose bodies the node still needs, those whose
+    /// `held_senders` entry is `None` (from [`ProofCheck::Valid`]).
+    fn keep_proof(
+        &mut self,
+        peer: PeerId,
+        proof: AuthorizationProof,
+        held_senders: &[Option<Address>],
+    ) {
+        let proofs = self
+            .proofs
+            .as_mut()
+            .expect("only a node with a verifier keeps proofs");
+        let after_height = match proofs.links.last() {
+            Some(link) => link.last_height,
+            None => Height::GENESIS,
+        };
+        for (pair, held_sender) in proof.blocks.iter().flatten().zip(held_senders) {
+            if held_sender.is_none() {
+                proofs
+                    .proven_senders
+                    .insert(pair.tx_id, (pair.sender, proof.after));
+            }
+        }
+        proofs.links.push(ProofLink {
+            after: proof.after,
+            last: proof.last,
+            last_height: after_height + range_len(&proof),
+            source: Some(peer),
+        });
+        self.metrics.authorization_proofs_verified += 1;
+        self.storage
+            .write(vec![WriteOp::PutAuthorizationProof { proof }]);
+    }
+
+    /// The proven sender of `tx_id` and the `after` of its proof, if a held proof covers it and
+    /// its body has not arrived.
+    pub(crate) fn proven_sender(&self, tx_id: TxHash) -> Option<(Address, BlockHash)> {
+        self.proofs.as_ref()?.proven_senders.get(&tx_id).copied()
+    }
+
+    /// Design §4.4 step 3, a body whose sender is the proven one: held for the pending blocks
+    /// that list it, authorized by the proof keyed by `after`, and never pooled.
+    pub(crate) fn accept_proven(&mut self, transaction: Transaction, after: BlockHash, now: u64) {
+        let tx_id = transaction.tx_hash();
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.proven_senders.remove(&tx_id);
+        }
+        self.metrics.txs_authorized_by_proof += 1;
+        self.storage
+            .write(vec![WriteOp::PutProvenTx { transaction, after }]);
+        for block_hash in self.pending.tx_arrived(tx_id) {
+            self.try_validate(block_hash, now);
+        }
+        self.resume_deferred_proof_requests();
+    }
+
+    /// A transaction held with a proof's authorization alone, its own signature never
+    /// verified, that no pending block lists and no block of the current chain includes: a
+    /// body of it whose signature verifies is still wanted, to replace that copy and pool it
+    /// (design §8.5).
+    pub(crate) fn awaits_signature(&self, tx_id: TxHash) -> bool {
+        self.storage.proven_by(tx_id).is_some()
+            && !self.pending.lists(tx_id)
+            && !self.is_included(tx_id)
+    }
+
+    /// A body accepted on the proof keyed by `after` was deleted unverified: while a held proof
+    /// covers its pair, the pair is again one whose body the node does not hold (design §8.6).
+    /// That proof is the one keyed by `after`, or, if it was dropped since and another range's
+    /// proof covers the pair, that one: a row keeps the `after` of the proof it was taken on.
+    pub(crate) fn restore_proven_sender(
+        &mut self,
+        tx_id: TxHash,
+        sender: Address,
+        after: BlockHash,
+    ) {
+        let Some(proofs) = self.proofs.as_ref() else {
+            return;
+        };
+        let covering = if proofs.links.iter().any(|link| link.after == after) {
+            Some(after)
+        } else {
+            // Rare: a proof dropped while a pending block held its body. The held proofs are
+            // read until one names the pair.
+            proofs
+                .links
+                .iter()
+                .map(|link| link.after)
+                .find(|held_after| {
+                    self.storage
+                        .authorization_proof(*held_after)
+                        .is_some_and(|proof| {
+                            proof
+                                .blocks
+                                .iter()
+                                .flatten()
+                                .any(|pair| pair.tx_id == tx_id && pair.sender == sender)
+                        })
+                })
+        };
+        if let (Some(covering), Some(proofs)) = (covering, self.proofs.as_mut()) {
+            proofs.proven_senders.insert(tx_id, (sender, covering));
+        }
+    }
+
+    /// Asks the peers a full `proven_senders` kept the node from asking, once there is room
+    /// again.
+    pub(crate) fn resume_deferred_proof_requests(&mut self) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        if proofs.deferred.is_empty()
+            || proofs.proven_senders.len() >= proofs.settings.max_proven_senders
+        {
+            return;
+        }
+        let mut deferred: Vec<PeerId> = proofs.deferred.drain().collect();
+        deferred.sort();
+        for peer in deferred {
+            if self.peers.contains_key(&peer) {
+                self.request_proofs(peer);
+            }
+        }
+    }
+
+    /// A proven transaction is held by another path (its signature verified, E1): its pair is
+    /// settled against its body (design §8.6). The proven sender: the entry leaves. Another: the
+    /// proof is of other pairs and is dropped (E12); returns the peer that served it.
+    pub(crate) fn settle_proven_sender(&mut self, transaction: &Transaction) -> Option<PeerId> {
+        let tx_id = transaction.tx_hash();
+        let (proven_sender, after) = self.proven_sender(tx_id)?;
+        if transaction.body.sender == proven_sender {
+            if let Some(proofs) = self.proofs.as_mut() {
+                proofs.proven_senders.remove(&tx_id);
+            }
+            self.resume_deferred_proof_requests();
+            return None;
+        }
+        self.drop_mismatched_proof(after)
+    }
+
+    /// Design §8.5, abandoned headers: drops, with those after it, the first proof whose `last`
+    /// no longer passes the test it passed when accepted ([`Self::on_chain_for`]) for any
+    /// connected peer (E12), so the node asks from a block of its chain.
+    fn drop_abandoned_proofs(&mut self) {
+        let Some(proofs) = self.proofs.as_ref() else {
+            return;
+        };
+        // Most of the chain of proofs is on the current chain: the peers' syncs are looked at
+        // from the first proof that is not.
+        let is_stored_or_pending = |block_hash: BlockHash| {
+            self.chain.is_on_main_chain(block_hash) || self.pending.contains(block_hash)
+        };
+        let Some(first_elsewhere) = proofs
+            .links
+            .iter()
+            .position(|link| !is_stored_or_pending(link.last))
+        else {
+            return;
+        };
+        // The test a proof passed when it was accepted, for any connected peer.
+        let synced = self.synced_headers();
+        let is_live = |block_hash: BlockHash| {
+            self.peers
+                .keys()
+                .any(|peer| self.on_chain_for(&synced, *peer, block_hash))
+        };
+        if let Some(offset) = proofs.links[first_elsewhere..]
+            .iter()
+            .position(|link| !is_live(link.last))
+        {
+            let index = first_elsewhere + offset;
+            let ops = self.drop_proofs_from(index);
+            self.storage.write(ops);
+            self.resume_deferred_proof_requests();
+        }
+    }
+
+    /// Design §8.4 step 4, a body naming another sender than its proven pair: the proof keyed
+    /// by `after` is of other pairs. It and the proofs after it are dropped (E12). Returns the
+    /// peer that served it, for the caller to disconnect once the body is handled.
+    pub(crate) fn drop_mismatched_proof(&mut self, after: BlockHash) -> Option<PeerId> {
+        let proofs = self.proofs.as_ref()?;
+        let index = proofs.links.iter().position(|link| link.after == after)?;
+        let server = proofs.links[index].source;
+        let ops = self.drop_proofs_from(index);
+        self.storage.write(ops);
+        self.resume_deferred_proof_requests();
+        server
+    }
+
+    /// Disconnects `server`, which served a proof of other pairs (design §4.8), if it is still
+    /// connected.
+    pub(crate) fn disconnect_proof_server(&mut self, server: PeerId, now: u64) {
+        if self.peers.contains_key(&server) {
+            self.disconnect(
+                server,
+                DisconnectReason::InvalidAuthorizationProof {
+                    defect: ProofDefect::SenderMismatch,
+                },
+                now,
+            );
+        }
+    }
+
+    /// The headers the connected peers' syncs hold now.
+    fn synced_headers(&self) -> SyncedHeaders {
+        let mut synced = SyncedHeaders {
+            views: HashMap::new(),
+            queued: HashMap::new(),
+        };
+        for (peer, state) in &self.peers {
+            let mut queued = HashSet::new();
+            for view in state.header_queue.iter().chain(&state.tx_ids_in_flight) {
+                let block_hash = view.header.hash();
+                queued.insert(block_hash);
+                synced.views.insert(block_hash, *view);
+            }
+            if let Some(view) = state.last_header {
+                synced.views.insert(view.header.hash(), view);
+            }
+            synced.queued.insert(*peer, queued);
+        }
+        synced
+    }
+
+    /// A header the node knows: stored, pending, or one a connected peer's sync holds.
+    fn known_header(&self, synced: &SyncedHeaders, block_hash: BlockHash) -> Option<StoredHeader> {
+        self.block_view(block_hash)
+            .or_else(|| synced.views.get(&block_hash).copied())
+    }
+
+    /// Design §8.5: `block_hash`, at `height`, left the current chain, so the proof whose range
+    /// holds it is dropped with every proof after it (E12). Ranges chain from genesis, so only
+    /// the first proof whose range reaches `height` can hold it; it does if walking back from
+    /// its last block, through stored, pending and synced headers, reaches `block_hash`. A range
+    /// on another branch, the one the node is switching to among them, is kept. Returns the
+    /// table deletions, for the caller to write with the tip move (design §5.1: one event, one
+    /// write).
+    pub(crate) fn drop_proofs_holding(
+        &mut self,
+        block_hash: BlockHash,
+        height: Height,
+    ) -> Vec<WriteOp> {
+        let Some(proofs) = self.proofs.as_ref() else {
+            return Vec::new();
+        };
+        let Some(index) = proofs
+            .links
+            .iter()
+            .position(|link| link.last_height >= height)
+        else {
+            return Vec::new();
+        };
+        let synced = self.synced_headers();
+        let mut current = proofs.links[index].last;
+        let holds = loop {
+            let Some(view) = self.known_header(&synced, current) else {
+                break false;
+            };
+            if view.height <= height {
+                break current == block_hash;
+            }
+            current = view.header.parent_hash;
+        };
+        if holds {
+            self.drop_proofs_from(index)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// E12 for the proof at `index` of the chain of proofs and every proof after it, in memory;
+    /// returns the table deletions, which the caller writes with the rest of its event. The
+    /// verdicts the proofs gave stand (design §8.5).
+    fn drop_proofs_from(&mut self, index: usize) -> Vec<WriteOp> {
+        let proofs = self
+            .proofs
+            .as_mut()
+            .expect("only a node with a verifier drops proofs");
+        let dropped: Vec<ProofLink> = proofs.links.split_off(index);
+        let afters: HashSet<BlockHash> = dropped.iter().map(|link| link.after).collect();
+        proofs
+            .proven_senders
+            .retain(|_, (_, after)| !afters.contains(after));
+        if !dropped.is_empty() {
+            proofs.dropped_since_asked = true;
+        }
+        self.metrics.authorization_proofs_dropped +=
+            u64::try_from(dropped.len()).unwrap_or(u64::MAX);
+        dropped
+            .iter()
+            .map(|link| WriteOp::DeleteAuthorizationProof { after: link.after })
+            .collect()
+    }
+
+    /// Forgets the open proof request to a peer that left.
+    pub(crate) fn proofs_forget_peer(&mut self, peer: PeerId) {
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.requested.remove(&peer);
+            proofs.deferred.remove(&peer);
+        }
+    }
+}
+
+/// The number of blocks of `proof`'s range, at most [`MAX_AUTHORIZATION_PROOF_BLOCKS`] once
+/// decoded.
+///
+/// [`MAX_AUTHORIZATION_PROOF_BLOCKS`]: crate::authorization_proof::MAX_AUTHORIZATION_PROOF_BLOCKS
+fn range_len(proof: &AuthorizationProof) -> u64 {
+    u64::try_from(proof.blocks.len()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+#[path = "proof_sync_test.rs"]
+mod proof_sync_test;

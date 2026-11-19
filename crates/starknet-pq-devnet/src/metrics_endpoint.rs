@@ -354,6 +354,21 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Transaction signatures that did not verify.",
         node.invalid_signatures,
     );
+    out.counter(
+        "spq_txs_authorized_by_proof_total",
+        "Transactions accepted on an authorization proof, with no signature verified.",
+        node.txs_authorized_by_proof,
+    );
+    out.counter(
+        "spq_authorization_proofs_verified_total",
+        "Authorization proofs checked and kept.",
+        node.authorization_proofs_verified,
+    );
+    out.counter(
+        "spq_authorization_proofs_dropped_total",
+        "Authorization proofs dropped by a reorg, a body of another sender, or abandoned headers.",
+        node.authorization_proofs_dropped,
+    );
     out.open(
         "spq_blocks_invalid_total",
         "counter",

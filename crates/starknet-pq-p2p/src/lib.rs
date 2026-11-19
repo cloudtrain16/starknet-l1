@@ -1,10 +1,11 @@
 //! StarknetPQ peer protocol, without I/O.
 //!
-//! Implements the P2P design (`docs/P2P_DESIGN.md`, sections 2–6): the messages peers
+//! Implements the P2P design (`docs/P2P_DESIGN.md`, sections 2–6 and 8): the messages peers
 //! exchange, the transaction pool and the waiting cache, block relay with pending blocks,
 //! headers-first sync with a block locator, the executor that holds the account state,
 //! stateless validation of every block and state validation of the blocks that join the
-//! current chain, fork choice by most work, and block templates for a producer. Discovery
+//! current chain, fork choice by most work, block templates for a producer, and sync with
+//! authorization proofs (section 8) for a node whose caller supplies a proof verifier. Discovery
 //! (section 1) is the `starknet-pq-discv5` crate; sockets, the two TCP connections per peer
 //! and the connection manager are the `starknet-pq-net` crate.
 //!
@@ -15,6 +16,7 @@
 //! a trait the caller provides. Transactions, their signatures, accounts and gas are the ledger
 //! crate's (`ledger_core`).
 
+pub mod authorization_proof;
 pub mod block;
 pub mod chain;
 pub mod config;

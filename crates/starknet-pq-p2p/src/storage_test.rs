@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
+use crate::authorization_proof::AuthorizationProof;
 use crate::block::test_support::header;
 use crate::transaction::test_support::{address, transaction};
 use crate::transaction::{Amount, Nonce};
@@ -175,4 +176,78 @@ fn main_chain_tip_accounts_and_bans() {
     let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     storage.write(vec![WriteOp::PutBan { ip, banned_at: 99 }]);
     assert_eq!(storage.bans(), vec![(ip, 99)]);
+}
+
+fn sample_proof(after: u8, last: u8) -> AuthorizationProof {
+    AuthorizationProof {
+        format: crate::authorization_proof::STANDARD_PROOF_FORMAT,
+        after: BlockHash::from([after; 32]),
+        last: BlockHash::from([last; 32]),
+        blocks: vec![vec![crate::authorization_proof::TxSender {
+            tx_id: TxHash::from([after ^ last; 32]),
+            sender: address(1),
+        }]],
+        proof: crate::authorization_proof::ProofBytes::new(vec![after; 10]).expect("under the cap"),
+    }
+}
+
+#[test]
+fn a_txs_row_records_whether_a_proof_or_its_signature_authorized_it() {
+    let mut storage = MemoryStorage::new();
+    let tx = transaction(1, 0, 5, 2, 10);
+    let tx_id = tx.tx_hash();
+    let after = BlockHash::from([4; 32]);
+    storage.write(vec![WriteOp::PutProvenTx {
+        transaction: tx.clone(),
+        after,
+    }]);
+    assert!(storage.has_tx(tx_id));
+    assert_eq!(storage.tx(tx_id), Some(tx.clone()));
+    assert_eq!(storage.proven_by(tx_id), Some(after));
+    // Its signature verified later: authorized by its signature from then on.
+    storage.write(vec![WriteOp::PutTx {
+        transaction: tx.clone(),
+    }]);
+    assert_eq!(storage.proven_by(tx_id), None);
+    assert!(storage.has_tx(tx_id));
+    // Deleting the row deletes the mark.
+    storage.write(vec![
+        WriteOp::PutProvenTx {
+            transaction: tx,
+            after,
+        },
+        WriteOp::DeleteTx { tx_id },
+    ]);
+    assert!(!storage.has_tx(tx_id));
+    assert_eq!(storage.proven_by(tx_id), None);
+}
+
+#[test]
+fn authorization_proofs_are_kept_by_their_after() {
+    let mut storage = MemoryStorage::new();
+    let (first, second) = (sample_proof(1, 2), sample_proof(2, 3));
+    storage.write(vec![
+        WriteOp::PutAuthorizationProof {
+            proof: first.clone(),
+        },
+        WriteOp::PutAuthorizationProof {
+            proof: second.clone(),
+        },
+    ]);
+    assert_eq!(
+        storage.authorization_proof(first.after),
+        Some(first.clone())
+    );
+    assert_eq!(
+        storage.authorization_proof(second.after),
+        Some(second.clone())
+    );
+    assert_eq!(storage.authorization_proof(BlockHash::from([3; 32])), None);
+    let mut all = storage.authorization_proofs();
+    all.sort_by_key(|proof| proof.after);
+    assert_eq!(all, vec![first.clone(), second]);
+    storage.write(vec![WriteOp::DeleteAuthorizationProof {
+        after: BlockHash::from([2; 32]),
+    }]);
+    assert_eq!(storage.authorization_proofs(), vec![first]);
 }

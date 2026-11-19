@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
+use crate::authorization_proof::AuthorizationProof;
 use crate::block::test_support::header;
 use crate::config::ProducerConfig;
 use crate::config::test_support::config;
@@ -15,21 +16,21 @@ use crate::transaction::test_support::{
 };
 use crate::units::Target;
 
-type TestNode = Node<MemoryStorage, FixedTargetRules>;
+pub(super) type TestNode = Node<MemoryStorage, FixedTargetRules>;
 
-const NOW: u64 = 1_700_000_000;
+pub(super) const NOW: u64 = 1_700_000_000;
 /// The account test blocks pay their reward to.
-const PRODUCER: u8 = 200;
+pub(super) const PRODUCER: u8 = 200;
 /// The constant block reward of the test rules.
-const REWARD: u128 = 1_000_000;
+pub(super) const REWARD: u128 = 1_000_000;
 /// What the genesis state gives a funded test account.
-const FUNDS: u128 = 10_000_000;
+pub(super) const FUNDS: u128 = 10_000_000;
 
 /// The gas of a test transaction (one transfer) whose recipient has a record, as a `u128`.
 /// The test rules hold the base price at 1, so a transaction at priority `t` costs its sender
 /// `(1 + t) × gas()` on top of the amount it sends, of which `t × gas()` goes to the block's
 /// producer.
-fn gas() -> u128 {
+pub(super) fn gas() -> u128 {
     u128::from(one_transfer_gas())
 }
 
@@ -39,7 +40,7 @@ fn gas_creating() -> u128 {
 }
 
 /// A config whose genesis state funds account `seed` with `balance`, for each pair.
-fn funded(accounts: &[(u8, u128)]) -> NodeConfig {
+pub(super) fn funded(accounts: &[(u8, u128)]) -> NodeConfig {
     let mut config = config();
     config.genesis_accounts = accounts
         .iter()
@@ -48,7 +49,7 @@ fn funded(accounts: &[(u8, u128)]) -> NodeConfig {
     config
 }
 
-fn node_with(config: NodeConfig) -> TestNode {
+pub(super) fn node_with(config: NodeConfig) -> TestNode {
     let mut node = Node::new(config, MemoryStorage::new(), rules(), NOW);
     node.drain_actions();
     node
@@ -83,7 +84,7 @@ fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work
 }
 
 /// Connects peer `id` claiming `work`, returning the resulting actions.
-fn connect_with_work<S: Storage>(
+pub(super) fn connect_with_work<S: Storage>(
     node: &mut Node<S, FixedTargetRules>,
     id: u64,
     relay_txs: bool,
@@ -96,7 +97,7 @@ fn connect_with_work<S: Storage>(
 }
 
 /// Connects a pool peer claiming genesis work.
-fn pool_peer<S: Storage>(node: &mut Node<S, FixedTargetRules>, id: u64) -> PeerId {
+pub(super) fn pool_peer<S: Storage>(node: &mut Node<S, FixedTargetRules>, id: u64) -> PeerId {
     connect_with_work(node, id, true, Work(1));
     PeerId(id)
 }
@@ -107,7 +108,7 @@ fn plain_peer(node: &mut TestNode, id: u64) -> PeerId {
     PeerId(id)
 }
 
-fn messages_to(actions: &[Action], peer: PeerId) -> Vec<Message> {
+pub(super) fn messages_to(actions: &[Action], peer: PeerId) -> Vec<Message> {
     actions
         .iter()
         .filter_map(|action| match action {
@@ -117,7 +118,7 @@ fn messages_to(actions: &[Action], peer: PeerId) -> Vec<Message> {
         .collect()
 }
 
-fn disconnects(actions: &[Action]) -> Vec<(PeerId, DisconnectReason)> {
+pub(super) fn disconnects(actions: &[Action]) -> Vec<(PeerId, DisconnectReason)> {
     actions
         .iter()
         .filter_map(|action| match action {
@@ -157,7 +158,7 @@ fn tip_changes(actions: &[Action]) -> Vec<ChainTip> {
         .collect()
 }
 
-fn txs_reply(txs: &[&Transaction]) -> Message {
+pub(super) fn txs_reply(txs: &[&Transaction]) -> Message {
     Message::Txs(TxsReply {
         txs: txs.iter().map(|tx| (*tx).clone()).collect(),
         not_found: vec![],
@@ -184,7 +185,7 @@ fn deliver<S: Storage>(
 /// A block on `parent` holding `txs`, valid by the stateless rules, whose header carries the
 /// gas of transactions that create no record: every recipient has one already. `nonce` tells
 /// siblings apart.
-fn block_on(parent: BlockHash, txs: &[&Transaction], nonce: u64) -> RelayedBlock {
+pub(super) fn block_on(parent: BlockHash, txs: &[&Transaction], nonce: u64) -> RelayedBlock {
     block_with_gas(parent, txs, nonce, gas() * txs.len() as u128)
 }
 
@@ -203,7 +204,7 @@ fn block_with_gas(parent: BlockHash, txs: &[&Transaction], nonce: u64, gas: u128
     }
 }
 
-fn announce<S: Storage>(
+pub(super) fn announce<S: Storage>(
     node: &mut Node<S, FixedTargetRules>,
     peer: PeerId,
     block: &RelayedBlock,
@@ -224,7 +225,7 @@ fn below_base_price(from: u8, to: u8) -> Transaction {
     )
 }
 
-fn balance(node: &TestNode, seed: u8) -> u128 {
+pub(super) fn balance(node: &TestNode, seed: u8) -> u128 {
     *node.account(address(seed)).balance
 }
 
@@ -1246,6 +1247,10 @@ impl Storage for CountingStorage {
         self.count_tx_read();
         self.inner.has_tx(tx_id)
     }
+    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+        self.count_tx_read();
+        self.inner.proven_by(tx_id)
+    }
     fn pool_members(&self) -> Vec<(TxHash, u64)> {
         self.inner.pool_members()
     }
@@ -1280,6 +1285,12 @@ impl Storage for CountingStorage {
     }
     fn bans(&self) -> Vec<(IpAddr, u64)> {
         self.inner.bans()
+    }
+    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
+        self.inner.authorization_proof(after)
+    }
+    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
+        self.inner.authorization_proofs()
     }
 }
 
@@ -1346,7 +1357,9 @@ fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
     );
 
     // Held only with a pending block, and ahead of its account's nonce so the pool refused
-    // it: stored, in no block of the chain, and its data is read to offer it again.
+    // it: stored, in no block of the chain, and its data is read to offer it again. Its proof
+    // mark is read too: a row a proof authorized is placed only once its own signature
+    // verifies (design §8.5).
     let (ahead, missing) = (transaction(3, 1, 2, 2, 5), transaction(3, 0, 2, 2, 5));
     let pending = block_on(node.tip().hash, &[&ahead, &missing], 2);
     announce(&mut node, first, &pending);
@@ -1364,7 +1377,7 @@ fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
     assert!(!node.pool().contains(ahead.tx_hash()));
     assert_eq!(
         reads_and_reply_on_announcement(&mut node, second, &ahead),
-        (3, vec![])
+        (4, vec![])
     );
     assert!(!node.pool().contains(ahead.tx_hash()));
 }
@@ -2715,7 +2728,7 @@ fn after_a_revert_a_pool_transaction_whose_recipient_lost_its_record_is_checked_
 // -------------------------------------------------------------------------------------------
 
 /// Three blocks on genesis: the first and the third hold one transaction each.
-fn three_blocks(genesis: BlockHash) -> (Vec<RelayedBlock>, Transaction, Transaction) {
+pub(super) fn three_blocks(genesis: BlockHash) -> (Vec<RelayedBlock>, Transaction, Transaction) {
     let (first_tx, third_tx) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 3, 50));
     let first = block_on(genesis, &[&first_tx], 1);
     let second = block_on(first.hash(), &[], 2);
@@ -2723,7 +2736,7 @@ fn three_blocks(genesis: BlockHash) -> (Vec<RelayedBlock>, Transaction, Transact
     (vec![first, second, third], first_tx, third_tx)
 }
 
-fn tx_ids_reply(blocks: &[RelayedBlock]) -> Message {
+pub(super) fn tx_ids_reply(blocks: &[RelayedBlock]) -> Message {
     Message::BlockTxIds(BlockTxIdsReply {
         blocks: blocks
             .iter()
