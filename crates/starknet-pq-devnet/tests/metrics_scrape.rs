@@ -3,7 +3,10 @@
 //! Prometheus text format, while other requests and connections that send no request are
 //! turned away without stopping the process. Connections beyond the endpoint's limit are closed
 //! unanswered, and the endpoint answers again once they are gone. A producer that mines on disk
-//! reports the blocks that joined its chain, their intervals and the size of its database.
+//! reports the blocks that joined its chain, their intervals and the size of its database. A
+//! process built on the devnet, such as a prover, names its own role, adds its lines to every
+//! scrape, and runs a task on the node's handle that stops with the process, however the
+//! process ends; a task that stops first ends the process with its reason.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -11,8 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use starknet_pq_devnet::chain_params::{ChainParams, GENESIS_TIMESTAMP};
-use starknet_pq_devnet::devnet_producer::{DevnetConfig, STORAGE_FILE_NAME, run};
-use starknet_pq_devnet::metrics_endpoint::{MAX_CONCURRENT_SCRAPES, MAX_REQUEST_BYTES};
+use starknet_pq_devnet::devnet_producer::{
+    DevnetConfig, RunExtras, STORAGE_FILE_NAME, TaskStopped, run, run_with,
+};
+use starknet_pq_devnet::metrics_endpoint::{MAX_CONCURRENT_SCRAPES, MAX_REQUEST_BYTES, Role};
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -250,6 +255,133 @@ async fn a_scrape_reads_the_figures_of_a_running_process() {
         stopped = run(&config, &mut out) => panic!("the process stopped: {:?}", stopped.map(|_| ())),
         () = scrape_a_relay_at_genesis(printed) => {}
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_built_on_the_devnet_adds_its_role_its_lines_and_its_task() {
+    let printed = Printed::default();
+    let config = DevnetConfig {
+        run_for: Some(Duration::from_secs(3)),
+        ..relay_config()
+    };
+    // The task reports the tip its handle reads, then holds `alive` until it is stopped.
+    let alive = Arc::new(());
+    let task_alive = Arc::clone(&alive);
+    let (tip_sender, tip_receiver) = tokio::sync::oneshot::channel();
+    let extras = RunExtras {
+        proofs: None,
+        role: Some(Role::Prover),
+        extra_metrics: Some(Arc::new(|| {
+            "# HELP spq_extra_total An added line.\n# TYPE spq_extra_total counter\nspq_extra_total 7\n"
+                .to_string()
+        })),
+        on_launch: Some(Box::new(move |handle| {
+            tokio::spawn(async move {
+                let _held = task_alive;
+                let _ = tip_sender.send(handle.tip().await.unwrap().height.0);
+                std::future::pending::<TaskStopped>().await
+            })
+        })),
+    };
+    let mut out = printed.clone();
+    let (stopped, exposition) = tokio::join!(run_with(&config, &mut out, extras), async {
+        let metrics_addr = wait_for_metrics_addr(&printed).await;
+        scrape(metrics_addr).await
+    });
+    stopped.expect("the process ran for its time");
+    assert_eq!(
+        sample(
+            &exposition,
+            "spq_info{network=\"77\",scheme=\"ML-DSA-44\",role=\"prover\"}"
+        ),
+        "1"
+    );
+    assert_eq!(sample(&exposition, "spq_extra_total"), "7");
+    assert!(
+        exposition.ends_with("spq_extra_total 7\n"),
+        "added after the rest"
+    );
+    assert_eq!(tip_receiver.await, Ok(0), "the task read the node's tip");
+    let started = Instant::now();
+    while Arc::strong_count(&alive) > 1 {
+        assert!(started.elapsed() < WAIT, "the task outlived the process");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_stops_ends_the_process_with_its_reason() {
+    let config = DevnetConfig {
+        run_for: Some(10 * WAIT),
+        ..relay_config()
+    };
+    let extras = RunExtras {
+        on_launch: Some(Box::new(|_handle| {
+            tokio::spawn(async { TaskStopped::from(io::Error::other("the proving thread died")) })
+        })),
+        ..RunExtras::default()
+    };
+    let mut out = Vec::new();
+    let stopped = tokio::time::timeout(WAIT, run_with(&config, &mut out, extras))
+        .await
+        .expect("the process ends when its task does, not at its time");
+    let error = stopped.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&error, starknet_pq_producer::runner::RunError::Io(_)),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the process's task stopped: the proving thread died"
+    );
+}
+
+/// Output that cannot be written, as to a closed pipe.
+struct Unwritable;
+
+impl Write for Unwritable {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_fails_after_its_launch_stops_its_task_and_its_node() {
+    // The launch hands out the node's handle; the task holds `alive` until it is stopped.
+    let alive = Arc::new(());
+    let task_alive = Arc::clone(&alive);
+    let (handle_sender, handle_receiver) = tokio::sync::oneshot::channel();
+    let extras = RunExtras {
+        on_launch: Some(Box::new(move |handle| {
+            let _ = handle_sender.send(handle);
+            tokio::spawn(async move {
+                let _held = task_alive;
+                std::future::pending::<TaskStopped>().await
+            })
+        })),
+        ..RunExtras::default()
+    };
+    // The first line after the launch cannot be written.
+    let error = run_with(&relay_config(), &mut Unwritable, extras)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&error, starknet_pq_producer::runner::RunError::Io(io_error)
+            if io_error.kind() == io::ErrorKind::BrokenPipe),
+        "{error}"
+    );
+    let started = Instant::now();
+    while Arc::strong_count(&alive) > 1 {
+        assert!(started.elapsed() < WAIT, "the task outlived the process");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let handle = handle_receiver.await.expect("the node was launched");
+    assert!(handle.tip().await.is_err(), "the node outlived the process");
 }
 
 #[tokio::test]

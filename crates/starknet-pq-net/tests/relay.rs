@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use ledger_core::SigningKey;
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
+use starknet_pq_p2p::authorization_proof::{
+    AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
+};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::message::Message;
-use starknet_pq_p2p::node::{Node, Placement, Refusal, SubmitOutcome};
+use starknet_pq_p2p::node::{Node, OwnProofRefused, Placement, Refusal, SubmitOutcome};
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::storage::MemoryStorage;
@@ -181,7 +184,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     let gas = u128::from(tx_gas(&tx.body, 1));
     let tx_id = tx.tx_hash();
     assert_eq!(
-        producer.submit_transaction(tx).await.unwrap(),
+        producer.submit_transaction(tx.clone()).await.unwrap(),
         SubmitOutcome::Placed(Placement::Pool)
     );
     wait_for("transaction relay", || async {
@@ -226,6 +229,38 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     let stored = producer.header(block_hash).await.unwrap().unwrap();
     assert_eq!(stored.height, Height(1));
     assert_eq!(stored.header, mined);
+    // What a prover reads of the chain, and a node without a proof verifier keeps no proof.
+    assert_eq!(
+        producer.main_chain_at(Height(1)).await.unwrap(),
+        Some(block_hash)
+    );
+    assert_eq!(producer.main_chain_at(Height(2)).await.unwrap(), None);
+    assert_eq!(
+        producer.block_transactions(block_hash).await.unwrap(),
+        Some(vec![tx.clone()])
+    );
+    assert_eq!(
+        producer
+            .block_transactions(BlockHash(Digest([9; 32])))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(producer.authorization_proofs_end().await.unwrap(), None);
+    let own_proof = AuthorizationProof {
+        format: STANDARD_PROOF_FORMAT,
+        after: genesis().hash(),
+        last: block_hash,
+        blocks: vec![vec![TxSender {
+            tx_id,
+            sender: PAYER.address(),
+        }]],
+        proof: ProofBytes::new(vec![1]).unwrap(),
+    };
+    assert_eq!(
+        producer.add_authorization_proof(own_proof).await.unwrap(),
+        Err(OwnProofRefused::NoVerifier)
+    );
     assert_eq!(
         producer.header(BlockHash(Digest([9; 32]))).await.unwrap(),
         None

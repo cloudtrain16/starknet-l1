@@ -1139,6 +1139,86 @@ fn a_proven_body_whose_own_signature_verifies_leaves_proven_senders_for_good() {
     assert_eq!(node.metrics().signatures_verified, 2);
 }
 
+/// A node with `verdict`'s verifier that synced `three_blocks` from a peer without proofs.
+fn synced_node(
+    verdict: Result<(), ProofRejected>,
+) -> (TestNode, Calls, Vec<RelayedBlock>, Vec<Transaction>) {
+    let (mut node, calls) = verifying_node(verdict);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+    bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    (node, calls, blocks, vec![first_tx, third_tx])
+}
+
+#[test]
+fn an_own_proof_of_the_current_chain_is_checked_kept_and_served() {
+    let (mut node, calls, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    assert_eq!(
+        node.authorization_proofs_end(),
+        Some((genesis, crate::units::Height::GENESIS))
+    );
+    let proof = proof_of(genesis, &blocks, &[&txs[0], &txs[1]], b"own");
+    assert_eq!(node.add_own_authorization_proof(proof.clone()), Ok(()));
+    assert_eq!(*calls.lock().unwrap(), vec![proof.tx_senders()]);
+    assert_eq!(
+        node.authorization_proofs_end(),
+        Some((blocks[2].hash(), crate::units::Height(3)))
+    );
+    let peer = pool_peer(&mut node, 4);
+    node.handle_message(peer, Message::GetAuthorizationProofs(genesis), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![Message::AuthorizationProofs(vec![proof])]
+    );
+}
+
+#[test]
+fn an_own_proof_is_refused_with_its_reason() {
+    use crate::node::OwnProofRefused;
+
+    // No verifier: nothing is kept.
+    let mut plain = funded_node();
+    let genesis = plain.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let txs = [&first_tx, &third_tx];
+    assert_eq!(plain.authorization_proofs_end(), None);
+    assert_eq!(
+        plain.add_own_authorization_proof(proof_of(genesis, &blocks, &txs, b"own")),
+        Err(OwnProofRefused::NoVerifier)
+    );
+
+    let (mut node, _, blocks, _) = synced_node(Ok(()));
+    // Not from the end of the node's proofs.
+    assert_eq!(
+        node.add_own_authorization_proof(proof_of(blocks[0].hash(), &blocks[1..], &txs, b"own")),
+        Err(OwnProofRefused::NotExtending)
+    );
+    // A block the node never stored.
+    let unknown = block_on(genesis, &[], 77);
+    assert_eq!(
+        node.add_own_authorization_proof(proof_of(genesis, &[unknown], &[], &[])),
+        Err(OwnProofRefused::NotOnChain)
+    );
+    // One entry short of the range.
+    let mut short = proof_of(genesis, &blocks, &txs, b"own");
+    short.blocks.pop();
+    assert_eq!(
+        node.add_own_authorization_proof(short),
+        Err(OwnProofRefused::Defect(ProofDefect::BlockCount))
+    );
+    // The verifier rejects it.
+    let (mut node, _, blocks, _) = synced_node(Err(ProofRejected));
+    assert_eq!(
+        node.add_own_authorization_proof(proof_of(genesis, &blocks, &txs, b"own")),
+        Err(OwnProofRefused::Defect(ProofDefect::Rejected))
+    );
+    assert_eq!(node.storage().authorization_proofs(), vec![]);
+}
+
 #[test]
 fn a_reorg_that_drops_proofs_asks_every_peer_again_from_the_new_end() {
     let (mut node, _) = verifying_node(Ok(()));

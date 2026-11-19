@@ -1,0 +1,106 @@
+//! The `spq-prover` process: a devnet node with the stwo verifier, and in `prove` mode the
+//! prover loop beside it and its lines in the metrics.
+
+use core::fmt;
+use std::io::Write;
+use std::sync::Arc;
+
+use starknet_pq_devnet::devnet_producer::{DevnetStatus, RunExtras, TaskStopped, run_with};
+use starknet_pq_devnet::metrics_endpoint::Role;
+use starknet_pq_p2p::authorization_proof::AuthorizationProofSettings;
+use starknet_pq_producer::runner::{ProofVerification, RunError};
+
+use crate::cli::{Mode, ProverConfig};
+use crate::proof_format::{DataDirFormatError, bind_data_dir};
+use crate::prover_loop::{DEFAULT_FAILURE_BACKOFF, DEFAULT_POLL_INTERVAL, ProverLoop};
+use crate::prover_metrics::ProverMetrics;
+use crate::proving_worker::{ProvingWorker, StartError};
+use crate::stwo_verifier::StwoProofVerifier;
+
+/// Why a prover process stopped.
+#[derive(Debug)]
+pub enum ProverError {
+    /// The verifier's circuits did not build: a fault of this build.
+    Verifier(circuit_proofs::SetupError),
+    /// The proving thread did not start.
+    Worker(StartError),
+    /// The data directory keeps the proofs of another format, or its format file could not
+    /// be read or written.
+    DataDir(DataDirFormatError),
+    /// The node failed, or the prover loop stopped (its proving thread died); see
+    /// [`run_with`].
+    Run(RunError),
+}
+
+impl fmt::Display for ProverError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Verifier(error) => write!(formatter, "the verifier did not build: {error}"),
+            Self::Worker(error) => write!(formatter, "{error}"),
+            Self::DataDir(error) => write!(formatter, "{error}"),
+            Self::Run(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProverError {}
+
+/// Runs the process `config` describes until `config.devnet.run_for` ends, or Ctrl-C or
+/// SIGTERM. The verifier, and in `prove` mode the prover's circuits, are built before the node
+/// starts: seconds, and their memory from then on.
+///
+/// # Errors
+///
+/// The data directory keeps the proofs of another format, a circuit did not build, the
+/// proving thread did not start or stopped, or the node failed.
+pub async fn run(
+    config: &ProverConfig,
+    out: &mut (impl Write + ?Sized),
+) -> Result<DevnetStatus, ProverError> {
+    let format = config.format;
+    if let Some(data_dir) = &config.devnet.data_dir {
+        bind_data_dir(data_dir, format).map_err(ProverError::DataDir)?;
+    }
+    let verifier = tokio::task::spawn_blocking(move || StwoProofVerifier::new(format))
+        .await
+        .map_err(|error| ProverError::Run(RunError::Io(std::io::Error::other(error))))?
+        .map_err(ProverError::Verifier)?;
+    let mut extras = RunExtras {
+        proofs: Some(ProofVerification {
+            verifier: Box::new(verifier),
+            settings: AuthorizationProofSettings::DEFAULT,
+        }),
+        ..RunExtras::default()
+    };
+    if config.mode == Mode::Prove {
+        let worker = tokio::task::spawn_blocking(move || ProvingWorker::start(format.config()))
+            .await
+            .map_err(|error| ProverError::Run(RunError::Io(std::io::Error::other(error))))?
+            .map_err(ProverError::Worker)?;
+        let metrics = Arc::new(ProverMetrics::default());
+        let rendered = Arc::clone(&metrics);
+        let policy = config.policy;
+        extras.role = Some(Role::Prover);
+        extras.extra_metrics = Some(Arc::new(move || rendered.render()));
+        extras.on_launch = Some(Box::new(move |handle| {
+            tokio::spawn(async move {
+                let prover = ProverLoop {
+                    handle,
+                    worker,
+                    policy,
+                    format,
+                    metrics,
+                    poll_interval: DEFAULT_POLL_INTERVAL,
+                    failure_backoff: DEFAULT_FAILURE_BACKOFF,
+                };
+                // The loop returns only on a fault, the proving thread's or the node's: the
+                // run then ends with it, so the process exits instead of serving on without
+                // proving.
+                TaskStopped::from(prover.run().await)
+            })
+        }));
+    }
+    run_with(&config.devnet, out, extras)
+        .await
+        .map_err(ProverError::Run)
+}

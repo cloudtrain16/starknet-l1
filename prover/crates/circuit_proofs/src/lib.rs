@@ -20,7 +20,8 @@
 //! - `authorization_tree`: the tree's shape and the output at its root.
 //! - `proof_config`: [`AuthorizationProofConfig`], the parameters of a tree.
 //! - `tree_circuits`: building and checking the leaf and fold circuits of a config.
-//! - `authorization_prover`: [`AuthorizationProver`].
+//! - `authorization_prover`: [`AuthorizationProver`], and [`ProofInProgress`] for transactions
+//!   that arrive over time.
 //! - `authorization_verifier`: [`AuthorizationVerifier`].
 //! - `stwo_backend`: the only module that calls the proving repo's prover, verifier and
 //!   multiverifier.
@@ -39,7 +40,7 @@ mod tree_circuits;
 pub use authorization_list::{
     AUTHORIZATION_LIST_TAG, TX_SENDER_BYTES, TxSender, authorization_list_hash,
 };
-pub use authorization_prover::{AuthorizationProver, ProveError};
+pub use authorization_prover::{AuthorizationProver, ProofInProgress, ProveError};
 pub use authorization_verifier::{
     AuthorizationVerifier, MAX_AUTHORIZATION_PROOF_BYTES, VerifyError,
 };

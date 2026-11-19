@@ -38,6 +38,8 @@ use crate::waiting::Waiting;
 #[path = "proof_sync.rs"]
 mod proof_sync;
 
+pub use proof_sync::OwnProofRefused;
+
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
 const FIRST_SEEN_RETENTION: u64 = 64;

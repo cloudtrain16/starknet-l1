@@ -42,6 +42,8 @@ pub enum Role {
     Relay,
     /// Follows the chain and sends payments.
     Wallet,
+    /// Follows the chain and proves its authorizations (design §8.7).
+    Prover,
 }
 
 impl Role {
@@ -51,6 +53,7 @@ impl Role {
             Self::Producer => "producer",
             Self::Relay => "relay",
             Self::Wallet => "wallet",
+            Self::Prover => "prover",
         }
     }
 }
@@ -131,10 +134,21 @@ fn seconds_from_nanos(nanos: u64) -> String {
     format!("{}.{:09}", nanos / 1_000_000_000, nanos % 1_000_000_000)
 }
 
-/// The text of a scrape under construction.
-struct Exposition(String);
+/// The text of a scrape under construction, for [`render`] and for the lines a process built on
+/// the devnet adds to it.
+#[derive(Default)]
+pub struct Exposition(String);
 
 impl Exposition {
+    pub const fn new() -> Self {
+        Self(String::new())
+    }
+
+    /// The text written so far.
+    pub fn into_text(self) -> String {
+        self.0
+    }
+
     /// The `# HELP` and `# TYPE` lines that open the metric `name`.
     fn open(&mut self, name: &str, kind: &str, help: &str) {
         // Writing to a `String` does not fail.
@@ -152,20 +166,20 @@ impl Exposition {
     }
 
     /// A value that goes up and down.
-    fn gauge(&mut self, name: &str, help: &str, value: impl fmt::Display) {
+    pub fn gauge(&mut self, name: &str, help: &str, value: impl fmt::Display) {
         self.open(name, "gauge", help);
         self.sample(name, "", value);
     }
 
     /// A count since the process started.
-    fn counter(&mut self, name: &str, help: &str, value: impl fmt::Display) {
+    pub fn counter(&mut self, name: &str, help: &str, value: impl fmt::Display) {
         self.open(name, "counter", help);
         self.sample(name, "", value);
     }
 
     /// Durations since the process started, in seconds: a cumulative count per bucket, the
     /// sum and the count.
-    fn histogram(&mut self, name: &str, help: &str, histogram: &Histogram) {
+    pub fn histogram(&mut self, name: &str, help: &str, histogram: &Histogram) {
         self.open(name, "histogram", help);
         let bucket = format!("{name}_bucket");
         for (upper_bound_ms, cumulative_count) in histogram.cumulative_counts() {
@@ -214,7 +228,7 @@ impl Exposition {
 /// are there only for a process with a wallet, the tip header's only when
 /// `snapshot.tip_header` is set, and the storage's only when `snapshot.storage_file_bytes` is.
 pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
-    let mut out = Exposition(String::new());
+    let mut out = Exposition::new();
     let status = &snapshot.status.producer;
     let node = &snapshot.node;
 

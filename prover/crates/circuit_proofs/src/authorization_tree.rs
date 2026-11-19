@@ -54,32 +54,76 @@ pub(crate) fn reduce<Node, Error>(
     leaves: impl IntoIterator<Item = Result<Node, Error>>,
     mut fold: impl FnMut(&Node, &Node) -> Result<Node, Error>,
 ) -> Result<Node, Error> {
-    // Complete subtrees of 2^height leaves, left to right, each lower than the one before.
-    let mut subtrees: Vec<(u32, Node)> = Vec::new();
-    let mut num_leaves = 0usize;
+    let mut tree = TreeBuilder::new();
     for leaf in leaves {
-        let mut node = leaf?;
-        num_leaves += 1;
+        tree.push_leaf(leaf?, &mut fold)?;
+    }
+    tree.finish(&mut fold)
+}
+
+/// The tree the module describes, built as its leaves are pushed one at a time: [`reduce`] for a
+/// caller that does not have every leaf yet.
+pub(crate) struct TreeBuilder<Node> {
+    /// Complete subtrees of 2^height leaves, left to right, each lower than the one before.
+    subtrees: Vec<(u32, Node)>,
+    num_leaves: usize,
+}
+
+impl<Node> TreeBuilder<Node> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            subtrees: Vec::new(),
+            num_leaves: 0,
+        }
+    }
+
+    /// Adds the next leaf, and runs at once the folds it completes with the subtrees to its
+    /// left. After an error from `fold` the builder has lost a subtree: drop it.
+    pub(crate) fn push_leaf<Error>(
+        &mut self,
+        leaf: Node,
+        fold: &mut impl FnMut(&Node, &Node) -> Result<Node, Error>,
+    ) -> Result<(), Error> {
+        self.num_leaves += 1;
+        let mut node = leaf;
         let mut height = 0;
-        while subtrees
+        while self
+            .subtrees
             .last()
             .is_some_and(|(top_height, _)| *top_height == height)
         {
-            let (_, left) = subtrees.pop().expect("checked just above");
+            let (_, left) = self.subtrees.pop().expect("checked just above");
             node = fold(&left, &node)?;
             height += 1;
         }
-        subtrees.push((height, node));
+        self.subtrees.push((height, node));
+        Ok(())
     }
-    let (_, mut root) = subtrees.pop().expect("callers refuse an empty list first");
-    if num_leaves == 1 {
-        return fold(&root, &root);
+
+    /// The root over the leaves pushed: a single leaf folded with itself, or the trailing
+    /// subtrees folded from the right.
+    ///
+    /// # Panics
+    ///
+    /// If no leaf was pushed: callers refuse an empty list first.
+    pub(crate) fn finish<Error>(
+        mut self,
+        fold: &mut impl FnMut(&Node, &Node) -> Result<Node, Error>,
+    ) -> Result<Node, Error> {
+        let (_, mut root) = self
+            .subtrees
+            .pop()
+            .expect("callers refuse an empty list first");
+        if self.num_leaves == 1 {
+            return fold(&root, &root);
+        }
+        // A last node without a partner moves up a layer: the trailing subtrees fold from the
+        // right.
+        while let Some((_, left)) = self.subtrees.pop() {
+            root = fold(&left, &root)?;
+        }
+        Ok(root)
     }
-    // A last node without a partner moves up a layer: the trailing subtrees fold from the right.
-    while let Some((_, left)) = subtrees.pop() {
-        root = fold(&left, &root)?;
-    }
-    Ok(root)
 }
 
 /// What the root's output depends on besides the list: the leaf size and the circuit hash of

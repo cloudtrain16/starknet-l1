@@ -370,9 +370,15 @@ fn is_host_and_port(value: &str) -> bool {
     })
 }
 
-/// Parses `value` as a whole number in `min..=max`. A whole number too large for a `u64` is
-/// out of range, not malformed.
-fn parse_in_range(flag: &str, value: &str, min: u64, max: u64) -> Result<u64, CliError> {
+/// Parses `value`, the value of `flag`, as a whole number in `min..=max`. A whole number too
+/// large for a `u64` is out of range, not malformed. Public for the parsers of processes built
+/// on the devnet, such as a prover's, so that their flags fail as the devnet's do.
+///
+/// # Errors
+///
+/// [`CliError::NotAWholeNumber`] for a value that is not a whole number;
+/// [`CliError::OutOfRange`] for one outside `min..=max`.
+pub fn parse_in_range(flag: &str, value: &str, min: u64, max: u64) -> Result<u64, CliError> {
     let out_of_range = || CliError::OutOfRange {
         flag: flag.to_string(),
         min,

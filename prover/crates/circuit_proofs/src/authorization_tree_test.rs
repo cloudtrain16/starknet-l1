@@ -6,7 +6,9 @@ use blake2::{Blake2s256, Digest as _};
 use ledger_core::{Address, Digest, TxHash};
 
 use crate::authorization_list::{TxSender, authorization_list_hash};
-use crate::authorization_tree::{NodeOutput, TreeHashes, fold_output, leaves, reduce, root_output};
+use crate::authorization_tree::{
+    NodeOutput, TreeBuilder, TreeHashes, fold_output, leaves, reduce, root_output,
+};
 
 #[test]
 fn test_leaves_cut_in_order_and_fill_the_last_with_the_last_item() {
@@ -83,6 +85,47 @@ fn test_each_fold_runs_as_soon_as_both_children_exist() {
             "fold (((0,1),(2,3)),4)",
         ]
     );
+}
+
+#[test]
+fn test_a_builder_runs_on_each_push_the_folds_that_leaf_completes() {
+    let folds = RefCell::new(Vec::new());
+    let mut fold = |left: &String, right: &String| {
+        let node = format!("({left},{right})");
+        folds.borrow_mut().push(node.clone());
+        Ok::<_, ()>(node)
+    };
+    let mut tree = TreeBuilder::new();
+    let mut num_folds_after_each_push = Vec::new();
+    for leaf in 0..5 {
+        tree.push_leaf(leaf.to_string(), &mut fold)
+            .expect("no fold fails");
+        num_folds_after_each_push.push(folds.borrow().len());
+    }
+    assert_eq!(num_folds_after_each_push, [0, 1, 1, 3, 3]);
+    let root = tree.finish(&mut fold);
+    assert_eq!(root, Ok("(((0,1),(2,3)),4)".to_string()));
+    assert_eq!(
+        folds.into_inner(),
+        ["(0,1)", "(2,3)", "((0,1),(2,3))", "(((0,1),(2,3)),4)"]
+    );
+}
+
+#[test]
+fn test_a_builder_builds_the_layered_tree() {
+    for num_leaves in 1..=40 {
+        let mut fold = |left: &String, right: &String| Ok::<_, ()>(format!("({left},{right})"));
+        let mut tree = TreeBuilder::new();
+        for leaf in 0..num_leaves {
+            tree.push_leaf(leaf.to_string(), &mut fold)
+                .expect("no fold fails");
+        }
+        assert_eq!(
+            tree.finish(&mut fold),
+            Ok(layered_tree_shape(num_leaves)),
+            "{num_leaves} leaves"
+        );
+    }
 }
 
 #[test]

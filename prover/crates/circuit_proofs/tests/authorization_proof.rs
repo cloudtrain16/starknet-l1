@@ -6,13 +6,20 @@
 //! folded with that fold. The proof verifies for exactly their `(tx_hash, sender)` list, in
 //! order. A reordered, shortened, extended or changed list, a verifier of another config, and
 //! changed, truncated or extended proof bytes are each refused with their exact error.
+//!
+//! A proof whose transactions are pushed one by one as they arrive is the same proof, and a
+//! transaction the circuit cannot prove is refused on its push without ending the proof.
 
 use circuit_common::finalize::ComponentSizes;
 use circuit_proofs::{
-    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, TxSender, VerifyError,
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, ProveError, TxSender,
+    VerifyError,
 };
 use fakes::FakeTxGenerator;
-use ledger_core::{Address, Digest, SignatureScheme, Transaction, TxHash};
+use ledger_core::{
+    Address, Authorization, AuthorizationError, Digest, Signature, SignatureScheme, Transaction,
+    TxHash,
+};
 use stwo::core::fri::FriConfig;
 
 /// The first byte after the 16-byte channel salt, where the serializer writes the trace
@@ -123,6 +130,62 @@ fn test_a_last_leaf_is_filled_and_another_config_refuses_the_proof() {
     assert_eq!(
         one_per_leaf.verify(&proof, &list),
         Err(VerifyError::Rejected)
+    );
+}
+
+#[test]
+fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof() {
+    // Two signatures per leaf: three transactions make the leaves [a, b] and [c, c].
+    let config = small_config(2, 1 << 20);
+    let prover = AuthorizationProver::new(&config).expect("the config fits");
+    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let transactions = signed(3);
+    let list: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
+
+    assert_eq!(prover.start().finish(), Err(ProveError::Empty));
+
+    let mut proof = prover.start();
+    // Refused on their push, at the position they would have had, and not added.
+    let mut tampered = transactions[0].clone();
+    let mut signature_bytes = tampered.authorization.signature().as_bytes().to_vec();
+    signature_bytes[100] ^= 1;
+    tampered.authorization = Authorization::new(
+        tampered.authorization.public_key().clone(),
+        Signature::new(SignatureScheme::SlhBlake2s128s, &signature_bytes).expect("same length"),
+    )
+    .expect("same scheme");
+    assert_eq!(
+        proof.push(&tampered),
+        Err(ProveError::Unauthorized {
+            tx_index: 0,
+            error: AuthorizationError::InvalidSignature,
+        })
+    );
+    proof.push(&transactions[0]).expect("authorized");
+    let ml_dsa = FakeTxGenerator::with_scheme(12, SignatureScheme::MlDsa44)
+        .transaction()
+        .expect("signs")
+        .transaction;
+    assert_eq!(
+        proof.push(&ml_dsa),
+        Err(ProveError::UnsupportedScheme {
+            tx_index: 1,
+            scheme: SignatureScheme::MlDsa44,
+        })
+    );
+    for transaction in &transactions[1..] {
+        proof.push(transaction).expect("authorized");
+    }
+    assert_eq!(proof.num_transactions(), 3);
+    let pushed = proof.finish().expect("proves");
+
+    assert_eq!(verifier.verify(&pushed, &list), Ok(()));
+    let at_once = prover
+        .prove(&transactions)
+        .expect("all three are authorized");
+    assert!(
+        pushed == at_once,
+        "the pushed proof differs from the one proven at once"
     );
 }
 

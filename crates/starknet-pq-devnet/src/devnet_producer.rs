@@ -11,11 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
 use starknet_pq_p2p::config::NodeConfig;
-use starknet_pq_p2p::storage::Storage;
+use starknet_pq_p2p::storage::{MemoryStorage, Storage};
 use starknet_pq_p2p::units::Height;
 use starknet_pq_producer::chain_watch::ChainWatch;
 use starknet_pq_producer::runner::{
-    RunConfig, RunError, RunningProducer, Status, launch as launch_producer, launch_on_storage,
+    ProofVerification, RunConfig, RunError, RunningProducer, Status, launch_on_storage_with,
 };
 use starknet_pq_storage::redb_storage::RedbStorage;
 use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
@@ -108,11 +108,24 @@ impl fmt::Display for DevnetStatus {
 ///
 /// # Errors
 ///
-/// See [`launch_producer`]. With a data directory also: the directory or its database file
+/// See [`launch_on_storage_with`]. With a data directory also: the directory or its database file
 /// could not be created or opened, another process holds the file, or the file holds the chain
 /// of a network with another genesis block, signature scheme, funded accounts or difficulty
 /// adjustment.
 pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
+    launch_with(config, None).await
+}
+
+/// [`launch`] with a node that verifies, stores and serves authorization proofs with
+/// `proofs`' verifier when it is given (design §8).
+///
+/// # Errors
+///
+/// See [`launch`].
+pub async fn launch_with(
+    config: &DevnetConfig,
+    proofs: Option<ProofVerification>,
+) -> Result<DevnetProducer, RunError> {
     let params = config.params;
     let with_wallet = config.payment_interval.is_some();
     // Deriving the keys takes a moment under the hash-based schemes.
@@ -135,14 +148,16 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
         peer_names: config.peer_names.clone(),
     };
     let producer = match &config.data_dir {
-        None => launch_producer(node_config, rules, &run).await?,
+        None => {
+            launch_on_storage_with(node_config, MemoryStorage::new(), rules, &run, proofs).await?
+        }
         Some(data_dir) => {
             let storage = open_storage(
                 data_dir,
                 &node_config,
                 config.params.difficulty_adjustment(),
             )?;
-            launch_on_storage(node_config, storage, rules, &run).await?
+            launch_on_storage_with(node_config, storage, rules, &run, proofs).await?
         }
     };
     let wallet = wallet_keys
@@ -307,6 +322,29 @@ impl DevnetProducer {
     }
 }
 
+/// Metrics lines a process built on the devnet adds to the endpoint's, in the Prometheus text
+/// format, each with its `# HELP` and `# TYPE` lines.
+pub type ExtraMetrics = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Why a task started by [`OnLaunch`] returned.
+pub type TaskStopped = Box<dyn std::error::Error + Send + Sync>;
+
+/// Work a process built on the devnet starts once its node runs, given the node's handle. It is
+/// meant to run as long as the node: [`run_with`] stops it with the node, and if it returns or
+/// panics first the run ends with an error, since the process no longer does its work.
+pub type OnLaunch = Box<dyn FnOnce(NodeHandle) -> JoinHandle<TaskStopped> + Send>;
+
+/// What a process built on the devnet, such as a prover, adds to [`run`].
+#[derive(Default)]
+pub struct RunExtras {
+    /// A verifier for the node's authorization proofs (design §8).
+    pub proofs: Option<ProofVerification>,
+    /// The role the metrics name, in place of the one `config` implies.
+    pub role: Option<Role>,
+    pub extra_metrics: Option<ExtraMetrics>,
+    pub on_launch: Option<OnLaunch>,
+}
+
 /// What `config` makes of the process, for its metrics.
 fn process_info(config: &DevnetConfig) -> ProcessInfo {
     let role = if config.payment_interval.is_some() {
@@ -333,6 +371,17 @@ fn process_info(config: &DevnetConfig) -> ProcessInfo {
     }
 }
 
+/// Why `task` ended, once it has; never, without a task.
+async fn task_end(task: Option<&mut JoinHandle<TaskStopped>>) -> String {
+    match task {
+        Some(task) => match task.await {
+            Ok(stopped) => stopped.to_string(),
+            Err(join_error) => join_error.to_string(),
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// The next connection to the metrics endpoint; never, without an endpoint.
 async fn next_scrape(metrics_listener: Option<&TcpListener>) -> io::Result<tokio::net::TcpStream> {
     match metrics_listener {
@@ -354,63 +403,101 @@ pub async fn run(
     config: &DevnetConfig,
     out: &mut (impl Write + ?Sized),
 ) -> Result<DevnetStatus, RunError> {
+    run_with(config, out, RunExtras::default()).await
+}
+
+/// [`run`] with what `extras` adds: a proof verifier for the node, another role and more lines
+/// in the metrics, and a task started with the node's handle and stopped with the node. The
+/// task and the node are stopped however the run ends, an error included.
+///
+/// # Errors
+///
+/// See [`run`]; also [`RunError::Io`] if the task returned or panicked before the run ended.
+pub async fn run_with(
+    config: &DevnetConfig,
+    out: &mut (impl Write + ?Sized),
+    extras: RunExtras,
+) -> Result<DevnetStatus, RunError> {
     // Bound before the launch, so a taken metrics port fails before any storage is opened.
     let metrics_listener = match config.metrics_listen {
         Some(metrics_listen) => Some(TcpListener::bind(metrics_listen).await?),
         None => None,
     };
-    let info = process_info(config);
+    let mut info = process_info(config);
+    if let Some(role) = extras.role {
+        info.role = role;
+    }
     let scrape_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
-    let producer = launch(config).await?;
-    if let Some(local_addr) = producer.handle().local_addr() {
-        writeln!(out, "listening on {local_addr}")?;
-    }
-    if let Some(metrics_listener) = &metrics_listener {
-        writeln!(out, "metrics on {}", metrics_listener.local_addr()?)?;
-    }
-    let deadline = config.run_for.map(|run_for| Instant::now() + run_for);
-    let until_deadline = async move {
-        match deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-            None => std::future::pending().await,
+    let producer = launch_with(config, extras.proofs).await?;
+    let mut extra_task = extras
+        .on_launch
+        .map(|on_launch| on_launch(producer.handle().clone()));
+    let extra_metrics = extras.extra_metrics;
+    // Every exit from here on, an error included, passes the cleanup below.
+    let served = async {
+        if let Some(local_addr) = producer.handle().local_addr() {
+            writeln!(out, "listening on {local_addr}")?;
         }
-    };
-    let interrupted = tokio::signal::ctrl_c();
-    // What a service manager or Kubernetes sends to stop a process.
-    let mut terminate = signal(SignalKind::terminate())?;
-    tokio::pin!(until_deadline, interrupted);
-    let mut ticker = tokio::time::interval(config.status_interval);
-    ticker.tick().await;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let status = producer.status().await?;
-                writeln!(out, "{status}")?;
+        if let Some(metrics_listener) = &metrics_listener {
+            writeln!(out, "metrics on {}", metrics_listener.local_addr()?)?;
+        }
+        let deadline = config.run_for.map(|run_for| Instant::now() + run_for);
+        let until_deadline = async move {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
             }
-            scrape = next_scrape(metrics_listener.as_ref()) => match scrape {
-                Ok(stream) => {
-                    // Beyond the slots the connection is dropped: the scraper asks again.
-                    if let Ok(slot) = Arc::clone(&scrape_slots).try_acquire_owned() {
-                        let metrics = render(&info, &producer.metrics_snapshot().await?);
-                        tokio::spawn(async move {
-                            answer_scrape(stream, metrics).await;
-                            drop(slot);
-                        });
+        };
+        let interrupted = tokio::signal::ctrl_c();
+        // What a service manager or Kubernetes sends to stop a process.
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::pin!(until_deadline, interrupted);
+        let mut ticker = tokio::time::interval(config.status_interval);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let status = producer.status().await?;
+                    writeln!(out, "{status}")?;
+                }
+                scrape = next_scrape(metrics_listener.as_ref()) => match scrape {
+                    Ok(stream) => {
+                        // Beyond the slots the connection is dropped: the scraper asks again.
+                        if let Ok(slot) = Arc::clone(&scrape_slots).try_acquire_owned() {
+                            let mut metrics = render(&info, &producer.metrics_snapshot().await?);
+                            if let Some(extra_metrics) = &extra_metrics {
+                                metrics.push_str(&extra_metrics());
+                            }
+                            tokio::spawn(async move {
+                                answer_scrape(stream, metrics).await;
+                                drop(slot);
+                            });
+                        }
                     }
+                    Err(error) => {
+                        warn!(target: "devnet::metrics", %error, "metrics connection not accepted");
+                        // An accept that fails for lack of file descriptors fails again at once.
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    }
+                },
+                stopped = task_end(extra_task.as_mut()) => {
+                    return Err(RunError::Io(io::Error::other(format!(
+                        "the process's task stopped: {stopped}"
+                    ))));
                 }
-                Err(error) => {
-                    warn!(target: "devnet::metrics", %error, "metrics connection not accepted");
-                    // An accept that fails for lack of file descriptors fails again at once.
-                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                }
-            },
-            () = &mut until_deadline => break,
-            _ = &mut interrupted => break,
-            _ = terminate.recv() => break,
+                () = &mut until_deadline => break,
+                _ = &mut interrupted => break,
+                _ = terminate.recv() => break,
+            }
         }
+        let status = producer.status().await?;
+        writeln!(out, "{status}")?;
+        Ok::<DevnetStatus, RunError>(status)
     }
-    let status = producer.status().await?;
-    writeln!(out, "{status}")?;
+    .await;
+    if let Some(extra_task) = extra_task {
+        extra_task.abort();
+    }
     producer.shutdown().await;
-    Ok(status)
+    served
 }

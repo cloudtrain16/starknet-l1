@@ -9,16 +9,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use starknet_pq_p2p::authorization_proof::AuthorizationProof;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::message::{Channel, Message};
-use starknet_pq_p2p::node::{Action, Node, NodeMetrics, OwnBlockError, SubmitOutcome};
+use starknet_pq_p2p::node::{
+    Action, Node, NodeMetrics, OwnBlockError, OwnProofRefused, SubmitOutcome,
+};
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::ConsensusRules;
 use starknet_pq_p2p::storage::{AccountRecord, ChainTip, Storage, StoredHeader};
 use starknet_pq_p2p::transaction::Transaction;
-use starknet_pq_p2p::units::{NetworkId, PeerId};
+use starknet_pq_p2p::units::{Height, NetworkId, PeerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -116,6 +119,13 @@ enum Command {
     NumBlockTxs(BlockHash, oneshot::Sender<Option<usize>>),
     PoolSize(oneshot::Sender<usize>),
     WaitingSize(oneshot::Sender<usize>),
+    MainChainAt(Height, oneshot::Sender<Option<BlockHash>>),
+    BlockTransactions(BlockHash, oneshot::Sender<Option<Vec<Transaction>>>),
+    AuthorizationProofsEnd(oneshot::Sender<Option<(BlockHash, Height)>>),
+    AddAuthorizationProof(
+        Box<AuthorizationProof>,
+        oneshot::Sender<Result<(), OwnProofRefused>>,
+    ),
     Shutdown,
 }
 
@@ -276,6 +286,38 @@ impl NodeHandle {
     /// Transactions in the waiting cache.
     pub async fn waiting_size(&self) -> Result<usize, ServiceStopped> {
         self.ask(Command::WaitingSize).await
+    }
+
+    /// The hash of the current chain's block at `height`; `None` above the tip.
+    pub async fn main_chain_at(&self, height: Height) -> Result<Option<BlockHash>, ServiceStopped> {
+        self.ask(|reply| Command::MainChainAt(height, reply)).await
+    }
+
+    /// A stored block's transactions, in block order, each with the authorization the node
+    /// holds; `None` for a block not stored, or one whose transactions are not all held.
+    pub async fn block_transactions(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<Vec<Transaction>>, ServiceStopped> {
+        self.ask(|reply| Command::BlockTransactions(block_hash, reply))
+            .await
+    }
+
+    /// Where the node's chain of authorization proofs ends (design §8); `None` for a node
+    /// without a verifier.
+    pub async fn authorization_proofs_end(
+        &self,
+    ) -> Result<Option<(BlockHash, Height)>, ServiceStopped> {
+        self.ask(Command::AuthorizationProofsEnd).await
+    }
+
+    /// Hands the node a proof its own prover made, to keep and serve (design §8.7).
+    pub async fn add_authorization_proof(
+        &self,
+        proof: AuthorizationProof,
+    ) -> Result<Result<(), OwnProofRefused>, ServiceStopped> {
+        self.ask(|reply| Command::AddAuthorizationProof(Box::new(proof), reply))
+            .await
     }
 
     /// Stops the service; peers are dropped.
@@ -502,6 +544,23 @@ where
             }
             Command::WaitingSize(reply) => {
                 let _ = reply.send(self.node.waiting().len());
+            }
+            Command::MainChainAt(height, reply) => {
+                let _ = reply.send(self.node.chain().main_chain_at(height));
+            }
+            Command::BlockTransactions(block_hash, reply) => {
+                // One read of all of a block's rows, which may be thousands, on the service task.
+                let storage = self.node.storage();
+                let transactions = storage.block_txs(block_hash).and_then(|tx_ids| {
+                    storage.txs(&tx_ids).into_iter().collect::<Option<Vec<_>>>()
+                });
+                let _ = reply.send(transactions);
+            }
+            Command::AuthorizationProofsEnd(reply) => {
+                let _ = reply.send(self.node.authorization_proofs_end());
+            }
+            Command::AddAuthorizationProof(proof, reply) => {
+                let _ = reply.send(self.node.add_own_authorization_proof(*proof));
             }
             Command::Shutdown => return false,
         }

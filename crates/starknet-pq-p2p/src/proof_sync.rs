@@ -50,6 +50,19 @@ pub(crate) struct ProofSync {
     dropped_since_asked: bool,
 }
 
+/// Why the node did not keep a proof its own prover made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnProofRefused {
+    /// The node has no verifier, so it keeps no proofs.
+    NoVerifier,
+    /// The proof's `after` is not the end of the node's chain of proofs.
+    NotExtending,
+    /// A block of the range is not on the current chain: a reorg since the prover read it.
+    NotOnChain,
+    /// The proof fails a check of design §8.4 step 2.
+    Defect(ProofDefect),
+}
+
 /// The headers the connected peers' syncs hold, keyed by hash. A header's hash is computed, not
 /// stored, so one of these is built per proof check or walk; looking each step up in the queues
 /// would hash every queued header again at every step.
@@ -299,7 +312,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     return;
                 }
                 ProofCheck::Valid { held_senders } => {
-                    self.keep_proof(peer, proof, &held_senders);
+                    self.keep_proof(Some(peer), proof, &held_senders);
                     num_accepted += 1;
                 }
             }
@@ -327,6 +340,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(headers) = self.range_headers(synced, peer, proof) else {
             return ProofCheck::NotOnChain;
         };
+        self.check_against(proof, headers)
+    }
+
+    /// The checks of design §8.4 step 2 once the range is found on the chain, in order, with
+    /// `headers` its blocks' headers (`None` if the range does not have one block per entry).
+    fn check_against(
+        &self,
+        proof: &AuthorizationProof,
+        headers: Option<Vec<BlockHeader>>,
+    ) -> ProofCheck {
         let proofs = self
             .proofs
             .as_ref()
@@ -448,10 +471,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// E11: stores a checked proof and the pairs whose bodies the node still needs, those whose
-    /// `held_senders` entry is `None` (from [`ProofCheck::Valid`]).
+    /// `held_senders` entry is `None` (from [`ProofCheck::Valid`]), with the peer that served
+    /// it; `None` for the node's own proof (design §8.7).
     fn keep_proof(
         &mut self,
-        peer: PeerId,
+        server: Option<PeerId>,
         proof: AuthorizationProof,
         held_senders: &[Option<Address>],
     ) {
@@ -474,11 +498,67 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             after: proof.after,
             last: proof.last,
             last_height: after_height + range_len(&proof),
-            source: Some(peer),
+            source: server,
         });
         self.metrics.authorization_proofs_verified += 1;
         self.storage
             .write(vec![WriteOp::PutAuthorizationProof { proof }]);
+    }
+
+    /// Where the node's chain of proofs ends: the `last` of its last proof and that block's
+    /// height, or genesis. `None` for a node without a verifier.
+    pub fn authorization_proofs_end(&self) -> Option<(BlockHash, Height)> {
+        let proofs = self.proofs.as_ref()?;
+        Some(
+            proofs
+                .links
+                .last()
+                .map_or((self.chain.genesis_hash(), Height::GENESIS), |link| {
+                    (link.last, link.last_height)
+                }),
+        )
+    }
+
+    /// Keeps a proof the node's own prover made (design §8.7, E11), to serve it like one a peer
+    /// served. It must extend the node's chain of proofs and cover blocks of the current chain,
+    /// and it passes the checks of design §8.4 step 2, the verifier's included, so that a faulty
+    /// prover never gets this node disconnected by the peers it serves.
+    ///
+    /// # Errors
+    ///
+    /// The [`OwnProofRefused`] reason; the proof is not kept.
+    pub fn add_own_authorization_proof(
+        &mut self,
+        proof: AuthorizationProof,
+    ) -> Result<(), OwnProofRefused> {
+        let genesis = self.chain.genesis_hash();
+        let proofs = self.proofs.as_ref().ok_or(OwnProofRefused::NoVerifier)?;
+        if proof.after != proofs.end(genesis) {
+            return Err(OwnProofRefused::NotExtending);
+        }
+        if !self.chain.is_on_main_chain(proof.last) {
+            return Err(OwnProofRefused::NotOnChain);
+        }
+        let mut headers = Vec::new();
+        let mut block_hash = proof.last;
+        while block_hash != proof.after && headers.len() <= proof.blocks.len() {
+            let Some(stored) = self.chain.get(block_hash) else {
+                return Err(OwnProofRefused::NotOnChain);
+            };
+            headers.push(stored.header);
+            block_hash = stored.header.parent_hash;
+        }
+        headers.reverse();
+        let headers =
+            (block_hash == proof.after && headers.len() == proof.blocks.len()).then_some(headers);
+        match self.check_against(&proof, headers) {
+            ProofCheck::Valid { held_senders } => {
+                self.keep_proof(None, proof, &held_senders);
+                Ok(())
+            }
+            ProofCheck::Defect(defect) => Err(OwnProofRefused::Defect(defect)),
+            ProofCheck::NotOnChain => Err(OwnProofRefused::NotOnChain),
+        }
     }
 
     /// The proven sender of `tx_id` and the `after` of its proof, if a held proof covers it and
