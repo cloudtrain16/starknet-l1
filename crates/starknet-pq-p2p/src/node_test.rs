@@ -367,6 +367,28 @@ fn an_invalid_authorization_bans_the_peer_and_the_next_announcer_is_asked() {
 }
 
 #[test]
+fn an_invalid_authorization_is_counted_whoever_offers_the_transaction() {
+    let mut node = new_node();
+    // The node's own user submits a transaction with a forged authorization.
+    let tx = transaction(1, 0, 2, 2, 100);
+    let forged_tx = forged(1, tx.body.clone());
+    assert_eq!(
+        node.submit_transaction(forged_tx, NOW),
+        SubmitOutcome::InvalidSignature
+    );
+    assert_eq!(node.metrics().invalid_signatures, 1);
+    assert_eq!(node.metrics().signatures_verified, 1);
+    // A peer sends another one: counted the same way.
+    let liar = pool_peer(&mut node, 1);
+    let other_tx = transaction(2, 0, 2, 3, 100);
+    node.handle_message(liar, Message::TxAnnounce(vec![other_tx.tx_hash()]), NOW);
+    let other_forged_tx = forged(2, other_tx.body.clone());
+    node.handle_message(liar, txs_reply(&[&other_forged_tx]), NOW);
+    assert_eq!(node.metrics().invalid_signatures, 2);
+    assert_eq!(node.metrics().signatures_verified, 2);
+}
+
+#[test]
 fn a_restarted_node_reports_the_bans_that_still_last_with_the_time_each_ends_at() {
     let mut node = new_node();
     let ban_duration_secs = node.config().ban_duration_secs;

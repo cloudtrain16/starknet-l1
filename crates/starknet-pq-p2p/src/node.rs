@@ -112,6 +112,8 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeMetrics {
     pub signatures_verified: u64,
+    /// Offered transactions whose authorization was judged invalid, whether a peer sent them
+    /// or the node's own user submitted them.
     pub invalid_signatures: u64,
     /// Blocks that failed stateless validation.
     pub invalid_blocks: u64,
@@ -179,6 +181,18 @@ pub enum SubmitOutcome {
     InvalidSignature,
     /// No block can ever include it (design §4.4 step 2).
     NeverIncludable,
+}
+
+/// Why a transaction offered to the node went no further than the checks before placement
+/// (design §4.4 steps 2 to 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotAdmitted {
+    /// No block can ever include it (step 2).
+    NeverIncludable,
+    /// It fails a check on the tip's state or misses the replacement margin (step 4).
+    Refused(Refusal),
+    /// Its authorization is not valid (step 5).
+    InvalidSignature,
 }
 
 /// Why a header reported by the miner was not accepted.
@@ -693,21 +707,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             };
         }
         self.in_flight.remove(&tx_id);
-        if !self.is_includable(&transaction) {
-            return SubmitOutcome::NeverIncludable;
+        match self.check_offered_tx(&transaction) {
+            Err(NotAdmitted::NeverIncludable) => SubmitOutcome::NeverIncludable,
+            Err(NotAdmitted::Refused(refusal)) => {
+                SubmitOutcome::Placed(Placement::Refused(refusal))
+            }
+            Err(NotAdmitted::InvalidSignature) => SubmitOutcome::InvalidSignature,
+            Ok(()) => SubmitOutcome::Placed(self.accept_verified(transaction, offer, now)),
         }
-        // The state checks come before the authorization (design §4.4 step 4), unless a pending
-        // block lists the transaction: the block needs it whatever the tip's state says.
-        if !self.pending.lists(tx_id)
-            && let Err(refusal) = self.check_before_authorization(&transaction)
-        {
-            self.metrics.txs_refused += 1;
-            return SubmitOutcome::Placed(Placement::Refused(refusal));
-        }
-        if !self.authorization_verifies(&transaction) {
-            return SubmitOutcome::InvalidSignature;
-        }
-        SubmitOutcome::Placed(self.accept_verified(transaction, offer, now))
     }
 
     /// Announces a transaction of this node's pool again, to every pool peer, whether or not
@@ -903,30 +910,25 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.in_flight.remove(&tx_id);
             return;
         }
-        // Never includable: an honest node never forwards such a transaction.
-        if !self.is_includable(&transaction) {
-            self.in_flight.remove(&tx_id);
-            self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
-            return;
-        }
-        // Step 4: the state checks and the replacement margin, which cost little, before the
-        // authorization. They are skipped for a transaction a pending block lists (step 3): the
-        // block needs it whatever the tip's state says of it. A refusal is no violation, and
-        // nothing is cached.
-        if !self.pending.lists(tx_id) && self.check_before_authorization(&transaction).is_err() {
-            self.in_flight.remove(&tx_id);
-            self.metrics.txs_refused += 1;
-            return;
-        }
-        // Step 5 (and step 3): the authorization. An invalid one is never held: the ID covers
-        // the body alone, so it would stand in for the real transaction in every block that
-        // lists the ID.
-        if !self.authorization_verifies(&transaction) {
+        match self.check_offered_tx(&transaction) {
+            // An honest node never forwards such a transaction.
+            Err(NotAdmitted::NeverIncludable) => {
+                self.in_flight.remove(&tx_id);
+                self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
+                return;
+            }
+            // A refusal is no violation, and nothing is cached.
+            Err(NotAdmitted::Refused(_)) => {
+                self.in_flight.remove(&tx_id);
+                return;
+            }
             // E2. The ban is this node's policy (design §4.8). Banning forgets the peer, which
             // moves its requests to their fallbacks.
-            self.metrics.invalid_signatures += 1;
-            self.ban(peer, now);
-            return;
+            Err(NotAdmitted::InvalidSignature) => {
+                self.ban(peer, now);
+                return;
+            }
+            Ok(()) => {}
         }
         self.in_flight.remove(&tx_id);
         let offer = Offer {
@@ -963,6 +965,34 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             TxStateCheck::GasAboveMax => Err(Refusal::GasAboveMax),
             TxStateCheck::BalanceNotCovered => Err(Refusal::BalanceNotCovered),
         }
+    }
+
+    /// Design §4.4 steps 2 to 5 for a transaction the node does not hold, whoever offers it:
+    /// a peer in a reply or the node's own user. One function, so that the two cannot come
+    /// to disagree; what each does with a transaction that is not admitted is its own.
+    ///
+    /// Step 2: one no block can ever include is not admitted. Step 4: the state checks and
+    /// the replacement margin, which cost little, come before the authorization. They are
+    /// skipped for a transaction a pending block lists (step 3): the block needs it whatever
+    /// the tip's state says of it. Step 5 (and step 3): the authorization. An invalid one is
+    /// never held: the ID covers the body alone, so it would stand in for the real
+    /// transaction in every block that lists the ID. `metrics.txs_refused` and
+    /// `metrics.invalid_signatures` are counted here.
+    fn check_offered_tx(&mut self, transaction: &Transaction) -> Result<(), NotAdmitted> {
+        if !self.is_includable(transaction) {
+            return Err(NotAdmitted::NeverIncludable);
+        }
+        if !self.pending.lists(transaction.tx_hash())
+            && let Err(refusal) = self.check_before_authorization(transaction)
+        {
+            self.metrics.txs_refused += 1;
+            return Err(NotAdmitted::Refused(refusal));
+        }
+        if !self.authorization_verifies(transaction) {
+            self.metrics.invalid_signatures += 1;
+            return Err(NotAdmitted::InvalidSignature);
+        }
+        Ok(())
     }
 
     /// What admission checks before the authorization (design §4.4 step 4, original design §4.2): the
