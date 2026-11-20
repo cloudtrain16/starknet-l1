@@ -164,7 +164,9 @@ pub trait Storage {
     /// Every `pool_members` entry with its `first_seen`.
     fn pool_members(&self) -> Vec<(TxHash, u64)>;
 
-    /// Every stored transaction, in the pool or not, in no particular order.
+    /// Every stored transaction, in the pool or not, in no particular order. It reads the
+    /// whole table, transactions with their authorizations, so the node never calls it; tests
+    /// and tools do.
     fn tx_ids(&self) -> Vec<TxHash>;
 
     fn header(&self, block_hash: BlockHash) -> Option<StoredHeader>;

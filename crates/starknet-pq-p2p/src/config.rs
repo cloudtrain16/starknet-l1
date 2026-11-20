@@ -66,6 +66,12 @@ pub struct NodeConfig {
     pub max_blocks_in_flight_per_peer: usize,
     /// Pending blocks first announced by one peer (design §4.9).
     pub max_pending_blocks_per_peer: usize,
+    /// The most bytes of transactions held for pending blocks alone (design §4.5 step 7,
+    /// `held_for_pending`), as encoded. Past it pending blocks are forgotten, the deepest first,
+    /// then the oldest (§4.5 step 8), a header sync's too. It should fit the transactions of
+    /// what syncs fetch at once, `max_blocks_in_flight_per_peer` full blocks for each syncing
+    /// peer, or their syncs lose their far ends and end early.
+    pub max_held_bytes: usize,
     /// The expected block interval, for the pending-block timeout.
     pub block_interval_secs: u64,
     /// `N` of design §4.5 step 8: a pending block is forgotten after this many intervals.
@@ -175,6 +181,7 @@ impl NodeConfig {
                 self.max_pending_blocks_per_peer as u64,
                 "max_pending_blocks_per_peer",
             ),
+            (self.max_held_bytes as u64, "max_held_bytes"),
             (self.pool_limits.max_txs as u64, "pool_limits.max_txs"),
             (self.pool_limits.max_bytes as u64, "pool_limits.max_bytes"),
             (self.pool_tx_ttl_secs, "pool_tx_ttl_secs"),
@@ -219,6 +226,7 @@ pub(crate) mod test_support {
             max_pending_headers_per_peer: 6,
             max_blocks_in_flight_per_peer: 2,
             max_pending_blocks_per_peer: 8,
+            max_held_bytes: 1 << 20,
             block_interval_secs: 10,
             pending_forget_intervals: 3,
             pool_limits: PoolLimits {

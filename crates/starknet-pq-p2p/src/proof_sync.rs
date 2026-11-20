@@ -161,7 +161,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The sender of the body the node holds of each of `proof`'s pairs, in pair order: from
-    /// `txs`, read in one go since a range has up to thousands of pairs, or from `waiting`.
+    /// `txs`, read in one go since a range has up to thousands of pairs, from the transactions
+    /// held for pending blocks, or from `waiting`.
     /// `None` for a pair whose body the node does not hold.
     fn held_senders(&self, proof: &AuthorizationProof) -> Vec<Option<Address>> {
         let tx_ids: Vec<TxHash> = proof
@@ -177,6 +178,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .map(|(stored, tx_id)| {
                 stored
                     .map(|transaction| transaction.body.sender)
+                    .or_else(|| self.pending.held(*tx_id).map(|held| held.body.sender))
                     .or_else(|| {
                         self.waiting
                             .get(*tx_id)
@@ -575,8 +577,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proofs.proven_senders.remove(&tx_id);
         }
         self.metrics.txs_authorized_by_proof += 1;
-        self.storage
-            .write(vec![WriteOp::PutProvenTx { transaction, after }]);
+        // In memory with its blocks, as a verified one is: it reaches `txs` with them (E3).
+        self.pending.hold_proven(transaction, after);
         for block_hash in self.pending.tx_arrived(tx_id) {
             self.try_validate(block_hash, now);
         }

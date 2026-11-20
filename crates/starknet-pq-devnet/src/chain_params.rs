@@ -53,6 +53,13 @@ pub const MAX_FUNDED_ACCOUNTS: u64 = 1_024;
 pub const FUNDED_BALANCE: u128 = 1_000_000_000_000_000;
 pub const POOL_MAX_TXS: usize = 10_000;
 pub const POOL_MAX_BYTES: usize = 1 << 27;
+/// The most bytes of transactions held for pending blocks alone: 256 MiB. A full block is about
+/// 565 fake payments under [`BLOCK_GAS_LIMIT`], about 4.5 MB signed under SLH-BLAKE2s-128s
+/// (7,856-byte signatures), and a header sync fetches up to 16 (`max_blocks_in_flight_per_peer`)
+/// blocks at once, about 72 MB of full ones: room for three syncing peers and the announced
+/// pending blocks besides. Past it a sync can lose its far end and end early (design §4.5
+/// step 8). Within the producer pods' 2 GiB beside the pool and redb's cache.
+pub const HELD_MAX_BYTES: usize = 1 << 28;
 /// A transaction stays in the pool for an hour at least.
 pub const POOL_TX_TTL_SECS: u64 = 3_600;
 /// And for this many block intervals at least, so that a network of long intervals does not
@@ -263,6 +270,7 @@ impl ChainParams {
             max_pending_headers_per_peer: 1_000,
             max_blocks_in_flight_per_peer: 16,
             max_pending_blocks_per_peer: 64,
+            max_held_bytes: HELD_MAX_BYTES,
             block_interval_secs: self.block_interval_secs,
             pending_forget_intervals: 6,
             pool_limits: PoolLimits {

@@ -69,6 +69,10 @@ pub struct Peer {
     pub sync_queue: VecDeque<BlockHash>,
     /// Blocks from `sync_queue` whose transactions were requested.
     pub sync_in_flight: BTreeSet<BlockHash>,
+    /// The `GetHeaders` in flight was asked before the peer's sync ended (design §3.5 step
+    /// 4): a reply that continues from the old position and does not link is dropped, with no
+    /// fault of the peer's.
+    pub excuse_unlinked_headers: bool,
 }
 
 impl Peer {
@@ -95,6 +99,7 @@ impl Peer {
             tx_ids_deadline: 0,
             sync_queue: VecDeque::new(),
             sync_in_flight: BTreeSet::new(),
+            excuse_unlinked_headers: false,
         }
     }
 

@@ -154,6 +154,9 @@ pub struct NodeMetrics {
     pub txs_connected: u64,
     /// Transactions of the blocks counted in `blocks_disconnected`.
     pub txs_disconnected: u64,
+    /// Bytes of the transactions held for pending blocks alone, as encoded: a level, not a
+    /// count.
+    pub held_bytes: u64,
     /// Authorization proofs checked and kept (design §8.4).
     pub authorization_proofs_verified: u64,
     /// Authorization proofs dropped by a reorg, a body of another sender, or headers the node
@@ -237,6 +240,9 @@ pub enum OwnBlockError {
     /// The block did not join the chain: its state validation failed, which a template built
     /// from the pool rules out.
     NotConnected,
+    /// A transaction of the candidate is no longer held anywhere: it left the pool, by
+    /// replacement or age, after the candidate was built. The block cannot be stored.
+    TransactionGone,
 }
 
 /// The outcome of handling a block (an announcement or a synced header with its ID list).
@@ -434,33 +440,36 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut members = node.storage.pool_members();
         members.sort();
         for (tx_id, first_seen) in members {
-            node.storage
-                .write(vec![WriteOp::DeletePoolMember { tx_id }]);
-            if let Some(transaction) = node.storage.tx(tx_id) {
-                node.place(
-                    transaction,
-                    Offer {
-                        from: None,
-                        announce: false,
-                        seen: first_seen,
-                    },
-                    now,
-                );
+            let Some(transaction) = node.storage.tx(tx_id) else {
+                node.storage
+                    .write(vec![WriteOp::DeletePoolMember { tx_id }]);
+                continue;
+            };
+            // The membership stays until the transaction is placed, so that its rows change in
+            // one write whatever the outcome, and a crash in between leaves it a member.
+            let placement = node.place(
+                transaction,
+                Offer {
+                    from: None,
+                    announce: false,
+                    seen: first_seen,
+                },
+                now,
+            );
+            // Back in the pool: entering it wrote the membership again. Otherwise (refused, or
+            // waiting in memory) the membership goes, and the row with it unless a stored block
+            // includes it, so that every row of `txs` stays in the pool or in a stored block
+            // (design §5.1). No pending block exists yet.
+            if placement != Placement::Pool {
+                let mut ops = vec![WriteOp::DeletePoolMember { tx_id }];
+                if node.storage.blocks_including(tx_id).is_empty() {
+                    ops.push(WriteOp::DeleteTx { tx_id });
+                }
+                node.storage.write(ops);
             }
         }
-        // Transactions held only for pending blocks, which the restart forgot.
-        let orphaned: Vec<WriteOp> = node
-            .storage
-            .tx_ids()
-            .into_iter()
-            .filter(|tx_id| {
-                !node.pool.contains(*tx_id) && node.storage.blocks_including(*tx_id).is_empty()
-            })
-            .map(|tx_id| WriteOp::DeleteTx { tx_id })
-            .collect();
-        if !orphaned.is_empty() {
-            node.storage.write(orphaned);
-        }
+        // Nothing to clean up: the transactions held only for pending blocks were in memory,
+        // and went with them.
         node.tip_changed(true, now);
         node
     }
@@ -494,8 +503,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         &self.pending
     }
 
-    pub const fn metrics(&self) -> NodeMetrics {
-        self.metrics
+    pub fn metrics(&self) -> NodeMetrics {
+        NodeMetrics {
+            held_bytes: self.pending.held_bytes() as u64,
+            ..self.metrics
+        }
     }
 
     pub fn tip(&self) -> ChainTip {
@@ -631,6 +643,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.on_candidate_seal(peer, candidate_seal, now);
             }
         }
+        self.forget_past_held_cap(now);
         self.ask_again_after_dropped_proofs();
     }
 
@@ -698,6 +711,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.rebuild_template(now, true);
         }
         self.ask_again_after_dropped_proofs();
+        // Last: aging the pool can move transactions a pending block lists into `held`.
+        self.forget_past_held_cap(now);
     }
 
     /// A transaction handed to the node locally (a wallet's entry point, a test): verified and
@@ -745,6 +760,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     fn submit(&mut self, transaction: Transaction, announce: bool, now: u64) -> SubmitOutcome {
+        let outcome = self.admit_submitted(transaction, announce, now);
+        self.forget_past_held_cap(now);
+        outcome
+    }
+
+    fn admit_submitted(
+        &mut self,
+        transaction: Transaction,
+        announce: bool,
+        now: u64,
+    ) -> SubmitOutcome {
         let tx_id = transaction.tx_hash();
         if self.pool.contains(tx_id) {
             return SubmitOutcome::Placed(Placement::Pool);
@@ -759,10 +785,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         // A copy held on a proof alone, outside the current chain, is replaced by this one if
         // its signature verifies, below (design §8.5): its own bytes may verify nothing.
-        if self.storage.has_tx(tx_id) {
+        if self.is_stored_or_held(tx_id) {
             match self.held_only(tx_id) {
                 None => return SubmitOutcome::AlreadyIncluded,
-                Some(held) if self.storage.proven_by(tx_id).is_none() => {
+                Some(held) if self.proven_by(tx_id).is_none() => {
                     return SubmitOutcome::Placed(self.place(held, offer, now));
                 }
                 Some(_) => {}
@@ -848,18 +874,53 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if self.chain.contains(block_hash) {
             return Err(OwnBlockError::NotConnected);
         }
+        // The candidate's transactions were in the pool when it was built; one may have left it
+        // since (replaced, or aged out) and lost its row. It is written again from where the
+        // node still holds it, in the same write as the block: a stored block's transactions
+        // are in `txs` (design §5.1).
+        let gone = template.tx_ids.iter().any(|tx_id| {
+            !self.storage.has_tx(*tx_id)
+                && !self.pending.holds(*tx_id)
+                && !self.waiting.contains(*tx_id)
+        });
+        if gone {
+            return Err(OwnBlockError::TransactionGone);
+        }
+        let mut ops = Vec::new();
+        for tx_id in &template.tx_ids {
+            if self.storage.has_tx(*tx_id) {
+                continue;
+            }
+            if self.pending.holds(*tx_id) {
+                let held = self.pending.unhold(*tx_id).expect("checked above");
+                ops.push(match held.proven_by {
+                    Some(after) => WriteOp::PutProvenTx {
+                        transaction: held.transaction,
+                        after,
+                    },
+                    None => WriteOp::PutTx {
+                        transaction: held.transaction,
+                    },
+                });
+            } else if let Some(transaction) = self.waiting.get(*tx_id) {
+                ops.push(WriteOp::PutTx {
+                    transaction: transaction.clone(),
+                });
+            }
+        }
         let stored = StoredHeader {
             header,
             height: template.height,
             total_work: tip.total_work.plus(header.difficulty_target.work()),
             status: BlockStatus::Stored,
         };
-        self.storage.write(vec![WriteOp::PutBlock {
+        ops.push(WriteOp::PutBlock {
             block_hash,
             stored,
             seal: Some(Box::new(seal)),
             tx_ids: template.tx_ids,
-        }]);
+        });
+        self.storage.write(ops);
         self.chain.insert(block_hash, stored);
         self.first_seen_at_height
             .entry(template.height)
@@ -867,6 +928,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // We validated it ourselves: it goes to all peers once it is connected.
         self.relay.insert(block_hash, Relay::NotForwarded);
         self.activate_best_chain(block_hash, now);
+        // A new tip drops expired pool transactions, which may move to `held`.
+        self.forget_past_held_cap(now);
         if self.chain.is_on_main_chain(block_hash) {
             Ok(block_hash)
         } else {
@@ -1061,14 +1124,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 request.add_fallback(peer);
                 continue;
             }
-            if !self.storage.has_tx(tx_id) {
+            if !self.is_stored_or_held(tx_id) {
                 not_held_tx_ids.push(tx_id);
                 continue;
             }
-            // Stored and not in the pool: in a block of the current chain, which leaves nothing
-            // to do, or held only with a block that left the chain or with a pending block.
+            // Held and not in the pool: in a block of the current chain, which leaves nothing
+            // to do, or held only with a block that left the chain or for a pending block.
             // The data of such a transaction is here and its authorization was checked when it
-            // was stored, so it is offered to the pool as it is; one a proof authorized has its
+            // was held, so it is offered to the pool as it is; one a proof authorized has its
             // own signature verified there first (`place`, design §8.5). Fetching it again would be
             // refused as already held, and it could never return to the pool from the network
             // (design §5.4: "the wallet sends them again in turn").
@@ -1091,16 +1154,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.request_txs_not_held(peer, not_held_tx_ids, now);
     }
 
-    /// Design §2.3: every verified transaction the node holds, from `txs` or from `waiting`.
+    /// Design §2.3: every verified transaction the node holds, from `txs`, from the pending
+    /// blocks' `held` or from `waiting`.
     fn on_get_txs(&mut self, peer: PeerId, tx_ids: &[TxHash]) {
         let mut reply = TxsReply::default();
         for tx_id in tx_ids {
             // A transaction a proof authorized is not served: its signature was never verified
-            // (design §2.3).
-            match self
-                .held_tx(*tx_id)
-                .filter(|_| self.storage.proven_by(*tx_id).is_none())
-            {
+            // (design §2.3). Checked first, so such a body is never cloned.
+            let served = match self.proven_by(*tx_id) {
+                Some(_) => None,
+                None => self.held_tx(*tx_id),
+            };
+            match served {
                 Some(transaction) => reply.txs.push(transaction),
                 None => reply.not_found.push(*tx_id),
             }
@@ -1319,11 +1384,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }]);
         }
         // A transaction a pending block lists is held for that block's validation whatever
-        // happens next (design §4.4 step 3): a competing branch may need it.
+        // happens next (design §4.4 step 3): a competing branch may need it. In memory, as the
+        // block is: it reaches `txs` with the block, or with the pool.
         if self.pending.lists(tx_id) && !self.storage.has_tx(tx_id) {
-            self.storage.write(vec![WriteOp::PutTx {
-                transaction: transaction.clone(),
-            }]);
+            self.pending.hold(transaction.clone());
         }
         // The blocks that waited for it go first: if one of them joins the chain, the
         // transaction is included, and is neither pooled nor announced on its own.
@@ -1346,14 +1410,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let tx_id = transaction.tx_hash();
         // A transaction a proof authorized is pooled only once its own signature verifies
         // (design §8.5, E6); it is then authorized by its signature.
-        if self.storage.proven_by(tx_id).is_some() {
+        if self.proven_by(tx_id).is_some() {
             if !self.authorization_verifies(&transaction) {
                 self.metrics.txs_refused += 1;
                 return Placement::Refused(Refusal::UnverifiedAuthorization);
             }
-            self.storage.write(vec![WriteOp::PutTx {
-                transaction: transaction.clone(),
-            }]);
+            if self.storage.proven_by(tx_id).is_some() {
+                self.storage.write(vec![WriteOp::PutTx {
+                    transaction: transaction.clone(),
+                }]);
+            } else {
+                self.pending.hold(transaction.clone());
+            }
         }
         if self.pool.contains(tx_id) {
             return Placement::Pool;
@@ -1432,6 +1500,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let tx_id = transaction.tx_hash();
         // In the pool, the copy in `txs` is the one that counts.
         self.waiting.remove(tx_id);
+        self.pending.unhold(tx_id);
         self.storage.write(vec![
             WriteOp::PutTx { transaction },
             WriteOp::PutPoolMember {
@@ -1459,15 +1528,35 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// A verified transaction the node holds: in `txs` or in `waiting`.
+    /// A verified transaction the node holds: held for pending blocks, in `txs`, or in
+    /// `waiting`. The held map is read first: it and `txs` never share a transaction, and a
+    /// held one then costs no storage read.
     fn held_tx(&self, tx_id: TxHash) -> Option<Transaction> {
-        self.storage
-            .tx(tx_id)
+        self.pending
+            .held(tx_id)
+            .cloned()
+            .or_else(|| self.storage.tx(tx_id))
             .or_else(|| self.waiting.get(tx_id).cloned())
     }
 
     fn is_held(&self, tx_id: TxHash) -> bool {
-        self.storage.has_tx(tx_id) || self.waiting.contains(tx_id)
+        self.is_stored_or_held(tx_id) || self.waiting.contains(tx_id)
+    }
+
+    /// The `after` of the authorization proof the node's copy of the transaction was taken on,
+    /// its own signature never verified (design §8.5): held for a pending block or in `txs`.
+    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+        if self.pending.holds(tx_id) {
+            self.pending.held_proven_by(tx_id)
+        } else {
+            self.storage.proven_by(tx_id)
+        }
+    }
+
+    /// Whether the node holds the transaction outside `waiting`: in `txs`, or for pending
+    /// blocks.
+    fn is_stored_or_held(&self, tx_id: TxHash) -> bool {
+        self.pending.holds(tx_id) || self.storage.has_tx(tx_id)
     }
 
     /// Whether the node holds a copy of the transaction that needs no other: any copy, except
@@ -1477,10 +1566,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.is_held(tx_id) && !self.awaits_signature(tx_id)
     }
 
-    /// A transaction stored only for a pending block or a side-chain block: verified, but
+    /// A transaction held only for a pending block or with a side-chain block: verified, but
     /// neither in the pool nor in a block of the current chain. Offered to the pool when it is
     /// submitted locally or announced by a peer.
     fn held_only(&self, tx_id: TxHash) -> Option<Transaction> {
+        if let Some(held) = self.pending.held(tx_id) {
+            return Some(held.clone());
+        }
         if self.pool.contains(tx_id) || self.is_included(tx_id) {
             return None;
         }
@@ -1505,11 +1597,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The writes that take a transaction already removed from the pool off the tables: its
-    /// pool membership, and its data unless a stored block or a pending block references it
-    /// (design §5.1).
-    fn push_pool_deletion_ops(&self, tx_id: TxHash, ops: &mut Vec<WriteOp>) {
+    /// pool membership, and its data unless a stored block references it (design §5.1). If a
+    /// pending block lists it, it is held for that block in memory from here on.
+    fn push_pool_deletion_ops(&mut self, tx_id: TxHash, ops: &mut Vec<WriteOp>) {
         ops.push(WriteOp::DeletePoolMember { tx_id });
-        if self.storage.blocks_including(tx_id).is_empty() && !self.pending.lists(tx_id) {
+        if self.storage.blocks_including(tx_id).is_empty() {
+            if self.pending.lists(tx_id)
+                && let Some(transaction) = self.storage.tx(tx_id)
+            {
+                self.pending.hold(transaction);
+            }
             ops.push(WriteOp::DeleteTx { tx_id });
         }
     }
@@ -1688,9 +1785,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // Steps 4 and 5 in one pass, so that each listed transaction is looked up once. Step 4:
         // the rules that can be checked with the transactions already held; a failure is
         // invalid, no penalty. Step 5: the missing transactions. One held only in `waiting`
-        // counts as held, and is written to `txs` now so that it outlives `waiting_ttl` while
-        // the block is around.
-        let (hold, missing) = match self.check_held_and_find_missing(&header, &block.tx_ids) {
+        // counts as held, and is held for the block too (step 7) so that it outlives
+        // `waiting_ttl` while the block is around.
+        let (from_waiting, missing) = match self.check_held_and_find_missing(&header, &block.tx_ids)
+        {
             Ok(held_and_missing) => held_and_missing,
             Err(failure) => {
                 debug_assert_ne!(failure, BlockRuleFailure::MissingTx);
@@ -1698,9 +1796,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 return BlockOutcome::Rejected;
             }
         };
-        if !hold.is_empty() {
-            self.storage.write(hold);
-        }
         if origin == BlockOrigin::Announce && !missing.is_empty() {
             // Just found missing: nothing to look up again.
             self.request_txs_not_held(peer, missing.clone(), now);
@@ -1752,11 +1847,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             },
             parent_pending,
         );
+        // Held now, so no other pending block misses them either.
+        let mut complete = Vec::new();
+        for transaction in from_waiting {
+            let tx_id = transaction.tx_hash();
+            if self.pending.hold(transaction) {
+                complete.extend(self.pending.tx_arrived(tx_id));
+            }
+        }
         if origin == BlockOrigin::Sync
             && let Some(state) = self.peers.get_mut(&peer)
         {
             state.best_header_work = state.best_header_work.max(total_work);
             state.sync_queue.push_back(block_hash);
+        }
+        for other in complete {
+            self.try_validate(other, now);
         }
         if missing.is_empty() && !parent_pending {
             self.try_validate(block_hash, now);
@@ -1786,20 +1892,39 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         }
 
-        // E3: the block reaches the tables. Its state is not validated yet.
-        let pending = self.pending.remove(block_hash).expect("present");
+        // E3: the block reaches the tables, with the transactions held for it in memory. Its
+        // state is not validated yet.
+        let mut ops: Vec<WriteOp> = tx_ids
+            .iter()
+            .filter_map(|tx_id| self.pending.unhold(*tx_id))
+            .map(|held| match held.proven_by {
+                Some(after) => WriteOp::PutProvenTx {
+                    transaction: held.transaction,
+                    after,
+                },
+                None => WriteOp::PutTx {
+                    transaction: held.transaction,
+                },
+            })
+            .collect();
+        let removed = self.pending.remove(block_hash).expect("present");
+        debug_assert!(
+            removed.released.is_empty(),
+            "its held transactions were taken above"
+        );
         let stored = StoredHeader {
             header,
             height,
-            total_work: pending.total_work,
+            total_work: removed.block.total_work,
             status: BlockStatus::Stored,
         };
-        self.storage.write(vec![WriteOp::PutBlock {
+        ops.push(WriteOp::PutBlock {
             block_hash,
             stored,
-            seal: Some(pending.seal),
+            seal: Some(removed.block.seal),
             tx_ids,
-        }]);
+        });
+        self.storage.write(ops);
         self.chain.insert(block_hash, stored);
 
         self.activate_best_chain(block_hash, now);
@@ -1859,32 +1984,33 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The rules of [`Self::check_block_rules`] over the transactions held (design §4.5 step 4)
-    /// and, from the same lookups, what step 5 needs: the writes that put the transactions
-    /// held only in `waiting` into `txs`, and the IDs of the transactions not held, in the
-    /// block's order. Each listed transaction costs one storage read.
+    /// and, from the same lookups, what step 5 needs: the transactions held only in `waiting`,
+    /// to be held for the block too (step 7), and the IDs of the transactions not held, in the
+    /// block's order. A listed transaction held for pending blocks costs no storage read; any
+    /// other costs one.
     fn check_held_and_find_missing(
         &self,
         header: &BlockHeader,
         tx_ids: &[TxHash],
-    ) -> Result<(Vec<WriteOp>, Vec<TxHash>), BlockRuleFailure> {
+    ) -> Result<(Vec<Transaction>, Vec<TxHash>), BlockRuleFailure> {
         if header.gas > self.config.block_gas_limit {
             return Err(BlockRuleFailure::GasAboveLimit);
         }
-        let mut hold = Vec::new();
+        let mut from_waiting = Vec::new();
         let mut missing = Vec::new();
         for tx_id in tx_ids {
-            if let Some(stored) = self.storage.tx(*tx_id) {
+            if let Some(held) = self.pending.held(*tx_id) {
+                check_tx_rules(header, &held.body)?;
+            } else if let Some(stored) = self.storage.tx(*tx_id) {
                 check_tx_rules(header, &stored.body)?;
             } else if let Some(waiting) = self.waiting.get(*tx_id) {
                 check_tx_rules(header, &waiting.body)?;
-                hold.push(WriteOp::PutTx {
-                    transaction: waiting.clone(),
-                });
+                from_waiting.push(waiting.clone());
             } else {
                 missing.push(*tx_id);
             }
         }
-        Ok((hold, missing))
+        Ok((from_waiting, missing))
     }
 
     /// Records that `block_hash` failed stateless validation (design §4.5 steps 4 and 9).
@@ -1896,52 +2022,83 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Removes a pending block and its pending descendants, marking them invalid if
-    /// `invalid`; otherwise they are merely forgotten (design §4.5 step 8).
+    /// `invalid`; otherwise they are merely forgotten (design §4.5 step 8). A transaction the
+    /// removed blocks alone held is offered to the pool once.
     fn drop_pending_subtree(&mut self, block_hash: BlockHash, invalid: bool, now: u64) {
-        let mut released = BTreeSet::new();
+        let mut released = Vec::new();
+        let mut removed_hashes = Vec::new();
         for hash in self.pending.with_descendants(block_hash) {
-            if let Some(dropped) = self.pending.remove(hash) {
+            if let Some(removed) = self.pending.remove(hash) {
                 if invalid {
                     self.mark_invalid(hash);
                 } else {
                     self.relay.remove(&hash);
                 }
-                released.extend(dropped.tx_ids);
-                self.pending_resolved(hash, now);
+                released.extend(removed.released);
+                removed_hashes.push(hash);
             }
         }
         // Design §4.5 step 8: a transaction the dropped blocks alone held is offered to the
-        // pool once; refused, its data goes too.
-        let mut ops = Vec::new();
-        for tx_id in released {
-            if self.pending.lists(tx_id)
-                || self.pool.contains(tx_id)
-                || !self.storage.blocks_including(tx_id).is_empty()
-            {
-                continue;
-            }
-            let Some(held) = self.storage.tx(tx_id) else {
-                continue;
-            };
+        // pool once; refused, it is dropped. It was only in memory.
+        released.sort_by_cached_key(|held| held.transaction.tx_hash());
+        for held in released {
             let offer = Offer {
                 from: None,
                 announce: true,
                 seen: now,
             };
-            let sender = held.body.sender;
-            if self.place(held, offer, now) != Placement::Pool {
-                ops.push(WriteOp::DeleteTx { tx_id });
-                // Still marked: its own bytes did not verify (`place` clears the mark of one
-                // that does). A held proof still names its pair, so a body that arrives again
-                // for a block that lists it is taken on that proof; one that arrives for the
-                // pool is verified like any body.
-                if let Some(after) = self.storage.proven_by(tx_id) {
-                    self.restore_proven_sender(tx_id, sender, after);
+            let tx_id = held.transaction.tx_hash();
+            let sender = held.transaction.body.sender;
+            // One taken on a proof was never verified: it is pooled only if its own signature
+            // verifies (design §8.5). If not, a held proof still names its pair, so a body that
+            // arrives again for a block that lists it is taken on that proof; one that arrives
+            // for the pool is verified like any body.
+            if let Some(after) = held.proven_by
+                && !self.authorization_verifies(&held.transaction)
+            {
+                self.metrics.txs_refused += 1;
+                self.restore_proven_sender(tx_id, sender, after);
+                continue;
+            }
+            self.place(held.transaction, offer, now);
+        }
+        // Their places in the sync windows are freed only now: none goes to a block about to
+        // be removed with them, nor asks for a released transaction the pool took meanwhile.
+        for hash in removed_hashes {
+            self.pending_resolved(hash, now);
+        }
+    }
+
+    /// Forgets pending blocks, with their descendants, in [`PendingBlocks::forget_order`]
+    /// (deepest first, then oldest), until the transactions held for pending blocks fit
+    /// `max_held_bytes` (design §4.5 step 8), a header sync's blocks too: a sync that loses
+    /// one ends when an ID list it asked for finds the parent gone (§3.5 step 4). It forgets
+    /// only blocks that list a held transaction
+    /// ([`PendingBlocks::lists_held`]), alone or shared: one that holds nothing would go for
+    /// nothing, and a peer that makes its blocks share their bytes gains no shelter by it.
+    /// Called last in every entry point that can hold more (a message, a tick, a submission,
+    /// an own block), so between two calls the held bytes can pass the
+    /// cap by what one of those brings.
+    fn forget_past_held_cap(&mut self, now: u64) {
+        // Under the cap, which is the usual case, this costs one comparison: the pending blocks
+        // are sorted only when some must go.
+        // Placing what a forgotten block released can evict pool transactions that other
+        // pending blocks list into `held`, after the order was read: the order is read again
+        // until the bytes fit, or a pass forgets nothing.
+        while self.pending.held_bytes() > self.config.max_held_bytes {
+            let mut forgot_any = false;
+            for block_hash in self.pending.forget_order() {
+                if self.pending.held_bytes() <= self.config.max_held_bytes {
+                    return;
+                }
+                if self.pending.lists_held(block_hash) {
+                    self.drop_pending_subtree(block_hash, false, now);
+                    forgot_any = true;
                 }
             }
-        }
-        if !ops.is_empty() {
-            self.storage.write(ops);
+            if !forgot_any {
+                return;
+            }
         }
     }
 
@@ -2476,20 +2633,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// are fetched (step 4).
     fn on_headers(&mut self, peer: PeerId, headers: Vec<SealedHeader>, now: u64) {
         // The peer's headers not yet turned into blocks, for the first link and for the
-        // ancestor lookups of the difficulty rule.
-        let mut views: HashMap<BlockHash, StoredHeader> = {
+        // ancestor lookups of the difficulty rule; and whether the page was asked for before
+        // the sync ended, so that, continuing from where it was, it may not link.
+        let (mut views, excused): (HashMap<BlockHash, StoredHeader>, bool) = {
             let state = self.peers.get_mut(&peer).expect("checked by caller");
             if !state.headers_in_flight {
                 return;
             }
             state.headers_in_flight = false;
-            state
+            let views = state
                 .header_queue
                 .iter()
                 .chain(&state.tx_ids_in_flight)
                 .chain(&state.last_header)
                 .map(|stored| (stored.header.hash(), *stored))
-                .collect()
+                .collect();
+            (views, std::mem::take(&mut state.excuse_unlinked_headers))
         };
         let full = headers.len() >= self.config.max_headers_per_reply;
         let cap = self.config.max_pending_headers_per_peer;
@@ -2507,7 +2666,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     .or_else(|| self.block_view(header.parent_hash)),
             };
             let Some(parent) = parent else {
-                self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
+                if excused && previous.is_none() {
+                    // No fault of the peer's: the page is dropped, and with it nothing of the
+                    // ended sync is left.
+                    self.schedule_sync(peer, now);
+                } else {
+                    self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
+                }
                 return;
             };
             let header_check = self.check_header(&header, &seal, &parent, &|hash| {
@@ -2658,8 +2823,19 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     break;
                 }
                 BlockOutcome::UnknownParent => {
-                    self.disconnect(peer, DisconnectReason::HeadersNotLinked, now);
-                    return;
+                    // Its headers linked when they arrived (design §3.5 step 1), so the parent
+                    // is a pending block this node forgot since, by age or past the held-bytes
+                    // cap (§4.5 step 8): no fault of the peer's. The sync ends here; the peer's
+                    // next announcement of a heavier chain starts another. A page already
+                    // asked for continues from the old position and may not link: if so, it
+                    // is dropped when it arrives.
+                    self.abandon_header_queue(peer);
+                    if let Some(state) = self.peers.get_mut(&peer)
+                        && state.headers_in_flight
+                    {
+                        state.excuse_unlinked_headers = true;
+                    }
+                    break;
                 }
             }
             if !self.peers.contains_key(&peer) {

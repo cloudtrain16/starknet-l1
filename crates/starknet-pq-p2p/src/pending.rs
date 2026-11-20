@@ -2,13 +2,17 @@
 //! stateless validation cannot finish yet, with the maps that say what each one waits for.
 //! Memory only: a block reaches the tables only once stateless validation passed (§5.3 E3),
 //! and a pending block is forgotten a few block intervals after it was first received (§4.5
-//! step 8).
+//! step 8). So are the transactions that only pending blocks need (`held`): a restart forgets
+//! the blocks, and with them every reason to keep those transactions.
 
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::block::BlockHeader;
 use crate::hash::{BlockHash, TxHash};
 use crate::seal::Seal;
+use crate::transaction::{Transaction, size_bytes};
 use crate::units::{Height, PeerId, Work};
 
 /// How a block reached the node.
@@ -42,6 +46,25 @@ pub struct PendingBlock {
     pub forwarded: bool,
 }
 
+/// A transaction held for pending blocks alone (design §5.2, `held_for_pending`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldTx {
+    pub transaction: Transaction,
+    /// The `after` of the authorization proof it was taken on, its own signature never
+    /// verified (design §8.5); `None` when its signature verified.
+    pub proven_by: Option<BlockHash>,
+}
+
+/// A block taken out of the pending set, with the held transactions no pending block lists any
+/// more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedBlock {
+    pub block: PendingBlock,
+    /// Transactions of `block` that were held for pending blocks alone and that no other
+    /// pending block lists, in the order of `block.tx_ids`. They are no longer held.
+    pub released: Vec<HeldTx>,
+}
+
 /// The pending blocks and the `waiting_on_*` maps of design §5.2.
 #[derive(Debug, Default)]
 pub struct PendingBlocks {
@@ -50,6 +73,12 @@ pub struct PendingBlocks {
     waiting_on_parent: HashMap<BlockHash, BTreeSet<BlockHash>>,
     /// Every transaction a pending block lists, missing or held (design §5.2, `listed_by_pending`).
     listed_by: HashMap<TxHash, BTreeSet<BlockHash>>,
+    /// Transactions that a pending block lists and that the tables do not hold, in neither the
+    /// pool nor a stored block (design §5.2, `held_for_pending`): verified, or taken on an
+    /// authorization proof. A key of `held` is always a key of `listed_by`.
+    held: HashMap<TxHash, HeldTx>,
+    /// The encoded sizes of the transactions in `held`, summed.
+    held_bytes: usize,
     /// How many pending blocks each peer was the first to announce. A block's first announcer
     /// never changes: later ones are added after it.
     num_first_announced: HashMap<PeerId, usize>,
@@ -114,8 +143,8 @@ impl PendingBlocks {
         self.blocks.insert(block_hash, block);
     }
 
-    /// Unregisters and returns a block.
-    pub fn remove(&mut self, block_hash: BlockHash) -> Option<PendingBlock> {
+    /// Unregisters a block and returns it, with the held transactions it alone listed.
+    pub fn remove(&mut self, block_hash: BlockHash) -> Option<RemovedBlock> {
         let block = self.blocks.remove(&block_hash)?;
         for tx_id in &block.missing {
             Self::unregister(&mut self.waiting_on_tx, *tx_id, block_hash);
@@ -125,8 +154,14 @@ impl PendingBlocks {
             block.header.parent_hash,
             block_hash,
         );
+        let mut released = Vec::new();
         for tx_id in &block.tx_ids {
             Self::unregister(&mut self.listed_by, *tx_id, block_hash);
+            if !self.listed_by.contains_key(tx_id)
+                && let Some(held) = self.unhold(*tx_id)
+            {
+                released.push(held);
+            }
         }
         if let Some(first_announcer) = block.announcers.first()
             && let Some(num_blocks) = self.num_first_announced.get_mut(first_announcer)
@@ -136,13 +171,158 @@ impl PendingBlocks {
                 self.num_first_announced.remove(first_announcer);
             }
         }
-        Some(block)
+        Some(RemovedBlock { block, released })
     }
 
     /// Whether a pending block lists `tx_id`, so that its data is held for validation
     /// whatever the pool decides (design §5.1).
     pub fn lists(&self, tx_id: TxHash) -> bool {
         self.listed_by.contains_key(&tx_id)
+    }
+
+    /// Holds a verified transaction for the pending blocks that list it, until it enters the
+    /// pool or a stored block ([`Self::unhold`]) or no pending block lists it any more
+    /// ([`Self::remove`]). The caller holds only what the tables do not. Returns whether it
+    /// is held after the call: `false` when no pending block lists it. A verified copy
+    /// replaces one held on a proof.
+    pub fn hold(&mut self, transaction: Transaction) -> bool {
+        self.hold_authorized_by(transaction, None)
+    }
+
+    /// Holds, as [`Self::hold`] does, a body taken on the authorization proof keyed by `after`,
+    /// its own signature not verified (design §8.5). A copy held already stays.
+    pub fn hold_proven(&mut self, transaction: Transaction, after: BlockHash) -> bool {
+        self.hold_authorized_by(transaction, Some(after))
+    }
+
+    fn hold_authorized_by(
+        &mut self,
+        transaction: Transaction,
+        proven_by: Option<BlockHash>,
+    ) -> bool {
+        let tx_id = transaction.tx_hash();
+        if !self.listed_by.contains_key(&tx_id) {
+            return false;
+        }
+        match self.held.entry(tx_id) {
+            Entry::Vacant(entry) => {
+                self.held_bytes += size_bytes(&transaction);
+                entry.insert(HeldTx {
+                    transaction,
+                    proven_by,
+                });
+            }
+            Entry::Occupied(mut entry)
+                if proven_by.is_none() && entry.get().proven_by.is_some() =>
+            {
+                self.held_bytes -= size_bytes(&entry.get().transaction);
+                self.held_bytes += size_bytes(&transaction);
+                entry.insert(HeldTx {
+                    transaction,
+                    proven_by,
+                });
+            }
+            Entry::Occupied(_) => {}
+        }
+        true
+    }
+
+    /// Stops holding `tx_id` and returns it. The caller keeps it or loses it: it is the only
+    /// copy unless the transaction entered the pool or a stored block, whose tables hold it
+    /// from then on, or is also in `waiting`, from which step 7 of block handling copied it
+    /// (design §4.5). [`Self::remove`] calls it for what it releases, whose caller offers each
+    /// to the pool once and drops the ones refused.
+    pub fn unhold(&mut self, tx_id: TxHash) -> Option<HeldTx> {
+        let held = self.held.remove(&tx_id)?;
+        self.held_bytes -= size_bytes(&held.transaction);
+        Some(held)
+    }
+
+    /// A transaction held for pending blocks alone.
+    pub fn held(&self, tx_id: TxHash) -> Option<&Transaction> {
+        self.held.get(&tx_id).map(|held| &held.transaction)
+    }
+
+    /// The `after` of the authorization proof a held transaction was taken on, if its own
+    /// signature was not verified (design §8.5).
+    pub fn held_proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+        self.held.get(&tx_id)?.proven_by
+    }
+
+    /// Whether `tx_id` is held for pending blocks alone, in `held`: not whether the node
+    /// holds it anywhere (`txs`, `waiting`).
+    pub fn holds(&self, tx_id: TxHash) -> bool {
+        self.held.contains_key(&tx_id)
+    }
+
+    /// The encoded sizes of the held transactions, summed, in bytes.
+    pub const fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// Every pending block, in the order the held-bytes cap forgets them (design §4.5 step 8):
+    /// deepest first, a block's depth being how many pending blocks lie between it and a stored
+    /// block; among blocks as deep, first received earliest first; then the lowest hash. A block
+    /// whose parent is stored (depth 0) validates as soon as its transactions arrive, so in a
+    /// header sync the block it needs next stays; near the tip, where every candidate's parent
+    /// is stored, a block that has waited longest goes before a new one.
+    pub fn forget_order(&self) -> Vec<BlockHash> {
+        let mut depths: HashMap<BlockHash, usize> = HashMap::new();
+        for block_hash in self.blocks.keys() {
+            self.fill_depth(*block_hash, &mut depths);
+        }
+        let mut order: Vec<(Reverse<usize>, u64, BlockHash)> = self
+            .blocks
+            .iter()
+            .map(|(block_hash, block)| {
+                (
+                    Reverse(depths[block_hash]),
+                    block.first_received,
+                    *block_hash,
+                )
+            })
+            .collect();
+        order.sort();
+        order
+            .into_iter()
+            .map(|(_, _, block_hash)| block_hash)
+            .collect()
+    }
+
+    /// Whether `block_hash` lists a held transaction, alone or with other pending blocks: held
+    /// bytes it shares are released once every block listing them is forgotten. It reads the
+    /// block's own list only, so asking it of every pending block costs what they list, not
+    /// what their subtrees do.
+    pub fn lists_held(&self, block_hash: BlockHash) -> bool {
+        self.blocks.get(&block_hash).is_some_and(|block| {
+            block
+                .tx_ids
+                .iter()
+                .any(|tx_id| self.held.contains_key(tx_id))
+        })
+    }
+
+    /// Records in `depths` the depth of `block_hash` and of the pending blocks between it and
+    /// one whose depth is known or whose parent is not pending, walking up once.
+    fn fill_depth(&self, block_hash: BlockHash, depths: &mut HashMap<BlockHash, usize>) {
+        let mut path = Vec::new();
+        let mut current = block_hash;
+        let known_depth = loop {
+            if let Some(depth) = depths.get(&current) {
+                break Some(*depth);
+            }
+            path.push(current);
+            match self.blocks.get(&current) {
+                Some(block) if self.blocks.contains_key(&block.header.parent_hash) => {
+                    current = block.header.parent_hash;
+                }
+                _ => break None,
+            }
+        };
+        let first_depth = known_depth.map_or(0, |known| known + 1);
+        for (depth, hash) in (first_depth..).zip(path.into_iter().rev()) {
+            depths.insert(hash, depth);
+        }
     }
 
     /// Marks `tx_id` held: it leaves every missing set. Returns the blocks that now miss

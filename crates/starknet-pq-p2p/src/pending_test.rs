@@ -170,3 +170,124 @@ fn received_before_and_duplicate_insert() {
     assert_eq!(pending.iter().count(), 2);
     assert!(pending.get_mut(block_hash(2)).is_some());
 }
+
+#[test]
+fn a_transaction_is_held_only_while_a_pending_block_lists_it() {
+    use crate::transaction::test_support::transaction;
+
+    let (shared, own) = (transaction(1, 0, 2, 2, 5), transaction(2, 0, 2, 3, 5));
+    let unlisted = transaction(3, 0, 2, 1, 5);
+    let mut pending = PendingBlocks::new();
+    let (first, second) = (block_hash(1), block_hash(2));
+    pending.insert(
+        first,
+        block(block_hash(0), &[shared.tx_hash(), own.tx_hash()], 10, 1),
+        false,
+    );
+    pending.insert(
+        second,
+        block(block_hash(0), &[shared.tx_hash()], 11, 1),
+        false,
+    );
+
+    assert!(!pending.hold(unlisted.clone()), "no pending block lists it");
+    assert!(!pending.holds(unlisted.tx_hash()));
+    assert!(pending.hold(shared.clone()));
+    assert!(pending.hold(shared.clone()), "holding twice counts once");
+    assert!(pending.hold(own.clone()));
+    assert_eq!(pending.held(shared.tx_hash()), Some(&shared));
+    assert_eq!(pending.held_bytes(), size_bytes(&shared) + size_bytes(&own));
+
+    // The first block goes: `own` is released, `shared` stays held for the second.
+    let removed = pending.remove(first).unwrap();
+    assert_eq!(removed.block.tx_ids, vec![shared.tx_hash(), own.tx_hash()]);
+    assert_eq!(
+        removed.released,
+        vec![HeldTx {
+            transaction: own.clone(),
+            proven_by: None
+        }]
+    );
+    assert!(pending.holds(shared.tx_hash()));
+    assert!(!pending.holds(own.tx_hash()));
+    assert_eq!(pending.held_bytes(), size_bytes(&shared));
+
+    // Taken by the tables: no longer held, and nothing left to release.
+    assert_eq!(
+        pending
+            .unhold(shared.tx_hash())
+            .map(|held| held.transaction),
+        Some(shared.clone())
+    );
+    assert_eq!(pending.unhold(shared.tx_hash()), None);
+    assert_eq!(pending.held_bytes(), 0);
+    assert_eq!(pending.remove(second).unwrap().released, vec![]);
+}
+
+#[test]
+fn the_forget_order_is_deepest_first_then_first_received_then_hash() {
+    let mut pending = PendingBlocks::new();
+    assert_eq!(pending.forget_order(), vec![]);
+    let stored = block_hash(0);
+    // Two chains on stored parents: 1 <- 2 <- 4, and 3 alone. Depths 0, 1, 2 and 0.
+    pending.insert(block_hash(1), block(stored, &[], 10, 1), false);
+    pending.insert(block_hash(2), block(block_hash(1), &[], 30, 1), true);
+    pending.insert(block_hash(4), block(block_hash(2), &[], 5, 1), true);
+    let mut synced = block(stored, &[], 20, 2);
+    synced.origin = BlockOrigin::Sync;
+    pending.insert(block_hash(3), synced, false);
+    // Equally deep and received together: the lowest hash first.
+    pending.insert(block_hash(5), block(stored, &[], 20, 1), false);
+    assert_eq!(
+        pending.forget_order(),
+        vec![
+            block_hash(4),
+            block_hash(2),
+            block_hash(1),
+            block_hash(3),
+            block_hash(5),
+        ]
+    );
+    // The bottom of the chain goes: the rest is one block shallower, so 2 now sorts by when it
+    // was received among the blocks on stored parents.
+    pending.remove(block_hash(1));
+    assert_eq!(
+        pending.forget_order(),
+        vec![block_hash(4), block_hash(3), block_hash(5), block_hash(2)]
+    );
+}
+
+#[test]
+fn a_block_lists_held_bytes_alone_or_shared_but_not_when_nothing_of_it_is_held() {
+    use crate::transaction::test_support::transaction;
+
+    let (shared, own, unheld) = (
+        transaction(1, 0, 2, 2, 5),
+        transaction(2, 0, 2, 3, 5),
+        transaction(3, 0, 2, 1, 5),
+    );
+    let mut pending = PendingBlocks::new();
+    let (with_own, with_shared, empty) = (block_hash(1), block_hash(2), block_hash(3));
+    pending.insert(
+        with_own,
+        block(block_hash(0), &[shared.tx_hash(), own.tx_hash()], 10, 1),
+        false,
+    );
+    pending.insert(
+        with_shared,
+        block(block_hash(0), &[shared.tx_hash()], 11, 1),
+        false,
+    );
+    pending.insert(
+        empty,
+        block(block_hash(0), &[unheld.tx_hash()], 12, 1),
+        false,
+    );
+    assert!(pending.hold(shared.clone()));
+    assert!(pending.hold(own.clone()));
+
+    assert!(pending.lists_held(with_own));
+    assert!(pending.lists_held(with_shared), "shared with another block");
+    assert!(!pending.lists_held(empty), "nothing of it is held");
+    assert!(!pending.lists_held(block_hash(9)), "not pending");
+}

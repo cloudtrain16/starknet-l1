@@ -41,6 +41,14 @@ fn invalid_configs_are_named() {
             what: "request_timeout_secs"
         })
     );
+    let mut no_held_bytes = config();
+    no_held_bytes.max_held_bytes = 0;
+    assert_eq!(
+        no_held_bytes.validate(),
+        Err(ConfigError::Zero {
+            what: "max_held_bytes"
+        })
+    );
     let mut no_ttl = config();
     no_ttl.waiting_limits.ttl_secs = 0;
     assert_eq!(

@@ -65,6 +65,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
         max_pending_headers_per_peer: 200,
         max_blocks_in_flight_per_peer: 4,
         max_pending_blocks_per_peer: 64,
+        max_held_bytes: 1 << 24,
         block_interval_secs: 10,
         pending_forget_intervals: 6,
         pool_limits: PoolLimits {

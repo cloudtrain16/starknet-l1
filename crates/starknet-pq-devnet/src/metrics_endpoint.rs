@@ -359,6 +359,11 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Transactions in the waiting cache.",
         snapshot.waiting_size,
     );
+    out.gauge(
+        "spq_pending_held_bytes",
+        "Bytes of the transactions held in memory for pending blocks alone.",
+        node.held_bytes,
+    );
     out.counter(
         "spq_txs_pooled_total",
         "Transactions that entered the pool.",

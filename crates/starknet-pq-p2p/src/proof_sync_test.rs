@@ -18,7 +18,7 @@ use crate::node::tests::{
 use crate::node::{Action, DisconnectReason, Node, Placement, SubmitOutcome};
 use crate::storage::{MemoryStorage, Storage};
 use crate::transaction::Transaction;
-use crate::transaction::test_support::{address, body, forged, signed_by};
+use crate::transaction::test_support::{address, body, forged, signed_by, transaction};
 use crate::units::{PeerId, Work};
 
 type Calls = Arc<Mutex<Vec<Vec<TxSender>>>>;
@@ -1005,7 +1005,9 @@ fn a_copy_submitted_while_a_pending_block_lists_its_proven_body_replaces_it() {
     node.handle_message(source, txs_reply(&[&forged(2, third_tx.body.clone())]), NOW);
     node.drain_actions();
     let tx_id = third_tx.tx_hash();
-    assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+    // Held in memory with its blocks, marked with its proof; nothing is written yet.
+    assert_eq!(node.pending().held_proven_by(tx_id), Some(genesis));
+    assert!(!node.storage().has_tx(tx_id));
     // A copy submitted locally is verified, replaces the held bytes and is pooled.
     assert_eq!(
         node.submit_transaction(third_tx.clone(), NOW),
@@ -1014,6 +1016,7 @@ fn a_copy_submitted_while_a_pending_block_lists_its_proven_body_replaces_it() {
     assert!(node.pool().contains(tx_id));
     assert_eq!(node.storage().tx(tx_id).as_ref(), Some(&third_tx));
     assert_eq!(node.storage().proven_by(tx_id), None);
+    assert_eq!(node.pending().held_proven_by(tx_id), None);
 }
 
 #[test]
@@ -1427,5 +1430,93 @@ fn a_restart_does_not_trust_stored_proofs_of_another_format() {
     assert_eq!(
         messages_to(&node.drain_actions(), peer),
         vec![Message::AuthorizationProofs(vec![])]
+    );
+}
+
+/// Three blocks on `parent` whose second transaction is ahead of its account's nonce at
+/// `parent`, so that the pool refuses it: held for the pending blocks alone. Returns the
+/// blocks and their two transactions.
+fn blocks_with_a_tx_ahead(parent: BlockHash) -> (Vec<RelayedBlock>, Transaction, Transaction) {
+    let (first_tx, ahead_tx) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 3, 50));
+    let first = block_on(parent, &[&first_tx], 1);
+    let second = block_on(first.hash(), &[&ahead_tx], 2);
+    let third = block_on(second.hash(), &[], 3);
+    (vec![first, second, third], first_tx, ahead_tx)
+}
+
+#[test]
+fn a_pair_that_contradicts_a_body_held_for_a_pending_block_disconnects_its_server() {
+    let (mut node, calls) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, ahead_tx) = blocks_with_a_tx_ahead(genesis);
+    let (prover, _) = headers_from(&mut node, 1, &blocks);
+    node.handle_message(prover, Message::Headers(vec![]), NOW);
+    node.handle_message(prover, tx_ids_reply(&blocks), NOW);
+    // The second block's body arrives, its signature verified, and the first's does not: it
+    // is held in memory for the pending blocks, not in `txs`.
+    node.handle_message(prover, txs_reply(&[&ahead_tx]), NOW);
+    node.drain_actions();
+    assert!(node.pending().holds(ahead_tx.tx_hash()));
+    assert!(!node.storage().has_tx(ahead_tx.tx_hash()));
+
+    let mut stranger = proof_of(genesis, &blocks, &[&first_tx, &ahead_tx], b"proof");
+    stranger.blocks[1][0].sender = address(9);
+    node.handle_message(prover, Message::AuthorizationProofs(vec![stranger]), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            prover,
+            DisconnectReason::InvalidAuthorizationProof {
+                defect: ProofDefect::SenderMismatch,
+            }
+        )]
+    );
+    assert_eq!(*calls.lock().unwrap(), Vec::<Vec<TxSender>>::new());
+}
+
+#[test]
+fn a_proven_body_held_for_a_pending_block_is_served_only_once_its_own_signature_verifies() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, ahead_tx) = blocks_with_a_tx_ahead(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &ahead_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    // The second block's body comes and the proof authorizes it, its signature unchecked; the
+    // first block's never comes, so the blocks stay pending.
+    node.handle_message(source, txs_reply(&[&ahead_tx]), NOW);
+    node.drain_actions();
+    let tx_id = ahead_tx.tx_hash();
+    assert_eq!(node.pending().held_proven_by(tx_id), Some(genesis));
+    assert_eq!(node.metrics().signatures_verified, 0);
+
+    // Not served: its signature was never verified (design §2.3).
+    let peer = pool_peer(&mut node, 2);
+    node.handle_message(peer, Message::GetTxs(vec![tx_id]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![Message::Txs(TxsReply {
+            txs: vec![],
+            not_found: vec![tx_id],
+        })]
+    );
+
+    // Announced, the held bytes are placed, their signature verified first. The pool refuses
+    // a transaction ahead of its account's nonce; it stays held, now as verified, and served.
+    node.handle_message(peer, Message::TxAnnounce(vec![tx_id]), NOW);
+    node.drain_actions();
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert!(!node.pool().contains(tx_id));
+    assert!(node.pending().holds(tx_id));
+    assert_eq!(node.pending().held_proven_by(tx_id), None);
+    node.handle_message(peer, Message::GetTxs(vec![tx_id]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![Message::Txs(TxsReply {
+            txs: vec![ahead_tx.clone()],
+            not_found: vec![],
+        })]
     );
 }
