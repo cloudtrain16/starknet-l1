@@ -50,6 +50,6 @@ data:
   RANGE_TXS: "96"
   RANGE_BLOCKS: "60"
   PROOF_DEPTH: "6"
-  # Prover and syncing nodes: "true" for the insecure test format, which needs 3.4 GB in place
-  # of 12.7 for the prover and has no security. The prover and every syncing node must agree.
+  # Prover and syncing nodes: "true" for the insecure test format, in which proving takes 3.4 GB
+  # in place of 12.7 and which has no security. The prover and every syncing node must agree.
   INSECURE_TEST_PROOFS: "false"

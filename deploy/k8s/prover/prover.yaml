@@ -72,15 +72,18 @@ spec:
             - name: metrics
               containerPort: 9464
           resources:
-            # The standard format: 12.7 GB at its peak, measured on 2026-11-18 (a prover's own
-            # circuits and its node's verifier; the same for any range). Proving uses every core
-            # it gets, and its pace follows: about 30 signatures a minute on 15 cores. With
-            # INSECURE_TEST_PROOFS "true", 3.4 GB does.
+            # The standard format, on dev-01 on 2026-11-19 behind a chain of 2,000 blocks: the
+            # process peaked at 18.8 GiB and the pod at 20.9 GiB with its page cache, while it
+            # proved a range of 227 signatures. Under a limit of 16 GiB it was killed about two
+            # minutes into every range. Proving alone took 12.7 GB on a laptop with an empty
+            # chain; the rest is the node: its verifier, its chain and redb's cache. Proving uses
+            # every core it gets, and its pace follows. With INSECURE_TEST_PROOFS "true", proving
+            # alone takes 3.4 GB; the pod was not measured under it.
             requests:
               cpu: "8"
-              memory: 14Gi
+              memory: 20Gi
             limits:
-              memory: 16Gi
+              memory: 24Gi
           # The port opens once the node is up: it builds the verifier's and the prover's
           # circuits and reads its chain and its proofs back from its volume first, which takes
           # longer as the chain grows. Until then the pod is not ready and the liveness probe
