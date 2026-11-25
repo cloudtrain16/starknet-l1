@@ -7,8 +7,11 @@
 #   docker build -f prover/Dockerfile -t <registry>/spq-prover:<tag> .
 
 #
-# The image is for x86-64 machines with AVX2 (x86-64-v3), which every current GCE x86 machine
-# has; on a CPU without it the binary dies of an illegal instruction. stwo compiles its AVX2
+# The image is for x86-64 machines with AVX2 (x86-64-v3): Intel from Haswell on, and every AMD
+# machine of GCE. On a CPU without it the binary dies of an illegal instruction, and GCE's N1
+# family may still place a pod on one (Sandy Bridge, Ivy Bridge), so keep the prover's pods
+# off N1 or build with `--build-arg TARGET_CPU=x86-64`. The families measured here have it:
+# E2, C2D and N2. stwo compiles its AVX2
 # code for the field and the FFT only when the target has it, and without it a proof took 1.6
 # times as long (3.9 s against 6.2 s on an e2-standard-32, 2.9 s against 4.9 s on a
 # c2d-highcpu-32, measured on 2026-11-22). For one CPU family, build with its name: on an Intel
