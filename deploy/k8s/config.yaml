@@ -51,6 +51,12 @@ data:
   RANGE_TXS: "96"
   RANGE_BLOCKS: "60"
   PROOF_DEPTH: "6"
-  # Prover and syncing nodes: "true" for the insecure test format, in which proving takes 3.4 GB
-  # in place of 12.7 and which has no security. The prover and every syncing node must agree.
+  # Prover and its proving workers (deploy/k8s/prover): the prover's port that proving workers
+  # connect to. "0": the prover proves in its own pod. With a port, "9100" in the manifests,
+  # the prover proves nothing itself and gives each closed range to a worker, so scale the
+  # `prover-worker` Deployment up too. A change needs a restart of the prover pod.
+  PROVER_WORKERS_PORT: "0"
+  # Prover, proving workers and syncing nodes: "true" for the insecure test format, in which
+  # proving takes 3.4 GB in place of 12.7 and which has no security. The prover, every proving
+  # worker and every syncing node must agree.
   INSECURE_TEST_PROOFS: "false"

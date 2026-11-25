@@ -1,0 +1,300 @@
+//! What a prover and its proving workers say to each other (design §8.7, "proving on several
+//! machines"): one TCP connection per worker, which the worker opens, carrying frames of a
+//! `u32` little-endian length and one message.
+//!
+//! The worker speaks first, with [`WorkerMessage::Hello`]. The prover then gives it one range at
+//! a time with [`ProverMessage::Prove`], and the worker answers each with
+//! [`WorkerMessage::Proven`] or [`WorkerMessage::NotProven`], whatever happened to the range
+//! meanwhile. Nothing here is authenticated: the prover's node verifies every proof before it
+//! keeps it, so a worker can waste a prover's time and nothing else.
+
+use core::fmt;
+
+use ledger_core::{Decode, DecodeError, Encode, Reader, Transaction, decode_exact, decode_list};
+use ledger_core::{MAX_TRANSACTION_BYTES, encode_len, encode_list};
+use starknet_pq_p2p::authorization_proof::{
+    MAX_AUTHORIZATION_PROOF_BYTES, MAX_AUTHORIZATION_PROOF_TXS,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Bytes of a frame's length prefix.
+const FRAME_LEN_BYTES: usize = 4;
+/// The longest message a worker reads: a range of the most transactions a proof covers.
+pub const MAX_PROVER_MESSAGE_BYTES: usize =
+    16 + MAX_AUTHORIZATION_PROOF_TXS * MAX_TRANSACTION_BYTES;
+const _: () = assert!(MAX_PROVER_MESSAGE_BYTES <= u32::MAX as usize);
+/// The longest message a prover reads: a proof of the most bytes the peer protocol carries.
+pub const MAX_WORKER_MESSAGE_BYTES: usize = 32 + MAX_AUTHORIZATION_PROOF_BYTES;
+
+/// A range a prover gave a worker, numbered by the prover; a worker repeats the number in its
+/// answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(pub u64);
+
+/// What a prover sends a worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProverMessage {
+    /// Prove the authorizations of `transactions`, in this order: the transactions of a range's
+    /// blocks, at least one. Sent only once the job before is answered.
+    Prove {
+        job: JobId,
+        transactions: Vec<Transaction>,
+    },
+    /// The proof of `job` is no longer wanted. The worker still answers the job, with
+    /// [`NotProvenReason::Cancelled`] if it stopped in time.
+    Cancel { job: JobId },
+}
+
+/// Why a worker made no proof of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotProvenReason {
+    /// The prover cancelled the job.
+    Cancelled,
+    /// A transaction of the range is not signed with the scheme the circuit verifies, or is not
+    /// authorized: no proof of this list exists.
+    CannotBeProven,
+    /// A circuit did not hold or the proving backend failed: a fault of the worker's build.
+    ProvingFailed,
+}
+
+/// What a worker sends a prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerMessage {
+    /// The first message: the tag of the proof format the worker proves in. A prover closes
+    /// the connection of a worker of another format.
+    Hello {
+        format: u8,
+    },
+    /// The root proof of `job`'s transactions, and the milliseconds the worker spent on it.
+    Proven {
+        job: JobId,
+        proof_bytes: Vec<u8>,
+        proving_ms: u64,
+    },
+    NotProven {
+        job: JobId,
+        reason: NotProvenReason,
+    },
+}
+
+impl Encode for ProverMessage {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Prove { job, transactions } => {
+                out.push(Self::PROVE_TAG);
+                job.0.encode_to(out);
+                encode_list(transactions, out);
+            }
+            Self::Cancel { job } => {
+                out.push(Self::CANCEL_TAG);
+                job.0.encode_to(out);
+            }
+        }
+    }
+}
+
+impl ProverMessage {
+    const PROVE_TAG: u8 = 0;
+    const CANCEL_TAG: u8 = 1;
+}
+
+impl Decode for ProverMessage {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match reader.read_u8()? {
+            Self::PROVE_TAG => {
+                let job = JobId(reader.read_u64()?);
+                let transactions = decode_list(
+                    reader,
+                    "ProverMessage.transactions",
+                    MAX_AUTHORIZATION_PROOF_TXS,
+                )?;
+                if transactions.is_empty() {
+                    return Err(DecodeError::Empty {
+                        type_name: "ProverMessage.transactions",
+                    });
+                }
+                Ok(Self::Prove { job, transactions })
+            }
+            Self::CANCEL_TAG => Ok(Self::Cancel {
+                job: JobId(reader.read_u64()?),
+            }),
+            tag => Err(DecodeError::UnknownTag {
+                type_name: "ProverMessage",
+                tag,
+            }),
+        }
+    }
+}
+
+impl NotProvenReason {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Cancelled => 0,
+            Self::CannotBeProven => 1,
+            Self::ProvingFailed => 2,
+        }
+    }
+}
+
+impl WorkerMessage {
+    const HELLO_TAG: u8 = 0;
+    const PROVEN_TAG: u8 = 1;
+    const NOT_PROVEN_TAG: u8 = 2;
+}
+
+impl Encode for WorkerMessage {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Hello { format } => {
+                out.push(Self::HELLO_TAG);
+                out.push(*format);
+            }
+            Self::Proven {
+                job,
+                proof_bytes,
+                proving_ms,
+            } => {
+                out.push(Self::PROVEN_TAG);
+                job.0.encode_to(out);
+                proving_ms.encode_to(out);
+                encode_len(proof_bytes.len(), out);
+                out.extend_from_slice(proof_bytes);
+            }
+            Self::NotProven { job, reason } => {
+                out.push(Self::NOT_PROVEN_TAG);
+                job.0.encode_to(out);
+                out.push(reason.tag());
+            }
+        }
+    }
+}
+
+impl Decode for WorkerMessage {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match reader.read_u8()? {
+            Self::HELLO_TAG => Ok(Self::Hello {
+                format: reader.read_u8()?,
+            }),
+            Self::PROVEN_TAG => {
+                let job = JobId(reader.read_u64()?);
+                let proving_ms = reader.read_u64()?;
+                let num_proof_bytes =
+                    reader.read_len("WorkerMessage.proof_bytes", MAX_AUTHORIZATION_PROOF_BYTES)?;
+                if num_proof_bytes == 0 {
+                    return Err(DecodeError::Empty {
+                        type_name: "WorkerMessage.proof_bytes",
+                    });
+                }
+                Ok(Self::Proven {
+                    job,
+                    proof_bytes: reader.take(num_proof_bytes)?.to_vec(),
+                    proving_ms,
+                })
+            }
+            Self::NOT_PROVEN_TAG => {
+                let job = JobId(reader.read_u64()?);
+                let reason = match reader.read_u8()? {
+                    0 => NotProvenReason::Cancelled,
+                    1 => NotProvenReason::CannotBeProven,
+                    2 => NotProvenReason::ProvingFailed,
+                    tag => {
+                        return Err(DecodeError::UnknownTag {
+                            type_name: "NotProvenReason",
+                            tag,
+                        });
+                    }
+                };
+                Ok(Self::NotProven { job, reason })
+            }
+            tag => Err(DecodeError::UnknownTag {
+                type_name: "WorkerMessage",
+                tag,
+            }),
+        }
+    }
+}
+
+/// Why a message was not read or written.
+#[derive(Debug)]
+pub enum ProtocolError {
+    /// The connection failed or ended, also in the middle of a frame.
+    Io(std::io::Error),
+    /// A frame's length prefix says more than the reader takes.
+    FrameTooLong { num_bytes: usize, cap: usize },
+    /// A frame that is not exactly one message.
+    Malformed(DecodeError),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::FrameTooLong { num_bytes, cap } => {
+                write!(
+                    formatter,
+                    "a frame of {num_bytes} bytes, over the {cap} read"
+                )
+            }
+            Self::Malformed(error) => write!(formatter, "a malformed message: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// Writes `message` as one frame.
+///
+/// # Errors
+///
+/// [`ProtocolError::Io`] if the connection fails.
+///
+/// # Panics
+///
+/// If the message is longer than a `u32` counts, which neither side's messages are.
+pub async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &impl Encode,
+) -> Result<(), ProtocolError> {
+    let mut frame = vec![0; FRAME_LEN_BYTES];
+    message.encode_to(&mut frame);
+    let num_bytes = u32::try_from(frame.len() - FRAME_LEN_BYTES)
+        .expect("messages are capped far below u32::MAX");
+    frame[..FRAME_LEN_BYTES].copy_from_slice(&num_bytes.to_le_bytes());
+    writer.write_all(&frame).await.map_err(ProtocolError::Io)?;
+    writer.flush().await.map_err(ProtocolError::Io)
+}
+
+/// Reads one frame of at most `max_message_bytes` and the message it holds. The length is
+/// checked before the frame is read, so a peer cannot make the reader allocate more.
+///
+/// # Errors
+///
+/// [`ProtocolError::Io`] if the connection fails or ends; [`ProtocolError::FrameTooLong`] for a
+/// longer frame; [`ProtocolError::Malformed`] for a frame that is not exactly one message.
+pub async fn read_message<R: AsyncRead + Unpin, Message: Decode>(
+    reader: &mut R,
+    max_message_bytes: usize,
+) -> Result<Message, ProtocolError> {
+    let mut prefix = [0; FRAME_LEN_BYTES];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .map_err(ProtocolError::Io)?;
+    let num_bytes = usize::try_from(u32::from_le_bytes(prefix)).unwrap_or(usize::MAX);
+    if num_bytes > max_message_bytes {
+        return Err(ProtocolError::FrameTooLong {
+            num_bytes,
+            cap: max_message_bytes,
+        });
+    }
+    let mut frame = vec![0; num_bytes];
+    reader
+        .read_exact(&mut frame)
+        .await
+        .map_err(ProtocolError::Io)?;
+    decode_exact(&frame).map_err(ProtocolError::Malformed)
+}
+
+#[cfg(test)]
+#[path = "worker_protocol_test.rs"]
+mod worker_protocol_test;

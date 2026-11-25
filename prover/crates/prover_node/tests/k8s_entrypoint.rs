@@ -1,14 +1,16 @@
 //! The pod entrypoint (`deploy/k8s/entrypoint.sh`) builds `spq-prover` command lines the binary
 //! accepts: the prover dials every producer by name and takes the network's range settings and
-//! proof format; a syncing node dials the prover alone. The prover's manifests agree with the
-//! entrypoint and the shared configuration.
+//! proof format; a syncing node dials the prover alone; a proving worker dials the prover's
+//! port for workers. The prover's manifests agree with the entrypoint and the shared
+//! configuration.
 
 use std::path::PathBuf;
 use std::process::Command as Process;
 
-use prover_node::cli::{Mode, ProverCommand, ProverConfig, parse_args};
+use prover_node::cli::{Mode, ProverCommand, ProverConfig, WorkersConfig, parse_args};
 use prover_node::proof_format::ProofFormat;
 use prover_node::range_policy::RangePolicy;
+use prover_node::worker_process::WorkerConfig;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
 
@@ -129,6 +131,63 @@ fn a_proof_format_that_is_not_true_or_false_is_refused() {
     }
 }
 
+#[test]
+fn a_prover_with_a_port_for_workers_listens_there_and_a_worker_pod_dials_it() {
+    // Without the port, or with 0, the prover proves in its own pod.
+    assert_eq!(parsed(&[("ROLE", "prover")]).workers, None);
+    assert_eq!(
+        parsed(&[("ROLE", "prover"), ("PROVER_WORKERS_PORT", "0")]).workers,
+        None
+    );
+    let prover = parsed(&[("ROLE", "prover"), ("PROVER_WORKERS_PORT", "9100")]);
+    assert_eq!(
+        prover.workers,
+        Some(WorkersConfig {
+            listen: "0.0.0.0:9100".parse().unwrap(),
+            max_ranges_in_flight: 16,
+        })
+    );
+    let prover = parsed(&[
+        ("ROLE", "prover"),
+        ("PROVER_WORKERS_PORT", "9100"),
+        ("RANGES_IN_FLIGHT", "5"),
+    ]);
+    assert_eq!(
+        prover.workers.map(|workers| workers.max_ranges_in_flight),
+        Some(5)
+    );
+
+    let worker = |env: &[(&str, &str)]| -> WorkerConfig {
+        let (binary, words) = entrypoint(env).unwrap();
+        assert_eq!(binary, "spq-prover");
+        match parse_args(words.iter().map(Into::into)) {
+            Ok(ProverCommand::Work(config)) => config,
+            other => panic!("{words:?} parsed as {other:?}"),
+        }
+    };
+    let default_names = worker(&[("ROLE", "prover-worker"), ("PROVER_WORKERS_PORT", "9100")]);
+    assert_eq!(default_names.prover, "prover-0.provers:9100");
+    assert_eq!(default_names.format, ProofFormat::Standard);
+    let named = worker(&[
+        ("ROLE", "prover-worker"),
+        ("PROVER_WORKERS_PORT", "9200"),
+        ("PROVER_PREFIX", "p"),
+        ("PROVER_DOMAIN", "ps.ns.svc"),
+        ("INSECURE_TEST_PROOFS", "true"),
+    ]);
+    assert_eq!(named.prover, "p-0.ps.ns.svc:9200");
+    assert_eq!(named.format, ProofFormat::InsecureTest);
+
+    // A worker of a prover that proves in its own pod has nothing to dial.
+    for env in [
+        vec![("ROLE", "prover-worker")],
+        vec![("ROLE", "prover-worker"), ("PROVER_WORKERS_PORT", "0")],
+    ] {
+        let error = entrypoint(&env).unwrap_err();
+        assert!(error.contains("PROVER_WORKERS_PORT must be"), "{error}");
+    }
+}
+
 /// `config.yaml` is the environment of every pod: with it the prover starts with the settings
 /// its comments describe.
 #[test]
@@ -154,6 +213,8 @@ fn the_shipped_configuration_proves_ranges_of_96_transactions_6_blocks_deep() {
         }
     );
     assert_eq!(prover.format, ProofFormat::Standard);
+    // As shipped, the prover proves in its own pod.
+    assert_eq!(prover.workers, None);
     assert_eq!(prover.devnet.params.block_interval_secs, 60);
     assert_eq!(prover.devnet.params.num_funded_accounts, 512);
 }
@@ -182,6 +243,12 @@ fn the_prover_manifests_agree_with_the_entrypoint_and_the_monitoring() {
     }
     // The syncing node dials the prover by the name its StatefulSet and Service give it.
     assert!(pods.contains("  name: provers\n") && pods.contains("  name: prover\n"));
+    // The proving workers' pods, and the port they dial on the prover and its Service.
+    assert!(pods.contains("        app: spq-prover-worker\n"));
+    assert!(pods.contains("              value: prover-worker\n"));
+    assert!(pods.contains("    - name: workers\n      port: 9100\n"));
+    assert!(pods.contains("            - name: workers\n              containerPort: 9100\n"));
+    assert!(deploy_file("config.yaml").contains("\"9100\" in the manifests"));
     assert!(deploy_file("prover/kustomization.yaml").contains("  - prover.yaml\n"));
     assert!(deploy_file("pod-monitoring.yaml").contains("spq-prover, spq-syncer]"));
 }

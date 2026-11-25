@@ -77,4 +77,14 @@ fn test_ranges_are_counted_and_rendered() {
         .filter(|line| line.starts_with("# HELP "))
         .count();
     assert_eq!((num_types, num_helps), (11, 11));
+
+    // A prover that proves on workers also says how many are connected.
+    assert_eq!(metrics.figures().num_workers, None);
+    metrics.workers(5);
+    assert_eq!(metrics.figures().num_workers, Some(5));
+    let text = metrics.render();
+    assert!(
+        text.contains("# TYPE spq_prover_workers gauge\nspq_prover_workers 5\n"),
+        "{text}"
+    );
 }

@@ -4,9 +4,13 @@ use std::net::SocketAddr;
 use starknet_pq_devnet::cli::CliError;
 use starknet_pq_p2p::transaction::SignatureScheme;
 
-use crate::cli::{Mode, ProverCliError, ProverCommand, ProverConfig, parse_args};
+use crate::cli::{
+    DEFAULT_RANGES_IN_FLIGHT, Mode, ProverCliError, ProverCommand, ProverConfig, WorkersConfig,
+    parse_args,
+};
 use crate::proof_format::ProofFormat;
 use crate::range_policy::RangePolicy;
+use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
 
 fn parse(args: &[&str]) -> Result<ProverCommand, ProverCliError> {
     parse_args(args.iter().map(OsString::from))
@@ -160,4 +164,108 @@ fn test_commands_help_and_devnet_errors() {
             "--txs-per-block".to_string()
         )))
     );
+}
+
+#[test]
+fn test_a_prover_proves_in_its_own_process_unless_it_listens_for_workers() {
+    assert_eq!(config(&["prove"]).workers, None);
+    assert_eq!(
+        config(&["prove", "--workers-listen", "0.0.0.0:9100"]).workers,
+        Some(WorkersConfig {
+            listen: SocketAddr::from(([0, 0, 0, 0], 9100)),
+            max_ranges_in_flight: DEFAULT_RANGES_IN_FLIGHT,
+        })
+    );
+    assert_eq!(
+        config(&[
+            "prove",
+            "--ranges-in-flight",
+            "1024",
+            "--workers-listen",
+            "127.0.0.1:1"
+        ])
+        .workers,
+        Some(WorkersConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], 1)),
+            max_ranges_in_flight: 1_024,
+        })
+    );
+    assert_eq!(
+        parse(&["prove", "--ranges-in-flight", "4"]),
+        Err(ProverCliError::RangesInFlightWithoutWorkers)
+    );
+    for out_of_range in ["0", "1025"] {
+        assert_eq!(
+            parse(&[
+                "prove",
+                "--workers-listen",
+                "0.0.0.0:9100",
+                "--ranges-in-flight",
+                out_of_range
+            ]),
+            Err(ProverCliError::Flag(CliError::OutOfRange {
+                flag: "--ranges-in-flight".to_string(),
+                min: 1,
+                max: 1_024,
+                value: out_of_range.to_string(),
+            }))
+        );
+    }
+    assert_eq!(
+        parse(&["prove", "--workers-listen", "prover:9100"]),
+        Err(ProverCliError::Flag(CliError::NotAnAddress {
+            flag: "--workers-listen".to_string(),
+            value: "prover:9100".to_string(),
+        }))
+    );
+    for flag in ["--workers-listen", "--ranges-in-flight"] {
+        assert_eq!(
+            parse(&["sync", flag, "1"]),
+            Err(ProverCliError::NotForSync(flag.to_string()))
+        );
+    }
+}
+
+#[test]
+fn test_a_worker_takes_its_prover_and_the_proof_format_and_nothing_else() {
+    assert_eq!(
+        parse(&["work", "--prover", "prover-0.provers:9100"]),
+        Ok(ProverCommand::Work(WorkerConfig {
+            prover: "prover-0.provers:9100".to_string(),
+            format: ProofFormat::Standard,
+            redial_interval: DEFAULT_REDIAL_INTERVAL,
+        }))
+    );
+    assert_eq!(
+        parse(&[
+            "work",
+            "--insecure-test-proofs",
+            "--prover",
+            "127.0.0.1:9100"
+        ]),
+        Ok(ProverCommand::Work(WorkerConfig {
+            prover: "127.0.0.1:9100".to_string(),
+            format: ProofFormat::InsecureTest,
+            redial_interval: DEFAULT_REDIAL_INTERVAL,
+        }))
+    );
+    assert_eq!(parse(&["work"]), Err(ProverCliError::MissingProver));
+    assert_eq!(
+        parse(&["work", "--prover"]),
+        Err(ProverCliError::Flag(CliError::MissingValue {
+            flag: "--prover".to_string()
+        }))
+    );
+    // A worker is not a node: it takes none of a node's flags.
+    assert_eq!(
+        parse(&[
+            "work",
+            "--prover",
+            "127.0.0.1:9100",
+            "--listen",
+            "0.0.0.0:9000"
+        ]),
+        Err(ProverCliError::NotForWork("--listen".to_string()))
+    );
+    assert_eq!(parse(&["work", "--help"]), Ok(ProverCommand::Help));
 }

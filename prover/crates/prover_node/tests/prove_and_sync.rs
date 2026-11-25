@@ -9,6 +9,9 @@
 //! alone. Its first proof request is answered with every proof, since there are at most four
 //! ranges, and the bodies follow the proofs on the same connection. So every transaction is
 //! taken on its proof, no signature is verified, and the node ends in the prover's state.
+//!
+//! The same flow runs twice: with the prover proving on its own thread, and with it proving on
+//! two proving workers that connect to it over localhost.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,7 +22,10 @@ use prover_node::prover_loop::ProverLoop;
 use prover_node::prover_metrics::ProverMetrics;
 use prover_node::proving_worker::ProvingWorker;
 use prover_node::range_policy::RangePolicy;
+use prover_node::range_prover::RangeProver;
 use prover_node::stwo_verifier::StwoProofVerifier;
+use prover_node::worker_pool::WorkerPool;
+use prover_node::worker_process::{WorkerConfig, run_worker};
 use starknet_pq_devnet::chain_params::{ChainParams, reward_address};
 use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch, launch_with};
 use starknet_pq_net::service::NodeHandle;
@@ -119,18 +125,61 @@ async fn accounts(process: &DevnetProducer) -> Vec<AccountRecord> {
     records
 }
 
+/// Proving workers of the test that proves on workers.
+const NUM_WORKERS: usize = 2;
+
+/// What proves the prover's ranges in a run of the flow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvesOn {
+    /// The prover's own proving thread.
+    Thread,
+    /// [`NUM_WORKERS`] proving workers connected to it.
+    Workers,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
 async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
-    // Each builds both circuits of the format's tree: seconds.
-    let (verifier, worker) = tokio::task::spawn_blocking(|| {
-        (
-            StwoProofVerifier::new(FORMAT).expect("the format's config builds"),
-            ProvingWorker::start(FORMAT.config()).expect("the format's config builds"),
-        )
+    a_late_node_syncs_the_chain_proven_on(ProvesOn::Thread).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
+async fn a_late_node_syncs_the_chain_that_two_proving_workers_proved() {
+    a_late_node_syncs_the_chain_proven_on(ProvesOn::Workers).await;
+}
+
+async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
+    // Builds both circuits of the format's tree: seconds.
+    let verifier = tokio::task::spawn_blocking(|| {
+        StwoProofVerifier::new(FORMAT).expect("the format's config builds")
     })
     .await
     .unwrap();
+    let mut workers = Vec::new();
+    let range_prover = match proves_on {
+        ProvesOn::Thread => RangeProver::on_thread(
+            tokio::task::spawn_blocking(|| {
+                ProvingWorker::start(FORMAT.config()).expect("the format's config builds")
+            })
+            .await
+            .unwrap(),
+        ),
+        ProvesOn::Workers => {
+            let pool = WorkerPool::listen(SocketAddr::from(([127, 0, 0, 1], 0)), FORMAT.tag())
+                .await
+                .unwrap();
+            for _ in 0..NUM_WORKERS {
+                let worker = WorkerConfig {
+                    prover: pool.local_addr().to_string(),
+                    format: FORMAT,
+                    redial_interval: Duration::from_millis(100),
+                };
+                workers.push(tokio::spawn(async move { run_worker(&worker).await }));
+            }
+            RangeProver::on_workers(pool, 4)
+        }
+    };
     let producer = launch(&config(vec![], Some(1), None)).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
     // A producer does no proof of work: the miner seals its blocks.
@@ -184,7 +233,7 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
     tokio::spawn(
         ProverLoop {
             handle: prover.handle().clone(),
-            worker,
+            prover: range_prover,
             policy: RangePolicy {
                 max_txs: 1,
                 max_blocks: 1_024,
@@ -205,6 +254,10 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
     assert_eq!(figures.ranges_proven, num_blocks_with_txs);
     assert_eq!(figures.failures, 0);
     assert_eq!(figures.ranges_abandoned, 0);
+    assert_eq!(
+        figures.num_workers,
+        (proves_on == ProvesOn::Workers).then_some(NUM_WORKERS as u64)
+    );
     // A root proof has one size whatever it covers.
     assert_eq!(
         figures.proof_bytes_total,
@@ -243,4 +296,7 @@ async fn a_late_node_syncs_the_proven_chain_without_verifying_a_signature() {
 
     syncing.shutdown().await;
     prover.shutdown().await;
+    for worker in workers {
+        worker.abort();
+    }
 }

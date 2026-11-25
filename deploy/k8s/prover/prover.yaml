@@ -17,6 +17,9 @@ spec:
   ports:
     - name: p2p
       port: 9000
+    # Where proving workers connect when PROVER_WORKERS_PORT in config.yaml is this port.
+    - name: workers
+      port: 9100
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -71,6 +74,9 @@ spec:
             # Keep equal to METRICS_PORT in config.yaml.
             - name: metrics
               containerPort: 9464
+            # Open only when PROVER_WORKERS_PORT in config.yaml is this port.
+            - name: workers
+              containerPort: 9100
           resources:
             # The standard format, on dev-01 on 2026-11-19 behind a chain of 2,000 blocks: the
             # process peaked at 18.8 GiB and the pod at 20.9 GiB with its page cache, while it
@@ -173,3 +179,50 @@ spec:
       volumes:
         - name: data
           emptyDir: {}
+---
+# Proving workers (design section 8.7, "proving on several machines"). None runs until
+# PROVER_WORKERS_PORT in config.yaml is "9100", the prover pod is restarted, and this is scaled
+# up:
+#
+#   kubectl scale -n <namespace> deployment prover-worker --replicas=5
+#
+# A worker has no node, no volume and no port: it dials the prover, proves the ranges it is
+# given and sends the proofs back. If one goes away, also a spot machine that is taken back,
+# the prover gives its range to another. Applying this file again scales them back to 0.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prover-worker
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: spq-prover-worker
+  template:
+    metadata:
+      labels:
+        app: spq-prover-worker
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: worker
+          image: spq-prover
+          env:
+            - name: ROLE
+              value: prover-worker
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          resources:
+            # Sized for a machine of 32 vCPUs to itself. One proof at a time took 32
+            # signatures a minute on a c2d-standard-32 and 35 on an n2-standard-32, and the
+            # process peaked at 15.7 GiB (48 signatures, standard format, 2026-11-22). More
+            # cores hardly speed up one proof, so more workers prove more, not larger ones.
+            requests:
+              cpu: "28"
+              memory: 18Gi
+            limits:
+              memory: 22Gi

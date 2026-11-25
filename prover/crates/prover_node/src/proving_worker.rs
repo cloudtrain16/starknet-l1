@@ -15,13 +15,15 @@ use ledger_core::Transaction;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
+use crate::range_prover::{NotProven, PendingProof};
+
 /// Blocks pushed and not yet proven before [`ProvingWorker::push`] waits: the worker falls
 /// behind the chain by at most this many blocks' transactions in memory.
 pub const MAX_QUEUED_BLOCKS: usize = 16;
 
 /// A range of the worker, numbered in the order the caller opened them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RangeId(u64);
+pub struct RangeId(pub(crate) u64);
 
 /// A range's finished proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +54,7 @@ enum WorkerCommand {
     },
     Finish {
         range: RangeId,
-        reply: oneshot::Sender<Result<FinishedProof, ProveError>>,
+        reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
     },
 }
 
@@ -104,18 +106,16 @@ impl ProvingWorker {
         }
     }
 
-    /// Opens the next range, abandoning every range opened before that is not finished: the
-    /// thread skips their blocks and drops their proofs.
+    /// Opens the next range. The range before must be finished or abandoned: the thread
+    /// proves one range at a time, in the order of their commands.
     pub fn open_range(&mut self) -> RangeId {
         let range = self.next_range;
         self.next_range += 1;
-        self.first_live_range.store(range, Ordering::Release);
         RangeId(range)
     }
 
-    /// Abandons every range opened so far without opening another: the thread skips their
-    /// queued blocks and drops their proofs. For a range given up while no next one can start
-    /// yet, so the thread does not prove blocks nobody will use meanwhile.
+    /// Abandons every range opened so far, finished or not: the thread skips their queued
+    /// blocks and drops their proofs, so it does not prove blocks nobody will use.
     pub fn abandon_open_ranges(&self) {
         self.first_live_range
             .store(self.next_range, Ordering::Release);
@@ -141,24 +141,22 @@ impl ProvingWorker {
             .map_err(|_| WorkerStopped)
     }
 
-    /// `range`'s proof over every transaction pushed to it, once the blocks queued before are
-    /// proven. `range` must be the last one opened.
+    /// Asks for `range`'s proof over every transaction pushed to it, which the thread makes
+    /// once the blocks queued before are proven. `range` must be the last one opened. The
+    /// answer is the proof, or the [`ProveError`] of the first transaction of the range that
+    /// could not be proven or of a failed leaf or fold; it reports the thread gone if `range`
+    /// is abandoned meanwhile.
     ///
     /// # Errors
     ///
-    /// [`WorkerStopped`] if the thread is gone, or if `range` was abandoned meanwhile;
-    /// otherwise the [`ProveError`] of the first
-    /// transaction of the range that could not be proven, or of a failed leaf or fold.
-    pub async fn finish(
-        &self,
-        range: RangeId,
-    ) -> Result<Result<FinishedProof, ProveError>, WorkerStopped> {
+    /// [`WorkerStopped`] if the thread is gone.
+    pub async fn finish(&self, range: RangeId) -> Result<PendingProof, WorkerStopped> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(WorkerCommand::Finish { range, reply })
             .await
             .map_err(|_| WorkerStopped)?;
-        answer.await.map_err(|_| WorkerStopped)
+        Ok(PendingProof::new(answer))
     }
 }
 
@@ -239,10 +237,14 @@ fn work(
                     }
                 });
                 // The caller may have stopped waiting; then the proof is not needed.
-                let _ = reply.send(proof_bytes.map(|proof_bytes| FinishedProof {
-                    proof_bytes,
-                    proving_time: finished.proving_time + started.elapsed(),
-                }));
+                let _ = reply.send(
+                    proof_bytes
+                        .map(|proof_bytes| FinishedProof {
+                            proof_bytes,
+                            proving_time: finished.proving_time + started.elapsed(),
+                        })
+                        .map_err(NotProven::Thread),
+                );
             }
         }
     }

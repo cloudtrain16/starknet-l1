@@ -1,9 +1,14 @@
 //! The prover's loop (design §8.7): it follows the node's chain, hands each block that is deep
-//! enough to the proving worker as it gets there, closes ranges by the [`RangePolicy`], and
+//! enough to the [`RangeProver`] as it gets there, closes ranges by the [`RangePolicy`], and
 //! gives each finished proof to the node, which checks it like any other, stores it and serves
 //! it.
+//!
+//! A closed range waits for its proof while the loop goes on with the ranges after it, up to
+//! the prover's [`RangeProver::max_ranges_in_flight`]. Proofs reach the node in chain order,
+//! whatever order they are made in: each must start where the node's chain of proofs ends.
 
 use core::fmt;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +21,9 @@ use tracing::{error, info};
 
 use crate::proof_format::ProofFormat;
 use crate::prover_metrics::{ProvenRange, ProverMetrics};
-use crate::proving_worker::{ProvingWorker, RangeId, WorkerStopped};
+use crate::proving_worker::{FinishedProof, RangeId, WorkerStopped};
 use crate::range_policy::{NextBlock, RangePolicy};
+use crate::range_prover::{NotProven, PendingProof, RangeProver};
 
 /// How often a prover looks at its node's chain when it does not say.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -29,7 +35,7 @@ pub struct ProverLoop {
     /// The node's handle. The node must have a verifier of `format`'s proofs: it checks the
     /// prover's own proofs before it keeps them.
     pub handle: NodeHandle,
-    pub worker: ProvingWorker,
+    pub prover: RangeProver,
     pub policy: RangePolicy,
     pub format: ProofFormat,
     pub metrics: Arc<ProverMetrics>,
@@ -46,7 +52,7 @@ pub struct ProverLoop {
 pub enum LoopStopped {
     /// The node stopped.
     ServiceStopped,
-    /// The proving thread stopped.
+    /// The proving thread stopped, or a range's proof was lost.
     WorkerStopped,
     /// The node has no verifier, so it keeps no proofs.
     NoVerifier,
@@ -76,7 +82,7 @@ impl From<WorkerStopped> for LoopStopped {
     }
 }
 
-/// The range being proven: its blocks so far, each already pushed to the worker.
+/// The range being filled: its blocks so far, each already pushed to the prover.
 struct OpenRange {
     id: RangeId,
     after: BlockHash,
@@ -92,6 +98,48 @@ impl OpenRange {
         let num_blocks = u64::try_from(self.blocks.len())
             .expect("a range holds at most `MAX_AUTHORIZATION_PROOF_BLOCKS` blocks");
         Height(self.after_height.0 + num_blocks)
+    }
+}
+
+/// A range whose last block is in, waiting for its proof.
+struct ClosedRange {
+    range: OpenRange,
+    proof: PendingProof,
+}
+
+/// The ranges the loop works on, in chain order: each starts where the one before ends, and
+/// the first where the node's chain of proofs ends.
+#[derive(Default)]
+struct Ranges {
+    closed: VecDeque<ClosedRange>,
+    open: Option<OpenRange>,
+}
+
+impl Ranges {
+    /// The block the first range starts after; `None` without ranges.
+    fn starts_after(&self) -> Option<BlockHash> {
+        self.closed
+            .front()
+            .map(|closed| &closed.range)
+            .or(self.open.as_ref())
+            .map(|range| range.after)
+    }
+
+    /// The last block any range holds, with its height; `None` if none holds a block.
+    fn last_block(&self) -> Option<(BlockHash, Height)> {
+        self.open
+            .iter()
+            .chain(self.closed.iter().rev().map(|closed| &closed.range))
+            .find(|range| !range.blocks.is_empty())
+            .map(|range| (range.last, range.last_height()))
+    }
+
+    /// Where the next range starts: after the last closed range, or after `end`, the end of
+    /// the node's chain of proofs, without one.
+    fn next_start(&self, end: (BlockHash, Height)) -> (BlockHash, Height) {
+        self.closed.back().map_or(end, |closed| {
+            (closed.range.last, closed.range.last_height())
+        })
     }
 }
 
@@ -133,44 +181,55 @@ enum Pace {
     Backoff,
 }
 
-/// What became of a closed range.
-enum Closed {
-    /// The node kept its proof; the next range, opened after it.
-    Kept(OpenRange),
+/// What became of a closed range whose proving ended.
+enum Delivered {
+    /// The node kept its proof.
+    Kept,
     /// The chain moved under it: a reorg, or another prover's proof the node took first.
     Abandoned,
     Failed,
 }
 
 impl ProverLoop {
-    /// Proves ranges until the node or the proving thread stops.
+    /// Proves ranges until the node stops or the proving fails.
     pub async fn run(mut self) -> LoopStopped {
-        let mut open = None;
+        let mut ranges = Ranges::default();
         // The off-chain end the loop last reported, so that it reports each once.
         let mut reported_end = None;
         loop {
-            let pace = match self.step(&mut open, &mut reported_end).await {
+            let pace = match self.step(&mut ranges, &mut reported_end).await {
                 Ok(pace) => pace,
                 Err(stopped) => return stopped,
             };
-            tokio::time::sleep(match pace {
-                Pace::Poll => self.poll_interval,
-                Pace::Backoff => self.failure_backoff,
-            })
-            .await;
+            match (pace, ranges.closed.front_mut()) {
+                // The first proof due can arrive before the next look at the chain.
+                (Pace::Poll, Some(first)) => {
+                    tokio::select! {
+                        () = first.proof.wait() => {}
+                        () = tokio::time::sleep(self.poll_interval) => {}
+                    }
+                }
+                (Pace::Poll, None) => tokio::time::sleep(self.poll_interval).await,
+                (Pace::Backoff, _) => tokio::time::sleep(self.failure_backoff).await,
+            }
         }
     }
 
-    /// Takes every block now deep enough into ranges, closing those the policy closes. While
-    /// the node's chain of proofs ends off its current chain, it waits instead, reporting each
-    /// such end once in the log and while it lasts in the metrics.
+    /// Gives the node the proofs that are made, in chain order, then takes every block now
+    /// deep enough into ranges, closing those the policy closes, while fewer ranges wait for
+    /// their proofs than the prover takes. While the node's chain of proofs ends off its
+    /// current chain, it waits instead, reporting each such end once in the log and while it
+    /// lasts in the metrics.
     async fn step(
         &mut self,
-        open: &mut Option<OpenRange>,
+        ranges: &mut Ranges,
         reported_end: &mut Option<BlockHash>,
     ) -> Result<Pace, LoopStopped> {
         let tip = self.handle.tip().await?;
-        let (end_hash, end_height) = match proofs_end(&self.handle).await? {
+        if let Some(num_workers) = self.prover.num_workers() {
+            self.metrics.workers(num_workers);
+        }
+        let mut end = match proofs_end(&self.handle).await? {
             ProofsEnd::OnChain { hash, height } => {
                 *reported_end = None;
                 self.metrics.proof_end_off_chain(false);
@@ -179,9 +238,7 @@ impl ProverLoop {
             ProofsEnd::OffChain { hash, height } => {
                 self.metrics.heights(height.0, tip.height.0);
                 self.metrics.proof_end_off_chain(true);
-                if let Some(range) = open.take() {
-                    self.abandon(&range);
-                }
+                self.abandon(ranges);
                 if *reported_end != Some(hash) {
                     *reported_end = Some(hash);
                     info!(
@@ -196,40 +253,67 @@ impl ProverLoop {
                 return Ok(Pace::Poll);
             }
         };
-        self.metrics.heights(end_height.0, tip.height.0);
-        // The open range goes on only from the end of the node's chain of proofs and on the
-        // current chain: a peer's proof, or a reorg that dropped proofs or blocks, starts it
-        // again from that end.
-        let mut range = match open.take() {
-            Some(range) if range.after == end_hash && self.is_on_chain(&range).await? => range,
-            Some(range) => {
-                self.abandon(&range);
-                self.open_range(end_hash, end_height)
+        self.metrics.heights(end.1.0, tip.height.0);
+        // The ranges go on only from the end of the node's chain of proofs and on the current
+        // chain: a peer's proof, or a reorg that dropped proofs or blocks, starts them again
+        // from that end.
+        if ranges.starts_after().is_some_and(|after| after != end.0)
+            || !self.is_on_chain(ranges).await?
+        {
+            self.abandon(ranges);
+        }
+        while let Some(first) = ranges.closed.front_mut() {
+            let Some(made) = first.proof.take_if_made() else {
+                break;
+            };
+            let closed = ranges
+                .closed
+                .pop_front()
+                .expect("the range whose proof was just taken");
+            let range_end = (closed.range.last, closed.range.last_height());
+            match self.deliver(closed.range, made?).await? {
+                Delivered::Kept => end = range_end,
+                Delivered::Abandoned => {
+                    self.abandon(ranges);
+                    return Ok(Pace::Poll);
+                }
+                Delivered::Failed => {
+                    self.abandon(ranges);
+                    return Ok(Pace::Backoff);
+                }
             }
-            None => self.open_range(end_hash, end_height),
+        }
+        let mut range = match ranges.open.take() {
+            Some(range) => range,
+            None => self.open_range(ranges.next_start(end)),
         };
         let deep_height = tip.height.0.saturating_sub(self.policy.depth);
         loop {
+            if ranges.closed.len() >= self.prover.max_ranges_in_flight() {
+                ranges.open = Some(range);
+                return Ok(Pace::Poll);
+            }
             let next_height = Height(range.last_height().0 + 1);
             if next_height.0 > deep_height {
-                *open = Some(range);
+                ranges.open = Some(range);
                 return Ok(Pace::Poll);
             }
             let Some(block_hash) = self.handle.main_chain_at(next_height).await? else {
-                *open = Some(range);
+                ranges.open = Some(range);
                 return Ok(Pace::Poll);
             };
             let Some(stored) = self.handle.header(block_hash).await? else {
-                *open = Some(range);
+                ranges.open = Some(range);
                 return Ok(Pace::Poll);
             };
             if stored.header.parent_hash != range.last {
                 // A reorg since the range's last block was read; the next step starts again.
-                self.abandon(&range);
+                ranges.open = Some(range);
+                self.abandon(ranges);
                 return Ok(Pace::Poll);
             }
             let Some(transactions) = self.handle.block_transactions(block_hash).await? else {
-                *open = Some(range);
+                ranges.open = Some(range);
                 return Ok(Pace::Poll);
             };
             let close =
@@ -239,14 +323,8 @@ impl ProverLoop {
                 {
                     NextBlock::CloseBefore => {
                         // The block is taken again, by the next range.
-                        match self.close(range).await? {
-                            Closed::Kept(next) => {
-                                range = next;
-                                continue;
-                            }
-                            Closed::Abandoned => return Ok(Pace::Poll),
-                            Closed::Failed => return Ok(Pace::Backoff),
-                        }
+                        range = self.close(ranges, range).await?;
+                        continue;
                     }
                     NextBlock::Add { close } => close,
                 };
@@ -261,20 +339,16 @@ impl ProverLoop {
             );
             range.num_txs += transactions.len();
             range.last = block_hash;
-            self.worker.push(range.id, transactions).await?;
+            self.prover.push(range.id, transactions).await?;
             if close {
-                match self.close(range).await? {
-                    Closed::Kept(next) => range = next,
-                    Closed::Abandoned => return Ok(Pace::Poll),
-                    Closed::Failed => return Ok(Pace::Backoff),
-                }
+                range = self.close(ranges, range).await?;
             }
         }
     }
 
-    fn open_range(&mut self, after: BlockHash, after_height: Height) -> OpenRange {
+    fn open_range(&mut self, (after, after_height): (BlockHash, Height)) -> OpenRange {
         OpenRange {
-            id: self.worker.open_range(),
+            id: self.prover.open_range(),
             after,
             after_height,
             last: after,
@@ -283,34 +357,61 @@ impl ProverLoop {
         }
     }
 
-    /// Whether the range's last block is still on the current chain, and with it the rest.
-    async fn is_on_chain(&self, range: &OpenRange) -> Result<bool, ServiceStopped> {
-        if range.blocks.is_empty() {
+    /// Whether the last block of the ranges is still on the current chain, and with it the
+    /// rest: each range starts where the one before ends.
+    async fn is_on_chain(&self, ranges: &Ranges) -> Result<bool, ServiceStopped> {
+        let Some((last, last_height)) = ranges.last_block() else {
             return Ok(true);
-        }
-        Ok(self.handle.main_chain_at(range.last_height()).await? == Some(range.last))
+        };
+        Ok(self.handle.main_chain_at(last_height).await? == Some(last))
     }
 
-    /// Gives up `range`: the proving thread skips its queued blocks at once, also when no next
-    /// range opens until later (a wait for the chain to reach the end of the proofs).
-    fn abandon(&self, range: &OpenRange) {
-        self.worker.abandon_open_ranges();
-        if !range.blocks.is_empty() {
+    /// Gives up every range: the prover stops proving them at once, also when no next range
+    /// opens until later (a wait for the chain to reach the end of the proofs).
+    fn abandon(&mut self, ranges: &mut Ranges) {
+        let abandoned = std::mem::take(ranges);
+        if abandoned.closed.is_empty() && abandoned.open.is_none() {
+            return;
+        }
+        self.prover.abandon_open_ranges();
+        let with_blocks = abandoned
+            .closed
+            .iter()
+            .map(|closed| &closed.range)
+            .chain(&abandoned.open)
+            .filter(|range| !range.blocks.is_empty());
+        for range in with_blocks {
             info!(
                 target: "prover",
                 from_height = range.after_height.0 + 1,
                 num_blocks = range.blocks.len(),
-                "the chain moved under the open range; starting it again"
+                "the chain moved under a range; starting it again"
             );
             self.metrics.range_abandoned();
         }
     }
 
-    /// Finishes the range's proof and gives it to the node.
-    async fn close(&mut self, range: OpenRange) -> Result<Closed, LoopStopped> {
+    /// Asks for the range's proof and opens the range after it.
+    async fn close(
+        &mut self,
+        ranges: &mut Ranges,
+        range: OpenRange,
+    ) -> Result<OpenRange, LoopStopped> {
+        let proof = self.prover.finish(range.id).await?;
+        let next_start = (range.last, range.last_height());
+        ranges.closed.push_back(ClosedRange { range, proof });
+        Ok(self.open_range(next_start))
+    }
+
+    /// Gives the node the proof of `range`, the first range, whose proving ended with `made`.
+    async fn deliver(
+        &self,
+        range: OpenRange,
+        made: Result<FinishedProof, NotProven>,
+    ) -> Result<Delivered, LoopStopped> {
         let last_height = range.last_height();
         let (num_blocks, num_txs) = (range.blocks.len(), range.num_txs);
-        let finished = match self.worker.finish(range.id).await? {
+        let finished = match made {
             Ok(finished) => finished,
             Err(error) => {
                 error!(
@@ -321,20 +422,19 @@ impl ProverLoop {
                     "a range could not be proven"
                 );
                 self.metrics.failure();
-                return Ok(Closed::Failed);
+                return Ok(Delivered::Failed);
             }
         };
         let num_proof_bytes = finished.proof_bytes.len();
         let Ok(proof_bytes) = ProofBytes::new(finished.proof_bytes) else {
             error!(target: "prover", num_proof_bytes, "a proof longer than the wire allows");
             self.metrics.failure();
-            return Ok(Closed::Failed);
+            return Ok(Delivered::Failed);
         };
-        let (after, last) = (range.after, range.last);
         let proof = AuthorizationProof {
             format: self.format.tag(),
-            after,
-            last,
+            after: range.after,
+            last: range.last,
             blocks: range.blocks,
             proof: proof_bytes,
         };
@@ -355,7 +455,7 @@ impl ProverLoop {
                     num_proof_bytes,
                     proving_time: finished.proving_time,
                 });
-                Ok(Closed::Kept(self.open_range(last, last_height)))
+                Ok(Delivered::Kept)
             }
             Err(OwnProofRefused::NotExtending | OwnProofRefused::NotOnChain) => {
                 info!(
@@ -364,12 +464,12 @@ impl ProverLoop {
                     "the chain moved before the range's proof was ready"
                 );
                 self.metrics.range_abandoned();
-                Ok(Closed::Abandoned)
+                Ok(Delivered::Abandoned)
             }
             Err(refused) => {
                 error!(target: "prover", ?refused, "the node refused the prover's own proof");
                 self.metrics.failure();
-                Ok(Closed::Failed)
+                Ok(Delivered::Failed)
             }
         }
     }

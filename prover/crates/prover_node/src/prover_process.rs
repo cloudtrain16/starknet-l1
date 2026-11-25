@@ -15,7 +15,9 @@ use crate::proof_format::{DataDirFormatError, bind_data_dir};
 use crate::prover_loop::{DEFAULT_FAILURE_BACKOFF, DEFAULT_POLL_INTERVAL, ProverLoop};
 use crate::prover_metrics::ProverMetrics;
 use crate::proving_worker::{ProvingWorker, StartError};
+use crate::range_prover::RangeProver;
 use crate::stwo_verifier::StwoProofVerifier;
+use crate::worker_pool::WorkerPool;
 
 /// Why a prover process stopped.
 #[derive(Debug)]
@@ -24,6 +26,8 @@ pub enum ProverError {
     Verifier(circuit_proofs::SetupError),
     /// The proving thread did not start.
     Worker(StartError),
+    /// The address for proving workers could not be bound.
+    WorkersListen(std::io::Error),
     /// The data directory keeps the proofs of another format, or its format file could not
     /// be read or written.
     DataDir(DataDirFormatError),
@@ -37,6 +41,9 @@ impl fmt::Display for ProverError {
         match self {
             Self::Verifier(error) => write!(formatter, "the verifier did not build: {error}"),
             Self::Worker(error) => write!(formatter, "{error}"),
+            Self::WorkersListen(error) => {
+                write!(formatter, "the address for proving workers: {error}")
+            }
             Self::DataDir(error) => write!(formatter, "{error}"),
             Self::Run(error) => write!(formatter, "{error}"),
         }
@@ -46,13 +53,15 @@ impl fmt::Display for ProverError {
 impl std::error::Error for ProverError {}
 
 /// Runs the process `config` describes until `config.devnet.run_for` ends, or Ctrl-C or
-/// SIGTERM. The verifier, and in `prove` mode the prover's circuits, are built before the node
-/// starts: seconds, and their memory from then on.
+/// SIGTERM. The verifier, and the circuits of a prover that proves in its own process, are
+/// built before the node starts: seconds, and their memory from then on. A prover with
+/// `config.workers` builds none of its own and listens for proving workers instead.
 ///
 /// # Errors
 ///
 /// The data directory keeps the proofs of another format, a circuit did not build, the
-/// proving thread did not start or stopped, or the node failed.
+/// proving thread did not start or stopped, the address for proving workers could not be
+/// bound, or the node failed.
 pub async fn run(
     config: &ProverConfig,
     out: &mut (impl Write + ?Sized),
@@ -73,10 +82,18 @@ pub async fn run(
         ..RunExtras::default()
     };
     if config.mode == Mode::Prove {
-        let worker = tokio::task::spawn_blocking(move || ProvingWorker::start(format.config()))
-            .await
-            .map_err(|error| ProverError::Run(RunError::Io(std::io::Error::other(error))))?
-            .map_err(ProverError::Worker)?;
+        let prover = if let Some(workers) = config.workers {
+            let pool = WorkerPool::listen(workers.listen, format.tag())
+                .await
+                .map_err(ProverError::WorkersListen)?;
+            RangeProver::on_workers(pool, workers.max_ranges_in_flight)
+        } else {
+            let worker = tokio::task::spawn_blocking(move || ProvingWorker::start(format.config()))
+                .await
+                .map_err(|error| ProverError::Run(RunError::Io(std::io::Error::other(error))))?
+                .map_err(ProverError::Worker)?;
+            RangeProver::on_thread(worker)
+        };
         let metrics = Arc::new(ProverMetrics::default());
         let rendered = Arc::clone(&metrics);
         let policy = config.policy;
@@ -86,7 +103,7 @@ pub async fn run(
             tokio::spawn(async move {
                 let prover = ProverLoop {
                     handle,
-                    worker,
+                    prover,
                     policy,
                     format,
                     metrics,

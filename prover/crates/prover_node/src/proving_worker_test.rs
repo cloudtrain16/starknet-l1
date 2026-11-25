@@ -1,4 +1,4 @@
-//! The worker proves the live range's blocks, skips those of ranges opened before, and fails a
+//! The worker proves the live range's blocks, skips those of abandoned ranges, and fails a
 //! range with a transaction it cannot prove rather than prove the range without it; under the
 //! insecure test format, so it proves in seconds on a laptop.
 
@@ -7,7 +7,18 @@ use fakes::FakeTxGenerator;
 use ledger_core::{Authorization, AuthorizationError, Signature, SignatureScheme, Transaction};
 
 use crate::proof_format::ProofFormat;
-use crate::proving_worker::{ProvingWorker, WorkerStopped};
+use crate::proving_worker::{FinishedProof, ProvingWorker, RangeId, WorkerStopped};
+use crate::range_prover::NotProven;
+
+/// The answer to `range`'s finish, once the thread gives it.
+async fn finish(
+    worker: &ProvingWorker,
+    range: RangeId,
+) -> Result<Result<FinishedProof, NotProven>, WorkerStopped> {
+    let mut proof = worker.finish(range).await.expect("the thread runs");
+    proof.wait().await;
+    proof.take_if_made().expect("made, after the wait")
+}
 
 #[tokio::test]
 #[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
@@ -25,6 +36,7 @@ async fn test_the_worker_proves_the_live_range_only() {
         .push(gone, vec![abandoned.clone()])
         .await
         .expect("the thread runs");
+    worker.abandon_open_ranges();
     let live = worker.open_range();
     worker
         .push(live, vec![first.clone()])
@@ -35,8 +47,7 @@ async fn test_the_worker_proves_the_live_range_only() {
         .push(live, vec![second.clone()])
         .await
         .expect("the thread runs");
-    let finished = worker
-        .finish(live)
+    let finished = finish(&worker, live)
         .await
         .expect("the thread runs")
         .expect("both are authorized");
@@ -52,8 +63,7 @@ async fn test_the_worker_proves_the_live_range_only() {
     // A range of empty blocks: no proof, nothing proven.
     let empty = worker.open_range();
     worker.push(empty, vec![]).await.expect("the thread runs");
-    let finished = worker
-        .finish(empty)
+    let finished = finish(&worker, empty)
         .await
         .expect("the thread runs")
         .expect("nothing to prove");
@@ -79,11 +89,11 @@ async fn test_the_worker_proves_the_live_range_only() {
         .await
         .expect("the thread runs");
     assert_eq!(
-        worker.finish(failing).await.expect("the thread runs"),
-        Err(ProveError::Unauthorized {
+        finish(&worker, failing).await.expect("the thread runs"),
+        Err(NotProven::Thread(ProveError::Unauthorized {
             tx_index: 1,
             error: AuthorizationError::InvalidSignature,
-        })
+        }))
     );
 
     // A range given up with no range opened after it: the thread drops it, so its finish gets
@@ -94,11 +104,10 @@ async fn test_the_worker_proves_the_live_range_only() {
         .await
         .expect("the thread runs");
     worker.abandon_open_ranges();
-    assert!(matches!(worker.finish(given_up).await, Err(WorkerStopped)));
+    assert_eq!(finish(&worker, given_up).await, Err(WorkerStopped));
     let next = worker.open_range();
     worker.push(next, vec![]).await.expect("the thread runs");
-    let finished = worker
-        .finish(next)
+    let finished = finish(&worker, next)
         .await
         .expect("the thread runs")
         .expect("nothing to prove");

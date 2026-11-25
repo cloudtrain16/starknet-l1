@@ -39,7 +39,10 @@ pub struct ProverFigures {
     /// Whether the end of the node's chain of proofs was off its current chain when the prover
     /// last looked, so that the prover waits instead of proving.
     pub proof_end_off_chain: bool,
-    /// The worker's proving time per range kept.
+    /// Proving workers connected when the prover last looked; `None` for a prover that proves
+    /// in its own process.
+    pub num_workers: Option<u64>,
+    /// The proving time per range kept.
     pub proving_time: Histogram,
 }
 
@@ -56,6 +59,7 @@ impl Default for ProverFigures {
             proven_height: 0,
             tip_height: 0,
             proof_end_off_chain: false,
+            num_workers: None,
             proving_time: Histogram::new(PROVING_TIME_BOUNDS_MS),
         }
     }
@@ -116,6 +120,11 @@ impl ProverMetrics {
         self.lock().proof_end_off_chain = off_chain;
     }
 
+    /// Records how many proving workers are connected.
+    pub fn workers(&self, num_workers: usize) {
+        self.lock().num_workers = Some(count(num_workers));
+    }
+
     /// The figures in the Prometheus text format, each line with its `# HELP` and `# TYPE`.
     pub fn render(&self) -> String {
         let figures = self.figures();
@@ -170,6 +179,13 @@ impl ProverMetrics {
             "1 while the end of the node's chain of proofs is off its current chain, so the prover waits.",
             u64::from(figures.proof_end_off_chain),
         );
+        if let Some(num_workers) = figures.num_workers {
+            out.gauge(
+                "spq_prover_workers",
+                "Proving workers connected to the prover, which proves on them.",
+                num_workers,
+            );
+        }
         out.histogram(
             "spq_prover_proving_seconds",
             "Time the prover spent proving each range kept, not counting waits for blocks.",

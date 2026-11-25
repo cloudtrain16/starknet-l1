@@ -1,0 +1,303 @@
+//! The prover's side of proving on several machines (design §8.7): it listens for proving
+//! workers, gives each one range at a time, and answers each range with its proof, whichever
+//! worker made it.
+//!
+//! A range goes to the first worker that is free. If that worker's connection fails, says
+//! something the protocol does not allow, or stays silent past the range's deadline, the
+//! connection is closed and the range goes to another worker. A range the prover abandoned is
+//! cancelled on its worker and never answered.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ledger_core::Transaction;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tracing::{info, warn};
+
+use crate::proving_worker::FinishedProof;
+use crate::range_prover::NotProven;
+use crate::worker_protocol::{
+    JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
+    write_message,
+};
+
+/// What a connection gets to greet as a worker before the prover closes it.
+const GREETING_DEADLINE: Duration = Duration::from_secs(30);
+/// What a worker gets to prove a range before the prover gives the range to another: this, and
+/// [`JOB_DEADLINE_PER_TX`] for each of its transactions.
+const JOB_DEADLINE_BASE: Duration = Duration::from_secs(600);
+/// See [`JOB_DEADLINE_BASE`]. A transaction took about 2 seconds on 32 cores (2026-11-22).
+const JOB_DEADLINE_PER_TX: Duration = Duration::from_secs(30);
+
+/// A range waiting for a worker, or on one.
+struct Job {
+    id: JobId,
+    /// Shared, so that a range given to a second worker is not copied.
+    transactions: Arc<Vec<Transaction>>,
+    reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
+}
+
+/// What the tasks of the pool share.
+struct Shared {
+    format: u8,
+    /// The ranges waiting for a worker, the next one to give first. The prover loop keeps
+    /// only so many ranges with the pool, and an abandoned one is dropped from here at once.
+    waiting: Mutex<VecDeque<Job>>,
+    /// Wakes a free worker when a range starts waiting.
+    range_waits: Notify,
+    /// Jobs numbered below this are abandoned.
+    first_live_job: watch::Receiver<u64>,
+    num_workers: AtomicUsize,
+}
+
+impl Shared {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<Job>> {
+        // A panic while the lock is held leaves a queue that is still whole.
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next range that waits, once there is one.
+    async fn next_job(&self) -> Job {
+        loop {
+            // Asked for before the queue is read, so that a range pushed in between wakes it.
+            let range_waits = self.range_waits.notified();
+            if let Some(job) = self.waiting().pop_front() {
+                // Another range may wait behind it, for another free worker.
+                self.range_waits.notify_one();
+                return job;
+            }
+            range_waits.await;
+        }
+    }
+
+    /// Puts back the range of a worker that failed, ahead of the ranges after it.
+    fn requeue(&self, job: Job) {
+        if job.id.0 >= *self.first_live_job.borrow() {
+            self.waiting().push_front(job);
+            self.range_waits.notify_one();
+        }
+    }
+}
+
+/// The proving workers connected to a prover.
+pub struct WorkerPool {
+    first_live_job: watch::Sender<u64>,
+    shared: Arc<Shared>,
+    local_addr: SocketAddr,
+}
+
+impl WorkerPool {
+    /// Listens on `listen` for workers that prove in the proof format tagged `format`.
+    ///
+    /// # Errors
+    ///
+    /// The address could not be bound.
+    pub async fn listen(listen: SocketAddr, format: u8) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(listen).await?;
+        let local_addr = listener.local_addr()?;
+        let (first_live_job, first_live_job_receiver) = watch::channel(0);
+        let shared = Arc::new(Shared {
+            format,
+            waiting: Mutex::new(VecDeque::new()),
+            range_waits: Notify::new(),
+            first_live_job: first_live_job_receiver,
+            num_workers: AtomicUsize::new(0),
+        });
+        let accepting = Arc::clone(&shared);
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, addr)) => {
+                        tokio::spawn(serve_worker(Arc::clone(&accepting), stream, addr));
+                    }
+                    Err(error) => {
+                        warn!(target: "prover", %error, "a proving worker could not connect");
+                        // Out of file descriptors, most likely: do not spin on it.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            first_live_job,
+            shared,
+            local_addr,
+        })
+    }
+
+    /// The address the pool listens on.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Workers connected now, past their greeting.
+    pub fn num_workers(&self) -> usize {
+        self.shared.num_workers.load(Ordering::Relaxed)
+    }
+
+    /// Queues the range numbered `job` for the next free worker. The receiver gets its proof,
+    /// or why no proof of it exists; it gets nothing, and reports the sender gone, if the
+    /// range is abandoned first. `transactions` must not be empty, and jobs are submitted in
+    /// rising order of their number.
+    pub fn submit(
+        &self,
+        job: JobId,
+        transactions: Vec<Transaction>,
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+        let (reply, answer) = oneshot::channel();
+        self.shared.waiting().push_back(Job {
+            id: job,
+            transactions: Arc::new(transactions),
+            reply,
+        });
+        self.shared.range_waits.notify_one();
+        answer
+    }
+
+    /// Abandons every job numbered below `first_live_job`: one waiting is dropped, one on a
+    /// worker is cancelled there.
+    pub fn abandon_before(&self, first_live_job: JobId) {
+        self.first_live_job.send_replace(first_live_job.0);
+        self.shared
+            .waiting()
+            .retain(|job| job.id.0 >= first_live_job.0);
+    }
+}
+
+/// The time a worker gets for `num_txs` transactions.
+fn job_deadline(num_txs: usize) -> Duration {
+    JOB_DEADLINE_BASE
+        + JOB_DEADLINE_PER_TX.saturating_mul(u32::try_from(num_txs).unwrap_or(u32::MAX))
+}
+
+/// Serves one worker's connection until it fails; then its range, if it had one that is still
+/// wanted, goes back to the others.
+async fn serve_worker(shared: Arc<Shared>, stream: TcpStream, addr: SocketAddr) {
+    let (mut reader, mut writer) = stream.into_split();
+    // The messages are read on a task of their own: a read cut short by another event would
+    // lose the bytes it had taken.
+    let (messages, mut received) = mpsc::channel(1);
+    let reading = tokio::spawn(async move {
+        loop {
+            let message = read_message::<_, WorkerMessage>(&mut reader, MAX_WORKER_MESSAGE_BYTES);
+            let message = message.await;
+            let failed = message.is_err();
+            if messages.send(message).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    let greeting = tokio::time::timeout(GREETING_DEADLINE, received.recv()).await;
+    match greeting {
+        Ok(Some(Ok(WorkerMessage::Hello { format }))) if format == shared.format => {
+            shared.num_workers.fetch_add(1, Ordering::Relaxed);
+            info!(target: "prover", %addr, "a proving worker connected");
+            let unfinished = give_jobs(&shared, &mut writer, &mut received).await;
+            shared.num_workers.fetch_sub(1, Ordering::Relaxed);
+            let requeued = unfinished.is_some();
+            if let Some(job) = unfinished {
+                shared.requeue(job);
+            }
+            info!(target: "prover", %addr, requeued, "a proving worker disconnected");
+        }
+        Ok(Some(Ok(WorkerMessage::Hello { format }))) => {
+            warn!(
+                target: "prover",
+                %addr,
+                worker_format = format,
+                format = shared.format,
+                "a proving worker of another proof format; closing"
+            );
+        }
+        _ => warn!(target: "prover", %addr, "a connection that did not greet as a proving worker"),
+    }
+    reading.abort();
+}
+
+/// Gives the worker ranges, one at a time, until its connection fails. Returns the range it
+/// held then, if that range is still wanted.
+async fn give_jobs(
+    shared: &Shared,
+    writer: &mut OwnedWriteHalf,
+    received: &mut mpsc::Receiver<Result<WorkerMessage, crate::worker_protocol::ProtocolError>>,
+) -> Option<Job> {
+    let mut first_live_job = shared.first_live_job.clone();
+    loop {
+        // An idle worker says nothing, so anything read here ends the connection: it closed,
+        // or the worker broke the protocol.
+        let job = tokio::select! {
+            job = shared.next_job() => job,
+            _ = received.recv() => return None,
+        };
+        if job.id.0 < *first_live_job.borrow_and_update() {
+            continue;
+        }
+        let prove = ProverMessage::Prove {
+            job: job.id,
+            transactions: job.transactions.to_vec(),
+        };
+        if write_message(writer, &prove).await.is_err() {
+            return Some(job);
+        }
+        let deadline = tokio::time::sleep(job_deadline(job.transactions.len()));
+        tokio::pin!(deadline);
+        let mut is_cancelled = false;
+        let answer = loop {
+            tokio::select! {
+                message = received.recv() => break message,
+                () = &mut deadline => {
+                    warn!(target: "prover", job = job.id.0, "a proving worker passed its deadline");
+                    return (!is_cancelled).then_some(job);
+                }
+                changed = first_live_job.changed(), if !is_cancelled => {
+                    if changed.is_ok() && job.id.0 < *first_live_job.borrow_and_update() {
+                        is_cancelled = true;
+                        if write_message(writer, &ProverMessage::Cancel { job: job.id })
+                            .await
+                            .is_err()
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        match answer {
+            Some(Ok(WorkerMessage::Proven {
+                job: answered,
+                proof_bytes,
+                proving_ms,
+            })) if answered == job.id => {
+                // The prover may have abandoned the range; then nobody waits for the proof.
+                let _ = job.reply.send(Ok(FinishedProof {
+                    proof_bytes,
+                    proving_time: Duration::from_millis(proving_ms),
+                }));
+            }
+            Some(Ok(WorkerMessage::NotProven {
+                job: answered,
+                reason,
+            })) if answered == job.id => match reason {
+                // Cancelled without having been asked to: the worker is at fault.
+                NotProvenReason::Cancelled if !is_cancelled => return Some(job),
+                NotProvenReason::Cancelled => {}
+                reason => {
+                    let _ = job.reply.send(Err(NotProven::Worker(reason)));
+                }
+            },
+            // The connection failed, or the worker answered another job or greeted again.
+            _ => return (!is_cancelled).then_some(job),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_pool_test.rs"]
+mod worker_pool_test;

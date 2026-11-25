@@ -16,13 +16,16 @@
 # Environment: BASE_PORT (default 19400; the script uses BASE_PORT to BASE_PORT+199),
 # STEP_TIMEOUT_SECS (how long each step may take, default 120), STANDARD_PROOFS (1: the standard
 # proof format, which needs about 13 GB for the prover and 2.2 GB for the syncing node; default
-# 0, the insecure test format, 3.4 GB and 0.6 GB).
+# 0, the insecure test format, 3.4 GB and 0.6 GB), WORKERS (how many proving workers,
+# `spq-prover work`, prove the prover's ranges; default 0, the prover proves in its own process.
+# Each worker takes the memory of a prover).
 set -euo pipefail
 
 base_port=${BASE_PORT:-19400}
 step_timeout_secs=${STEP_TIMEOUT_SECS:-120}
 range_txs=3
 target_ranges=2
+num_workers=${WORKERS:-0}
 proof_format=(--insecure-test-proofs)
 if [ "${STANDARD_PROOFS:-0}" = 1 ]; then
     proof_format=()
@@ -49,8 +52,9 @@ done
 log_dir=$(mktemp -d)
 
 pids=()
+worker_pids=()
 cleanup() {
-    kill "${pids[@]}" 2>/dev/null || true
+    kill "${pids[@]}" ${worker_pids[@]+"${worker_pids[@]}"} 2>/dev/null || true
 }
 trap cleanup EXIT
 # An interrupt stops the script; the EXIT trap then stops the processes.
@@ -82,11 +86,21 @@ pids[3]=$!
     --metrics-listen "127.0.0.1:${metrics_ports[1]}" "${common[@]}" \
     >"$log_dir/wallet.log" 2>&1 &
 pids[1]=$!
+workers_listen=()
+if [ "$num_workers" -gt 0 ]; then
+    workers_listen=(--workers-listen "127.0.0.1:$((base_port + 96))")
+fi
 "$prover_bin" prove --listen "127.0.0.1:$((base_port + 98))" --peer "127.0.0.1:$base_port" \
     ${proof_format[@]+"${proof_format[@]}"} --range-txs "$range_txs" --range-blocks 1024 --depth 2 \
+    ${workers_listen[@]+"${workers_listen[@]}"} \
     --metrics-listen "127.0.0.1:${metrics_ports[2]}" "${common[@]}" \
     >"$log_dir/prover.log" 2>&1 &
 pids[2]=$!
+for ((worker = 0; worker < num_workers; worker++)); do
+    "$prover_bin" work --prover "127.0.0.1:$((base_port + 96))" \
+        ${proof_format[@]+"${proof_format[@]}"} >"$log_dir/worker-$worker.log" 2>&1 &
+    worker_pids+=($!)
+done
 touch "$log_dir/syncer.log"
 
 # metric <process index> <metric name, with labels if it has any>: the sample's value, or
@@ -147,6 +161,13 @@ all_answer() {
     [ "$answered" -eq "${#pids[@]}" ]
 }
 
+workers_connected() {
+    local connected
+    connected=$(metric 2 spq_prover_workers)
+    seen="prover workers=${connected:-?}"
+    [ "${connected:-0}" -eq "$num_workers" ]
+}
+
 ranges_proven() {
     local ranges txs failures
     ranges=$(metric 2 spq_prover_ranges_proven_total)
@@ -204,6 +225,9 @@ nothing_invalid() {
 }
 
 step "every process answers on its metrics endpoint" all_answer
+if [ "$num_workers" -gt 0 ]; then
+    step "the prover's $num_workers proving workers are connected" workers_connected
+fi
 step "the prover proves $target_ranges ranges of $range_txs transactions or more" ranges_proven
 
 # From the prover alone: blocks fetched from the producer could come before the proofs.

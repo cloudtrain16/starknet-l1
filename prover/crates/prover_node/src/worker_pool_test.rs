@@ -1,0 +1,293 @@
+//! The prover's side against workers played by the test over localhost: who gets a range,
+//! what happens to it when its worker fails, and how an abandoned range is cancelled.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use fakes::FakeTxGenerator;
+use ledger_core::{SignatureScheme, Transaction};
+use tokio::net::TcpStream;
+
+use crate::proving_worker::FinishedProof;
+use crate::range_prover::NotProven;
+use crate::worker_pool::WorkerPool;
+use crate::worker_protocol::{
+    JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
+    write_message,
+};
+
+const FORMAT: u8 = 255;
+const WAIT: Duration = Duration::from_secs(20);
+
+fn transactions(seed: u64, count: usize) -> Vec<Transaction> {
+    // The fastest scheme to sign with; the pool carries any transaction.
+    let mut generator = FakeTxGenerator::with_scheme(seed, SignatureScheme::MlDsa44);
+    (0..count)
+        .map(|_| generator.transaction().expect("a fake signs").transaction)
+        .collect()
+}
+
+async fn pool() -> WorkerPool {
+    WorkerPool::listen(SocketAddr::from(([127, 0, 0, 1], 0)), FORMAT)
+        .await
+        .expect("a free port")
+}
+
+/// A worker of `format` connected to `pool`, past its greeting.
+async fn connect(pool: &WorkerPool, format: u8) -> TcpStream {
+    let mut stream = TcpStream::connect(pool.local_addr())
+        .await
+        .expect("the pool listens");
+    write_message(&mut stream, &WorkerMessage::Hello { format })
+        .await
+        .expect("written");
+    stream
+}
+
+/// Waits until `pool` counts `num_workers` workers.
+async fn wait_for_workers(pool: &WorkerPool, num_workers: usize) {
+    tokio::time::timeout(WAIT, async {
+        while pool.num_workers() != num_workers {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{num_workers} workers; the pool counts {}",
+            pool.num_workers()
+        )
+    });
+}
+
+async fn next_message(worker: &mut TcpStream) -> ProverMessage {
+    tokio::time::timeout(WAIT, read_message(worker, MAX_PROVER_MESSAGE_BYTES))
+        .await
+        .expect("a message within the wait")
+        .expect("a well-formed message")
+}
+
+fn proven(job: JobId, proof_bytes: &[u8]) -> WorkerMessage {
+    WorkerMessage::Proven {
+        job,
+        proof_bytes: proof_bytes.to_vec(),
+        proving_ms: 1_500,
+    }
+}
+
+fn finished(proof_bytes: &[u8]) -> FinishedProof {
+    FinishedProof {
+        proof_bytes: proof_bytes.to_vec(),
+        proving_time: Duration::from_millis(1_500),
+    }
+}
+
+#[tokio::test]
+async fn test_a_range_goes_to_a_worker_and_its_proof_comes_back() {
+    let pool = pool().await;
+    let range = transactions(1, 3);
+    let answer = pool.submit(JobId(0), range.clone());
+    // No worker yet: the range waits.
+    let mut worker = connect(&pool, FORMAT).await;
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove {
+            job: JobId(0),
+            transactions: range
+        }
+    );
+    assert_eq!(pool.num_workers(), 1);
+    write_message(&mut worker, &proven(JobId(0), &[1, 2, 3]))
+        .await
+        .expect("written");
+    assert_eq!(answer.await, Ok(Ok(finished(&[1, 2, 3]))));
+
+    // The worker is free again, and a range it cannot prove is answered with the reason.
+    let range = transactions(2, 1);
+    let answer = pool.submit(JobId(1), range.clone());
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove {
+            job: JobId(1),
+            transactions: range
+        }
+    );
+    let not_proven = WorkerMessage::NotProven {
+        job: JobId(1),
+        reason: NotProvenReason::CannotBeProven,
+    };
+    write_message(&mut worker, &not_proven)
+        .await
+        .expect("written");
+    assert_eq!(
+        answer.await,
+        Ok(Err(NotProven::Worker(NotProvenReason::CannotBeProven)))
+    );
+}
+
+#[tokio::test]
+async fn test_two_workers_prove_two_ranges_at_once_and_each_proof_answers_its_range() {
+    let pool = pool().await;
+    let mut first_worker = connect(&pool, FORMAT).await;
+    let mut second_worker = connect(&pool, FORMAT).await;
+    wait_for_workers(&pool, 2).await;
+    let first_answer = pool.submit(JobId(0), transactions(1, 2));
+    let second_answer = pool.submit(JobId(1), transactions(2, 2));
+    let job_of = |message| match message {
+        ProverMessage::Prove { job, .. } => job,
+        other => panic!("expected a range, got {other:?}"),
+    };
+    let first_job = job_of(next_message(&mut first_worker).await);
+    let second_job = job_of(next_message(&mut second_worker).await);
+    let mut jobs = [first_job, second_job];
+    jobs.sort();
+    assert_eq!(jobs, [JobId(0), JobId(1)], "one range each");
+    // The later range's proof is made first.
+    let later_worker = if first_job == JobId(1) {
+        &mut first_worker
+    } else {
+        &mut second_worker
+    };
+    write_message(later_worker, &proven(JobId(1), &[11]))
+        .await
+        .expect("written");
+    assert_eq!(second_answer.await, Ok(Ok(finished(&[11]))));
+    let earlier_worker = if first_job == JobId(0) {
+        &mut first_worker
+    } else {
+        &mut second_worker
+    };
+    write_message(earlier_worker, &proven(JobId(0), &[10]))
+        .await
+        .expect("written");
+    assert_eq!(first_answer.await, Ok(Ok(finished(&[10]))));
+}
+
+#[tokio::test]
+async fn test_the_range_of_a_worker_that_fails_goes_to_another() {
+    let pool = pool().await;
+    let range = transactions(1, 2);
+    let answer = pool.submit(JobId(0), range.clone());
+    let prove = ProverMessage::Prove {
+        job: JobId(0),
+        transactions: range,
+    };
+
+    // The first worker takes the range and its connection ends.
+    let mut gone = connect(&pool, FORMAT).await;
+    assert_eq!(next_message(&mut gone).await, prove);
+    drop(gone);
+    // The second answers another job than the one it was given.
+    let mut confused = connect(&pool, FORMAT).await;
+    assert_eq!(next_message(&mut confused).await, prove);
+    write_message(&mut confused, &proven(JobId(5), &[9]))
+        .await
+        .expect("written");
+    // The third says it cancelled a range nobody cancelled.
+    let mut quitter = connect(&pool, FORMAT).await;
+    assert_eq!(next_message(&mut quitter).await, prove);
+    let cancelled = WorkerMessage::NotProven {
+        job: JobId(0),
+        reason: NotProvenReason::Cancelled,
+    };
+    write_message(&mut quitter, &cancelled)
+        .await
+        .expect("written");
+    // The fourth proves it.
+    let mut worker = connect(&pool, FORMAT).await;
+    assert_eq!(next_message(&mut worker).await, prove);
+    write_message(&mut worker, &proven(JobId(0), &[4]))
+        .await
+        .expect("written");
+    assert_eq!(answer.await, Ok(Ok(finished(&[4]))));
+    wait_for_workers(&pool, 1).await;
+}
+
+#[tokio::test]
+async fn test_an_abandoned_range_is_cancelled_on_its_worker_and_dropped_from_the_queue() {
+    let pool = pool().await;
+    let mut worker = connect(&pool, FORMAT).await;
+    let on_worker = pool.submit(JobId(0), transactions(1, 2));
+    let waiting = pool.submit(JobId(1), transactions(2, 2));
+    let live_range = transactions(3, 2);
+    assert!(matches!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove { job: JobId(0), .. }
+    ));
+
+    pool.abandon_before(JobId(2));
+    let live = pool.submit(JobId(2), live_range.clone());
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Cancel { job: JobId(0) }
+    );
+    // The worker answers the cancelled range; only then does it get the next one, which is
+    // the live one: the abandoned range that waited is never sent.
+    let cancelled = WorkerMessage::NotProven {
+        job: JobId(0),
+        reason: NotProvenReason::Cancelled,
+    };
+    write_message(&mut worker, &cancelled)
+        .await
+        .expect("written");
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove {
+            job: JobId(2),
+            transactions: live_range
+        }
+    );
+    // Neither abandoned range is answered.
+    assert!(on_worker.await.is_err());
+    assert!(waiting.await.is_err());
+    write_message(&mut worker, &proven(JobId(2), &[2]))
+        .await
+        .expect("written");
+    assert_eq!(live.await, Ok(Ok(finished(&[2]))));
+    assert_eq!(
+        pool.num_workers(),
+        1,
+        "a cancelled range does not cost the worker"
+    );
+}
+
+#[tokio::test]
+async fn test_a_worker_of_another_format_and_a_stranger_get_no_range() {
+    let pool = pool().await;
+    let answer = pool.submit(JobId(0), transactions(1, 1));
+    // Another proof format: the pool closes the connection.
+    let mut other_format = connect(&pool, FORMAT - 1).await;
+    let closed = tokio::time::timeout(
+        WAIT,
+        read_message::<_, ProverMessage>(&mut other_format, MAX_PROVER_MESSAGE_BYTES),
+    )
+    .await
+    .expect("closed within the wait");
+    assert!(closed.is_err(), "{closed:?}");
+    // Not a worker's greeting.
+    let mut stranger = TcpStream::connect(pool.local_addr())
+        .await
+        .expect("the pool listens");
+    write_message(&mut stranger, &proven(JobId(0), &[1]))
+        .await
+        .expect("written");
+    let closed = tokio::time::timeout(
+        WAIT,
+        read_message::<_, ProverMessage>(&mut stranger, MAX_PROVER_MESSAGE_BYTES),
+    )
+    .await
+    .expect("closed within the wait");
+    assert!(closed.is_err(), "{closed:?}");
+    assert_eq!(pool.num_workers(), 0);
+
+    // The range still waits for a worker of the pool's format.
+    let mut worker = connect(&pool, FORMAT).await;
+    assert!(matches!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove { job: JobId(0), .. }
+    ));
+    write_message(&mut worker, &proven(JobId(0), &[6]))
+        .await
+        .expect("written");
+    assert_eq!(answer.await, Ok(Ok(finished(&[6]))));
+}
