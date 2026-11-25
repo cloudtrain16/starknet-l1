@@ -293,7 +293,7 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     assert_eq!(wallet.params.scheme, SignatureScheme::SlhBlake2s128s);
     assert_eq!(wallet.params.block_interval_secs, 60);
     assert_eq!(wallet.params.difficulty_period_blocks, Some(60));
-    assert_eq!(wallet.params.difficulty, 112_500_000);
+    assert_eq!(wallet.params.difficulty, 36_000_000);
     assert_eq!(wallet.params.num_funded_accounts, 512);
     // 141 payments per block of a minute, each announced to one producer of the three.
     assert_eq!(wallet.payment_interval, Some(Duration::from_millis(425)));

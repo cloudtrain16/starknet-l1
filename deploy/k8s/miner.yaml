@@ -74,7 +74,8 @@ spec:
           resources:
             # Sealing keeps one core busy; the rest is for the network and for validating the
             # chain. With less than a full core for the hashing the blocks come slower until
-            # the difficulty follows. Not measured on a cluster.
+            # the difficulty follows. On dev-01 the miner used one core (kubectl top, 990 to
+            # 1000 millicores) and about 175 MiB after 1.5 hours (2026-11-20).
             requests:
               cpu: "2"
               memory: 512Mi
