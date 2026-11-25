@@ -104,7 +104,14 @@ fn headers_from(node: &mut TestNode, id: u64, blocks: &[RelayedBlock]) -> (PeerI
     (source, messages_to(&node.drain_actions(), source))
 }
 
-/// Delivers the end of the headers, the ID lists, then each of `txs` as it is asked for.
+/// `source` answers the proof request open with it, if any, with no proof: it has none past
+/// the end of the node's own, so the sync stops waiting for its proofs (proofs first).
+fn no_more_proofs_from(node: &mut TestNode, source: PeerId) {
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+}
+
+/// Delivers the end of the headers, the answer that `source` has no more proofs (the end of
+/// the headers has the node ask again), the ID lists, then each of `txs` as it is asked for.
 fn bodies_from(
     node: &mut TestNode,
     source: PeerId,
@@ -112,6 +119,7 @@ fn bodies_from(
     txs: &[&Transaction],
 ) -> Vec<Action> {
     node.handle_message(source, Message::Headers(vec![]), NOW);
+    no_more_proofs_from(node, source);
     node.handle_message(source, tx_ids_reply(blocks), NOW);
     for transaction in txs {
         node.handle_message(source, txs_reply(&[transaction]), NOW);
@@ -126,7 +134,7 @@ fn sync_with_a_proof_verifies_no_signature_in_its_range() {
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
     let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
     let (source, asked) = headers_from(&mut node, 1, &blocks);
-    // The proofs are asked for before the ID lists, so they arrive first.
+    // Proofs first: the proofs are asked for, and the ID lists wait for the answer.
     assert_eq!(
         asked,
         vec![
@@ -135,7 +143,6 @@ fn sync_with_a_proof_verifies_no_signature_in_its_range() {
                 stop_hash: None,
             }),
             Message::GetAuthorizationProofs(genesis),
-            Message::GetBlockTxIds(hashes.clone()),
         ]
     );
     let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
@@ -144,11 +151,15 @@ fn sync_with_a_proof_verifies_no_signature_in_its_range() {
         Message::AuthorizationProofs(vec![proof.clone()]),
         NOW,
     );
-    // Checked over the range's pairs, then the node asks for the proofs that follow.
+    // Checked over the range's pairs, then the node asks for the proofs that follow, and for
+    // the ID lists of the blocks the proof covers.
     assert_eq!(*calls.lock().unwrap(), vec![proof.tx_senders()]);
     assert_eq!(
         messages_to(&node.drain_actions(), source),
-        vec![Message::GetAuthorizationProofs(hashes[2])]
+        vec![
+            Message::GetAuthorizationProofs(hashes[2]),
+            Message::GetBlockTxIds(hashes.clone()),
+        ]
     );
 
     bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
@@ -314,7 +325,14 @@ fn a_proof_of_another_fork_is_ignored() {
     let fork = block_on(genesis, &[], 9);
     let other = proof_of(genesis, &[fork], &[], &[]);
     node.handle_message(source, Message::AuthorizationProofs(vec![other]), NOW);
-    assert_eq!(node.drain_actions(), vec![]);
+    // Nothing is kept and the peer is not asked again; its answer is in, so the sync goes on.
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: source,
+            message: Message::GetBlockTxIds(blocks.iter().map(RelayedBlock::hash).collect()),
+        }]
+    );
     assert_eq!(*calls.lock().unwrap(), Vec::<Vec<TxSender>>::new());
     assert_eq!(node.storage().authorization_proofs(), vec![]);
     bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
@@ -376,6 +394,9 @@ fn a_reorg_below_the_end_of_a_range_drops_its_proof() {
     );
     assert_eq!(node.storage().authorization_proofs(), vec![fork_proof]);
     assert_eq!(node.metrics().authorization_proofs_verified, 1);
+    // The proofs now reach height 1, so the ID list of the heavier chain's first block is
+    // asked for while the peer is asked for the proofs past the fork's block.
+    node.handle_message(source, tx_ids_reply(&blocks[..1]), NOW);
 
     // The switch reverts the fork's block: its proof goes, and is no longer served.
     bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
@@ -747,14 +768,35 @@ fn a_reverted_blocks_proof_deletions_are_returned_for_the_tip_moves_write() {
 }
 
 #[test]
-fn a_peer_that_never_answers_stalls_nothing_and_late_or_repeated_answers_are_handled() {
+fn a_peer_that_never_answers_holds_the_sync_for_the_request_timeout_and_late_or_repeated_answers_are_handled()
+ {
     let (mut node, calls) = verifying_node(Ok(()));
     let genesis = node.tip().hash;
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
     let (source, asked) = headers_from(&mut node, 1, &blocks);
+    assert_eq!(asked.len(), 2);
     assert_eq!(asked[1], Message::GetAuthorizationProofs(genesis));
-    // No answer: the sync goes on, verifying signatures.
-    bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    // No answer: the blocks wait for the request timeout, counted from the first tick that
+    // finds the request open, and no longer.
+    let timeout = node.config().request_timeout_secs;
+    node.tick(NOW);
+    node.tick(NOW + timeout - 1);
+    assert_eq!(messages_to(&node.drain_actions(), source), vec![]);
+    let later = NOW + timeout;
+    node.tick(later);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(
+            blocks.iter().map(RelayedBlock::hash).collect()
+        )]
+    );
+    // The sync goes on, verifying signatures, and the silent peer is not disconnected.
+    node.handle_message(source, tx_ids_reply(&blocks), later);
+    for transaction in [&first_tx, &third_tx] {
+        node.handle_message(source, txs_reply(&[transaction]), later);
+    }
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
     assert_eq!(node.tip().hash, blocks[2].hash());
     assert_eq!(node.metrics().signatures_verified, 2);
 
@@ -763,7 +805,7 @@ fn a_peer_that_never_answers_stalls_nothing_and_late_or_repeated_answers_are_han
     node.handle_message(
         source,
         Message::AuthorizationProofs(vec![proof.clone()]),
-        NOW,
+        later,
     );
     assert_eq!(
         messages_to(&node.drain_actions(), source),
@@ -850,8 +892,13 @@ fn a_request_a_full_cap_held_back_goes_out_once_bodies_free_room() {
     let (source, _) = headers_from(&mut node, 1, &blocks);
     let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
     node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
-    // Full: the follow-up request waits.
-    assert_eq!(messages_to(&node.drain_actions(), source), vec![]);
+    // Full: the follow-up request waits, and the blocks the proof covers are fetched.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(
+            blocks.iter().map(RelayedBlock::hash).collect()
+        )]
+    );
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
@@ -860,6 +907,264 @@ fn a_request_a_full_cap_held_back_goes_out_once_bodies_free_room() {
     assert_eq!(
         messages_to(&node.drain_actions(), source),
         vec![Message::GetAuthorizationProofs(blocks[2].hash())]
+    );
+}
+
+#[test]
+fn blocks_past_the_end_of_the_proofs_wait_until_the_peer_has_no_more_proofs() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    assert_eq!(messages_to(&node.drain_actions(), source), vec![]);
+
+    // A proof of the first block: its data is fetched, and the two blocks after it wait for
+    // the answer to the request that follows.
+    let proof = proof_of(genesis, &blocks[..1], &[&first_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetAuthorizationProofs(hashes[0]),
+            Message::GetBlockTxIds(vec![hashes[0]]),
+        ]
+    );
+    node.handle_message(source, tx_ids_reply(&blocks[..1]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetTxs(vec![first_tx.tx_hash()])]
+    );
+    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    assert_eq!(node.tip().hash, hashes[0]);
+    assert_eq!(messages_to(&node.drain_actions(), source), vec![]);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 1);
+
+    // The peer has no more: the rest is fetched, and its signatures are verified.
+    no_more_proofs_from(&mut node, source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(hashes[1..].to_vec())]
+    );
+    node.handle_message(source, tx_ids_reply(&blocks[1..]), NOW);
+    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    assert_eq!(node.tip().hash, hashes[2]);
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 1);
+}
+
+#[test]
+fn a_request_to_a_peer_that_answered_without_proofs_holds_nothing_back() {
+    use crate::units::Height;
+
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    // The first request holds back every block past genesis.
+    assert_eq!(node.proofs_first_height(NOW), Some(Height::GENESIS));
+    no_more_proofs_from(&mut node, source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(
+            blocks.iter().map(RelayedBlock::hash).collect()
+        )]
+    );
+
+    // The peer answered without proofs. The end of its headers has the node ask it again,
+    // and that request holds nothing back: a peer cannot delay every sync by answering each
+    // request late.
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    assert_eq!(node.proofs_first_height(NOW), None);
+
+    // Once a reply of its is kept, the request that follows holds the blocks past it back.
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetAuthorizationProofs(blocks[2].hash())]
+    );
+    assert_eq!(node.proofs_first_height(NOW), Some(Height(3)));
+}
+
+#[test]
+fn peers_a_full_cap_keeps_from_being_asked_hold_the_syncs_back_for_the_request_timeout() {
+    use crate::units::Height;
+
+    // Room for two proven senders: one proof of two transactions fills it.
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let settings = AuthorizationProofSettings {
+        max_proven_senders: 2,
+        ..AuthorizationProofSettings::DEFAULT
+    };
+    let mut node = funded_node().with_authorization_proofs(Box::new(verifier), settings);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    // Full: the peer is not asked for the proofs that follow, and the blocks past the proof
+    // wait for the bodies that free room.
+    assert_eq!(node.proofs_first_height(NOW), Some(Height(3)));
+
+    // The bodies never come. The wait lasts the request timeout from the first tick that
+    // finds the peer not asked, and no longer.
+    let timeout = node.config().request_timeout_secs;
+    node.tick(NOW);
+    assert_eq!(node.proofs.as_ref().unwrap().deferred_first_seen, Some(NOW));
+    assert_eq!(node.proofs_first_height(NOW + timeout - 1), Some(Height(3)));
+    assert_eq!(node.proofs_first_height(NOW + timeout), None);
+
+    // A body frees room: the peer is asked, and that request starts a wait of its own.
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    assert_eq!(node.proofs.as_ref().unwrap().deferred_first_seen, None);
+    assert_eq!(node.proofs_first_height(NOW + timeout), Some(Height(3)));
+}
+
+#[test]
+fn a_proof_of_headers_its_peer_has_not_sent_yet_does_not_count_as_having_no_proofs() {
+    use crate::units::Height;
+
+    let (mut node, calls) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (mut blocks, first_tx, third_tx) = three_blocks(genesis);
+    blocks.push(block_on(blocks[2].hash(), &[], 4));
+    // The peer has sent a full page of headers, the first three, and is asked for the next.
+    let (source, _) = headers_from(&mut node, 1, &blocks[..3]);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(
+        source,
+        Message::AuthorizationProofs(vec![proof.clone()]),
+        NOW,
+    );
+    // Its range ends at a header the node does not know: nothing is checked or kept.
+    assert_eq!(*calls.lock().unwrap(), Vec::<Vec<TxSender>>::new());
+    assert_eq!(node.storage().authorization_proofs(), vec![]);
+    node.drain_actions();
+
+    // The fourth header comes: the peer is asked again, and that request holds the blocks
+    // back, as one to a peer that answered with no proofs would not.
+    let fourth = vec![sealed(blocks[3].header)];
+    node.handle_message(source, Message::Headers(fourth), NOW);
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    assert_eq!(node.proofs_first_height(NOW), Some(Height::GENESIS));
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(node.metrics().authorization_proofs_verified, 1);
+}
+
+#[test]
+fn a_peer_is_excused_for_a_proof_of_an_unknown_range_only_once() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    // Six blocks: two full pages of headers, so the peer's header sync is under way across
+    // two replies.
+    let mut blocks = vec![block_on(genesis, &[], 1)];
+    for seed in 2..=6 {
+        blocks.push(block_on(blocks.last().unwrap().hash(), &[], seed));
+    }
+    let unknown = proof_of(genesis, &[block_on(genesis, &[], 99)], &[], &[]);
+    let (source, _) = headers_from(&mut node, 1, &blocks[..3]);
+    // The first reply of a range the node does not know is excused: the next page's request
+    // holds the blocks back.
+    node.handle_message(
+        source,
+        Message::AuthorizationProofs(vec![unknown.clone()]),
+        NOW,
+    );
+    let second_page = blocks[3..6]
+        .iter()
+        .map(|block| sealed(block.header))
+        .collect();
+    node.handle_message(source, Message::Headers(second_page), NOW);
+    assert_eq!(
+        node.proofs_first_height(NOW),
+        Some(crate::units::Height::GENESIS)
+    );
+    assert!(
+        !node
+            .proofs
+            .as_ref()
+            .unwrap()
+            .answered_without_proofs
+            .contains(&source)
+    );
+    // The second is not: the peer counts as one without proofs, whose requests hold nothing
+    // back.
+    node.handle_message(source, Message::AuthorizationProofs(vec![unknown]), NOW);
+    assert!(
+        node.proofs
+            .as_ref()
+            .unwrap()
+            .answered_without_proofs
+            .contains(&source)
+    );
+    assert_eq!(node.proofs_first_height(NOW), None);
+}
+
+#[test]
+fn a_block_past_the_proofs_does_not_keep_back_the_covered_blocks_queued_behind_it() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, _) = three_blocks(genesis);
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    // The first two blocks are pending, announced by another peer.
+    let announcer = pool_peer(&mut node, 3);
+    announce(&mut node, announcer, &blocks[0]);
+    announce(&mut node, announcer, &blocks[1]);
+    assert!(node.pending().contains(hashes[0]));
+    assert!(node.pending().contains(hashes[1]));
+    // A proof of the first block, and a request for the proofs after it, which is open.
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks[..1], &[&first_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.drain_actions();
+
+    // The peer's queue holds the second block, which waits for proofs, ahead of the first,
+    // which the proof covers: the order an abandoned header queue leaves.
+    let state = node.peers.get_mut(&source).unwrap();
+    state.sync_queue = [hashes[1], hashes[0]].into();
+    state.sync_in_flight.clear();
+    node.schedule_sync(source, NOW);
+    let state = &node.peers[&source];
+    assert_eq!(
+        state.sync_in_flight.iter().copied().collect::<Vec<_>>(),
+        vec![hashes[0]]
+    );
+    assert_eq!(
+        state.sync_queue.iter().copied().collect::<Vec<_>>(),
+        vec![hashes[1]]
+    );
+}
+
+#[test]
+fn a_peer_awaited_for_proofs_that_disconnects_no_longer_holds_the_other_syncs_back() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, _, _) = three_blocks(genesis);
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    // Two peers serve the chain. One says it has no proofs, the other says nothing.
+    let (silent, _) = headers_from(&mut node, 1, &blocks);
+    let (source, _) = headers_from(&mut node, 2, &blocks);
+    no_more_proofs_from(&mut node, source);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    node.peer_disconnected(silent, NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBlockTxIds(hashes)]
     );
 }
 
@@ -1242,6 +1547,8 @@ fn a_reorg_that_drops_proofs_asks_every_peer_again_from_the_new_end() {
         proof_requests(messages_to(&node.drain_actions(), source)),
         vec![Message::GetAuthorizationProofs(fork.hash())]
     );
+    // The proofs reach height 1: the ID list of the heavier chain's first block is asked for.
+    node.handle_message(source, tx_ids_reply(&blocks[..1]), NOW);
     // The heavier chain's peer has no proof past the fork's block, so the node stops asking it.
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
@@ -1450,14 +1757,17 @@ fn a_pair_that_contradicts_a_body_held_for_a_pending_block_disconnects_its_serve
     let genesis = node.tip().hash;
     let (blocks, first_tx, ahead_tx) = blocks_with_a_tx_ahead(genesis);
     let (prover, _) = headers_from(&mut node, 1, &blocks);
-    node.handle_message(prover, Message::Headers(vec![]), NOW);
+    // The peer has no proof yet, so the blocks are fetched by their signatures.
+    no_more_proofs_from(&mut node, prover);
     node.handle_message(prover, tx_ids_reply(&blocks), NOW);
     // The second block's body arrives, its signature verified, and the first's does not: it
     // is held in memory for the pending blocks, not in `txs`.
     node.handle_message(prover, txs_reply(&[&ahead_tx]), NOW);
-    node.drain_actions();
     assert!(node.pending().holds(ahead_tx.tx_hash()));
     assert!(!node.storage().has_tx(ahead_tx.tx_hash()));
+    // The end of the peer's headers has the node ask it for proofs again.
+    node.handle_message(prover, Message::Headers(vec![]), NOW);
+    node.drain_actions();
 
     let mut stranger = proof_of(genesis, &blocks, &[&first_tx, &ahead_tx], b"proof");
     stranger.blocks[1][0].sender = address(9);

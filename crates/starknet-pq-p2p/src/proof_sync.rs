@@ -40,14 +40,35 @@ pub(crate) struct ProofSync {
     links: Vec<ProofLink>,
     /// `proven_senders` (design §5.2): the pairs of held proofs whose bodies have not arrived.
     proven_senders: HashMap<TxHash, (Address, BlockHash)>,
-    /// Peers asked for proofs whose reply has not arrived, with the `after` each was asked
-    /// from.
-    requested: HashMap<PeerId, BlockHash>,
+    /// Peers asked for proofs whose reply has not arrived.
+    requested: HashMap<PeerId, OpenProofRequest>,
+    /// Peers whose last reply held no proof the node keeps. A request open with one of them
+    /// does not hold back the sync: a peer could otherwise delay every sync by answering each
+    /// request late, with nothing.
+    answered_without_proofs: HashSet<PeerId>,
+    /// Peers excused once for a reply that stopped at a proof of a range the node does not
+    /// know, while their headers were still coming. The next such reply counts as one
+    /// without proofs: a peer could otherwise hold the syncs back at every page of headers.
+    excused_for_an_unknown_range: HashSet<PeerId>,
     /// Peers not asked because `proven_senders` was full: asked once bodies free room.
     deferred: HashSet<PeerId>,
+    /// When a tick first found `deferred` not empty, in seconds since the Unix epoch; `None`
+    /// while it is empty, or until that tick. Peers not asked for `request_timeout_secs` since
+    /// then no longer hold back the sync ([`Node::proofs_first_height`]).
+    deferred_first_seen: Option<u64>,
     /// Proofs were dropped since the node last asked every peer: the end of its chain of
     /// proofs moved back, and every peer is asked again from there once the event is handled.
     dropped_since_asked: bool,
+}
+
+/// A proof request whose reply has not arrived.
+struct OpenProofRequest {
+    /// The end of the node's chain of proofs when it asked: the `after` it sent.
+    after: BlockHash,
+    /// When a tick first found the request open, in seconds since the Unix epoch; `None`
+    /// until that tick. A request open for `request_timeout_secs` since then no longer holds
+    /// back the sync ([`Node::proofs_first_height`]); its answer is still taken if it comes.
+    first_seen: Option<u64>,
 }
 
 /// Why the node did not keep a proof its own prover made.
@@ -78,6 +99,14 @@ impl ProofSync {
     /// none. The `after` the node asks from, and the one a proof must extend.
     fn end(&self, genesis: BlockHash) -> BlockHash {
         self.links.last().map_or(genesis, |link| link.last)
+    }
+
+    /// `peer` no longer waits to be asked: it is asked now, or it left.
+    fn stop_deferring(&mut self, peer: PeerId) {
+        self.deferred.remove(&peer);
+        if self.deferred.is_empty() {
+            self.deferred_first_seen = None;
+        }
     }
 }
 
@@ -120,7 +149,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             links: Vec::new(),
             proven_senders: HashMap::new(),
             requested: HashMap::new(),
+            answered_without_proofs: HashSet::new(),
+            excused_for_an_unknown_range: HashSet::new(),
             deferred: HashSet::new(),
+            deferred_first_seen: None,
             dropped_since_asked: false,
         };
         let mut after = self.chain.genesis_hash();
@@ -212,10 +244,64 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proofs.deferred.insert(peer);
             return;
         }
-        proofs.deferred.remove(&peer);
+        proofs.stop_deferring(peer);
         let after = proofs.end(genesis);
-        proofs.requested.insert(peer, after);
+        proofs.requested.insert(
+            peer,
+            OpenProofRequest {
+                after,
+                first_seen: None,
+            },
+        );
         self.send(peer, Message::GetAuthorizationProofs(after));
+    }
+
+    /// Design §8.4, "proofs first": the height up to which a sync fetches block data for now,
+    /// or `None` when it fetches all of it. While a peer may still serve proofs, the blocks
+    /// past the end of the node's chain of proofs wait: their transactions would otherwise
+    /// arrive before the proofs that cover them, and have their signatures verified for
+    /// nothing.
+    ///
+    /// A peer may still serve proofs while a request to it is open, unless its last reply held
+    /// no proof the node keeps, or while it is not asked only because `proven_senders` is
+    /// full. Either holds the syncs back for `request_timeout_secs` from the first tick that
+    /// finds it so, and no longer. A node without a verifier never waits.
+    pub(crate) fn proofs_first_height(&self, now: u64) -> Option<Height> {
+        let proofs = self.proofs.as_ref()?;
+        let timeout = self.config.request_timeout_secs;
+        let is_within_wait = |first_seen: Option<u64>| {
+            first_seen.is_none_or(|first_seen| now < first_seen.saturating_add(timeout))
+        };
+        let is_a_request_awaited = proofs.requested.iter().any(|(peer, request)| {
+            !proofs.answered_without_proofs.contains(peer) && is_within_wait(request.first_seen)
+        });
+        let is_a_deferred_peer_awaited =
+            !proofs.deferred.is_empty() && is_within_wait(proofs.deferred_first_seen);
+        if !is_a_request_awaited && !is_a_deferred_peer_awaited {
+            return None;
+        }
+        Some(
+            proofs
+                .links
+                .last()
+                .map_or(Height::GENESIS, |link| link.last_height),
+        )
+    }
+
+    /// Design §8.4 step 5, "proofs first": notes, at a tick, the proof requests that are open
+    /// and whether peers wait to be asked, so that each holds the syncs back for
+    /// `request_timeout_secs` at most ([`Self::proofs_first_height`]). The tick looks at every
+    /// sync after it, which lets go on the ones whose wait ended.
+    pub(crate) fn note_proof_waits(&mut self, now: u64) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        for request in proofs.requested.values_mut() {
+            request.first_seen.get_or_insert(now);
+        }
+        if !proofs.deferred.is_empty() {
+            proofs.deferred_first_seen.get_or_insert(now);
+        }
     }
 
     /// Design §8.4 step 1, after proofs were dropped (a reorg, a body of another sender,
@@ -282,10 +368,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(proofs) = self.proofs.as_mut() else {
             return;
         };
-        let Some(asked_from) = proofs.requested.remove(&peer) else {
+        let Some(OpenProofRequest {
+            after: asked_from, ..
+        }) = proofs.requested.remove(&peer)
+        else {
             return;
         };
         let mut num_accepted = 0;
+        // The reply stopped at a proof of a range the node does not know.
+        let mut stopped_at_an_unknown_range = false;
+        // Proofs of the reply that the node holds, from this reply or an earlier one.
+        let mut num_held = 0;
         // The peers' syncs do not change while the reply is handled.
         let synced = self.synced_headers();
         for proof in reply {
@@ -298,13 +391,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 .iter()
                 .any(|link| link.after == proof.after && link.last == proof.last)
             {
+                num_held += 1;
                 continue;
             }
             if proof.after != proofs.end(genesis) {
                 break;
             }
             match self.check_proof(&synced, peer, &proof) {
-                ProofCheck::NotOnChain => break,
+                ProofCheck::NotOnChain => {
+                    stopped_at_an_unknown_range = true;
+                    break;
+                }
                 ProofCheck::Defect(defect) => {
                     self.disconnect(
                         peer,
@@ -316,7 +413,27 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 ProofCheck::Valid { held_senders } => {
                     self.keep_proof(Some(peer), proof, &held_senders);
                     num_accepted += 1;
+                    num_held += 1;
                 }
+            }
+        }
+        // A proof of a range the node does not know, from a peer whose headers are still
+        // coming, may be of headers the peer has not sent yet: such a reply says nothing of
+        // whether the peer has proofs, and its next headers have the node ask it again. A
+        // peer is excused so once, until a reply of its is kept.
+        let may_be_ahead_of_its_headers = stopped_at_an_unknown_range
+            && self
+                .peers
+                .get(&peer)
+                .is_some_and(|state| !state.headers_synced);
+        if let Some(proofs) = self.proofs.as_mut() {
+            if num_held > 0 {
+                proofs.answered_without_proofs.remove(&peer);
+                proofs.excused_for_an_unknown_range.remove(&peer);
+            } else if !may_be_ahead_of_its_headers
+                || !proofs.excused_for_an_unknown_range.insert(peer)
+            {
+                proofs.answered_without_proofs.insert(peer);
             }
         }
         // The peer is asked again from the end of the node's chain of proofs if that end is not
@@ -327,6 +444,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if num_accepted > 0 || end != Some(asked_from) {
             self.request_proofs(peer);
         }
+        // The reply moved the end of the proofs, or was the last one awaited: the syncs take
+        // the block data they held back for it (proofs first).
+        self.schedule_all_syncs(now);
     }
 
     /// Design §8.4 step 2: whether `proof`'s range lies on the node's chain, and the checks that
@@ -646,6 +766,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         }
         let mut deferred: Vec<PeerId> = proofs.deferred.drain().collect();
+        proofs.deferred_first_seen = None;
         deferred.sort();
         for peer in deferred {
             if self.peers.contains_key(&peer) {
@@ -829,7 +950,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     pub(crate) fn proofs_forget_peer(&mut self, peer: PeerId) {
         if let Some(proofs) = self.proofs.as_mut() {
             proofs.requested.remove(&peer);
-            proofs.deferred.remove(&peer);
+            proofs.answered_without_proofs.remove(&peer);
+            proofs.excused_for_an_unknown_range.remove(&peer);
+            proofs.stop_deferring(peer);
         }
     }
 }

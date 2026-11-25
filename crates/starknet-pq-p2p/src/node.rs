@@ -662,6 +662,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         for peer in overdue_peers {
             self.disconnect(peer, DisconnectReason::SyncRequestTimedOut, now);
         }
+        // A wait for proofs that lasted its time stops holding the syncs back (proofs first):
+        // every sync is looked at below.
+        self.note_proof_waits(now);
 
         let timed_out: Vec<TxHash> = self
             .in_flight
@@ -2907,6 +2910,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
+    /// [`Self::schedule_sync`] of every peer, in ID order: for an event that lets every sync
+    /// go on, such as the end of a wait for proofs.
+    pub(crate) fn schedule_all_syncs(&mut self, now: u64) {
+        // Only the peers in a sync: `schedule_sync` takes an idle peer to have just finished one.
+        let mut peers: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| state.is_syncing())
+            .map(|(peer, _)| *peer)
+            .collect();
+        peers.sort();
+        for peer in peers {
+            self.schedule_sync(peer, now);
+        }
+    }
+
     /// Drives a peer's sync: requests the ID lists of queued headers, then transactions block
     /// by block (design §3.5 step 4), and resumes a paused header sync once the backlog
     /// drained. Every caller is a step of the peer's sync, so a peer found idle here has just
@@ -2916,15 +2935,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         };
         let cap = self.config.max_pending_headers_per_peer;
+        // Proofs first (design §8.4): while a peer may still serve proofs, only the blocks the
+        // node's proofs cover are fetched.
+        let proofs_first_height = self.proofs_first_height(now);
+        let is_held_back =
+            |height: Height| proofs_first_height.is_some_and(|covered| height > covered);
 
         // Transaction-ID lists, one request at a time.
-        if state.tx_ids_in_flight.is_empty()
-            && !state.header_queue.is_empty()
-            && self.pending.count_from(peer) < cap
-        {
+        let count = state
+            .header_queue
+            .iter()
+            .take(MAX_BLOCKS_PER_TX_IDS_REQUEST)
+            .take_while(|queued| !is_held_back(queued.height))
+            .count();
+        if state.tx_ids_in_flight.is_empty() && count > 0 && self.pending.count_from(peer) < cap {
             let deadline = self.sync_reply_deadline(now);
             let state = self.peers.get_mut(&peer).expect("checked above");
-            let count = state.header_queue.len().min(MAX_BLOCKS_PER_TX_IDS_REQUEST);
             let batch: Vec<StoredHeader> = state.header_queue.drain(..count).collect();
             let block_hashes = batch.iter().map(|queued| queued.header.hash()).collect();
             state.tx_ids_in_flight.extend(batch);
@@ -2937,6 +2963,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // either; the blocks left are asked for as those in flight are stored. The first
         // block of a pass is asked for whatever it lacks: a block is never split.
         let mut num_requested = 0;
+        // Blocks past the proofs, in the queue's order. The queue is not in height order (an
+        // abandoned header queue leaves its blocks ahead of the next listing's), so the pass
+        // goes on to the blocks behind them.
+        let mut held_back = Vec::new();
         loop {
             let state = self.peers.get_mut(&peer).expect("checked above");
             if state.sync_in_flight.len() >= self.config.max_blocks_in_flight_per_peer {
@@ -2948,6 +2978,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let Some(pending) = self.pending.get(block_hash) else {
                 continue;
             };
+            if is_held_back(pending.height) {
+                held_back.push(block_hash);
+                continue;
+            }
             let missing: Vec<TxHash> = pending.missing.iter().copied().collect();
             if missing.is_empty() {
                 continue;
@@ -2961,6 +2995,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             state.sync_in_flight.insert(block_hash);
             num_requested += missing.len();
             self.request_txs(peer, missing, now);
+        }
+        // They keep their places at the head of the queue.
+        if let Some(state) = self.peers.get_mut(&peer) {
+            for block_hash in held_back.into_iter().rev() {
+                state.sync_queue.push_front(block_hash);
+            }
         }
 
         if self
@@ -3282,6 +3322,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.emit_candidates();
         }
         self.proofs_forget_peer(peer);
+        // The peer may have been the last one awaited for proofs.
+        self.schedule_all_syncs(now);
         let mut to_retry = Vec::new();
         for (tx_id, request) in &mut self.in_flight {
             request.forget(peer);
