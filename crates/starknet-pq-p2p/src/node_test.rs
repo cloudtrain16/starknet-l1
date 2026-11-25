@@ -1810,17 +1810,167 @@ fn a_header_sync_asks_for_the_missing_transactions_of_a_block_that_is_already_pe
         Message::Headers(vec![sealed(block.header), sealed(child.header)]),
         NOW,
     );
+    // The pending block joins the sync: the ID list of the new header is asked for, then the
+    // transaction the pending block lacks.
     assert_eq!(
         messages_to(&node.drain_actions(), second),
         vec![
-            Message::GetTxs(vec![tx.tx_hash()]),
             Message::GetBlockTxIds(vec![child.hash()]),
+            Message::GetTxs(vec![tx.tx_hash()]),
         ]
     );
     node.handle_message(second, tx_ids_reply(std::slice::from_ref(&child)), NOW);
     node.handle_message(second, txs_reply(&[&tx]), NOW);
     assert_eq!(node.tip().hash, child.hash());
     assert!(node.pending().is_empty());
+    assert!(node.is_synced());
+}
+
+#[test]
+fn a_sync_pass_asks_for_no_more_transactions_than_its_cap_and_never_splits_a_block() {
+    // Three blocks of 2, 2 and 1 transactions, a window wide enough for all, and a cap of 3
+    // transactions a pass: the second block would pass the cap, so it waits for the next
+    // pass, where it goes with the third.
+    let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS), (4, FUNDS), (5, FUNDS)]);
+    config.max_blocks_in_flight_per_peer = 8;
+    config.max_sync_txs_per_pass = 3;
+    let mut node = node_with(config);
+    let txs: Vec<Transaction> = (1..=5)
+        .map(|from| transaction(from, 0, 2, 1, 100))
+        .collect();
+    let mut blocks = Vec::new();
+    let mut parent = node.tip().hash;
+    for (nonce, block_txs) in (1..).zip([&txs[..2], &txs[2..4], &txs[4..]]) {
+        let block = block_on(parent, &block_txs.iter().collect::<Vec<_>>(), nonce);
+        parent = block.hash();
+        blocks.push(block);
+    }
+    connect_with_work(&mut node, 1, true, Work(4));
+    let source = PeerId(1);
+    let headers: Vec<_> = blocks.iter().map(|block| sealed(block.header)).collect();
+    node.handle_message(source, Message::Headers(headers), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.drain_actions();
+    // The IDs each `GetTxs` of a pass asks for; within a request they come in no set order.
+    let tx_ids = |range: std::ops::Range<usize>| -> HashSet<TxHash> {
+        txs[range].iter().map(Transaction::tx_hash).collect()
+    };
+    let tx_requests = |node: &mut TestNode| -> Vec<HashSet<TxHash>> {
+        messages_to(&node.drain_actions(), source)
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::GetTxs(tx_ids) => Some(tx_ids.into_iter().collect()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    assert_eq!(tx_requests(&mut node), vec![tx_ids(0..2)]);
+    // The first block is stored: the next pass takes the other two, 3 transactions.
+    node.handle_message(source, txs_reply(&[&txs[0], &txs[1]]), NOW);
+    assert_eq!(node.tip().hash, blocks[0].hash());
+    assert_eq!(tx_requests(&mut node), vec![tx_ids(2..5)]);
+    node.handle_message(source, txs_reply(&[&txs[2], &txs[3], &txs[4]]), NOW);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+
+    // A block that alone lacks more than the cap is still asked for whole.
+    let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]);
+    config.max_sync_txs_per_pass = 1;
+    let mut node = node_with(config);
+    let block = block_on(node.tip().hash, &[&txs[0], &txs[1]], 1);
+    connect_with_work(&mut node, 1, true, Work(2));
+    node.handle_message(source, Message::Headers(vec![sealed(block.header)]), NOW);
+    node.drain_actions();
+    node.handle_message(source, tx_ids_reply(std::slice::from_ref(&block)), NOW);
+    assert_eq!(tx_requests(&mut node), vec![tx_ids(0..2)]);
+}
+
+#[test]
+fn a_header_sync_asks_for_what_pending_blocks_lack_within_its_window_of_blocks_in_flight() {
+    // Three pending blocks in a row, each lacking its transaction, and a window of two blocks
+    // (`max_blocks_in_flight_per_peer` of the test config). A node that catches up on the
+    // devnet held a thousand such blocks, and asked a peer whose headers covered them for all
+    // they lacked at once: more requests than the peer's send queue holds, so the peer was
+    // dropped at every redial.
+    let mut node = new_node();
+    assert_eq!(node.config().max_blocks_in_flight_per_peer, 2);
+    let first = pool_peer(&mut node, 1);
+    let txs = [
+        transaction(1, 0, 2, 2, 100),
+        transaction(2, 0, 2, 3, 100),
+        transaction(3, 0, 2, 1, 100),
+    ];
+    let mut blocks = Vec::new();
+    let mut parent = node.tip().hash;
+    for (nonce, tx) in (1..).zip(&txs) {
+        let block = block_on(parent, &[tx], nonce);
+        parent = block.hash();
+        announce(&mut node, first, &block);
+        node.handle_message(first, not_found(tx), NOW);
+        blocks.push(block);
+    }
+    node.drain_actions();
+    assert_eq!(node.pending().len(), 3);
+
+    // A peer with the longer chain connects, and its headers cover all three. The page is
+    // full (three headers), so the next page is asked for too; only the transaction requests
+    // are looked at here.
+    connect_with_work(&mut node, 2, true, Work(4));
+    let second = PeerId(2);
+    let tx_requests = |node: &mut TestNode| -> Vec<Message> {
+        messages_to(&node.drain_actions(), second)
+            .into_iter()
+            .filter(|message| matches!(message, Message::GetTxs(_)))
+            .collect()
+    };
+    let headers: Vec<_> = blocks.iter().map(|block| sealed(block.header)).collect();
+    node.handle_message(second, Message::Headers(headers.clone()), NOW);
+    assert_eq!(
+        tx_requests(&mut node),
+        vec![Message::GetTxs(vec![txs[0].tx_hash(), txs[1].tx_hash()])],
+        "two blocks in flight, and the third waits"
+    );
+    // The same headers again queue nothing twice: the third block waits once, and the two in
+    // flight, whose requests are out, stay in the window.
+    let waiting = |node: &TestNode| -> Vec<BlockHash> {
+        node.peers[&second].sync_queue.iter().copied().collect()
+    };
+    assert_eq!(waiting(&node), vec![blocks[2].hash()]);
+    node.handle_message(second, Message::Headers(headers.clone()), NOW);
+    assert_eq!(tx_requests(&mut node), vec![]);
+    assert_eq!(waiting(&node), vec![blocks[2].hash()]);
+    assert_eq!(
+        node.peers[&second].sync_in_flight,
+        BTreeSet::from([blocks[0].hash(), blocks[1].hash()])
+    );
+
+    // The peer does not hold the first two blocks' transactions after all, and no other peer
+    // is a source of them: the requests are given up. When the peer lists the blocks again,
+    // they are asked for again, in chain order and ahead of the third, which still waits: they
+    // are not left in the window with nothing asked.
+    node.handle_message(second, not_found(&txs[1]), NOW);
+    node.handle_message(second, not_found(&txs[0]), NOW);
+    assert_eq!(tx_requests(&mut node), vec![]);
+    node.handle_message(second, Message::Headers(headers), NOW);
+    assert_eq!(
+        tx_requests(&mut node),
+        vec![Message::GetTxs(vec![txs[0].tx_hash(), txs[1].tx_hash()])]
+    );
+    assert_eq!(waiting(&node), vec![blocks[2].hash()]);
+
+    // The first block is stored: its place in the window goes to the third.
+    node.handle_message(second, txs_reply(&[&txs[0]]), NOW);
+    assert_eq!(node.tip().hash, blocks[0].hash());
+    assert_eq!(
+        tx_requests(&mut node),
+        vec![Message::GetTxs(vec![txs[2].tx_hash()])]
+    );
+    node.handle_message(second, txs_reply(&[&txs[1], &txs[2]]), NOW);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    assert!(node.pending().is_empty());
+    // The peer has no more headers: the sync is over.
+    node.handle_message(second, Message::Headers(vec![]), NOW);
     assert!(node.is_synced());
 }
 

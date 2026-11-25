@@ -269,6 +269,8 @@ impl ChainParams {
             max_headers_per_reply: 500,
             max_pending_headers_per_peer: 1_000,
             max_blocks_in_flight_per_peer: 16,
+            // 128 full requests, half of what the service queues to a peer.
+            max_sync_txs_per_pass: 4_096,
             max_pending_blocks_per_peer: 64,
             max_held_bytes: HELD_MAX_BYTES,
             block_interval_secs: self.block_interval_secs,

@@ -51,6 +51,7 @@ fn node_config() -> NodeConfig {
         max_headers_per_reply: 100,
         max_pending_headers_per_peer: 200,
         max_blocks_in_flight_per_peer: 4,
+        max_sync_txs_per_pass: 4_096,
         max_pending_blocks_per_peer: 64,
         max_held_bytes: 1 << 24,
         block_interval_secs: 10,

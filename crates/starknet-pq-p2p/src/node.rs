@@ -1680,6 +1680,54 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.request_txs_not_held(peer, missing_tx_ids, now);
     }
 
+    /// `peer` listed, in a header sync, a block that is pending here: it is another source of
+    /// the block's transactions (design §4.5 step 1). The block joins the peer's sync window,
+    /// so what it lacks is asked of the peer as the window allows, `max_blocks_in_flight_per_peer`
+    /// blocks at a time ([`Self::schedule_sync`]), like a block the sync brought itself.
+    /// `num_asked_again` counts the blocks one listing has put back at the head of the queue.
+    ///
+    /// A peer's headers can cover every pending block at once, a thousand of them on a devnet
+    /// node that catches up. Asking for all they lack in one go queued more messages than a
+    /// peer's send queue holds: the service dropped the peer, at every redial.
+    fn sync_pending_from(
+        &mut self,
+        peer: PeerId,
+        block_hash: BlockHash,
+        num_asked_again: &mut usize,
+    ) {
+        let Some(pending) = self.pending.get_mut(block_hash) else {
+            return;
+        };
+        if !pending.announcers.contains(&peer) {
+            pending.announcers.push(peer);
+        }
+        if pending.missing.is_empty() {
+            return;
+        }
+        let is_requested = pending
+            .missing
+            .iter()
+            .any(|tx_id| self.in_flight.contains_key(tx_id));
+        let Some(state) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if state.sync_in_flight.contains(&block_hash) {
+            // In the peer's window already. If no request is left for what it lacks, every one
+            // was given up (`NotFound`, a timeout, a disconnect of the peer asked): the block
+            // goes back to the head of the queue, behind those this listing put there before
+            // it, so that the peer is asked again first for it, in chain order, and within
+            // the caps of a pass like any other block.
+            if !is_requested {
+                state.sync_in_flight.remove(&block_hash);
+                let position = (*num_asked_again).min(state.sync_queue.len());
+                state.sync_queue.insert(position, block_hash);
+                *num_asked_again += 1;
+            }
+        } else if !state.sync_queue.contains(&block_hash) {
+            state.sync_queue.push_back(block_hash);
+        }
+    }
+
     /// Moves a request to its next connected fallback announcer, or drops it (design §5.3
     /// E10).
     fn retry_from_fallback(&mut self, tx_id: TxHash, now: u64) {
@@ -2655,6 +2703,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut previous: Option<StoredHeader> = None;
         let mut last_received: Option<StoredHeader> = None;
         let mut cap_reached = false;
+        // Pending blocks of this listing that went back to the head of the peer's sync queue.
+        let mut num_asked_again = 0;
         for SealedHeader { header, seal } in headers {
             let parent = match previous {
                 Some(previous) => {
@@ -2692,8 +2742,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             views.insert(block_hash, view);
             previous = Some(view);
             self.known(peer, block_hash.0);
-            // A pending block is not queued again, and the peer is a source of what it lacks.
-            self.fetch_missing_from(peer, block_hash, now);
+            // A pending block is not queued again for its ID list, and the peer is a source of
+            // what it lacks.
+            self.sync_pending_from(peer, block_hash, &mut num_asked_again);
             let known = self.chain.contains(block_hash)
                 || self.pending.contains(block_hash)
                 || self.invalid_blocks.contains(&block_hash);
@@ -2881,7 +2932,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.send(peer, Message::GetBlockTxIds(block_hashes));
         }
 
-        // Transactions, block by block.
+        // Transactions, block by block. One pass asks for at most `max_sync_txs_per_pass`
+        // transactions, so that a window of full blocks does not fill the peer's send queue
+        // either; the blocks left are asked for as those in flight are stored. The first
+        // block of a pass is asked for whatever it lacks: a block is never split.
+        let mut num_requested = 0;
         loop {
             let state = self.peers.get_mut(&peer).expect("checked above");
             if state.sync_in_flight.len() >= self.config.max_blocks_in_flight_per_peer {
@@ -2897,7 +2952,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             if missing.is_empty() {
                 continue;
             }
+            if num_requested > 0
+                && num_requested + missing.len() > self.config.max_sync_txs_per_pass
+            {
+                state.sync_queue.push_front(block_hash);
+                break;
+            }
             state.sync_in_flight.insert(block_hash);
+            num_requested += missing.len();
             self.request_txs(peer, missing, now);
         }
 

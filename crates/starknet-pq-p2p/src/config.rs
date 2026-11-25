@@ -64,6 +64,11 @@ pub struct NodeConfig {
     pub max_pending_headers_per_peer: usize,
     /// Blocks whose transactions are requested at once from a syncing peer (design §3.5).
     pub max_blocks_in_flight_per_peer: usize,
+    /// The most transactions one pass of a peer's sync asks for (design §3.5 step 4); the rest
+    /// of the window follows as its blocks are stored. A block that alone lacks more is still
+    /// asked for whole, in a pass of its own. It keeps the requests of one event well under
+    /// what a peer's send queue holds, at 32 transactions a request.
+    pub max_sync_txs_per_pass: usize,
     /// Pending blocks first announced by one peer (design §4.9).
     pub max_pending_blocks_per_peer: usize,
     /// The most bytes of transactions held for pending blocks alone (design §4.5 step 7,
@@ -177,6 +182,7 @@ impl NodeConfig {
                 self.max_blocks_in_flight_per_peer as u64,
                 "max_blocks_in_flight_per_peer",
             ),
+            (self.max_sync_txs_per_pass as u64, "max_sync_txs_per_pass"),
             (
                 self.max_pending_blocks_per_peer as u64,
                 "max_pending_blocks_per_peer",
@@ -225,6 +231,7 @@ pub(crate) mod test_support {
             max_headers_per_reply: 3,
             max_pending_headers_per_peer: 6,
             max_blocks_in_flight_per_peer: 2,
+            max_sync_txs_per_pass: 4_096,
             max_pending_blocks_per_peer: 8,
             max_held_bytes: 1 << 20,
             block_interval_secs: 10,
