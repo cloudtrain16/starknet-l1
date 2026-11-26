@@ -8,7 +8,9 @@
 //! checks, keeps and serves each proof. A node with the stwo verifier then syncs from the prover
 //! alone. Its first proof request is answered with every proof, since there are at most four
 //! ranges, and the bodies follow the proofs on the same connection. So every transaction is
-//! taken on its proof, no signature is verified, and the node ends in the prover's state.
+//! fetched as a body alone and taken on its proof, no signature is verified and no
+//! authorization is fetched, and the node ends in the prover's state. The prover keeps the
+//! authorizations of what it proved; the syncing node holds none (design §8.8).
 //!
 //! The same flow runs twice: with the prover proving on its own thread, and with it proving on
 //! two proving workers that connect to it over localhost.
@@ -30,6 +32,8 @@ use starknet_pq_devnet::chain_params::{ChainParams, reward_address};
 use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch, launch_with};
 use starknet_pq_net::service::NodeHandle;
 use starknet_pq_p2p::authorization_proof::AuthorizationProofSettings;
+use starknet_pq_p2p::hash::BlockHash;
+use starknet_pq_p2p::message::Message;
 use starknet_pq_p2p::storage::AccountRecord;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{Height, NetworkId};
@@ -80,11 +84,40 @@ fn config(
     }
 }
 
-fn verification(verifier: StwoProofVerifier) -> Option<ProofVerification> {
+/// `verifier` for a node that discards the authorizations of proven blocks or, a prover's node,
+/// keeps them.
+fn verification(
+    verifier: StwoProofVerifier,
+    discard_proven_authorizations: bool,
+) -> Option<ProofVerification> {
     Some(ProofVerification {
         verifier: Box::new(verifier),
-        settings: AuthorizationProofSettings::DEFAULT,
+        settings: AuthorizationProofSettings {
+            discard_proven_authorizations,
+            ..AuthorizationProofSettings::DEFAULT
+        },
     })
+}
+
+/// The index of the kind of message named `name` in the message statistics.
+fn kind(name: &str) -> usize {
+    Message::KIND_NAMES
+        .iter()
+        .position(|kind_name| *kind_name == name)
+        .expect("a kind of message")
+}
+
+/// The blocks of the node's chain that hold transactions, in chain order.
+async fn blocks_with_txs(handle: &NodeHandle) -> Vec<BlockHash> {
+    let tip = handle.tip().await.unwrap();
+    let mut blocks = Vec::new();
+    for height in 1..=tip.height.0 {
+        let block_hash = handle.main_chain_at(Height(height)).await.unwrap().unwrap();
+        if handle.num_block_txs(block_hash).await.unwrap().unwrap() > 0 {
+            blocks.push(block_hash);
+        }
+    }
+    blocks
 }
 
 /// Polls `check` until it returns `true`, failing after [`WAIT`] with the step's name.
@@ -188,7 +221,7 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
         .unwrap();
     let prover = launch_with(
         &config(vec![producer_addr], None, None),
-        verification(verifier),
+        verification(verifier, false),
     )
     .await
     .unwrap();
@@ -276,7 +309,7 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
         .expect("the format's config builds");
     let syncing = launch_with(
         &config(vec![prover_addr], None, None),
-        verification(verifier),
+        verification(verifier, true),
     )
     .await
     .unwrap();
@@ -293,6 +326,39 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
         syncing.handle().authorization_proofs_end().await.unwrap(),
         prover.handle().authorization_proofs_end().await.unwrap()
     );
+    // Every transaction came as a body alone, and none with its authorization. The requests
+    // of consecutive blocks join into one message, so there are at most as many as blocks that
+    // hold a transaction, and each got its reply.
+    let messages = syncing.handle().message_stats();
+    let num_body_requests = messages[kind("GetBodies")].num_sent;
+    assert!(
+        (1..=num_blocks_with_txs).contains(&num_body_requests),
+        "{num_body_requests} body requests for {num_blocks_with_txs} blocks with transactions"
+    );
+    assert_eq!(messages[kind("Bodies")].num_received, num_body_requests);
+    assert_eq!(messages[kind("GetTxs")].num_sent, 0);
+    assert_eq!(messages[kind("Txs")].num_received, 0);
+    // The prover still holds every authorization; the syncing node holds none.
+    for block_hash in blocks_with_txs(prover.handle()).await {
+        let held = prover
+            .handle()
+            .block_transactions(block_hash)
+            .await
+            .unwrap();
+        assert!(
+            held.is_some(),
+            "the prover keeps {block_hash}'s authorizations"
+        );
+        let synced = syncing
+            .handle()
+            .block_transactions(block_hash)
+            .await
+            .unwrap();
+        assert_eq!(
+            synced, None,
+            "the syncing node holds none of {block_hash}'s"
+        );
+    }
 
     syncing.shutdown().await;
     prover.shutdown().await;

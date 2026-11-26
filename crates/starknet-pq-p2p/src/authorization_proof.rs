@@ -189,14 +189,21 @@ pub struct AuthorizationProofSettings {
     /// The node asks for more proofs only while it holds fewer proven senders than this:
     /// transactions of verified proofs whose bodies have not arrived.
     pub max_proven_senders: usize,
+    /// Whether the node discards the authorizations of the transactions of every block a proof
+    /// it holds covers, once the block is on its current chain, keeping their bodies (design
+    /// §8.8, original design §6.2). A prover keeps them, so that it can prove a range again after a reorg
+    /// drops its proof.
+    pub discard_proven_authorizations: bool,
 }
 
 impl AuthorizationProofSettings {
-    /// Settings with the most proofs per reply and room for the transactions of two full
-    /// replies, so that one full reply leaves room to ask for the next.
+    /// Settings with the most proofs per reply, room for the transactions of two full replies,
+    /// so that one full reply leaves room to ask for the next, and the authorizations of proven
+    /// blocks discarded.
     pub const DEFAULT: Self = Self {
         max_proofs_per_reply: MAX_AUTHORIZATION_PROOFS_PER_REPLY,
         max_proven_senders: 2 * MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_TXS,
+        discard_proven_authorizations: true,
     };
 }
 

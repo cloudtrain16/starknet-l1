@@ -141,14 +141,18 @@ pub struct InFlightRequest {
     pub fallbacks: VecDeque<PeerId>,
     /// Seconds since the Unix epoch after which the request is considered lost.
     pub deadline: u64,
+    /// The request is a `GetBodies`: a verified proof names the transaction's pair, so its body
+    /// is asked for without its authorization (design §8.8). Otherwise a `GetTxs`.
+    pub body_only: bool,
 }
 
 impl InFlightRequest {
-    pub fn new(asked: PeerId, deadline: u64) -> Self {
+    pub fn new(asked: PeerId, deadline: u64, body_only: bool) -> Self {
         Self {
             asked,
             fallbacks: VecDeque::new(),
             deadline,
+            body_only,
         }
     }
 

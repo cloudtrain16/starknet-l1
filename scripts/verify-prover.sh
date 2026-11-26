@@ -6,7 +6,8 @@
 # Starts a block producer, a miner that seals its blocks, a wallet and a prover (`spq-prover
 # prove`, insecure test proofs unless STANDARD_PROOFS=1) on localhost, in memory. Once the prover has proven two ranges with transactions, it starts a
 # node that syncs from the prover alone (`spq-prover sync`), and checks from the metrics
-# endpoints that it takes the proven transactions on their proofs, reaches the producer's tip,
+# endpoints that it takes the proven transactions on their proofs, fetched as bodies without
+# their authorizations, reaches the producer's tip,
 # and that no process judged a signature or a block invalid. Prints one line per step, so a
 # failure names the step that failed, and then the last lines of every log. A process of this
 # run that exits fails the run at once.
@@ -186,11 +187,16 @@ ranges_proven() {
 proven_txs_floor=$((target_ranges * range_txs))
 
 took_proofs() {
-    local proofs authorized
+    local proofs authorized bodies
     proofs=$(metric 4 spq_authorization_proofs_verified_total)
     authorized=$(metric 4 spq_txs_authorized_by_proof_total)
+    bodies=$(metric 4 'spq_messages_total{message="Bodies",direction="received"}')
     seen="syncer proofs verified=${proofs:-?} transactions taken on a proof=${authorized:-?}"
-    [ "${proofs:-0}" -ge "$target_ranges" ] && [ "${authorized:-0}" -ge "$proven_txs_floor" ]
+    seen+=" bodies replies=${bodies:-?}"
+    # The proven transactions came without authorizations, in `Bodies` replies: at least one,
+    # since the requests of consecutive blocks join into one message.
+    [ "${proofs:-0}" -ge "$target_ranges" ] && [ "${authorized:-0}" -ge "$proven_txs_floor" ] &&
+        [ "${bodies:-0}" -ge 1 ]
 }
 
 # Two samples of one process are not atomic, so the tip is read as (height, hash prefix) and

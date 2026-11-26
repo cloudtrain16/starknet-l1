@@ -10,7 +10,7 @@ use crate::authorization_proof::{
 use crate::block::RelayedBlock;
 use crate::block::test_support::sealed;
 use crate::hash::BlockHash;
-use crate::message::{GetHeaders, Message, TxsReply};
+use crate::message::{BodiesReply, GetHeaders, Message, TxsReply};
 use crate::node::tests::{
     FUNDS, NOW, TestNode, announce, balance, block_on, connect_with_work, disconnects, funded,
     messages_to, node_with, pool_peer, three_blocks, tx_ids_reply, txs_reply,
@@ -110,6 +110,24 @@ fn no_more_proofs_from(node: &mut TestNode, source: PeerId) {
     node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
 }
 
+/// `source` answers the node's request for `transaction`: with its body alone if the node asked
+/// for that, a verified proof naming its pair (design §8.8), and otherwise whole.
+fn answer(node: &mut TestNode, source: PeerId, transaction: &Transaction) {
+    let body_only = node
+        .in_flight
+        .get(&transaction.tx_hash())
+        .is_some_and(|request| request.body_only);
+    let reply = if body_only {
+        Message::Bodies(BodiesReply {
+            bodies: vec![transaction.body.clone()],
+            not_found: vec![],
+        })
+    } else {
+        txs_reply(&[transaction])
+    };
+    node.handle_message(source, reply, NOW);
+}
+
 /// Delivers the end of the headers, the answer that `source` has no more proofs (the end of
 /// the headers has the node ask again), the ID lists, then each of `txs` as it is asked for.
 fn bodies_from(
@@ -122,7 +140,7 @@ fn bodies_from(
     no_more_proofs_from(node, source);
     node.handle_message(source, tx_ids_reply(blocks), NOW);
     for transaction in txs {
-        node.handle_message(source, txs_reply(&[transaction]), NOW);
+        answer(node, source, transaction);
     }
     node.drain_actions()
 }
@@ -356,9 +374,11 @@ fn a_body_of_another_sender_drops_the_proof_and_disconnects_its_server() {
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    // Asked for without its authorization, as the proof names its pair.
+    answer(&mut node, source, &first_tx);
+    let actions = node.drain_actions();
     assert_eq!(
-        disconnects(&node.drain_actions()),
+        disconnects(&actions),
         vec![(
             prover,
             DisconnectReason::InvalidAuthorizationProof {
@@ -368,8 +388,15 @@ fn a_body_of_another_sender_drops_the_proof_and_disconnects_its_server() {
     );
     assert_eq!(node.storage().authorization_proofs(), vec![]);
     assert_eq!(node.metrics().authorization_proofs_dropped, 1);
-    // Its signature was verified instead, and so is the next one's: the proof is gone.
-    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    // Its signature is needed now: it is asked for again, whole, and verified.
+    assert_eq!(
+        messages_to(&actions, source),
+        vec![Message::GetTxs(vec![first_tx.tx_hash()])]
+    );
+    answer(&mut node, source, &first_tx);
+    // The next one was asked for as a body while the proof stood; it is asked for whole too.
+    answer(&mut node, source, &third_tx);
+    answer(&mut node, source, &third_tx);
     assert_eq!(node.tip().hash, blocks[2].hash());
     assert_eq!(node.metrics().signatures_verified, 2);
     assert_eq!(node.metrics().txs_authorized_by_proof, 0);
@@ -411,7 +438,7 @@ fn a_reorg_below_the_end_of_a_range_drops_its_proof() {
 }
 
 #[test]
-fn after_a_dropped_proof_its_transactions_stay_authorized_and_are_pooled_once_verified() {
+fn after_a_dropped_proof_its_transactions_stay_authorized_and_wait_for_a_signed_copy() {
     let (mut node, _) = verifying_node(Ok(()));
     let genesis = node.tip().hash;
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
@@ -422,7 +449,8 @@ fn after_a_dropped_proof_its_transactions_stay_authorized_and_are_pooled_once_ve
     assert_eq!(node.metrics().signatures_verified, 0);
 
     // A heavier chain of empty blocks: the switch reverts the proven range, and its
-    // transactions return. Each is pooled only once its own signature verifies.
+    // transactions return. Held without their authorization, they stay authorized by the
+    // proof that is gone, and none is pooled: that needs a copy whose signature verifies.
     let announcer = pool_peer(&mut node, 3);
     let mut parent = genesis;
     for nonce in 10..14 {
@@ -432,10 +460,16 @@ fn after_a_dropped_proof_its_transactions_stay_authorized_and_are_pooled_once_ve
     }
     assert_eq!(node.tip().hash, parent);
     assert_eq!(node.metrics().authorization_proofs_dropped, 1);
-    assert_eq!(node.metrics().signatures_verified, 2);
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert!(node.pool().is_empty());
     for transaction in [&first_tx, &third_tx] {
-        assert!(node.pool().contains(transaction.tx_hash()));
-        assert_eq!(node.storage().proven_by(transaction.tx_hash()), None);
+        let tx_id = transaction.tx_hash();
+        assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+        assert_eq!(node.storage().tx(tx_id), None);
+        assert_eq!(
+            node.storage().tx_body(tx_id),
+            Some(transaction.body.clone())
+        );
     }
 }
 
@@ -533,7 +567,7 @@ fn a_pair_that_contradicts_a_held_body_disconnects_its_server_before_verifying()
     // The node holds the first transaction already, in its pool.
     let relay = pool_peer(&mut node, 3);
     node.handle_message(relay, Message::TxAnnounce(vec![first_tx.tx_hash()]), NOW);
-    node.handle_message(relay, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, relay, &first_tx);
     assert!(node.pool().contains(first_tx.tx_hash()));
     let (prover, _) = headers_from(&mut node, 1, &blocks);
     let mut stranger = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
@@ -587,13 +621,13 @@ fn a_proven_sender_is_forgotten_once_its_transaction_arrives_by_its_signature() 
     // Relayed before its block is pending: verified by its signature, and no longer awaited.
     let relay = pool_peer(&mut node, 3);
     node.handle_message(relay, Message::TxAnnounce(vec![first_tx.tx_hash()]), NOW);
-    node.handle_message(relay, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, relay, &first_tx);
     assert_eq!(node.metrics().signatures_verified, 1);
     assert_eq!(proven_senders(&node), 1);
 }
 
 #[test]
-fn a_body_from_the_server_of_a_mismatched_proof_is_still_verified_and_accepted() {
+fn a_body_of_another_sender_from_the_proofs_own_server_is_not_taken_on_the_proof() {
     let (mut node, _) = verifying_node(Ok(()));
     let genesis = node.tip().hash;
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
@@ -606,10 +640,16 @@ fn a_body_from_the_server_of_a_mismatched_proof_is_still_verified_and_accepted()
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
-    // The body is verified and accepted before its server is disconnected.
+    // The body comes without its authorization: it shows the proof wrong, but nothing
+    // verifies it. It is asked for again, whole, before its server is disconnected.
+    answer(&mut node, source, &first_tx);
+    let actions = node.drain_actions();
     assert_eq!(
-        disconnects(&node.drain_actions()),
+        messages_to(&actions, source),
+        vec![Message::GetTxs(vec![first_tx.tx_hash()])]
+    );
+    assert_eq!(
+        disconnects(&actions),
         vec![(
             source,
             DisconnectReason::InvalidAuthorizationProof {
@@ -617,10 +657,9 @@ fn a_body_from_the_server_of_a_mismatched_proof_is_still_verified_and_accepted()
             }
         )]
     );
-    assert_eq!(node.metrics().signatures_verified, 1);
-    assert_eq!(node.storage().proven_by(first_tx.tx_hash()), None);
-    assert!(node.storage().has_tx(first_tx.tx_hash()));
-    assert_eq!(node.tip().hash, blocks[1].hash());
+    assert_eq!(node.metrics().txs_authorized_by_proof, 0);
+    assert!(!node.storage().has_tx(first_tx.tx_hash()));
+    assert_eq!(node.tip().hash, genesis);
     assert_eq!(node.storage().authorization_proofs(), vec![]);
 }
 
@@ -726,7 +765,7 @@ fn a_body_for_the_pool_that_contradicts_its_proven_pair_drops_the_proof() {
     // its server is disconnected, and the body is verified and pooled as usual.
     let relay = pool_peer(&mut node, 3);
     node.handle_message(relay, Message::TxAnnounce(vec![first_tx.tx_hash()]), NOW);
-    node.handle_message(relay, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, relay, &first_tx);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(
@@ -903,7 +942,7 @@ fn a_request_a_full_cap_held_back_goes_out_once_bodies_free_room() {
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
     // The first body frees room: the request goes out, from the proof's end.
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, source, &first_tx);
     assert_eq!(
         messages_to(&node.drain_actions(), source),
         vec![Message::GetAuthorizationProofs(blocks[2].hash())]
@@ -931,12 +970,13 @@ fn blocks_past_the_end_of_the_proofs_wait_until_the_peer_has_no_more_proofs() {
             Message::GetBlockTxIds(vec![hashes[0]]),
         ]
     );
+    // The proof names its transaction, so that is asked for as its body alone.
     node.handle_message(source, tx_ids_reply(&blocks[..1]), NOW);
     assert_eq!(
         messages_to(&node.drain_actions(), source),
-        vec![Message::GetTxs(vec![first_tx.tx_hash()])]
+        vec![Message::GetBodies(vec![first_tx.tx_hash()])]
     );
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, source, &first_tx);
     assert_eq!(node.tip().hash, hashes[0]);
     assert_eq!(messages_to(&node.drain_actions(), source), vec![]);
     assert_eq!(node.metrics().txs_authorized_by_proof, 1);
@@ -1026,7 +1066,7 @@ fn peers_a_full_cap_keeps_from_being_asked_hold_the_syncs_back_for_the_request_t
     // A body frees room: the peer is asked, and that request starts a wait of its own.
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, source, &first_tx);
     assert_eq!(node.proofs.as_ref().unwrap().deferred_first_seen, None);
     assert_eq!(node.proofs_first_height(NOW + timeout), Some(Height(3)));
 }
@@ -1168,6 +1208,98 @@ fn a_peer_awaited_for_proofs_that_disconnects_no_longer_holds_the_other_syncs_ba
     );
 }
 
+#[test]
+fn a_peer_of_a_version_without_body_requests_is_asked_for_whole_transactions() {
+    use crate::message::Handshake;
+    use crate::peer::Direction;
+    use crate::units::ProtocolVersion;
+
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    // A peer that speaks version 3, which has no `GetBodies`.
+    let source = PeerId(1);
+    let address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    node.peer_connected(source, address, Direction::Outbound, NOW);
+    let handshake = Message::Handshake(Handshake {
+        version: ProtocolVersion::V3,
+        network: node.config().network,
+        relay_txs: true,
+        seals_candidates: false,
+        tip: genesis,
+        work: Work(4),
+    });
+    node.handle_message(source, handshake, NOW);
+    assert!(!node.takes_body_requests(source));
+    let headers = blocks.iter().map(|block| sealed(block.header)).collect();
+    node.handle_message(source, Message::Headers(headers), NOW);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.drain_actions();
+
+    // The proof names both transactions, and they are asked for whole: the peer could not
+    // decode a request for bodies. They are still taken on the proof, and their
+    // authorizations are not kept.
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetTxs(vec![
+            first_tx.tx_hash(),
+            third_tx.tx_hash()
+        ])]
+    );
+    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 2);
+    assert_eq!(node.storage().tx(first_tx.tx_hash()), None);
+    assert_eq!(
+        node.storage().tx_body(first_tx.tx_hash()),
+        Some(first_tx.body.clone())
+    );
+}
+
+#[test]
+fn a_node_that_keeps_authorizations_asks_for_proven_transactions_whole_and_verifies_them() {
+    // A prover's node: it holds a verifier and keeps every authorization.
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let settings = AuthorizationProofSettings {
+        discard_proven_authorizations: false,
+        ..AuthorizationProofSettings::DEFAULT
+    };
+    let mut node = funded_node().with_authorization_proofs(Box::new(verifier), settings);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.drain_actions();
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetTxs(vec![
+            first_tx.tx_hash(),
+            third_tx.tx_hash()
+        ])]
+    );
+    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    // It can prove these blocks again: it holds their transactions whole, each verified.
+    assert_eq!(node.metrics().signatures_verified, 2);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 0);
+    assert_eq!(node.metrics().authorizations_discarded, 0);
+    for transaction in [&first_tx, &third_tx] {
+        let tx_id = transaction.tx_hash();
+        assert_eq!(node.storage().tx(tx_id), Some(transaction.clone()));
+        assert_eq!(node.storage().proven_by(tx_id), None);
+    }
+}
+
 /// The proof requests among `messages`.
 fn proof_requests(messages: Vec<Message>) -> Vec<Message> {
     messages
@@ -1205,7 +1337,7 @@ fn a_never_includable_body_of_another_sender_still_drops_the_proof() {
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
-    node.handle_message(source, txs_reply(&[&never_includable]), NOW);
+    answer(&mut node, source, &never_includable);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![
@@ -1282,7 +1414,7 @@ fn a_proven_body_deleted_with_its_pending_block_is_judged_by_its_proof_again() {
     // The third block's body comes with authorization bytes that verify nothing: the proof
     // authorizes it. The first block's never comes.
     let unsigned_third = forged(2, third_tx.body.clone());
-    node.handle_message(source, txs_reply(&[&unsigned_third]), NOW);
+    answer(&mut node, source, &unsigned_third);
     assert_eq!(node.metrics().txs_authorized_by_proof, 1);
     assert_eq!(node.proven_sender(third_tx.tx_hash()), None);
     // The pending blocks are forgotten; the body, which its own bytes do not authorize, goes
@@ -1305,13 +1437,15 @@ fn a_copy_submitted_while_a_pending_block_lists_its_proven_body_replaces_it() {
     node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
-    // The third block's body comes with bytes that verify nothing, and the proof authorizes
-    // it; the first block's never comes, so the blocks stay pending and list it.
-    node.handle_message(source, txs_reply(&[&forged(2, third_tx.body.clone())]), NOW);
+    // The third block's body comes alone, and the proof authorizes it; the first block's
+    // never comes, so the blocks stay pending and list it.
+    answer(&mut node, source, &third_tx);
     node.drain_actions();
     let tx_id = third_tx.tx_hash();
-    // Held in memory with its blocks, marked with its proof; nothing is written yet.
+    // Held in memory with its blocks, as its body alone, marked with its proof; nothing is
+    // written yet.
     assert_eq!(node.pending().held_proven_by(tx_id), Some(genesis));
+    assert_eq!(node.pending().held(tx_id), None);
     assert!(!node.storage().has_tx(tx_id));
     // A copy submitted locally is verified, replaces the held bytes and is pooled.
     assert_eq!(
@@ -1361,7 +1495,7 @@ fn a_reverted_proven_body_gives_way_to_a_copy_whose_signature_verifies() {
         messages_to(&node.drain_actions(), announcer),
         vec![Message::GetTxs(vec![first_tx.tx_hash()])]
     );
-    node.handle_message(announcer, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, announcer, &first_tx);
     // A copy submitted locally does the same.
     assert_eq!(
         node.submit_transaction(third_tx.clone(), NOW),
@@ -1401,7 +1535,7 @@ fn a_request_a_full_cap_held_back_goes_out_once_a_mismatch_drops_the_proof() {
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
     node.drain_actions();
     // The first body names its real sender: the proof goes, and with it every proven sender.
-    node.handle_message(source, txs_reply(&[&first_tx]), NOW);
+    answer(&mut node, source, &first_tx);
     assert_eq!(
         proof_requests(messages_to(&node.drain_actions(), source)),
         vec![Message::GetAuthorizationProofs(genesis)]
@@ -1423,32 +1557,52 @@ fn a_cap_of_no_proven_sender_is_refused() {
 }
 
 #[test]
-fn a_proven_body_whose_own_signature_verifies_leaves_proven_senders_for_good() {
+fn a_transaction_that_comes_whole_while_a_proof_names_it_is_held_without_its_authorization() {
     let (mut node, _) = verifying_node(Ok(()));
     let genesis = node.tip().hash;
     let (blocks, first_tx, third_tx) = three_blocks(genesis);
     let (source, _) = headers_from(&mut node, 1, &blocks);
+    // The peer has no proof yet, so the transactions are asked for whole. The end of its
+    // headers has the node ask it for proofs again.
+    no_more_proofs_from(&mut node, source);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.drain_actions();
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetTxs(vec![
+            first_tx.tx_hash(),
+            third_tx.tx_hash()
+        ])]
+    );
     let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
     node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
-    node.handle_message(source, Message::Headers(vec![]), NOW);
-    node.handle_message(source, tx_ids_reply(&blocks), NOW);
-    node.drain_actions();
-    // The third block's body arrives with its real signature and is taken on the proof.
-    node.handle_message(source, txs_reply(&[&third_tx]), NOW);
+    // It arrives whole and names the proven sender: taken on the proof, and its authorization,
+    // which nothing verified, is not kept (design §8.8).
+    answer(&mut node, source, &first_tx);
+    let tx_id = first_tx.tx_hash();
     assert_eq!(node.metrics().txs_authorized_by_proof, 1);
-    // Its account's nonce is taken in the pool by a better-paying transaction.
-    let better = crate::transaction::test_support::transaction(2, 0, 5, 3, 50);
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert_eq!(node.storage().tx(tx_id), None);
+    assert_eq!(node.storage().tx_body(tx_id), Some(first_tx.body.clone()));
+    assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+    // Asked for by its own peer as a transaction, it is not found; as a body, it is.
+    let peer = pool_peer(&mut node, 4);
+    node.handle_message(peer, Message::GetTxs(vec![tx_id]), NOW);
+    node.handle_message(peer, Message::GetBodies(vec![tx_id]), NOW);
     assert_eq!(
-        node.submit_transaction(better.clone(), NOW),
-        SubmitOutcome::Placed(Placement::Pool)
+        messages_to(&node.drain_actions(), peer),
+        vec![
+            Message::Txs(TxsReply {
+                txs: vec![],
+                not_found: vec![tx_id],
+            }),
+            Message::Bodies(BodiesReply {
+                bodies: vec![first_tx.body.clone()],
+                not_found: vec![],
+            }),
+        ]
     );
-    // The pending blocks are forgotten, and the body is offered to the pool, which the better
-    // transaction holds. Its signature verifies there, so the body counts as verified though it
-    // is not pooled, and its pair does not come back.
-    node.tick(NOW + 1_000_000);
-    assert!(!node.pool().contains(third_tx.tx_hash()));
-    assert_eq!(node.proven_sender(third_tx.tx_hash()), None);
-    assert_eq!(node.metrics().signatures_verified, 2);
 }
 
 /// A node with `verdict`'s verifier that synced `three_blocks` from a peer without proofs.
@@ -1529,6 +1683,279 @@ fn an_own_proof_is_refused_with_its_reason() {
         Err(OwnProofRefused::Defect(ProofDefect::Rejected))
     );
     assert_eq!(node.storage().authorization_proofs(), vec![]);
+}
+
+#[test]
+fn a_proven_range_is_fetched_as_bodies_and_held_without_authorizations() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    // The proof names both pairs: both are asked for as bodies alone, in one message.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetAuthorizationProofs(blocks[2].hash()),
+            Message::GetBlockTxIds(blocks.iter().map(RelayedBlock::hash).collect()),
+            Message::GetBodies(vec![first_tx.tx_hash(), third_tx.tx_hash()]),
+        ]
+    );
+    for transaction in [&first_tx, &third_tx] {
+        node.handle_message(
+            source,
+            Message::Bodies(BodiesReply {
+                bodies: vec![transaction.body.clone()],
+                not_found: vec![],
+            }),
+            NOW,
+        );
+    }
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 2);
+    assert_eq!(balance(&node, 1), FUNDS - 100 - balance_cost(&first_tx));
+    for transaction in [&first_tx, &third_tx] {
+        let tx_id = transaction.tx_hash();
+        assert_eq!(node.storage().tx(tx_id), None);
+        assert_eq!(
+            node.storage().tx_body(tx_id),
+            Some(transaction.body.clone())
+        );
+        assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+    }
+    // Nothing was discarded: no authorization was held.
+    assert_eq!(node.metrics().authorizations_discarded, 0);
+}
+
+/// What `transaction` cost its sender beyond its transfers: its fee at the test base price.
+fn balance_cost(transaction: &Transaction) -> u128 {
+    let gas = crate::transaction::test_support::one_transfer_gas();
+    u128::from(gas) * (1 + *transaction.body.priority)
+}
+
+#[test]
+fn an_own_proof_discards_the_authorizations_of_its_blocks_on_the_chain() {
+    let (mut node, _, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    for transaction in &txs {
+        assert_eq!(
+            node.storage().tx(transaction.tx_hash()),
+            Some(transaction.clone())
+        );
+    }
+    let proof = proof_of(genesis, &blocks, &[&txs[0], &txs[1]], b"own");
+    assert_eq!(node.add_own_authorization_proof(proof), Ok(()));
+    // Both were verified by their signatures, and the proof now covers their blocks: their
+    // bodies stay, their authorizations go (design §8.8).
+    assert_eq!(node.metrics().authorizations_discarded, 2);
+    for transaction in &txs {
+        let tx_id = transaction.tx_hash();
+        assert_eq!(node.storage().tx(tx_id), None);
+        assert_eq!(
+            node.storage().tx_body(tx_id),
+            Some(transaction.body.clone())
+        );
+        assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+    }
+    // Served as bodies, no longer as transactions.
+    let peer = pool_peer(&mut node, 4);
+    let tx_ids: Vec<_> = txs.iter().map(Transaction::tx_hash).collect();
+    node.handle_message(peer, Message::GetTxs(tx_ids.clone()), NOW);
+    node.handle_message(peer, Message::GetBodies(tx_ids.clone()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![
+            Message::Txs(TxsReply {
+                txs: vec![],
+                not_found: tx_ids,
+            }),
+            Message::Bodies(BodiesReply {
+                bodies: txs
+                    .iter()
+                    .map(|transaction| transaction.body.clone())
+                    .collect(),
+                not_found: vec![],
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_node_that_keeps_authorizations_keeps_them_under_its_proofs() {
+    // A prover's node: the setting off.
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let mut node = funded_node().with_authorization_proofs(
+        Box::new(verifier),
+        AuthorizationProofSettings {
+            discard_proven_authorizations: false,
+            ..AuthorizationProofSettings::DEFAULT
+        },
+    );
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+    bodies_from(&mut node, source, &blocks, &[&first_tx, &third_tx]);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"own");
+    assert_eq!(node.add_own_authorization_proof(proof), Ok(()));
+    assert_eq!(node.metrics().authorizations_discarded, 0);
+    for transaction in [&first_tx, &third_tx] {
+        assert_eq!(
+            node.storage().tx(transaction.tx_hash()),
+            Some(transaction.clone())
+        );
+        assert_eq!(node.storage().proven_by(transaction.tx_hash()), None);
+    }
+}
+
+#[test]
+fn a_block_that_joins_the_chain_under_a_held_proof_has_its_authorizations_discarded() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    // The peer has no proof yet, so both transactions are asked for whole; the end of its
+    // headers has the node ask it for proofs again. The third block's transaction comes first
+    // and is verified by its signature; its block waits for the first.
+    no_more_proofs_from(&mut node, source);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    node.drain_actions();
+    answer(&mut node, source, &third_tx);
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert_eq!(node.tip().hash, genesis);
+    // The proof arrives: no block of its range is on the chain yet, so nothing is discarded.
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(node.metrics().authorizations_discarded, 0);
+    // The first block's transaction is taken on the proof; all three blocks join the chain,
+    // and the third's verified authorization goes as its block joins (E4).
+    answer(&mut node, source, &first_tx);
+    assert_eq!(node.tip().hash, blocks[2].hash());
+    assert_eq!(node.metrics().authorizations_discarded, 1);
+    let tx_id = third_tx.tx_hash();
+    assert_eq!(node.storage().tx(tx_id), None);
+    assert_eq!(node.storage().tx_body(tx_id), Some(third_tx.body.clone()));
+    assert_eq!(node.storage().proven_by(tx_id), Some(genesis));
+}
+
+#[test]
+fn any_node_serves_the_bodies_it_holds_and_ignores_bodies_it_did_not_ask_for() {
+    // A node without a verifier, with a transaction in its pool.
+    let mut node = funded_node();
+    let relay = pool_peer(&mut node, 1);
+    let pooled = crate::transaction::test_support::transaction(1, 0, 2, 2, 100);
+    let unknown = crate::transaction::test_support::transaction(2, 0, 2, 3, 50);
+    node.handle_message(relay, Message::TxAnnounce(vec![pooled.tx_hash()]), NOW);
+    node.handle_message(relay, txs_reply(&[&pooled]), NOW);
+    assert!(node.pool().contains(pooled.tx_hash()));
+    node.drain_actions();
+    node.handle_message(
+        relay,
+        Message::GetBodies(vec![pooled.tx_hash(), unknown.tx_hash()]),
+        NOW,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), relay),
+        vec![Message::Bodies(BodiesReply {
+            bodies: vec![pooled.body.clone()],
+            not_found: vec![unknown.tx_hash()],
+        })]
+    );
+    // A body nobody asked for is dropped: not held, not penalized.
+    node.handle_message(
+        relay,
+        Message::Bodies(BodiesReply {
+            bodies: vec![unknown.body.clone()],
+            not_found: vec![],
+        }),
+        NOW,
+    );
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert!(!node.storage().has_tx(unknown.tx_hash()));
+}
+
+#[test]
+fn a_proof_whose_pair_contradicts_a_body_held_without_its_authorization_is_refused() {
+    let (mut node, calls, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    let own = proof_of(genesis, &blocks, &[&txs[0], &txs[1]], b"own");
+    assert_eq!(node.add_own_authorization_proof(own), Ok(()));
+    let tx_id = txs[0].tx_hash();
+    assert_eq!(node.storage().tx(tx_id), None, "held as its body alone");
+    // A heavier peer serves a fourth block that lists the same transaction, with a proof
+    // naming a stranger as its sender: the held body shows the pair wrong.
+    let fourth = block_on(blocks[2].hash(), &[&txs[0]], 4);
+    connect_with_work(&mut node, 2, true, Work(5));
+    let mut headers: Vec<_> = blocks.iter().map(|block| sealed(block.header)).collect();
+    headers.push(sealed(fourth.header));
+    node.handle_message(PeerId(2), Message::Headers(headers), NOW);
+    let mut stranger = proof_of(
+        blocks[2].hash(),
+        std::slice::from_ref(&fourth),
+        &[&txs[0]],
+        b"proof",
+    );
+    stranger.blocks[0][0].sender = address(9);
+    node.handle_message(PeerId(2), Message::AuthorizationProofs(vec![stranger]), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            PeerId(2),
+            DisconnectReason::InvalidAuthorizationProof {
+                defect: ProofDefect::SenderMismatch,
+            }
+        )]
+    );
+    // Only the own proof reached the verifier.
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(node.metrics().authorization_proofs_verified, 1);
+}
+
+#[test]
+fn a_body_asked_for_again_whole_keeps_its_other_sources() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    // One peer serves the proof and the bodies, and its proof names a stranger for the first
+    // transaction; another announces the first block, so it can serve that transaction too.
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let mut stranger = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    stranger.blocks[0][0].sender = address(9);
+    node.handle_message(source, Message::AuthorizationProofs(vec![stranger]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    let other = pool_peer(&mut node, 3);
+    announce(&mut node, other, &blocks[0]);
+    node.drain_actions();
+    // The body shows the proof wrong: its server goes, and the transaction, now needed whole,
+    // is asked of the other source.
+    answer(&mut node, source, &first_tx);
+    let actions = node.drain_actions();
+    assert_eq!(
+        disconnects(&actions),
+        vec![(
+            source,
+            DisconnectReason::InvalidAuthorizationProof {
+                defect: ProofDefect::SenderMismatch,
+            }
+        )]
+    );
+    let requests: Vec<Message> = messages_to(&actions, other)
+        .into_iter()
+        .filter(|message| matches!(message, Message::GetTxs(_)))
+        .collect();
+    assert_eq!(requests, vec![Message::GetTxs(vec![first_tx.tx_hash()])]);
+    answer(&mut node, other, &first_tx);
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert!(node.storage().has_tx(first_tx.tx_hash()));
 }
 
 #[test]
@@ -1648,6 +2075,119 @@ fn a_switch_onto_a_proven_chain_keeps_its_proof_while_requests_are_held_back() {
         proof_requests(messages_to(&actions, source)),
         vec![Message::GetAuthorizationProofs(blocks[2].hash())]
     );
+}
+
+#[test]
+fn a_block_that_lists_a_body_held_without_its_authorization_does_not_ask_for_it() {
+    let (mut node, _, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    let own = proof_of(genesis, &blocks, &[&txs[0], &txs[1]], b"own");
+    assert_eq!(node.add_own_authorization_proof(own), Ok(()));
+    assert_eq!(
+        node.storage().tx(txs[0].tx_hash()),
+        None,
+        "held as its body alone"
+    );
+    // A competing block at the first height lists the same transaction: it is held, so the
+    // block is stored at once, with nothing asked of its announcer.
+    let fork = block_on(genesis, &[&txs[0]], 50);
+    let announcer = pool_peer(&mut node, 4);
+    let actions = announce(&mut node, announcer, &fork);
+    let requests: Vec<Message> = messages_to(&actions, announcer)
+        .into_iter()
+        .filter(|message| matches!(message, Message::GetTxs(_) | Message::GetBodies(_)))
+        .collect();
+    assert_eq!(requests, vec![]);
+    assert!(node.chain().contains(fork.hash()));
+    assert_eq!(node.tip().hash, blocks[2].hash());
+}
+
+#[test]
+fn an_announced_block_asks_for_what_a_proof_names_as_bodies() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    // The proof comes with a sync's headers; the first block then comes by announcement.
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    let announcer = pool_peer(&mut node, 3);
+    node.drain_actions();
+    let actions = announce(&mut node, announcer, &blocks[0]);
+    let requests: Vec<Message> = messages_to(&actions, announcer)
+        .into_iter()
+        .filter(|message| matches!(message, Message::GetTxs(_) | Message::GetBodies(_)))
+        .collect();
+    assert_eq!(requests, vec![Message::GetBodies(vec![first_tx.tx_hash()])]);
+}
+
+#[test]
+fn a_transaction_a_proof_names_that_its_peer_lacks_whole_is_asked_of_it_as_a_body() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    // Asked for whole before the proof came: the peer first said it had none, and the end of
+    // its headers had the node ask again.
+    no_more_proofs_from(&mut node, source);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    node.drain_actions();
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.drain_actions();
+    // The peer discarded its authorization: it has the body only.
+    node.handle_message(
+        source,
+        Message::Txs(TxsReply {
+            txs: vec![],
+            not_found: vec![first_tx.tx_hash()],
+        }),
+        NOW + 1,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetBodies(vec![first_tx.tx_hash()])]
+    );
+    // Asking the same peer again gives it no more time: the request keeps the deadline it
+    // had, so a peer cannot keep it from its other sources by answering.
+    assert_eq!(
+        node.in_flight[&first_tx.tx_hash()].deadline,
+        NOW + node.config().request_timeout_secs
+    );
+    answer(&mut node, source, &first_tx);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 1);
+    assert_eq!(node.metrics().signatures_verified, 0);
+}
+
+#[test]
+fn a_body_not_found_moves_the_request_to_its_fallback() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    let other = pool_peer(&mut node, 3);
+    announce(&mut node, other, &blocks[0]);
+    node.drain_actions();
+    let not_found = Message::Bodies(BodiesReply {
+        bodies: vec![],
+        not_found: vec![first_tx.tx_hash()],
+    });
+    // From a peer it was not asked of: nothing changes.
+    node.handle_message(other, not_found.clone(), NOW);
+    assert_eq!(messages_to(&node.drain_actions(), other), vec![]);
+    // From the peer asked: the other source is asked, for the body again.
+    node.handle_message(source, not_found, NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), other),
+        vec![Message::GetBodies(vec![first_tx.tx_hash()])]
+    );
+    answer(&mut node, other, &first_tx);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 1);
 }
 
 #[test]
@@ -1785,7 +2325,7 @@ fn a_pair_that_contradicts_a_body_held_for_a_pending_block_disconnects_its_serve
 }
 
 #[test]
-fn a_proven_body_held_for_a_pending_block_is_served_only_once_its_own_signature_verifies() {
+fn a_proven_body_held_for_a_pending_block_is_served_as_a_body_and_never_whole() {
     let (mut node, _) = verifying_node(Ok(()));
     let genesis = node.tip().hash;
     let (blocks, first_tx, ahead_tx) = blocks_with_a_tx_ahead(genesis);
@@ -1794,39 +2334,37 @@ fn a_proven_body_held_for_a_pending_block_is_served_only_once_its_own_signature_
     node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
     node.handle_message(source, Message::Headers(vec![]), NOW);
     node.handle_message(source, tx_ids_reply(&blocks), NOW);
-    // The second block's body comes and the proof authorizes it, its signature unchecked; the
-    // first block's never comes, so the blocks stay pending.
-    node.handle_message(source, txs_reply(&[&ahead_tx]), NOW);
+    // The second block's body comes, alone, and the proof authorizes it; the first block's
+    // never comes, so the blocks stay pending.
+    answer(&mut node, source, &ahead_tx);
     node.drain_actions();
     let tx_id = ahead_tx.tx_hash();
     assert_eq!(node.pending().held_proven_by(tx_id), Some(genesis));
+    assert_eq!(node.pending().held(tx_id), None);
     assert_eq!(node.metrics().signatures_verified, 0);
 
-    // Not served: its signature was never verified (design §2.3).
+    // Not served whole: the node holds no authorization of it (design §2.3, §8.8). Its body
+    // is served, as any body is.
     let peer = pool_peer(&mut node, 2);
     node.handle_message(peer, Message::GetTxs(vec![tx_id]), NOW);
+    node.handle_message(peer, Message::GetBodies(vec![tx_id]), NOW);
     assert_eq!(
         messages_to(&node.drain_actions(), peer),
-        vec![Message::Txs(TxsReply {
-            txs: vec![],
-            not_found: vec![tx_id],
-        })]
+        vec![
+            Message::Txs(TxsReply {
+                txs: vec![],
+                not_found: vec![tx_id],
+            }),
+            Message::Bodies(BodiesReply {
+                bodies: vec![ahead_tx.body.clone()],
+                not_found: vec![],
+            }),
+        ]
     );
 
-    // Announced, the held bytes are placed, their signature verified first. The pool refuses
-    // a transaction ahead of its account's nonce; it stays held, now as verified, and served.
+    // Announced, it is not asked for whole: a pending block lists it, and its body is held.
     node.handle_message(peer, Message::TxAnnounce(vec![tx_id]), NOW);
-    node.drain_actions();
-    assert_eq!(node.metrics().signatures_verified, 1);
-    assert!(!node.pool().contains(tx_id));
-    assert!(node.pending().holds(tx_id));
-    assert_eq!(node.pending().held_proven_by(tx_id), None);
-    node.handle_message(peer, Message::GetTxs(vec![tx_id]), NOW);
-    assert_eq!(
-        messages_to(&node.drain_actions(), peer),
-        vec![Message::Txs(TxsReply {
-            txs: vec![ahead_tx.clone()],
-            not_found: vec![],
-        })]
-    );
+    assert_eq!(messages_to(&node.drain_actions(), peer), vec![]);
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert_eq!(node.pending().held_proven_by(tx_id), Some(genesis));
 }

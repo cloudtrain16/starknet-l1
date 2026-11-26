@@ -222,16 +222,16 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutAuthorizationProof {
                 proof: proof(first_hash, second_hash, id_b, address_b),
             },
-            WriteOp::PutProvenTx {
-                transaction: transaction(1, 0),
+            WriteOp::PutProvenBody {
+                body: transaction(1, 0).body,
                 after: genesis_hash,
             },
-            WriteOp::PutProvenTx {
-                transaction: transaction(2, 0),
+            WriteOp::PutProvenBody {
+                body: transaction(2, 0).body,
                 after: first_hash,
             },
-            WriteOp::PutProvenTx {
-                transaction: transaction(3, 0),
+            WriteOp::PutProvenBody {
+                body: transaction(3, 0).body,
                 after: first_hash,
             },
         ],
@@ -250,6 +250,7 @@ fn writes() -> Vec<Vec<WriteOp>> {
 struct TxContents {
     tx_id: TxHash,
     row: Option<Transaction>,
+    body: Option<TxBody>,
     held: bool,
     blocks_including: Vec<BlockHash>,
     proven_by: Option<BlockHash>,
@@ -268,6 +269,8 @@ struct BlockRows {
 #[derive(Debug, PartialEq, Eq)]
 struct Contents {
     txs: Vec<TxContents>,
+    /// The bodies of the known transactions, read in one go.
+    bodies_read_together: Vec<Option<TxBody>>,
     pool_members: Vec<(TxHash, u64)>,
     blocks: Vec<BlockRows>,
     /// The undo record of every stored block, `None` for a block that has none.
@@ -282,10 +285,12 @@ struct Contents {
 
 fn contents(storage: &impl Storage) -> Contents {
     let known_txs = [transaction(1, 0), transaction(2, 0), transaction(3, 0)];
+    let known_tx_ids: Vec<TxHash> = known_txs.iter().map(Transaction::tx_hash).collect();
+    let bodies_read_together = storage.tx_bodies(&known_tx_ids);
     let mut tx_ids = storage.tx_ids();
     tx_ids.sort();
     // Asked by ID, so a transaction that is no longer stored is looked up too.
-    let txs = known_txs
+    let txs: Vec<TxContents> = known_txs
         .iter()
         .map(|transaction| {
             let tx_id = transaction.tx_hash();
@@ -295,6 +300,7 @@ fn contents(storage: &impl Storage) -> Contents {
             TxContents {
                 tx_id,
                 row: storage.tx(tx_id),
+                body: storage.tx_body(tx_id),
                 held: storage.has_tx(tx_id),
                 blocks_including: blocks,
                 proven_by: storage.proven_by(tx_id),
@@ -331,8 +337,12 @@ fn contents(storage: &impl Storage) -> Contents {
             Some(proof)
         );
     }
+    let one_by_one: Vec<Option<TxBody>> =
+        txs.iter().map(|tx: &TxContents| tx.body.clone()).collect();
+    assert_eq!(bodies_read_together, one_by_one);
     Contents {
         txs,
+        bodies_read_together,
         pool_members,
         blocks,
         block_undos,
@@ -351,6 +361,45 @@ fn contents(storage: &impl Storage) -> Contents {
 
 fn open(directory: &TempDir) -> RedbStorage {
     RedbStorage::open(directory.path().join("chain.redb")).unwrap()
+}
+
+#[test]
+fn a_whole_transaction_an_earlier_build_stored_on_a_proof_becomes_its_body_at_open() {
+    let directory = TempDir::new().unwrap();
+    let (proven, verified) = (transaction(1, 0), transaction(2, 0));
+    let after = BlockHash::from([7; 32]);
+    let mut storage = open(&directory);
+    storage.write(vec![WriteOp::PutTx {
+        transaction: verified.clone(),
+    }]);
+    drop(storage);
+    // What a build before `tx_bodies` wrote for a transaction taken on a proof: the whole
+    // transaction in `txs`, and its mark.
+    {
+        let database = Database::create(directory.path().join("chain.redb")).unwrap();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(TXS)
+            .unwrap()
+            .insert(proven.tx_hash().as_bytes(), proven.encode().as_slice())
+            .unwrap();
+        write
+            .open_table(PROVEN_TXS)
+            .unwrap()
+            .insert(proven.tx_hash().as_bytes(), after.as_bytes())
+            .unwrap();
+        write.commit().unwrap();
+    }
+
+    let storage = open(&directory);
+    assert_eq!(storage.tx(proven.tx_hash()), None);
+    assert_eq!(storage.tx_body(proven.tx_hash()), Some(proven.body.clone()));
+    assert_eq!(storage.proven_by(proven.tx_hash()), Some(after));
+    assert!(storage.has_tx(proven.tx_hash()));
+    // A transaction verified by its signature is left whole.
+    assert_eq!(storage.tx(verified.tx_hash()), Some(verified.clone()));
+    assert_eq!(storage.proven_by(verified.tx_hash()), None);
+    assert!(!storage.has_tx(transaction(3, 0).tx_hash()));
 }
 
 #[test]
@@ -592,6 +641,7 @@ fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_ke
         let transaction = on_disk.database.begin_write().unwrap();
         assert!(transaction.delete_table(AUTHORIZATION_PROOFS).unwrap());
         assert!(transaction.delete_table(PROVEN_TXS).unwrap());
+        assert!(transaction.delete_table(TX_BODIES).unwrap());
         transaction.commit().unwrap();
     }
     let mut reopened = open(&directory);

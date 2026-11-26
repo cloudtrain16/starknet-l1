@@ -78,8 +78,18 @@ fn every_message_round_trips() {
             block_hash: block.hash(),
             seal: block.seal.clone(),
         }),
+        Message::GetBodies(vec![TxHash::from([15; 32]), TxHash::from([16; 32])]),
+        Message::GetBodies(vec![]),
+        Message::Bodies(BodiesReply {
+            bodies: vec![
+                transaction(1, 0, 5, 2, 10).body,
+                transaction(2, 3, 1, 1, 7).body,
+            ],
+            not_found: vec![TxHash::from([17; 32])],
+        }),
+        Message::Bodies(BodiesReply::default()),
     ];
-    let mut kinds_seen = [false; 13];
+    let mut kinds_seen = [false; 15];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -93,7 +103,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 13]);
+    assert_eq!(kinds_seen, [true; 15]);
 }
 
 #[test]
@@ -114,6 +124,8 @@ fn kinds_are_named_in_tag_order() {
             "AuthorizationProofs",
             "Candidate",
             "CandidateSeal",
+            "GetBodies",
+            "Bodies",
         ]
     );
     assert_eq!(
@@ -127,10 +139,10 @@ fn kinds_are_named_in_tag_order() {
 #[test]
 fn unknown_tags_are_rejected() {
     assert_eq!(
-        decode_exact::<Message>(&[13]),
+        decode_exact::<Message>(&[15]),
         Err(DecodeError::UnknownTag {
             type_name: "Message",
-            tag: 13
+            tag: 15
         })
     );
     let mut bytes = vec![Message::GET_HEADERS_TAG];
@@ -217,7 +229,7 @@ fn empty_input_and_truncated_handshake_fail() {
 
 #[test]
 fn list_caps_are_enforced() {
-    let cases: [(u8, &'static str, usize); 6] = [
+    let cases: [(u8, &'static str, usize); 8] = [
         (
             Message::TX_ANNOUNCE_TAG,
             "TxAnnounce",
@@ -240,6 +252,12 @@ fn list_caps_are_enforced() {
             "AuthorizationProofs",
             MAX_AUTHORIZATION_PROOFS_PER_REPLY,
         ),
+        (Message::GET_BODIES_TAG, "GetBodies", MAX_TX_IDS_PER_REQUEST),
+        (
+            Message::BODIES_TAG,
+            "BodiesReply.bodies",
+            MAX_TX_IDS_PER_REQUEST,
+        ),
     ];
     for (tag, what, max) in cases {
         let mut bytes = vec![tag];
@@ -256,6 +274,22 @@ fn list_caps_are_enforced() {
 }
 
 #[test]
+fn a_bodies_reply_s_not_found_list_is_capped() {
+    // An empty list of bodies, then one ID more than the cap.
+    let mut bytes = vec![Message::BODIES_TAG];
+    0u32.encode_to(&mut bytes);
+    (MAX_TX_IDS_PER_REQUEST as u32 + 1).encode_to(&mut bytes);
+    assert_eq!(
+        decode_exact::<Message>(&bytes),
+        Err(DecodeError::LengthOverCap {
+            type_name: "BodiesReply.not_found",
+            len: (MAX_TX_IDS_PER_REQUEST + 1) as u64,
+            cap: MAX_TX_IDS_PER_REQUEST,
+        })
+    );
+}
+
+#[test]
 fn only_payloads_use_the_bulk_channel() {
     assert_eq!(Message::Txs(TxsReply::default()).channel(), Channel::Bulk);
     assert_eq!(
@@ -266,6 +300,10 @@ fn only_payloads_use_the_bulk_channel() {
         Message::AuthorizationProofs(vec![]).channel(),
         Channel::Bulk
     );
+    assert_eq!(
+        Message::Bodies(BodiesReply::default()).channel(),
+        Channel::Bulk
+    );
     for message in [
         Message::Handshake(sample_handshake()),
         Message::TxAnnounce(vec![]),
@@ -274,6 +312,7 @@ fn only_payloads_use_the_bulk_channel() {
         Message::GetBlockTxIds(vec![]),
         Message::GetAuthorizationProofs(BlockHash::from([1; 32])),
         Message::Candidate(header(BlockHash::from([1; 32]), 5)),
+        Message::GetBodies(vec![]),
     ] {
         assert_eq!(message.channel(), Channel::Control, "{}", message.name());
     }

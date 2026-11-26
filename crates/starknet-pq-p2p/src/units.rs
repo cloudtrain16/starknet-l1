@@ -151,6 +151,10 @@ impl ProtocolVersion {
     /// whether its sender is a miner. Version 2 had the seal beside the header and no miner
     /// peers; version 1 had the proof of work in the header, as a nonce.
     pub const V3: Self = Self(3);
+    /// `GetBodies` and `Bodies` (design §8.8): a node asks a peer for bodies alone only where
+    /// the two agreed on this version or a later one, since an earlier peer cannot decode
+    /// the request.
+    pub const V4: Self = Self(4);
 }
 
 impl Encode for ProtocolVersion {

@@ -12,7 +12,8 @@ use std::collections::{BTreeSet, HashMap};
 use crate::block::BlockHeader;
 use crate::hash::{BlockHash, TxHash};
 use crate::seal::Seal;
-use crate::transaction::{Transaction, size_bytes};
+use crate::storage::WriteOp;
+use crate::transaction::{Transaction, TxBody, size_bytes};
 use crate::units::{Height, PeerId, Work};
 
 /// How a block reached the node.
@@ -48,11 +49,51 @@ pub struct PendingBlock {
 
 /// A transaction held for pending blocks alone (design §5.2, `held_for_pending`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeldTx {
-    pub transaction: Transaction,
-    /// The `after` of the authorization proof it was taken on, its own signature never
-    /// verified (design §8.5); `None` when its signature verified.
-    pub proven_by: Option<BlockHash>,
+pub enum HeldTx {
+    /// Its signature verified.
+    Verified(Transaction),
+    /// Taken on the authorization proof keyed by `after`: the body alone, since no signature
+    /// of it was verified and none is kept (design §8.5, §8.8).
+    Proven { body: TxBody, after: BlockHash },
+}
+
+impl HeldTx {
+    pub const fn body(&self) -> &TxBody {
+        match self {
+            Self::Verified(transaction) => &transaction.body,
+            Self::Proven { body, .. } => body,
+        }
+    }
+
+    pub fn tx_hash(&self) -> TxHash {
+        self.body().tx_hash()
+    }
+
+    /// The `after` of the authorization proof it was taken on; `None` when its signature
+    /// verified.
+    pub const fn proven_by(&self) -> Option<BlockHash> {
+        match self {
+            Self::Verified(_) => None,
+            Self::Proven { after, .. } => Some(*after),
+        }
+    }
+
+    /// The bytes it counts for in the held bytes: its encoding, with its authorization if it
+    /// is held with one.
+    fn num_bytes(&self) -> usize {
+        match self {
+            Self::Verified(transaction) => size_bytes(transaction),
+            Self::Proven { body, .. } => body.encoded_len(),
+        }
+    }
+
+    /// The write that puts it in `txs`, as it is held (design §5.3 E3).
+    pub fn into_write(self) -> WriteOp {
+        match self {
+            Self::Verified(transaction) => WriteOp::PutTx { transaction },
+            Self::Proven { body, after } => WriteOp::PutProvenBody { body, after },
+        }
+    }
 }
 
 /// A block taken out of the pending set, with the held transactions no pending block lists any
@@ -184,43 +225,33 @@ impl PendingBlocks {
     /// pool or a stored block ([`Self::unhold`]) or no pending block lists it any more
     /// ([`Self::remove`]). The caller holds only what the tables do not. Returns whether it
     /// is held after the call: `false` when no pending block lists it. A verified copy
-    /// replaces one held on a proof.
+    /// replaces a body held on a proof.
     pub fn hold(&mut self, transaction: Transaction) -> bool {
-        self.hold_authorized_by(transaction, None)
+        self.hold_tx(HeldTx::Verified(transaction))
     }
 
     /// Holds, as [`Self::hold`] does, a body taken on the authorization proof keyed by `after`,
-    /// its own signature not verified (design §8.5). A copy held already stays.
-    pub fn hold_proven(&mut self, transaction: Transaction, after: BlockHash) -> bool {
-        self.hold_authorized_by(transaction, Some(after))
+    /// without an authorization (design §8.5, §8.8). A copy held already stays.
+    pub fn hold_proven(&mut self, body: TxBody, after: BlockHash) -> bool {
+        self.hold_tx(HeldTx::Proven { body, after })
     }
 
-    fn hold_authorized_by(
-        &mut self,
-        transaction: Transaction,
-        proven_by: Option<BlockHash>,
-    ) -> bool {
-        let tx_id = transaction.tx_hash();
+    fn hold_tx(&mut self, to_hold: HeldTx) -> bool {
+        let tx_id = to_hold.tx_hash();
         if !self.listed_by.contains_key(&tx_id) {
             return false;
         }
         match self.held.entry(tx_id) {
             Entry::Vacant(entry) => {
-                self.held_bytes += size_bytes(&transaction);
-                entry.insert(HeldTx {
-                    transaction,
-                    proven_by,
-                });
+                self.held_bytes += to_hold.num_bytes();
+                entry.insert(to_hold);
             }
             Entry::Occupied(mut entry)
-                if proven_by.is_none() && entry.get().proven_by.is_some() =>
+                if to_hold.proven_by().is_none() && entry.get().proven_by().is_some() =>
             {
-                self.held_bytes -= size_bytes(&entry.get().transaction);
-                self.held_bytes += size_bytes(&transaction);
-                entry.insert(HeldTx {
-                    transaction,
-                    proven_by,
-                });
+                self.held_bytes -= entry.get().num_bytes();
+                self.held_bytes += to_hold.num_bytes();
+                entry.insert(to_hold);
             }
             Entry::Occupied(_) => {}
         }
@@ -231,22 +262,32 @@ impl PendingBlocks {
     /// copy unless the transaction entered the pool or a stored block, whose tables hold it
     /// from then on, or is also in `waiting`, from which step 7 of block handling copied it
     /// (design §4.5). [`Self::remove`] calls it for what it releases, whose caller offers each
-    /// to the pool once and drops the ones refused.
+    /// held with its authorization to the pool once and drops the ones refused.
     pub fn unhold(&mut self, tx_id: TxHash) -> Option<HeldTx> {
         let held = self.held.remove(&tx_id)?;
-        self.held_bytes -= size_bytes(&held.transaction);
+        self.held_bytes -= held.num_bytes();
         Some(held)
     }
 
-    /// A transaction held for pending blocks alone.
+    /// A transaction held for pending blocks alone with its authorization, its signature
+    /// verified; `None` for one held as its body alone (design §8.8).
     pub fn held(&self, tx_id: TxHash) -> Option<&Transaction> {
-        self.held.get(&tx_id).map(|held| &held.transaction)
+        match self.held.get(&tx_id)? {
+            HeldTx::Verified(transaction) => Some(transaction),
+            HeldTx::Proven { .. } => None,
+        }
+    }
+
+    /// The body of a transaction held for pending blocks alone, with or without its
+    /// authorization.
+    pub fn held_body(&self, tx_id: TxHash) -> Option<&TxBody> {
+        self.held.get(&tx_id).map(HeldTx::body)
     }
 
     /// The `after` of the authorization proof a held transaction was taken on, if its own
     /// signature was not verified (design §8.5).
     pub fn held_proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
-        self.held.get(&tx_id)?.proven_by
+        self.held.get(&tx_id)?.proven_by()
     }
 
     /// Whether `tx_id` is held for pending blocks alone, in `held`: not whether the node

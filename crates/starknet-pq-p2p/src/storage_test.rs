@@ -198,34 +198,44 @@ fn sample_proof(after: u8, last: u8) -> AuthorizationProof {
 }
 
 #[test]
-fn a_txs_row_records_whether_a_proof_or_its_signature_authorized_it() {
+fn a_txs_row_a_proof_authorized_holds_the_body_alone() {
     let mut storage = MemoryStorage::new();
     let tx = transaction(1, 0, 5, 2, 10);
     let tx_id = tx.tx_hash();
     let after = BlockHash::from([4; 32]);
-    storage.write(vec![WriteOp::PutProvenTx {
-        transaction: tx.clone(),
+    storage.write(vec![WriteOp::PutProvenBody {
+        body: tx.body.clone(),
         after,
     }]);
     assert!(storage.has_tx(tx_id));
-    assert_eq!(storage.tx(tx_id), Some(tx.clone()));
+    assert_eq!(storage.tx(tx_id), None);
+    assert_eq!(storage.tx_body(tx_id), Some(tx.body.clone()));
     assert_eq!(storage.proven_by(tx_id), Some(after));
-    // Its signature verified later: authorized by its signature from then on.
+    assert_eq!(storage.tx_ids(), vec![tx_id]);
+    assert_eq!(storage.num_txs(), 1);
+    // A copy whose signature verified: held with its authorization, by its signature.
     storage.write(vec![WriteOp::PutTx {
         transaction: tx.clone(),
     }]);
+    assert_eq!(storage.tx(tx_id), Some(tx.clone()));
+    assert_eq!(storage.tx_body(tx_id), Some(tx.body.clone()));
     assert_eq!(storage.proven_by(tx_id), None);
-    assert!(storage.has_tx(tx_id));
-    // Deleting the row deletes the mark.
-    storage.write(vec![
-        WriteOp::PutProvenTx {
-            transaction: tx,
-            after,
-        },
-        WriteOp::DeleteTx { tx_id },
-    ]);
+    assert_eq!(storage.num_txs(), 1);
+    // A proof covers its block: the authorization is discarded, the body kept.
+    storage.write(vec![WriteOp::PutProvenBody {
+        body: tx.body.clone(),
+        after,
+    }]);
+    assert_eq!(storage.tx(tx_id), None);
+    assert_eq!(storage.tx_body(tx_id), Some(tx.body.clone()));
+    assert_eq!(storage.proven_by(tx_id), Some(after));
+    assert_eq!(storage.num_txs(), 1);
+    // Deleting the row deletes the body and the mark.
+    storage.write(vec![WriteOp::DeleteTx { tx_id }]);
     assert!(!storage.has_tx(tx_id));
+    assert_eq!(storage.tx_body(tx_id), None);
     assert_eq!(storage.proven_by(tx_id), None);
+    assert_eq!(storage.tx_ids(), vec![]);
 }
 
 #[test]

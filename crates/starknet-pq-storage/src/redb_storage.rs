@@ -23,7 +23,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
-use ledger_core::{AccountRecord, Transaction};
+use ledger_core::{AccountRecord, Transaction, TxBody};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
@@ -61,6 +61,10 @@ const AUTHORIZATION_PROOFS: TableDefinition<HashKey, &[u8]> =
 /// `tx_id` → the `after` of the proof that authorized the `txs` row; no row for one authorized
 /// by its signature (design §8.6). A file written before it gains it empty.
 const PROVEN_TXS: TableDefinition<HashKey, HashKey> = TableDefinition::new("proven_txs");
+/// `tx_id` → the encoded body of a `txs` row without an authorization, which a proof
+/// authorized (design §8.8): `txs` holds the rows with one. A file written before it gains it
+/// empty.
+const TX_BODIES: TableDefinition<HashKey, &[u8]> = TableDefinition::new("tx_bodies");
 
 const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
@@ -171,7 +175,23 @@ impl RedbStorage {
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
             transaction.open_table(AUTHORIZATION_PROOFS)?;
-            transaction.open_table(PROVEN_TXS)?;
+            // A file written before `tx_bodies` kept a transaction a proof authorized whole in
+            // `txs`, with authorization bytes nothing verified. Such a row becomes its body
+            // alone, as a row a proof authorizes now is (design §8.8).
+            {
+                let proven_txs = transaction.open_table(PROVEN_TXS)?;
+                let mut txs = transaction.open_table(TXS)?;
+                let mut tx_bodies = transaction.open_table(TX_BODIES)?;
+                for mark in proven_txs.iter()? {
+                    let tx_id: [u8; 32] = *mark?.0.value();
+                    let Some(row) = txs.remove(&tx_id)? else {
+                        continue;
+                    };
+                    let whole: Transaction = or_abort("txs", decode_exact(row.value()));
+                    drop(row);
+                    tx_bodies.insert(&tx_id, whole.body.encode().as_slice())?;
+                }
+            }
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             let stored = chain_meta
                 .get(FORMAT_VERSION_KEY)?
@@ -211,20 +231,24 @@ impl RedbStorage {
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             let mut authorization_proofs = transaction.open_table(AUTHORIZATION_PROOFS)?;
             let mut proven_txs = transaction.open_table(PROVEN_TXS)?;
+            let mut tx_bodies = transaction.open_table(TX_BODIES)?;
             for op in ops {
                 match op {
                     WriteOp::PutTx { transaction } => {
                         let tx_id = transaction.tx_hash();
                         proven_txs.remove(tx_id.as_bytes())?;
+                        tx_bodies.remove(tx_id.as_bytes())?;
                         txs.insert(tx_id.as_bytes(), transaction.encode().as_slice())?;
                     }
-                    WriteOp::PutProvenTx { transaction, after } => {
-                        let tx_id = transaction.tx_hash();
+                    WriteOp::PutProvenBody { body, after } => {
+                        let tx_id = body.tx_hash();
                         proven_txs.insert(tx_id.as_bytes(), after.as_bytes())?;
-                        txs.insert(tx_id.as_bytes(), transaction.encode().as_slice())?;
+                        txs.remove(tx_id.as_bytes())?;
+                        tx_bodies.insert(tx_id.as_bytes(), body.encode().as_slice())?;
                     }
                     WriteOp::DeleteTx { tx_id } => {
                         txs.remove(tx_id.as_bytes())?;
+                        tx_bodies.remove(tx_id.as_bytes())?;
                         proven_txs.remove(tx_id.as_bytes())?;
                     }
                     WriteOp::PutPoolMember { tx_id, first_seen } => {
@@ -337,13 +361,30 @@ impl RedbStorage {
         Ok(rows)
     }
 
-    fn try_has_row(
-        &self,
-        table: TableDefinition<HashKey, &[u8]>,
-        key: &[u8; 32],
-    ) -> Result<bool, redb::Error> {
-        let table = self.database.begin_read()?.open_table(table)?;
-        Ok(table.get(key)?.is_some())
+    /// The body of each of `tx_ids`, from `txs` or from `tx_bodies`, in one read transaction.
+    fn try_tx_bodies(&self, tx_ids: &[TxHash]) -> Result<Vec<Option<TxBody>>, redb::Error> {
+        let read = self.database.begin_read()?;
+        let (txs, tx_bodies) = (read.open_table(TXS)?, read.open_table(TX_BODIES)?);
+        let mut bodies = Vec::with_capacity(tx_ids.len());
+        for tx_id in tx_ids {
+            let body = match txs.get(tx_id.as_bytes())? {
+                Some(row) => {
+                    let transaction: Transaction = or_abort("txs", decode_exact(row.value()));
+                    Some(transaction.body)
+                }
+                None => tx_bodies
+                    .get(tx_id.as_bytes())?
+                    .map(|row| or_abort("tx_bodies", decode_exact(row.value()))),
+            };
+            bodies.push(body);
+        }
+        Ok(bodies)
+    }
+
+    fn try_has_tx(&self, tx_id: TxHash) -> Result<bool, redb::Error> {
+        let read = self.database.begin_read()?;
+        Ok(read.open_table(TXS)?.get(tx_id.as_bytes())?.is_some()
+            || read.open_table(TX_BODIES)?.get(tx_id.as_bytes())?.is_some())
     }
 
     fn try_headers(&self) -> Result<Vec<(BlockHash, Vec<u8>)>, redb::Error> {
@@ -360,10 +401,12 @@ impl RedbStorage {
     }
 
     fn try_tx_ids(&self) -> Result<Vec<TxHash>, redb::Error> {
-        let table = self.database.begin_read()?.open_table(TXS)?;
+        let read = self.database.begin_read()?;
         let mut tx_ids = Vec::new();
-        for row in table.iter()? {
-            tx_ids.push(TxHash::from(*row?.0.value()));
+        for table in [TXS, TX_BODIES] {
+            for row in read.open_table(table)?.iter()? {
+                tx_ids.push(TxHash::from(*row?.0.value()));
+            }
         }
         Ok(tx_ids)
     }
@@ -436,7 +479,7 @@ impl RedbStorage {
 const fn must_survive_a_crash(op: &WriteOp) -> bool {
     match op {
         WriteOp::PutTx { .. }
-        | WriteOp::PutProvenTx { .. }
+        | WriteOp::PutProvenBody { .. }
         | WriteOp::DeleteTx { .. }
         | WriteOp::PutPoolMember { .. }
         | WriteOp::DeletePoolMember { .. }
@@ -487,7 +530,8 @@ impl Storage for RedbStorage {
             .map(|bytes| or_abort("txs", decode_exact(&bytes)))
     }
 
-    /// One read transaction for all of `tx_ids`.
+    /// One read transaction for all of `tx_ids`. Rows without an authorization are in
+    /// `tx_bodies`, so they read `None` here.
     fn txs(&self, tx_ids: &[TxHash]) -> Vec<Option<Transaction>> {
         or_abort(
             "txs",
@@ -498,8 +542,19 @@ impl Storage for RedbStorage {
         .collect()
     }
 
+    /// One read transaction over both tables.
+    fn tx_body(&self, tx_id: TxHash) -> Option<TxBody> {
+        self.tx_bodies(&[tx_id]).pop().flatten()
+    }
+
+    /// One read transaction for all of `tx_ids`.
+    fn tx_bodies(&self, tx_ids: &[TxHash]) -> Vec<Option<TxBody>> {
+        or_abort("txs and tx_bodies", self.try_tx_bodies(tx_ids))
+    }
+
+    /// One read transaction over both tables.
     fn has_tx(&self, tx_id: TxHash) -> bool {
-        or_abort("txs", self.try_has_row(TXS, tx_id.as_bytes()))
+        or_abort("txs and tx_bodies", self.try_has_tx(tx_id))
     }
 
     fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {

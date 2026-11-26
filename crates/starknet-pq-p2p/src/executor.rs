@@ -161,7 +161,8 @@ impl Executor {
         total
     }
 
-    /// Applies the block after the tip: its transactions in order, then the producer's income.
+    /// Applies the block after the tip: the `bodies` of its transactions in order, then the
+    /// producer's income. Executing reads bodies only: an authorization is checked before.
     /// On success the state is the one after the block, and the returned writes hold every
     /// account row it changed and the block's undo record. On failure the state is unchanged.
     pub fn apply(
@@ -170,7 +171,7 @@ impl Executor {
         rules: &impl ConsensusRules,
         limits: GasLimits,
         header: &BlockHeader,
-        transactions: &[Transaction],
+        bodies: &[TxBody],
     ) -> Result<Vec<WriteOp>, StateFailure> {
         let base_price = u128::from(header.base_price);
         // Every record the block reads, as it was at the tip: read from the cache or from
@@ -179,8 +180,7 @@ impl Executor {
         let mut changes: HashMap<Address, AccountRecord> = HashMap::new();
         let mut gas_sum = 0u128;
         let mut priority_fees = 0u128;
-        for (index, transaction) in transactions.iter().enumerate() {
-            let body = &transaction.body;
+        for (index, body) in bodies.iter().enumerate() {
             let mut sender = self.read(storage, &mut before, &changes, body.sender);
             if body.nonce != sender.nonce {
                 return Err(StateFailure::Nonce {
@@ -238,7 +238,7 @@ impl Executor {
         // The reward and the priority fees are credited after the transactions: the producer
         // cannot spend them in the same block.
         let overflow = StateFailure::Overflow {
-            index: transactions.len(),
+            index: bodies.len(),
         };
         let income = priority_fees
             .checked_add(rules.block_reward(header))

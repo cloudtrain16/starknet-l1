@@ -404,6 +404,11 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Authorization proofs dropped by a reorg, a body of another sender, or abandoned headers.",
         node.authorization_proofs_dropped,
     );
+    out.counter(
+        "spq_authorizations_discarded_total",
+        "Authorizations of transactions of proven blocks discarded, their bodies kept.",
+        node.authorizations_discarded,
+    );
     out.open(
         "spq_blocks_invalid_total",
         "counter",

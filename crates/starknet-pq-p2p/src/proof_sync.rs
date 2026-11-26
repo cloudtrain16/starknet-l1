@@ -13,11 +13,11 @@ use crate::authorization_proof::{
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::merkle::tx_list_root;
-use crate::message::Message;
+use crate::message::{BodiesReply, Message};
 use crate::node::{DisconnectReason, Node};
 use crate::rules::ConsensusRules;
 use crate::storage::{Storage, StoredHeader, WriteOp};
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, TxBody};
 use crate::units::{Height, PeerId};
 
 /// One proof of the node's chain of proofs: its range, the height of its last block, and the
@@ -60,6 +60,10 @@ pub(crate) struct ProofSync {
     /// proofs moved back, and every peer is asked again from there once the event is handled.
     dropped_since_asked: bool,
 }
+
+/// The most rows one write rewrites when a proof arrives for blocks already on the chain
+/// (design §8.8).
+const MAX_DISCARDS_PER_WRITE: usize = 1_024;
 
 /// A proof request whose reply has not arrived.
 struct OpenProofRequest {
@@ -193,9 +197,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The sender of the body the node holds of each of `proof`'s pairs, in pair order: from
-    /// `txs`, read in one go since a range has up to thousands of pairs, from the transactions
-    /// held for pending blocks, or from `waiting`.
-    /// `None` for a pair whose body the node does not hold.
+    /// `txs`, with or without its authorization (design §8.8), read in one go since a range has
+    /// up to thousands of pairs, from the transactions held for pending blocks, or from
+    /// `waiting`. `None` for a pair whose body the node does not hold.
     fn held_senders(&self, proof: &AuthorizationProof) -> Vec<Option<Address>> {
         let tx_ids: Vec<TxHash> = proof
             .blocks
@@ -204,13 +208,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .map(|pair| pair.tx_id)
             .collect();
         self.storage
-            .txs(&tx_ids)
+            .tx_bodies(&tx_ids)
             .into_iter()
             .zip(&tx_ids)
             .map(|(stored, tx_id)| {
                 stored
-                    .map(|transaction| transaction.body.sender)
-                    .or_else(|| self.pending.held(*tx_id).map(|held| held.body.sender))
+                    .map(|body| body.sender)
+                    .or_else(|| self.pending.held_body(*tx_id).map(|held| held.sender))
                     .or_else(|| {
                         self.waiting
                             .get(*tx_id)
@@ -623,8 +627,97 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             source: server,
         });
         self.metrics.authorization_proofs_verified += 1;
+        // A node that discards authorizations (design §8.8): the range's blocks already on the
+        // current chain keep their bodies only, the others when they join it (E4). A prover's
+        // node keeps them.
+        let discards = self.discard_range_authorizations(proof.after, proof.last);
         self.storage
             .write(vec![WriteOp::PutAuthorizationProof { proof }]);
+        // In writes of bounded size: a range holds up to thousands of transactions. A write
+        // that does not happen leaves authorizations the node could have discarded, no more.
+        for chunk in discards.chunks(MAX_DISCARDS_PER_WRITE) {
+            self.storage.write(chunk.to_vec());
+        }
+    }
+
+    /// Design §8.8 for the blocks of the range `(after, last)` on the current chain: the writes
+    /// that replace each of their transactions held with its authorization by its body.
+    fn discard_range_authorizations(&mut self, after: BlockHash, last: BlockHash) -> Vec<WriteOp> {
+        let mut ops = Vec::new();
+        if !self.discards_proven_authorizations() {
+            return ops;
+        }
+        let synced = self.synced_headers();
+        let mut tx_ids = Vec::new();
+        let mut block_hash = last;
+        while block_hash != after {
+            let Some(view) = self.known_header(&synced, block_hash) else {
+                break;
+            };
+            if self.chain.is_on_main_chain(block_hash) {
+                tx_ids.extend(self.storage.block_txs(block_hash).unwrap_or_default());
+            }
+            block_hash = view.header.parent_hash;
+        }
+        ops.extend(self.discards(&tx_ids, after));
+        ops
+    }
+
+    /// Design §8.8, E4: the writes that replace the transactions of `block_hash`, at `height`
+    /// on the current chain, held with their authorization by their bodies, if a held proof's
+    /// range holds the block.
+    pub(crate) fn discard_proven_authorizations(
+        &mut self,
+        block_hash: BlockHash,
+        height: Height,
+        bodies: &[TxBody],
+    ) -> Vec<WriteOp> {
+        if !self.discards_proven_authorizations() {
+            return Vec::new();
+        }
+        // The cheap tests first, since this runs for every block that joins the chain: no
+        // proof reaches the block's height, or none of its transactions is held with an
+        // authorization (the usual case, where they came as bodies). Only then is the proof's
+        // range walked.
+        let reaches_height = self
+            .proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.links.iter().any(|link| link.last_height >= height));
+        if !reaches_height {
+            return Vec::new();
+        }
+        let tx_ids: Vec<TxHash> = bodies.iter().map(TxBody::tx_hash).collect();
+        if self.storage.txs(&tx_ids).iter().all(Option::is_none) {
+            return Vec::new();
+        }
+        let Some(index) = self.link_holding(block_hash, height) else {
+            return Vec::new();
+        };
+        let after = self.proofs.as_ref().expect("a link is held").links[index].after;
+        self.discards(&tx_ids, after)
+    }
+
+    pub(crate) fn discards_proven_authorizations(&self) -> bool {
+        self.proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.settings.discard_proven_authorizations)
+    }
+
+    /// `PutProvenBody` for each of `tx_ids` held with its authorization, counted. The rows are
+    /// read in one go: a range spans up to a thousand blocks.
+    fn discards(&mut self, tx_ids: &[TxHash], after: BlockHash) -> Vec<WriteOp> {
+        let ops: Vec<WriteOp> = self
+            .storage
+            .txs(tx_ids)
+            .into_iter()
+            .flatten()
+            .map(|transaction| WriteOp::PutProvenBody {
+                body: transaction.body,
+                after,
+            })
+            .collect();
+        self.metrics.authorizations_discarded += ops.len() as u64;
+        ops
     }
 
     /// Where the node's chain of proofs ends: the `last` of its last proof and that block's
@@ -689,26 +782,123 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.proofs.as_ref()?.proven_senders.get(&tx_id).copied()
     }
 
-    /// Design §4.4 step 3, a body whose sender is the proven one: held for the pending blocks
-    /// that list it, authorized by the proof keyed by `after`, and never pooled.
-    pub(crate) fn accept_proven(&mut self, transaction: Transaction, after: BlockHash, now: u64) {
-        let tx_id = transaction.tx_hash();
+    /// Design §4.4 step 3, a body whose sender is the proven one: held without an
+    /// authorization for the pending blocks that list it, authorized by the proof keyed by
+    /// `after`, and never pooled (design §8.8).
+    pub(crate) fn accept_proven(&mut self, body: TxBody, after: BlockHash, now: u64) {
+        let tx_id = body.tx_hash();
         if let Some(proofs) = self.proofs.as_mut() {
             proofs.proven_senders.remove(&tx_id);
         }
         self.metrics.txs_authorized_by_proof += 1;
-        // In memory with its blocks, as a verified one is: it reaches `txs` with them (E3).
-        self.pending.hold_proven(transaction, after);
+        // In memory with its blocks, as a verified one is: it reaches `txs` with them (E3),
+        // as its body alone.
+        self.pending.hold_proven(body, after);
         for block_hash in self.pending.tx_arrived(tx_id) {
             self.try_validate(block_hash, now);
         }
         self.resume_deferred_proof_requests();
     }
 
-    /// A transaction held with a proof's authorization alone, its own signature never
-    /// verified, that no pending block lists and no block of the current chain includes: a
-    /// body of it whose signature verifies is still wanted, to replace that copy and pool it
-    /// (design §8.5).
+    /// Whether `tx_id` is asked for as a body without its authorization (design §8.8): a
+    /// verified proof names its pair, a pending block lists it, and the node keeps no
+    /// authorization of proven transactions. A prover's node does keep them, so it asks for
+    /// the whole transaction and verifies its signature. The peer asked must also take such
+    /// requests ([`Self::takes_body_requests`]).
+    pub(crate) fn wants_body_only(&self, tx_id: TxHash) -> bool {
+        self.discards_proven_authorizations()
+            && self.proven_sender(tx_id).is_some()
+            && self.pending.lists(tx_id)
+    }
+
+    /// Design §8.8, serving `GetBodies`: the body of every requested transaction the node
+    /// holds, with or without its authorization, in `txs`, held for pending blocks, or in
+    /// `waiting`. Any node serves bodies: a body is public, and the requester checks it by its
+    /// hash.
+    pub(crate) fn on_get_bodies(&mut self, peer: PeerId, tx_ids: &[TxHash]) {
+        let mut reply = BodiesReply::default();
+        for tx_id in tx_ids {
+            match self.held_body(*tx_id) {
+                Some(body) => reply.bodies.push(body),
+                None => reply.not_found.push(*tx_id),
+            }
+        }
+        self.send(peer, Message::Bodies(reply));
+    }
+
+    /// Design §8.8, a `Bodies` reply. A peer that served a proof of other pairs is disconnected
+    /// once the whole reply is handled, as for `Txs` (design §8.4 step 4).
+    pub(crate) fn on_bodies(&mut self, peer: PeerId, reply: BodiesReply, now: u64) {
+        let mut proof_servers = Vec::new();
+        for body in reply.bodies {
+            proof_servers.extend(self.on_body_received(peer, body, now));
+        }
+        for tx_id in reply.not_found {
+            if self
+                .in_flight
+                .get(&tx_id)
+                .is_some_and(|request| request.asked == peer && request.body_only)
+            {
+                self.retry_from_fallback(tx_id, now);
+            }
+        }
+        for server in proof_servers {
+            self.disconnect_proof_server(server, now);
+        }
+    }
+
+    /// Design §8.8, one body asked for without its authorization. Its hash is its ID, so it is
+    /// the body asked for. Naming the proven sender, it is held for its pending blocks (4.4
+    /// step 3); naming another, the proof is of other pairs and goes (E12). Once no proof names
+    /// it, its signature is needed, and it is asked for again with `GetTxs`. Returns the peer
+    /// that served a proof of other pairs, which the caller disconnects.
+    fn on_body_received(&mut self, peer: PeerId, body: TxBody, now: u64) -> Option<PeerId> {
+        let tx_id = body.tx_hash();
+        if !self
+            .in_flight
+            .get(&tx_id)
+            .is_some_and(|request| request.asked == peer && request.body_only)
+        {
+            return None;
+        }
+        self.known(peer, tx_id.0);
+        let mut proof_server = None;
+        if let Some((proven_sender, after)) = self.proven_sender(tx_id)
+            && body.sender != proven_sender
+        {
+            proof_server = self.drop_mismatched_proof(after);
+        }
+        if !self.is_body_includable(&body) {
+            self.in_flight.remove(&tx_id);
+            self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
+            return proof_server;
+        }
+        if self.holds_usable_copy(tx_id) || !self.pending.lists(tx_id) {
+            self.in_flight.remove(&tx_id);
+            return proof_server;
+        }
+        match self.proven_sender(tx_id) {
+            Some((_, after)) => {
+                self.in_flight.remove(&tx_id);
+                self.accept_proven(body, after, now);
+            }
+            // No proof names it any more: its signature is needed. The same request asks for it
+            // whole, of this peer first, and keeps the other sources as its fallbacks.
+            None => {
+                if let Some(request) = self.in_flight.get_mut(&tx_id) {
+                    // The deadline stays: a peer cannot keep a request from its fallbacks by
+                    // answering.
+                    request.body_only = false;
+                    self.send(peer, Message::GetTxs(vec![tx_id]));
+                }
+            }
+        }
+        proof_server
+    }
+
+    /// A transaction a proof authorized, held as its body alone, that no pending block lists and
+    /// no block of the current chain includes: a copy of it whose signature verifies is still
+    /// wanted, to replace that row and pool it (design §8.5, §8.8).
     pub(crate) fn awaits_signature(&self, tx_id: TxHash) -> bool {
         self.storage.proven_by(tx_id).is_some()
             && !self.pending.lists(tx_id)
@@ -894,31 +1084,30 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         block_hash: BlockHash,
         height: Height,
     ) -> Vec<WriteOp> {
-        let Some(proofs) = self.proofs.as_ref() else {
-            return Vec::new();
-        };
-        let Some(index) = proofs
+        match self.link_holding(block_hash, height) {
+            Some(index) => self.drop_proofs_from(index),
+            None => Vec::new(),
+        }
+    }
+
+    /// The index in the chain of proofs of the proof whose range holds `block_hash`, at
+    /// `height`. Ranges chain from genesis, so only the first proof whose range reaches
+    /// `height` can hold it; it does if walking back from its last block, through stored,
+    /// pending and synced headers, reaches `block_hash`.
+    fn link_holding(&self, block_hash: BlockHash, height: Height) -> Option<usize> {
+        let proofs = self.proofs.as_ref()?;
+        let index = proofs
             .links
             .iter()
-            .position(|link| link.last_height >= height)
-        else {
-            return Vec::new();
-        };
+            .position(|link| link.last_height >= height)?;
         let synced = self.synced_headers();
         let mut current = proofs.links[index].last;
-        let holds = loop {
-            let Some(view) = self.known_header(&synced, current) else {
-                break false;
-            };
+        loop {
+            let view = self.known_header(&synced, current)?;
             if view.height <= height {
-                break current == block_hash;
+                return (current == block_hash).then_some(index);
             }
             current = view.header.parent_hash;
-        };
-        if holds {
-            self.drop_proofs_from(index)
-        } else {
-            Vec::new()
         }
     }
 

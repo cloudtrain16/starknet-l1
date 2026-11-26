@@ -5,8 +5,9 @@
 //! it holds, not to which signature bytes were relayed.
 
 pub use ledger_core::{
-    Amount, MAX_TRANSACTION_BYTES, Nonce, SignatureScheme, Transaction, Transfer, Transfers,
-    TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
+    Amount, MAX_TRANSACTION_BYTES, MAX_TX_BODY_BYTES, Nonce, SignatureScheme, Transaction,
+    Transfer, Transfers, TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas,
+    tx_min_gas,
 };
 
 use crate::hash::{AuthorizationDigest, DomainTag, ledger_hash};

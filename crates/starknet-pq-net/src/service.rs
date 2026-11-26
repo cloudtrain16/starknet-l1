@@ -328,7 +328,8 @@ impl NodeHandle {
     }
 
     /// A stored block's transactions, in block order, each with the authorization the node
-    /// holds; `None` for a block not stored, or one whose transactions are not all held.
+    /// holds; `None` for a block not stored, or one whose transactions are not all held with
+    /// their authorization (a proof covers it, and the node discarded them: design §8.8).
     pub async fn block_transactions(
         &self,
         block_hash: BlockHash,

@@ -77,7 +77,12 @@ pub async fn run(
     let mut extras = RunExtras {
         proofs: Some(ProofVerification {
             verifier: Box::new(verifier),
-            settings: AuthorizationProofSettings::DEFAULT,
+            settings: AuthorizationProofSettings {
+                // A prover keeps the authorizations of what it proved, to prove it again after
+                // a reorg drops the proof (design §8.8); a syncing node discards them.
+                discard_proven_authorizations: config.mode == Mode::Sync,
+                ..AuthorizationProofSettings::DEFAULT
+            },
         }),
         ..RunExtras::default()
     };

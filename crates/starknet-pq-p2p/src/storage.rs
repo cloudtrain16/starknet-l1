@@ -19,7 +19,7 @@ use crate::authorization_proof::AuthorizationProof;
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::seal::Seal;
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, TxBody};
 use crate::units::{Height, Work};
 
 /// What is known about a stored block's validity (design §5.1, `headers.status`).
@@ -63,14 +63,16 @@ pub struct BlockUndo {
 /// One write to the tables. A [`Storage::write`] applies its operations in order, atomically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
-    /// `txs[transaction.tx_hash()] = transaction`: a transaction whose signature verified.
+    /// `txs[transaction.tx_hash()] = transaction`: a transaction whose signature verified. It
+    /// replaces a row without an authorization.
     PutTx {
         transaction: Transaction,
     },
-    /// `txs[transaction.tx_hash()] = transaction`, authorized by the proof keyed by `after`
-    /// (design §8.6): its signature was not verified.
-    PutProvenTx {
-        transaction: Transaction,
+    /// `txs[body.tx_hash()] = body`, without an authorization, authorized by the proof keyed by
+    /// `after` (design §8.6, §8.8). It replaces a row with an authorization, which is then
+    /// discarded.
+    PutProvenBody {
+        body: TxBody,
         after: BlockHash,
     },
     DeleteTx {
@@ -144,21 +146,34 @@ pub trait Storage {
     /// Applies `ops` in order as one atomic write.
     fn write(&mut self, ops: Vec<WriteOp>);
 
+    /// The transaction with its authorization; `None` for no row, or a row whose authorization
+    /// a proof replaced (design §8.8).
     fn tx(&self, tx_id: TxHash) -> Option<Transaction>;
 
     /// [`Self::tx`] of each of `tx_ids`, in their order, for a caller that reads many at once:
-    /// an implementation on disk reads them in one go.
+    /// an implementation on disk reads them in one go. A row without an authorization reads
+    /// `None`, as from [`Self::tx`].
     fn txs(&self, tx_ids: &[TxHash]) -> Vec<Option<Transaction>> {
         tx_ids.iter().map(|tx_id| self.tx(*tx_id)).collect()
     }
 
-    /// Whether `txs` holds the transaction: the verdict that it is authorized (design §4.0),
-    /// by its signature or by a proof. An invalid verdict is kept in memory instead, keyed by
-    /// the transaction hash and the hash of the authorization bytes that failed.
+    /// The transaction's body, with or without its authorization; `None` for no row.
+    fn tx_body(&self, tx_id: TxHash) -> Option<TxBody>;
+
+    /// [`Self::tx_body`] of each of `tx_ids`, in their order: an implementation on disk reads
+    /// them in one go.
+    fn tx_bodies(&self, tx_ids: &[TxHash]) -> Vec<Option<TxBody>> {
+        tx_ids.iter().map(|tx_id| self.tx_body(*tx_id)).collect()
+    }
+
+    /// Whether `txs` holds the transaction, with or without its authorization: the verdict
+    /// that it is authorized (design §4.0), by its signature or by a proof. An invalid verdict
+    /// is kept in memory instead, keyed by the transaction hash and the hash of the
+    /// authorization bytes that failed.
     fn has_tx(&self, tx_id: TxHash) -> bool;
 
-    /// The `after` of the proof that authorized the `txs` row of `tx_id`; `None` for a row
-    /// authorized by its signature, or no row (design §8.6).
+    /// The `after` of the proof that authorized the `txs` row of `tx_id`, which holds no
+    /// authorization; `None` for a row authorized by its signature, or no row (design §8.6).
     fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash>;
 
     /// Every `pool_members` entry with its `first_seen`.
@@ -206,7 +221,10 @@ pub trait Storage {
 /// The tables in process memory. Lost on exit.
 #[derive(Debug, Default)]
 pub struct MemoryStorage {
+    /// The `txs` rows with their authorization.
     txs: HashMap<TxHash, Transaction>,
+    /// The `txs` rows without one: bodies a proof authorized (design §8.8).
+    tx_bodies: HashMap<TxHash, TxBody>,
     /// `tx_id` → the `after` of the proof that authorized it; absent for a row authorized by
     /// its signature.
     proven_txs: HashMap<TxHash, BlockHash>,
@@ -228,9 +246,9 @@ impl MemoryStorage {
         Self::default()
     }
 
-    /// Number of rows in `txs`.
+    /// Number of rows in `txs`, with or without an authorization.
     pub fn num_txs(&self) -> usize {
-        self.txs.len()
+        self.txs.len() + self.tx_bodies.len()
     }
 
     /// Number of rows in `accounts`.
@@ -251,15 +269,18 @@ impl Storage for MemoryStorage {
                 WriteOp::PutTx { transaction } => {
                     let tx_id = transaction.tx_hash();
                     self.proven_txs.remove(&tx_id);
+                    self.tx_bodies.remove(&tx_id);
                     self.txs.insert(tx_id, transaction);
                 }
-                WriteOp::PutProvenTx { transaction, after } => {
-                    let tx_id = transaction.tx_hash();
+                WriteOp::PutProvenBody { body, after } => {
+                    let tx_id = body.tx_hash();
                     self.proven_txs.insert(tx_id, after);
-                    self.txs.insert(tx_id, transaction);
+                    self.txs.remove(&tx_id);
+                    self.tx_bodies.insert(tx_id, body);
                 }
                 WriteOp::DeleteTx { tx_id } => {
                     self.txs.remove(&tx_id);
+                    self.tx_bodies.remove(&tx_id);
                     self.proven_txs.remove(&tx_id);
                 }
                 WriteOp::PutPoolMember { tx_id, first_seen } => {
@@ -326,8 +347,15 @@ impl Storage for MemoryStorage {
         self.txs.get(&tx_id).cloned()
     }
 
+    fn tx_body(&self, tx_id: TxHash) -> Option<TxBody> {
+        self.txs
+            .get(&tx_id)
+            .map(|transaction| transaction.body.clone())
+            .or_else(|| self.tx_bodies.get(&tx_id).cloned())
+    }
+
     fn has_tx(&self, tx_id: TxHash) -> bool {
-        self.txs.contains_key(&tx_id)
+        self.txs.contains_key(&tx_id) || self.tx_bodies.contains_key(&tx_id)
     }
 
     fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
@@ -342,7 +370,11 @@ impl Storage for MemoryStorage {
     }
 
     fn tx_ids(&self) -> Vec<TxHash> {
-        self.txs.keys().copied().collect()
+        self.txs
+            .keys()
+            .chain(self.tx_bodies.keys())
+            .copied()
+            .collect()
     }
 
     fn header(&self, block_hash: BlockHash) -> Option<StoredHeader> {

@@ -76,7 +76,7 @@ fn ip(id: u64) -> IpAddr {
 
 fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
-        version: ProtocolVersion::V3,
+        version: ProtocolVersion::V4,
         network: node.config().network,
         relay_txs,
         seals_candidates: false,
@@ -1157,6 +1157,22 @@ fn consecutive_announcements_and_requests_to_a_peer_join_up_to_their_limits_in_o
         ]
     );
 
+    // Body requests join among themselves in the same way, and not with transaction requests.
+    for tx_id in &tx_ids[..33] {
+        node.send(first, Message::GetBodies(vec![*tx_id]));
+    }
+    node.send(first, Message::GetTxs(vec![tx_ids[33]]));
+    node.send(first, Message::GetBodies(vec![tx_ids[34]]));
+    assert_eq!(
+        messages_to(&node.drain_actions(), first),
+        vec![
+            Message::GetBodies(tx_ids[..MAX_TX_IDS_PER_REQUEST].to_vec()),
+            Message::GetBodies(vec![tx_ids[32]]),
+            Message::GetTxs(vec![tx_ids[33]]),
+            Message::GetBodies(vec![tx_ids[34]]),
+        ]
+    );
+
     // Draining ends every join: an announcement after it starts a message of its own, even
     // where the drained one stood first.
     node.send(first, Message::TxAnnounce(vec![tx_ids[36]]));
@@ -1446,6 +1462,10 @@ impl Storage for CountingStorage {
     fn tx(&self, tx_id: TxHash) -> Option<Transaction> {
         self.count_tx_read();
         self.inner.tx(tx_id)
+    }
+    fn tx_body(&self, tx_id: TxHash) -> Option<TxBody> {
+        self.count_tx_read();
+        self.inner.tx_body(tx_id)
     }
     fn has_tx(&self, tx_id: TxHash) -> bool {
         self.count_tx_read();
@@ -3941,6 +3961,9 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn tx(&self, tx_id: TxHash) -> Option<Transaction> {
             self.inner.tx(tx_id)
+        }
+        fn tx_body(&self, tx_id: TxHash) -> Option<TxBody> {
+            self.inner.tx_body(tx_id)
         }
         fn has_tx(&self, tx_id: TxHash) -> bool {
             self.inner.has_tx(tx_id)

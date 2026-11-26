@@ -69,7 +69,11 @@ fn apply(
     header: &BlockHeader,
     transactions: &[Transaction],
 ) -> Result<Vec<WriteOp>, StateFailure> {
-    executor.apply(storage, &rules(), LIMITS, header, transactions)
+    let bodies: Vec<TxBody> = transactions
+        .iter()
+        .map(|transaction| transaction.body.clone())
+        .collect();
+    executor.apply(storage, &rules(), LIMITS, header, &bodies)
 }
 
 #[test]
@@ -397,7 +401,7 @@ fn the_gas_rule_is_checked_against_the_state() {
             &rules(),
             tight,
             &header,
-            std::slice::from_ref(&tx)
+            std::slice::from_ref(&tx.body)
         ),
         Err(StateFailure::GasAboveMax { index: 0 })
     );
@@ -407,7 +411,7 @@ fn the_gas_rule_is_checked_against_the_state() {
         ..LIMITS
     };
     assert_eq!(
-        executor.apply(&storage, &rules(), small_block, &header, &[tx]),
+        executor.apply(&storage, &rules(), small_block, &header, &[tx.body]),
         Err(StateFailure::GasAboveLimit)
     );
     assert_eq!(balance(&executor, &storage, 1), FUNDS);
