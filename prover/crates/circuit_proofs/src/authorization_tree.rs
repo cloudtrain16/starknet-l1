@@ -174,6 +174,16 @@ pub(crate) fn root_output(tx_senders: &[TxSender], hashes: &TreeHashes) -> Diges
     }
 }
 
+/// The output of the proof that combines two proofs of the tree's fold circuit, each a root
+/// proof or itself a combined proof, with outputs `left` and `right`: the fold of the two.
+pub(crate) fn combined_output(left: &Digest, right: &Digest, hashes: &TreeHashes) -> Digest {
+    let node = |output: &Digest| NodeOutput {
+        circuit_hash: hashes.fold_circuit_hash,
+        output: output.0,
+    };
+    Digest(fold_output(&node(left), &node(right)))
+}
+
 #[cfg(test)]
 #[path = "authorization_tree_test.rs"]
 mod authorization_tree_test;

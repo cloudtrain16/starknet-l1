@@ -113,6 +113,28 @@ pub(crate) enum BackendError {
     Rejected,
 }
 
+/// `proof_bytes` as exactly one proof of the circuit with `preprocessed_column_log_sizes`,
+/// proven under `pcs_config`. Nothing is verified.
+pub(crate) fn deserialize_proof(
+    proof_bytes: &[u8],
+    preprocessed_column_log_sizes: &OrderedHashMap<PreProcessedColumnId, u32>,
+    pcs_config: PcsConfig,
+) -> Result<Proof<QM31>, BackendError> {
+    let proof_config = circuit_verifier_proof_config(preprocessed_column_log_sizes, &pcs_config);
+    let mut remaining = proof_bytes;
+    let proof = deserialize_proof_with_config(&mut remaining, &proof_config)
+        .map_err(|_| BackendError::Malformed)?;
+    if !remaining.is_empty() {
+        return Err(BackendError::Malformed);
+    }
+    Ok(proof)
+}
+
+/// A node's public output as the fold reads it.
+pub(crate) fn output_value(output_digest: &Digest) -> HashValue<QM31> {
+    HashValue::from(Blake2sHash(*output_digest.as_bytes()))
+}
+
 /// Verifies `proof_bytes` as one proof of the circuit with `preprocessed_column_log_sizes`,
 /// proven under `pcs_config`, whose preprocessed trace commits to `preprocessed_root` and whose
 /// public output is `output_digest`.
@@ -123,13 +145,7 @@ pub(crate) fn verify_serialized(
     preprocessed_root: Blake2sHash,
     output_digest: &Digest,
 ) -> Result<(), BackendError> {
-    let proof_config = circuit_verifier_proof_config(preprocessed_column_log_sizes, &pcs_config);
-    let mut remaining = proof_bytes;
-    let proof = deserialize_proof_with_config(&mut remaining, &proof_config)
-        .map_err(|_| BackendError::Malformed)?;
-    if !remaining.is_empty() {
-        return Err(BackendError::Malformed);
-    }
+    let proof = deserialize_proof(proof_bytes, preprocessed_column_log_sizes, pcs_config)?;
     verify_circuit(
         CircuitConfig {
             config: pcs_config,

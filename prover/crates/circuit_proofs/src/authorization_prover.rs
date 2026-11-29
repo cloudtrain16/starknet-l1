@@ -5,12 +5,15 @@
 use core::fmt;
 
 use circuit_prover::prover::{BaseColumnPool, SimdBackend};
-use ledger_core::{AuthorizationError, SignatureScheme, Transaction};
+use ledger_core::{AuthorizationError, Digest, SignatureScheme, Transaction};
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
 use crate::authorization_tree::TreeBuilder;
 use crate::proof_config::AuthorizationProofConfig;
-use crate::stwo_backend::{ProvenNode, fold_with_witness, prove_padded, serialize_proof};
+use crate::stwo_backend::{
+    BackendError, ProvenNode, deserialize_proof, fold_with_witness, output_value, prove_padded,
+    serialize_proof, verify_serialized,
+};
 use crate::tree_circuits::{SetupError, TreeCircuits, TreeKeys};
 
 /// Why no authorization proof was made.
@@ -31,6 +34,27 @@ pub enum ProveError {
     /// A circuit did not hold, or the proving backend failed, on a true statement: a fault of
     /// this crate or of the backend.
     ProvingFailed,
+    /// A proof given to combine is not exactly one proof in the tree's layout.
+    MalformedProof { side: CombinedSide },
+    /// A proof given to combine is not a proof of the tree's fold circuit with the output
+    /// given for it.
+    RejectedProof { side: CombinedSide },
+}
+
+/// One of the two proofs [`AuthorizationProver::combine`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombinedSide {
+    Left,
+    Right,
+}
+
+impl CombinedSide {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
 }
 
 impl fmt::Display for ProveError {
@@ -47,6 +71,14 @@ impl fmt::Display for ProveError {
                 "transaction {tx_index} is not authorized: {error}"
             ),
             Self::ProvingFailed => write!(formatter, "the proving backend failed"),
+            Self::MalformedProof { side } => {
+                write!(formatter, "the {} proof is malformed", side.name())
+            }
+            Self::RejectedProof { side } => write!(
+                formatter,
+                "the {} proof does not have the output given for it",
+                side.name()
+            ),
         }
     }
 }
@@ -117,6 +149,66 @@ impl AuthorizationProver {
         }
     }
 
+    /// Combines two proofs into one of the same size: the proof with output `left_output`,
+    /// then the one with output `right_output`. Each is a proof of a list
+    /// ([`Self::prove`]) or itself a combined proof, so a chain of lists is proven by one
+    /// proof, extended one list at a time. The result's output is
+    /// [`crate::AuthorizationVerifier::combined_output`] of the two, and it attests what both
+    /// attest: every transaction of every list under them is authorized by its sender.
+    ///
+    /// Each proof is verified first, so one that is not what it is said to be is reported,
+    /// with its side, and not as a failed proof. Then one fold is proven, at the config's
+    /// trace size: the cost of one fold of a list's tree, whatever the proofs cover.
+    ///
+    /// # Errors
+    ///
+    /// [`ProveError::MalformedProof`] for bytes that are not one proof in the tree's layout;
+    /// [`ProveError::RejectedProof`] for a proof that the fold circuit's verifier rejects for
+    /// the output given; [`ProveError::ProvingFailed`] if the fold does not hold or the
+    /// backend fails.
+    pub fn combine(
+        &self,
+        left_proof: &[u8],
+        left_output: &Digest,
+        right_proof: &[u8],
+        right_output: &Digest,
+    ) -> Result<Vec<u8>, ProveError> {
+        let left = self.fold_proof(CombinedSide::Left, left_proof, left_output)?;
+        let right = self.fold_proof(CombinedSide::Right, right_proof, right_output)?;
+        let combined = self.prove_fold(&left, &right)?;
+        Ok(serialize_proof(&combined.proof))
+    }
+
+    /// `proof_bytes` as a node the fold verifies, once it is checked to be a proof of the fold
+    /// circuit with output `output`.
+    fn fold_proof(
+        &self,
+        side: CombinedSide,
+        proof_bytes: &[u8],
+        output: &Digest,
+    ) -> Result<ProvenNode, ProveError> {
+        let of_backend = |error| match error {
+            BackendError::Malformed => ProveError::MalformedProof { side },
+            BackendError::Rejected => ProveError::RejectedProof { side },
+        };
+        let log_sizes = &self.keys.preprocessed_column_log_sizes;
+        let pcs_config = self.keys.pcs_config;
+        verify_serialized(
+            proof_bytes,
+            log_sizes,
+            pcs_config,
+            self.keys.fold_root,
+            output,
+        )
+        .map_err(of_backend)?;
+        let proof = deserialize_proof(proof_bytes, log_sizes, pcs_config).map_err(of_backend)?;
+        Ok(ProvenNode {
+            proof,
+            preprocessed_root: self.keys.fold_root,
+            output_digest: output_value(output),
+        })
+    }
+
     fn prove_leaf(&self, witnesses: &[AuthorizationWitness]) -> Result<ProvenNode, ProveError> {
         // Every authorization verified natively, so the circuit holds; one that does not is a
         // fault of this crate.
@@ -136,7 +228,8 @@ impl AuthorizationProver {
     }
 
     fn prove_fold(&self, left: &ProvenNode, right: &ProvenNode) -> Result<ProvenNode, ProveError> {
-        // Both children are proofs this prover made, so the fold holds.
+        // Each child was proven here, or accepted by the fold circuit's verifier for the output
+        // it is folded under (`fold_proof`), so the fold holds.
         let context = fold_with_witness(left, right, &self.circuits.shared_config);
         if !context.is_circuit_valid() {
             return Err(ProveError::ProvingFailed);

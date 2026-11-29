@@ -10,11 +10,15 @@
 //!
 //! A proof whose transactions are pushed one by one as they arrive is the same proof, and a
 //! transaction the circuit cannot prove is refused on its push without ending the proof.
+//!
+//! The proofs of three lists combine, one after the other, into one proof of the same size
+//! that verifies for those lists in that order, up to the repeats that fill a leaf or a fold
+//! (a list's last pair repeated gives the same tree, as within one list).
 
 use circuit_common::finalize::ComponentSizes;
 use circuit_proofs::{
-    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, ProveError, TxSender,
-    VerifyError,
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, CombinedSide, ProveError,
+    TxSender, VerifyError,
 };
 use fakes::FakeTxGenerator;
 use ledger_core::{
@@ -178,6 +182,125 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
     assert_eq!(
         one_per_leaf.verify(&pushed, &list),
         Err(VerifyError::Rejected)
+    );
+}
+
+#[test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
+fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order() {
+    let config = small_config(1, 1 << 19);
+    let prover = AuthorizationProver::new(&config).expect("the config fits");
+    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let transactions = signed(4);
+    let pairs: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
+    // Three lists, as three ranges of blocks would give: one, two and one transactions.
+    let lists = [&pairs[..1], &pairs[1..3], &pairs[3..]];
+    let proofs = [
+        prover.prove(&transactions[..1]).expect("authorized"),
+        prover.prove(&transactions[1..3]).expect("authorized"),
+        prover.prove(&transactions[3..]).expect("authorized"),
+    ];
+    let outputs = lists.map(|list| verifier.list_output(list).expect("not empty"));
+    assert_eq!(verifier.list_output(&[]), None);
+    assert_eq!(verifier.chain_output(&[]), None);
+    assert_eq!(verifier.chain_output(&outputs[..1]), Some(outputs[0]));
+
+    // The first two, then the third onto them.
+    let two = prover
+        .combine(&proofs[0], &outputs[0], &proofs[1], &outputs[1])
+        .expect("both are proofs of their outputs");
+    let two_output = verifier.combined_output(&outputs[0], &outputs[1]);
+    assert_eq!(verifier.chain_output(&outputs[..2]), Some(two_output));
+    assert_eq!(verifier.verify_output(&two, &two_output), Ok(()));
+    let three = prover
+        .combine(&two, &two_output, &proofs[2], &outputs[2])
+        .expect("both are proofs of their outputs");
+    let three_output = verifier.chain_output(&outputs).expect("three lists");
+    assert_eq!(verifier.verify_output(&three, &three_output), Ok(()));
+    // One proof, of the size of one list's.
+    assert_eq!(three.len(), proofs[0].len());
+
+    // It is a proof of those lists in that order, and of no other up to the repeats that fill
+    // a leaf or a fold: the first list with its only pair twice has the same output.
+    assert_eq!(
+        verifier.list_output(&[pairs[0], pairs[0]]),
+        Some(outputs[0])
+    );
+    let refused: [(&str, Vec<_>); 5] = [
+        (
+            "the first two lists swapped",
+            vec![outputs[1], outputs[0], outputs[2]],
+        ),
+        (
+            "the last two lists swapped",
+            vec![outputs[0], outputs[2], outputs[1]],
+        ),
+        ("the last list dropped", vec![outputs[0], outputs[1]]),
+        ("the first list dropped", vec![outputs[1], outputs[2]]),
+        (
+            "a list added",
+            vec![outputs[0], outputs[1], outputs[2], outputs[0]],
+        ),
+    ];
+    for (change, list_outputs) in refused {
+        let output = verifier.chain_output(&list_outputs).expect("not empty");
+        assert_eq!(
+            verifier.verify_output(&three, &output),
+            Err(VerifyError::Rejected),
+            "{change}"
+        );
+    }
+    // The pairs cut into lists elsewhere are another statement: a transaction moved from the
+    // second list to the first.
+    let moved = [&pairs[..2], &pairs[2..3], &pairs[3..]]
+        .map(|list| verifier.list_output(list).expect("not empty"));
+    assert_eq!(
+        verifier.verify_output(&three, &verifier.chain_output(&moved).expect("three lists")),
+        Err(VerifyError::Rejected)
+    );
+    // Combined from the right instead, it is another proof, with another output.
+    let right_first = verifier.combined_output(
+        &outputs[0],
+        &verifier.combined_output(&outputs[1], &outputs[2]),
+    );
+    assert_eq!(
+        verifier.verify_output(&three, &right_first),
+        Err(VerifyError::Rejected)
+    );
+    // The combined proof is not a proof of all four transactions as one list.
+    assert_eq!(verifier.verify(&three, &pairs), Err(VerifyError::Rejected));
+
+    // The prover refuses a proof that is not what it is said to be, naming its side.
+    assert_eq!(
+        prover.combine(&proofs[0], &outputs[1], &proofs[1], &outputs[1]),
+        Err(ProveError::RejectedProof {
+            side: CombinedSide::Left
+        })
+    );
+    assert_eq!(
+        prover.combine(&proofs[0], &outputs[0], &proofs[1], &outputs[2]),
+        Err(ProveError::RejectedProof {
+            side: CombinedSide::Right
+        })
+    );
+    assert_eq!(
+        prover.combine(
+            &proofs[0],
+            &outputs[0],
+            &proofs[1][..proofs[1].len() - 1],
+            &outputs[1]
+        ),
+        Err(ProveError::MalformedProof {
+            side: CombinedSide::Right
+        })
+    );
+    let mut tampered = proofs[0].clone();
+    tampered[TRACE_ROOT_OFFSET] ^= 1;
+    assert_eq!(
+        prover.combine(&tampered, &outputs[0], &proofs[1], &outputs[1]),
+        Err(ProveError::RejectedProof {
+            side: CombinedSide::Left
+        })
     );
 }
 

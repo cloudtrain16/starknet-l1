@@ -13,6 +13,10 @@
 //! one finished proof per level of the tree. A verifier recomputes the root's output from the
 //! list and checks the one root proof.
 //!
+//! Root proofs combine: the fold verifies two of them as it verifies any two nodes, so the
+//! proofs of several lists become one proof of the same size, whose output a verifier
+//! recomputes from the lists' outputs in the order they were combined.
+//!
 //! - `byte_wires`: byte, word and bit gadgets, and BLAKE2s hashing of bytes.
 //! - `slh_circuit`: SLH-BLAKE2s-128s verification in the circuit.
 //! - `authorization_list`: the statement, [`TxSender`] pairs, and the digest of a list of them.
@@ -40,7 +44,7 @@ mod tree_circuits;
 pub use authorization_list::{
     AUTHORIZATION_LIST_TAG, TX_SENDER_BYTES, TxSender, authorization_list_hash,
 };
-pub use authorization_prover::{AuthorizationProver, ProofInProgress, ProveError};
+pub use authorization_prover::{AuthorizationProver, CombinedSide, ProofInProgress, ProveError};
 pub use authorization_verifier::{
     AuthorizationVerifier, MAX_AUTHORIZATION_PROOF_BYTES, VerifyError,
 };

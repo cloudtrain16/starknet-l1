@@ -284,8 +284,12 @@ const fn reason_of(error: ProveError) -> NotProvenReason {
         ProveError::UnsupportedScheme { .. } | ProveError::Unauthorized { .. } => {
             NotProvenReason::CannotBeProven
         }
-        // A prover sends no empty range, so a worker that finds one is at fault.
-        ProveError::Empty | ProveError::ProvingFailed => NotProvenReason::ProvingFailed,
+        // A prover sends no empty range, so a worker that finds one is at fault. Proving a
+        // range combines no proofs, so it reports none of them either.
+        ProveError::Empty
+        | ProveError::ProvingFailed
+        | ProveError::MalformedProof { .. }
+        | ProveError::RejectedProof { .. } => NotProvenReason::ProvingFailed,
     }
 }
 
