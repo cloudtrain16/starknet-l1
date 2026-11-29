@@ -2,9 +2,11 @@
 //! is given, stops a range that is cancelled, proves a range given to it again after its
 //! connection ended, and leaves a prover that gives it two ranges at once; under the insecure
 //! test format, so it proves in seconds on a laptop. And one connection's serving against a
-//! proving thread played by the test: the end of the connection cancels the job it carried.
+//! proving thread played by the test: the end of the connection cancels the job it carried
+//! and takes no answer for it.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -202,6 +204,18 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
     assert_eq!((job.id, transactions), (JobId(7), &range));
     assert!(!job.is_cancelled.load(Ordering::Acquire));
 
+    // The proving thread, which answers that a job is cancelled as soon as it sees so: at
+    // that moment the connection's writer must be gone already, or the answer would go out on
+    // a connection that ended.
+    let is_cancelled = Arc::clone(&job.is_cancelled);
+    let answers = job.answers.clone();
+    let closed_when_cancelled = std::thread::spawn(move || {
+        while !is_cancelled.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        answers.is_closed()
+    });
+
     // The prover goes away while the job is being proven: the job is cancelled, so the
     // proving thread stops at its next transaction and does not prove for nobody.
     drop(prover);
@@ -211,4 +225,8 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
         .expect("no panic");
     assert!(matches!(ended, ServeEnded::Connection(_)));
     assert!(job.is_cancelled.load(Ordering::Acquire));
+    assert!(
+        closed_when_cancelled.join().expect("no panic"),
+        "the job was cancelled while its connection's writer still took answers"
+    );
 }

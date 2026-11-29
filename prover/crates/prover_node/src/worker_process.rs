@@ -248,11 +248,14 @@ async fn serve(
             Err(error) => break ServeEnded::Connection(error.to_string()),
         }
     };
+    // The writer stops first, and is waited for: once the job is cancelled the proving thread
+    // answers that it is, at any moment, and a connection that ended carries no answer.
+    writing.abort();
+    let _ = writing.await;
     // Nobody waits for the proof of the job this connection carried.
     if let Some(given) = current {
         given.is_cancelled.store(true, Ordering::Release);
     }
-    writing.abort();
     ended
 }
 
