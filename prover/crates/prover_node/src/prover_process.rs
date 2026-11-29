@@ -104,6 +104,7 @@ pub async fn run(
         let metrics = Arc::new(ProverMetrics::default());
         let rendered = Arc::clone(&metrics);
         let policy = config.policy;
+        let chain_proof_depth = config.chain_proof_depth;
         extras.role = Some(Role::Prover);
         extras.extra_metrics = Some(Arc::new(move || rendered.render()));
         extras.on_launch = Some(Box::new(move |handle| {
@@ -113,6 +114,7 @@ pub async fn run(
                     combiner,
                     format,
                     metrics: Arc::clone(&metrics),
+                    depth: chain_proof_depth,
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     failure_backoff: DEFAULT_FAILURE_BACKOFF,
                 };

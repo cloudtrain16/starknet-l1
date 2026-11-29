@@ -64,8 +64,10 @@ fn the_prover_pod_proves_with_the_network_s_settings_and_dials_every_producer() 
         ("RANGE_TXS", "96"),
         ("RANGE_BLOCKS", "60"),
         ("PROOF_DEPTH", "6"),
+        ("CHAIN_PROOF_DEPTH", "40"),
         ("INSECURE_TEST_PROOFS", "false"),
     ]);
+    assert_eq!(prover.chain_proof_depth, 40);
     assert_eq!(prover.mode, Mode::Prove);
     assert_eq!(prover.format, ProofFormat::Standard);
     assert_eq!(
@@ -97,6 +99,7 @@ fn the_prover_pod_proves_with_the_network_s_settings_and_dials_every_producer() 
     // Unset, the range settings are the binary's; the test format is asked for by name.
     let defaults = parsed(&[("ROLE", "prover"), ("INSECURE_TEST_PROOFS", "true")]);
     assert_eq!(defaults.policy, RangePolicy::DEFAULT);
+    assert_eq!(defaults.chain_proof_depth, 100);
     assert_eq!(defaults.format, ProofFormat::InsecureTest);
 }
 

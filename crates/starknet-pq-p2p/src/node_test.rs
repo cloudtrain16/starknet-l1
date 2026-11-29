@@ -258,7 +258,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
     let Message::Handshake(mut expected) = handshake(&node, true, Work(1)) else {
         unreachable!("a handshake");
     };
-    expected.version = ProtocolVersion::V5;
+    expected.version = ProtocolVersion::V6;
     assert_eq!(sent, vec![Message::Handshake(expected)]);
 
     // A message before the handshake.

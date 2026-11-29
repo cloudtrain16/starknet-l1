@@ -26,7 +26,9 @@
 # Prover: PROVER (1: run one, default 0), STANDARD_PROOFS (1: the standard proof format, about
 # 13 GB of memory and every core; default 0, the insecure test format, about 3.5 GB, which
 # has no security), RANGE_TXS, RANGE_BLOCKS and PROOF_DEPTH (where a range closes, default 16, 30
-# and 2: ranges that close within minutes on this network), and the late joiner comes after
+# and 2: ranges that close within minutes on this network), CHAIN_PROOF_DEPTH (blocks above a
+# range before the prover combines it onto its chain proof and drops the range's own proof,
+# default 6 where the binary's is 100, so that a short run shows it), and the late joiner comes after
 # LATE_JOINER_AFTER_SECS of 240 by default, when the first ranges are proven. Either format
 # proves about one signature in 2 seconds on 15 cores, so under the default 5 payments per
 # 10-second block the prover falls slowly behind, which is no fault. With DATA_DIR, the prover's
@@ -148,7 +150,7 @@ if [ "$prover" = 1 ]; then
         --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
         --run-secs "$run_secs" --peer "127.0.0.1:$base_port" ${prover_args[@]+"${prover_args[@]}"} \
         --range-txs "${RANGE_TXS:-16}" --range-blocks "${RANGE_BLOCKS:-30}" \
-        --depth "${PROOF_DEPTH:-2}")
+        --depth "${PROOF_DEPTH:-2}" --chain-proof-depth "${CHAIN_PROOF_DEPTH:-6}")
     if [ -n "$data_dir" ]; then
         prove_args+=(--data-dir "$data_dir/prover")
     fi

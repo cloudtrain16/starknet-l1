@@ -51,6 +51,10 @@ data:
   RANGE_TXS: "96"
   RANGE_BLOCKS: "60"
   PROOF_DEPTH: "6"
+  # The prover combines a range onto its one chain proof, and deletes the range's own proof,
+  # once this many blocks are above it. A reorg deeper than this has the prover prove the
+  # whole chain again.
+  CHAIN_PROOF_DEPTH: "100"
   # Prover and its proving workers (deploy/k8s/prover): the prover's port that proving workers
   # connect to. "0": the prover proves in its own pod. With a port, "9100" in the manifests,
   # the prover proves nothing itself and gives each closed range to a worker, so scale the

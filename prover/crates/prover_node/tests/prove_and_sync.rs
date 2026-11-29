@@ -313,6 +313,8 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
             combiner,
             format: FORMAT,
             metrics: Arc::clone(&metrics),
+            // The chain is not mined on from here: every range is deep enough.
+            depth: 0,
             poll_interval: Duration::from_millis(200),
             failure_backoff: Duration::from_secs(1),
         }
@@ -321,7 +323,7 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
     wait_for("the chain proof reaching the last range", || async {
         prover
             .handle()
-            .next_chain_proof_step(1)
+            .next_chain_proof_step(1, Height(u64::MAX))
             .await
             .unwrap()
             .is_none()
@@ -354,6 +356,17 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
     let figures = metrics.figures();
     assert_eq!(figures.chain_proofs_combined, num_blocks_with_txs - 1);
     assert_eq!(figures.chain_proof_failures, 0);
+    // The prover holds that one proof in place of the ranges' own: it dropped each as the
+    // chain proof came to cover it.
+    assert_eq!(
+        prover
+            .handle()
+            .metrics()
+            .await
+            .unwrap()
+            .range_proofs_dropped_under_chain_proof,
+        num_blocks_with_txs
+    );
 
     // A node with the verifier syncs from the prover alone.
     let verifier = tokio::task::spawn_blocking(|| StwoProofVerifier::new(FORMAT))

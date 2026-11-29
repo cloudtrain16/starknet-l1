@@ -4,7 +4,7 @@
 //! followed by its fields.
 
 use crate::authorization_proof::{
-    AuthorizationProof, MAX_AUTHORIZATION_PROOF_BLOCKS, MAX_AUTHORIZATION_PROOF_BYTES,
+    AuthorizationProof, ChainProof, MAX_AUTHORIZATION_PROOF_BLOCKS, MAX_AUTHORIZATION_PROOF_BYTES,
     MAX_AUTHORIZATION_PROOF_ENCODED_BYTES, MAX_AUTHORIZATION_PROOF_TXS,
     MAX_AUTHORIZATION_PROOFS_PER_REPLY, MAX_PROVEN_RANGES_PER_REPLY, ProvenRangesReply,
 };
@@ -296,6 +296,12 @@ pub enum Message {
     /// chain proof once they reach its end (design §8.4).
     GetProvenRanges(BlockHash),
     ProvenRanges(ProvenRangesReply),
+    /// The replier's chain proof, if it ends past the range that ends at this block: asked by
+    /// a node that holds the ranges already, each with its own proof, to hold one proof in
+    /// their place (design §8.4 step 8).
+    GetChainProof(BlockHash),
+    /// The chain proof, or none.
+    ChainProof(Option<ChainProof>),
 }
 
 impl Message {
@@ -316,6 +322,8 @@ impl Message {
     const BODIES_TAG: u8 = 14;
     const GET_PROVEN_RANGES_TAG: u8 = 15;
     const PROVEN_RANGES_TAG: u8 = 16;
+    const GET_CHAIN_PROOF_TAG: u8 = 17;
+    const CHAIN_PROOF_TAG: u8 = 18;
 
     /// The connection this message travels on.
     pub const fn channel(&self) -> Channel {
@@ -324,13 +332,14 @@ impl Message {
             | Self::BlockTxIds(_)
             | Self::AuthorizationProofs(_)
             | Self::Bodies(_)
-            | Self::ProvenRanges(_) => Channel::Bulk,
+            | Self::ProvenRanges(_)
+            | Self::ChainProof(_) => Channel::Bulk,
             _ => Channel::Control,
         }
     }
 
     /// The names of the kinds of message, at each kind's [`Self::kind`].
-    pub const KIND_NAMES: [&'static str; 17] = [
+    pub const KIND_NAMES: [&'static str; 19] = [
         "Handshake",
         "TxAnnounce",
         "GetTxs",
@@ -348,6 +357,8 @@ impl Message {
         "Bodies",
         "GetProvenRanges",
         "ProvenRanges",
+        "GetChainProof",
+        "ChainProof",
     ];
 
     /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
@@ -370,6 +381,8 @@ impl Message {
             Self::Bodies(_) => Self::BODIES_TAG,
             Self::GetProvenRanges(_) => Self::GET_PROVEN_RANGES_TAG,
             Self::ProvenRanges(_) => Self::PROVEN_RANGES_TAG,
+            Self::GetChainProof(_) => Self::GET_CHAIN_PROOF_TAG,
+            Self::ChainProof(_) => Self::CHAIN_PROOF_TAG,
         }) as usize
     }
 
@@ -450,6 +463,20 @@ impl Encode for Message {
                 out.push(Self::PROVEN_RANGES_TAG);
                 reply.encode_to(out);
             }
+            Self::GetChainProof(after) => {
+                out.push(Self::GET_CHAIN_PROOF_TAG);
+                after.encode_to(out);
+            }
+            Self::ChainProof(chain_proof) => {
+                out.push(Self::CHAIN_PROOF_TAG);
+                match chain_proof {
+                    None => out.push(0),
+                    Some(chain_proof) => {
+                        out.push(1);
+                        chain_proof.encode_to(out);
+                    }
+                }
+            }
         }
     }
 }
@@ -492,6 +519,17 @@ impl Decode for Message {
             Self::BODIES_TAG => Self::Bodies(BodiesReply::decode_from(reader)?),
             Self::GET_PROVEN_RANGES_TAG => Self::GetProvenRanges(BlockHash::decode_from(reader)?),
             Self::PROVEN_RANGES_TAG => Self::ProvenRanges(ProvenRangesReply::decode_from(reader)?),
+            Self::GET_CHAIN_PROOF_TAG => Self::GetChainProof(BlockHash::decode_from(reader)?),
+            Self::CHAIN_PROOF_TAG => Self::ChainProof(match reader.read_u8()? {
+                0 => None,
+                1 => Some(ChainProof::decode_from(reader)?),
+                tag => {
+                    return Err(DecodeError::UnknownTag {
+                        type_name: "ChainProof.present",
+                        tag,
+                    });
+                }
+            }),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Message",
@@ -540,6 +578,9 @@ pub const MAX_PROVEN_RANGES_REPLY_BYTES: usize = 1
     + 1
     + (1 + 32 + 4 + MAX_AUTHORIZATION_PROOF_BYTES);
 
+/// Longest encoded `ChainProof` reply, in bytes.
+pub const MAX_CHAIN_PROOF_REPLY_BYTES: usize = 1 + 1 + (1 + 32 + 4 + MAX_AUTHORIZATION_PROOF_BYTES);
+
 // Every message's worst case fits one frame.
 const _: () = assert!(CANDIDATE_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_CANDIDATE_SEAL_BYTES <= MAX_MESSAGE_BYTES);
@@ -550,6 +591,7 @@ const _: () = assert!(MAX_BLOCK_ANNOUNCE_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_AUTHORIZATION_PROOFS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BODIES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_PROVEN_RANGES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
+const _: () = assert!(MAX_CHAIN_PROOF_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 
 #[cfg(test)]
 #[path = "message_test.rs"]

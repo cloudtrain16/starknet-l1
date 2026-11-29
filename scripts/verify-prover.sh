@@ -92,7 +92,7 @@ if [ "$num_workers" -gt 0 ]; then
     workers_listen=(--workers-listen "127.0.0.1:$((base_port + 96))")
 fi
 "$prover_bin" prove --listen "127.0.0.1:$((base_port + 98))" --peer "127.0.0.1:$base_port" \
-    ${proof_format[@]+"${proof_format[@]}"} --range-txs "$range_txs" --range-blocks 1024 --depth 2 \
+    ${proof_format[@]+"${proof_format[@]}"} --range-txs "$range_txs" --range-blocks 1024 --depth 2 --chain-proof-depth 2 \
     ${workers_listen[@]+"${workers_listen[@]}"} \
     --metrics-listen "127.0.0.1:${metrics_ports[2]}" "${common[@]}" \
     >"$log_dir/prover.log" 2>&1 &
@@ -183,6 +183,14 @@ chain_proof_made() {
     [ "${height:-0}" -ge 1 ] && [ "${combined:-0}" -ge $((target_ranges - 1)) ]
 }
 
+# The prover holds the chain proof in place of the proofs of the ranges it covers.
+range_proofs_dropped() {
+    local dropped
+    dropped=$(metric 2 spq_range_proofs_dropped_under_chain_proof_total)
+    seen="range proofs dropped under the chain proof=${dropped:-?}"
+    [ "${dropped:-0}" -ge "$target_ranges" ]
+}
+
 ranges_proven() {
     local ranges txs failures
     ranges=$(metric 2 spq_prover_ranges_proven_total)
@@ -252,6 +260,7 @@ if [ "$num_workers" -gt 0 ]; then
 fi
 step "the prover proves $target_ranges ranges of $range_txs transactions or more" ranges_proven
 step "the prover's chain proof covers those ranges" chain_proof_made
+step "the prover dropped the proofs of the ranges under its chain proof" range_proofs_dropped
 
 # From the prover alone: blocks fetched from the producer could come before the proofs.
 "$prover_bin" sync --listen "127.0.0.1:$((base_port + 1))" --peer "127.0.0.1:$((base_port + 98))" \

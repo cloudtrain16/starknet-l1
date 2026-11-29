@@ -90,6 +90,13 @@ fn every_message_round_trips() {
             not_found: vec![TxHash::from([17; 32])],
         }),
         Message::Bodies(BodiesReply::default()),
+        Message::GetChainProof(BlockHash::from([24; 32])),
+        Message::ChainProof(None),
+        Message::ChainProof(Some(ChainProof {
+            format: 0,
+            last: BlockHash::from([25; 32]),
+            proof: ProofBytes::new(vec![4, 5]).expect("under the cap"),
+        })),
         Message::GetProvenRanges(BlockHash::from([18; 32])),
         Message::ProvenRanges(ProvenRangesReply::default()),
         Message::ProvenRanges(ProvenRangesReply {
@@ -118,7 +125,7 @@ fn every_message_round_trips() {
             }),
         }),
     ];
-    let mut kinds_seen = [false; 17];
+    let mut kinds_seen = [false; 19];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -132,7 +139,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 17]);
+    assert_eq!(kinds_seen, [true; 19]);
 }
 
 #[test]
@@ -157,6 +164,8 @@ fn kinds_are_named_in_tag_order() {
             "Bodies",
             "GetProvenRanges",
             "ProvenRanges",
+            "GetChainProof",
+            "ChainProof",
         ]
     );
     assert_eq!(
@@ -170,10 +179,10 @@ fn kinds_are_named_in_tag_order() {
 #[test]
 fn unknown_tags_are_rejected() {
     assert_eq!(
-        decode_exact::<Message>(&[17]),
+        decode_exact::<Message>(&[19]),
         Err(DecodeError::UnknownTag {
             type_name: "Message",
-            tag: 17
+            tag: 19
         })
     );
     let mut bytes = vec![Message::GET_HEADERS_TAG];
@@ -376,6 +385,51 @@ fn a_headers_reply_cut_inside_a_seal_is_rejected() {
     let encoded = Message::Headers(vec![sealed(header(BlockHash::from([1; 32]), 5))]).encode();
     assert!(matches!(
         decode_exact::<Message>(&encoded[..encoded.len() - 1]),
+        Err(DecodeError::UnexpectedEnd { .. })
+    ));
+}
+
+#[test]
+fn a_chain_proof_reply_is_none_or_one_proof_and_nothing_else() {
+    let chain_proof = ChainProof {
+        format: 0,
+        last: BlockHash::from([7; 32]),
+        proof: ProofBytes::new(vec![1, 2, 3]).expect("under the cap"),
+    };
+    let encoded = Message::ChainProof(Some(chain_proof)).encode();
+    assert!(encoded.len() <= MAX_CHAIN_PROOF_REPLY_BYTES);
+    assert_eq!(&encoded[..2], &[18, 1]);
+    assert_eq!(Message::ChainProof(None).encode(), vec![18, 0]);
+    // The mark that says whether a proof follows is 0 or 1.
+    let mut other_mark = encoded.clone();
+    other_mark[1] = 2;
+    assert_eq!(
+        decode_exact::<Message>(&other_mark),
+        Err(DecodeError::UnknownTag {
+            type_name: "ChainProof.present",
+            tag: 2
+        })
+    );
+    // Every strict prefix is refused, and so are bytes after the proof or after "none".
+    for len in 0..encoded.len() {
+        assert!(
+            matches!(
+                decode_exact::<Message>(&encoded[..len]),
+                Err(DecodeError::UnexpectedEnd { .. })
+            ),
+            "a prefix of {len} bytes"
+        );
+    }
+    assert_eq!(
+        decode_exact::<Message>(&[18, 0, 0]),
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
+    );
+    // A request is the tag and a block hash.
+    let request = Message::GetChainProof(BlockHash::from([7; 32])).encode();
+    assert_eq!(request.len(), 33);
+    assert_eq!(request[0], 17);
+    assert!(matches!(
+        decode_exact::<Message>(&request[..32]),
         Err(DecodeError::UnexpectedEnd { .. })
     ));
 }

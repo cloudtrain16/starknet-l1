@@ -140,7 +140,7 @@ enum Command {
     ),
     ChainProof(oneshot::Sender<Option<ChainProof>>),
     ChainProofHeight(oneshot::Sender<Option<Height>>),
-    NextChainProofStep(usize, oneshot::Sender<Option<ChainProofStep>>),
+    NextChainProofStep(usize, Height, oneshot::Sender<Option<ChainProofStep>>),
     AddChainProof(
         Box<ChainProof>,
         oneshot::Sender<Result<(), ChainProofRefused>>,
@@ -381,8 +381,9 @@ impl NodeHandle {
     pub async fn next_chain_proof_step(
         &self,
         max_ranges: usize,
+        max_height: Height,
     ) -> Result<Option<ChainProofStep>, ServiceStopped> {
-        self.ask(|reply| Command::NextChainProofStep(max_ranges, reply))
+        self.ask(|reply| Command::NextChainProofStep(max_ranges, max_height, reply))
             .await
     }
 
@@ -667,8 +668,8 @@ where
             Command::ChainProofHeight(reply) => {
                 let _ = reply.send(self.node.chain_proof_height());
             }
-            Command::NextChainProofStep(max_ranges, reply) => {
-                let _ = reply.send(self.node.next_chain_proof_step(max_ranges));
+            Command::NextChainProofStep(max_ranges, max_height, reply) => {
+                let _ = reply.send(self.node.next_chain_proof_step(max_ranges, max_height));
             }
             Command::AddChainProof(chain_proof, reply) => {
                 let _ = reply.send(self.node.add_own_chain_proof(*chain_proof));

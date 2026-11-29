@@ -221,7 +221,7 @@ pub(crate) mod test_support {
             network: NetworkId(1),
             relay_txs: true,
             min_version: ProtocolVersion::V3,
-            max_version: ProtocolVersion::V5,
+            max_version: ProtocolVersion::V6,
             genesis: header(Default::default(), 0),
             genesis_accounts: Vec::new(),
             signature_scheme: crate::transaction::test_support::TEST_SCHEME,

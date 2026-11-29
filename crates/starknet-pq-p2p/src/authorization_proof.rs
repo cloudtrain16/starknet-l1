@@ -373,6 +373,11 @@ pub struct AuthorizationProofSettings {
     /// once, so this is also the most one chain proof adds there, past `max_proven_senders`,
     /// which only holds back the next request.
     pub max_unproven_pairs: usize,
+    /// Whether the node deletes a range's own proof once its chain proof covers the range
+    /// (design §8.4 step 8), keeping the range's pairs. The chain proof then stands for those
+    /// proofs: the node holds one proof for its proven chain up to there, and serves the
+    /// ranges listed, not as proofs.
+    pub drop_range_proofs_under_chain_proof: bool,
 }
 
 impl AuthorizationProofSettings {
@@ -384,6 +389,7 @@ impl AuthorizationProofSettings {
         max_proven_senders: 2 * MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_TXS,
         discard_proven_authorizations: true,
         max_unproven_pairs: 1 << 21,
+        drop_range_proofs_under_chain_proof: true,
     };
 }
 

@@ -259,7 +259,7 @@ impl ChainParams {
             network: self.network,
             relay_txs,
             min_version: ProtocolVersion::V3,
-            max_version: ProtocolVersion::V5,
+            max_version: ProtocolVersion::V6,
             genesis: self.genesis(),
             genesis_accounts,
             signature_scheme: self.scheme,

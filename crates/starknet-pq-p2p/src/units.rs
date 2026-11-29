@@ -158,6 +158,9 @@ impl ProtocolVersion {
     /// `GetProvenRanges` and `ProvenRanges` (design §8.4): a node asks a peer for its ranges
     /// and their one chain proof only where the two agreed on this version or a later one.
     pub const V5: Self = Self(5);
+    /// `GetChainProof` and `ChainProof` (design §8.4 step 8): a node asks a peer for its chain
+    /// proof alone only where the two agreed on this version or a later one.
+    pub const V6: Self = Self(6);
 }
 
 impl Encode for ProtocolVersion {

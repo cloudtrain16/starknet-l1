@@ -171,6 +171,9 @@ pub struct NodeMetrics {
     /// Chain proofs a peer served that the node verified and kept: each stands for the proofs
     /// of every range up to its end (design §8.4).
     pub chain_proofs_verified: u64,
+    /// Ranges' own proofs deleted because the node's chain proof came to cover them (design
+    /// §8.4 step 8).
+    pub range_proofs_dropped_under_chain_proof: u64,
     /// Times fork choice looked at every stored block. It does so only in the first fork
     /// choice after a start: once to begin with, and once more for each block that fails state
     /// validation in it.
@@ -653,6 +656,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             Message::Bodies(reply) => self.on_bodies(peer, reply, now),
             Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
             Message::ProvenRanges(reply) => self.on_proven_ranges(peer, reply, now),
+            Message::GetChainProof(after) => self.on_get_chain_proof(peer, after),
+            Message::ChainProof(chain_proof) => self.on_chain_proof(peer, chain_proof),
         }
         self.forget_past_held_cap(now);
         self.ask_again_after_dropped_proofs();

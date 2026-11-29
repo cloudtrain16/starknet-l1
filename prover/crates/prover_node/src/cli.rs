@@ -50,6 +50,9 @@ and every prover, proving worker and syncing node of a network must agree on
                          transactions, 1 to 1024 (default 360)
   --depth D              (prove) take a block into a range once D blocks are above it,
                          0 to 10000 (default 6)
+  --chain-proof-depth D  (prove) combine a range onto the chain proof, and drop the range's own
+                         proof, once D blocks are above its last block, 0 to 10000
+                         (default 100)
   --workers-listen ADDR  (prove) prove on the proving workers that connect to ADDR, not in
                          this process, which then needs no memory for proving. Without a
                          worker nothing is proven
@@ -79,6 +82,9 @@ pub struct ProverConfig {
     pub format: ProofFormat,
     /// The ranges a prover closes; unused by `sync`.
     pub policy: RangePolicy,
+    /// The blocks above a range's last block before a prover combines the range onto its
+    /// chain proof; unused by `sync`.
+    pub chain_proof_depth: u64,
     /// Where a prover's proving workers connect, and how many ranges it keeps with them;
     /// `None` for a prover that proves in its own process, and for `sync`.
     pub workers: Option<WorkersConfig>,
@@ -94,6 +100,9 @@ pub struct WorkersConfig {
     /// Closed ranges that wait for their proofs at once, at least 1.
     pub max_ranges_in_flight: usize,
 }
+
+/// `--chain-proof-depth` when it is not given: the delay the design asks for (§8.7).
+pub const DEFAULT_CHAIN_PROOF_DEPTH: u64 = 100;
 
 /// The most `--ranges-in-flight` takes.
 pub const MAX_RANGES_IN_FLIGHT: usize = 1_024;
@@ -190,13 +199,18 @@ pub fn parse_args(
     let mut format = ProofFormat::Standard;
     let mut policy = RangePolicy::DEFAULT;
     let mut devnet_args = vec![OsString::from("run")];
+    let mut chain_proof_depth = DEFAULT_CHAIN_PROOF_DEPTH;
     let mut workers_listen = None;
     let mut max_ranges_in_flight = None;
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or_default().to_string();
         match flag.as_str() {
             "--insecure-test-proofs" => format = ProofFormat::InsecureTest,
-            "--range-txs" | "--range-blocks" | "--depth" | "--workers-listen"
+            "--range-txs"
+            | "--range-blocks"
+            | "--depth"
+            | "--chain-proof-depth"
+            | "--workers-listen"
             | "--ranges-in-flight" => {
                 if mode == Mode::Sync {
                     return Err(ProverCliError::NotForSync(flag));
@@ -216,6 +230,9 @@ pub fn parse_args(
                             parse_count(&flag, value, MAX_AUTHORIZATION_PROOF_BLOCKS)?;
                     }
                     "--depth" => policy.depth = parse_in_range(&flag, value, 0, MAX_DEPTH)?,
+                    "--chain-proof-depth" => {
+                        chain_proof_depth = parse_in_range(&flag, value, 0, MAX_DEPTH)?;
+                    }
                     "--workers-listen" => {
                         workers_listen =
                             Some(value.parse().map_err(|_| CliError::NotAnAddress {
@@ -258,6 +275,7 @@ pub fn parse_args(
         mode,
         format,
         policy,
+        chain_proof_depth,
         workers,
         devnet,
     })))

@@ -1,7 +1,9 @@
 //! Keeps the node's chain proof up to its last proven range (design §8.2, §8.7): whenever the
 //! node holds a range's proof past the end of its chain proof, combines that proof onto the
 //! chain proof and hands the result to the node, which checks it against its ranges and keeps
-//! it in place of the one before.
+//! it in place of the one before. The node then drops the proofs of the ranges the chain proof
+//! covers (§8.6), so the loop stays `depth` blocks below the tip: a reorg that reaches under the
+//! chain proof costs every range it covers its proof.
 //!
 //! It runs beside the [`crate::prover_loop::ProverLoop`], which makes the ranges' proofs, and
 //! asks the node what to combine each time, so a reorg that drops ranges or the chain proof
@@ -13,6 +15,7 @@ use std::time::Duration;
 use starknet_pq_net::service::NodeHandle;
 use starknet_pq_p2p::authorization_proof::{ChainProof, ProofBytes, ProofOutput};
 use starknet_pq_p2p::node::ChainProofStep;
+use starknet_pq_p2p::units::Height;
 use tracing::{info, warn};
 
 use crate::proof_format::ProofFormat;
@@ -27,11 +30,21 @@ pub struct ChainProofLoop {
     pub combiner: Combiner,
     pub format: ProofFormat,
     pub metrics: Arc<ProverMetrics>,
+    /// The blocks above a range's last block before the range is combined onto the chain
+    /// proof: a range ending at height `h` is taken once the tip is at `h + depth` or above.
+    pub depth: u64,
     /// The time between two looks at the node when there is nothing to combine.
     pub poll_interval: Duration,
     /// The wait after a combine that failed, or whose proof the node refused, before the next
     /// look.
     pub failure_backoff: Duration,
+}
+
+/// The greatest height a range may end at to be combined while the tip is at `tip_height`: the
+/// one with `depth` blocks above it. `None` while the chain is shorter than `depth`: no block
+/// is deep enough.
+fn deepest_height_to_combine(tip_height: Height, depth: u64) -> Option<Height> {
+    tip_height.0.checked_sub(depth).map(Height)
 }
 
 /// What became of one step.
@@ -67,7 +80,15 @@ impl ChainProofLoop {
         // As many ranges as one combine takes: a prover that is behind catches up by that
         // many per job.
         let max_ranges = MAX_PROOFS_PER_COMBINE;
-        let Some(step) = self.handle.next_chain_proof_step(max_ranges).await? else {
+        let tip_height = self.handle.tip().await?.height;
+        let Some(max_height) = deepest_height_to_combine(tip_height, self.depth) else {
+            return Ok(Stepped::NothingToDo);
+        };
+        let Some(step) = self
+            .handle
+            .next_chain_proof_step(max_ranges, max_height)
+            .await?
+        else {
             return Ok(Stepped::NothingToDo);
         };
         let ChainProofStep { chain, ranges } = step;
@@ -150,3 +171,7 @@ impl ChainProofLoop {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "chain_proof_loop_test.rs"]
+mod chain_proof_loop_test;

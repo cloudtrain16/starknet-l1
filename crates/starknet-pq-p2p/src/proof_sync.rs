@@ -83,11 +83,27 @@ pub(crate) struct ProofSync {
     /// ranges, until the node's proofs are dropped. Listing again would bring the same ranges
     /// to the same end.
     listed_too_much: HashSet<PeerId>,
+    /// Peers asked for their chain proof whose answer has not come (design §8.4 step 8). An
+    /// answer from another peer is ignored.
+    chain_proof_requested: HashSet<PeerId>,
+    /// Per peer, the chain-proof answers still to come to requests made before the node's
+    /// proofs were last dropped. The messages carry no request number, and a peer answers in
+    /// the order it was asked, so that many of its next answers are of ranges the node may
+    /// no longer hold: they are ignored, and say nothing of the peer.
+    chain_proof_answers_to_ignore: HashMap<PeerId, u32>,
+    /// Peers whose chain proof the node could not use: it is not of the node's ranges, so the
+    /// peer cuts the chain otherwise, or it does not verify. They are not asked for it again
+    /// until the node's proofs are dropped: each answer is a whole proof.
+    chain_proof_unusable: HashSet<PeerId>,
 }
 
 /// The most rows one write rewrites when a proof arrives for blocks already on the chain
 /// (design §8.8).
 const MAX_DISCARDS_PER_WRITE: usize = 1_024;
+
+/// The most range rows one write rewrites when a chain proof comes to cover them (design §8.4
+/// step 8).
+const MAX_RANGE_ROWS_PER_WRITE: usize = 16;
 
 /// A proof request whose reply has not arrived.
 struct OpenProofRequest {
@@ -156,8 +172,11 @@ pub enum ChainProofRefused {
     NoVerifier,
     /// The proof names a format other than the verifier's.
     Format { found: u8 },
-    /// No range the node holds a proof of ends at the proof's `last`.
+    /// No range the node holds a proof of ends at the proof's `last`, on the current chain.
     NotARangeEnd,
+    /// The node's chain proof ends there already, or further: one a peer served while this
+    /// one was being made.
+    NotPastHeld,
     /// No range up to `last` has a transaction: there is nothing to prove.
     NoTransactions,
     /// The verifier rejected the proof for the node's ranges up to `last`.
@@ -169,7 +188,13 @@ impl fmt::Display for ChainProofRefused {
         match self {
             Self::NoVerifier => write!(formatter, "the node has no proof verifier"),
             Self::Format { found } => write!(formatter, "a proof of format {found}"),
-            Self::NotARangeEnd => write!(formatter, "no range of the node ends there"),
+            Self::NotARangeEnd => write!(
+                formatter,
+                "no range of the node ends there on its current chain"
+            ),
+            Self::NotPastHeld => {
+                write!(formatter, "the node's chain proof ends there or further")
+            }
             Self::NoTransactions => write!(formatter, "no range up to there has a transaction"),
             Self::Rejected => write!(formatter, "the verifier rejected the chain proof"),
         }
@@ -265,6 +290,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             unproven: HashMap::new(),
             listed_no_ranges: HashSet::new(),
             listed_too_much: HashSet::new(),
+            chain_proof_requested: HashSet::new(),
+            chain_proof_answers_to_ignore: HashMap::new(),
+            chain_proof_unusable: HashSet::new(),
         };
         let mut after = self.chain.genesis_hash();
         let mut after_height = Height::GENESIS;
@@ -777,9 +805,150 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proofs.answered_without_proofs.remove(&peer);
             proofs.excused_for_an_unknown_range.remove(&peer);
         }
+        // The ranges the node held before the listing, each with its own proof, are under
+        // the chain proof now as well.
+        self.drop_range_proofs_under_chain_proof();
         // What lies past the chain proof: the peer is asked again, from the new end.
         self.request_proofs(peer);
         self.schedule_all_syncs(now);
+    }
+
+    /// Design §8.4 step 8: asks `peer` for its chain proof if the node holds, past the end of
+    /// its own chain proof, a range with a proof of its own that the peer's chain proof may
+    /// have come to cover. Nothing is asked of a peer that does not speak of chain proofs
+    /// alone, of one already asked, or by a node that keeps its ranges' proofs.
+    fn request_chain_proof(&mut self, peer: PeerId) {
+        let genesis = self.chain.genesis_hash();
+        let takes_the_request = self
+            .peers
+            .get(&peer)
+            .and_then(|state| state.version)
+            .is_some_and(|version| version >= ProtocolVersion::V6);
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        if !takes_the_request
+            || !proofs.settings.drop_range_proofs_under_chain_proof
+            || proofs.chain_proof_requested.contains(&peer)
+            || proofs.chain_proof_unusable.contains(&peer)
+        {
+            return;
+        }
+        let first_past = match proofs.chain_proof_last {
+            Some(last) => proofs
+                .links
+                .iter()
+                .position(|link| link.last == last)
+                .map_or(0, |end| end + 1),
+            None => 0,
+        };
+        let has_a_proof_to_drop = proofs.links[first_past..]
+            .iter()
+            .any(|link| link.has_own_proof && link.output.is_some());
+        if !has_a_proof_to_drop {
+            return;
+        }
+        let after = proofs.chain_proof_last.unwrap_or(genesis);
+        proofs.chain_proof_requested.insert(peer);
+        self.send(peer, Message::GetChainProof(after));
+    }
+
+    /// Design §8.4 step 8, serving: the node's chain proof if it ends past the range that ends
+    /// at `after`, or past genesis, on the current chain; none otherwise.
+    pub(crate) fn on_get_chain_proof(&mut self, peer: PeerId, after: BlockHash) {
+        let genesis = self.chain.genesis_hash();
+        let chain_proof = self.proofs.as_ref().and_then(|proofs| {
+            let last = proofs.chain_proof_last?;
+            let end = proofs.links.iter().position(|link| link.last == last)?;
+            let is_past = after == genesis
+                || proofs
+                    .links
+                    .iter()
+                    .position(|link| link.last == after)
+                    .is_some_and(|asked| asked < end);
+            (is_past && self.chain.is_on_main_chain(last))
+                .then(|| self.storage.chain_proof())
+                .flatten()
+        });
+        self.send(peer, Message::ChainProof(chain_proof));
+    }
+
+    /// Design §8.4 step 8, the answer: a chain proof that ends at a range the node holds, past
+    /// its own chain proof, and that the verifier accepts for the node's ranges up to there,
+    /// each of which the node verified, is kept in place of those ranges' proofs. Any other is
+    /// ignored, with no penalty. What becomes of its peer:
+    ///
+    /// - no chain proof, one that ends no further than the node's by now, or at a range off
+    ///   the node's chain for that peer: the peer did nothing wrong and is asked again;
+    /// - one of another format, that ends at no range of the node's, or that the verifier
+    ///   rejects: the peer may cut its ranges otherwise, and is not asked again until the
+    ///   node's proofs are dropped;
+    /// - an answer to a request made before the node's proofs were dropped, or one not asked
+    ///   for: ignored unread.
+    pub(crate) fn on_chain_proof(&mut self, peer: PeerId, chain_proof: Option<ChainProof>) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        // An answer to a request from before a drop comes first, ahead of the answer to a
+        // request made since: it is of the ranges the node held then.
+        if let Some(num_to_ignore) = proofs.chain_proof_answers_to_ignore.get_mut(&peer) {
+            *num_to_ignore -= 1;
+            if *num_to_ignore == 0 {
+                proofs.chain_proof_answers_to_ignore.remove(&peer);
+            }
+            return;
+        }
+        if !proofs.chain_proof_requested.remove(&peer) {
+            return;
+        }
+        // No chain proof past the node's: the peer may have one the next time.
+        let Some(chain_proof) = chain_proof else {
+            return;
+        };
+        let held_end = proofs
+            .chain_proof_last
+            .and_then(|last| proofs.links.iter().position(|link| link.last == last));
+        let end = proofs
+            .links
+            .iter()
+            .position(|link| link.last == chain_proof.last)
+            .filter(|_| chain_proof.format == proofs.verifier.format());
+        // The peers' syncs do not change while the answer is handled.
+        let synced = self.synced_headers();
+        let Some(proofs) = self.proofs.as_ref() else {
+            return;
+        };
+        if let Some(end) = end {
+            // The node's chain proof came as far meanwhile, from another peer asked at the
+            // same time or from its own prover: nothing to take, and no fault of this peer's.
+            // So with a range that is not on the node's chain for this peer, as a proof's
+            // must be (step 2): headers the node gave up on and has not dropped yet (8.5),
+            // whose proofs would go for a chain proof that the next request drops.
+            if held_end.is_some_and(|held_end| end <= held_end)
+                || !self.on_chain_for(&synced, peer, chain_proof.last)
+            {
+                return;
+            }
+        }
+        let covered: Option<Vec<ProofLink>> = end.map(|end| proofs.links[..=end].to_vec());
+        let is_proven = covered.is_some_and(|covered| {
+            self.chain_output(&covered)
+                .is_some_and(|output| self.accepts_output(&output, chain_proof.proof.as_slice()))
+        });
+        if !is_proven {
+            if let Some(proofs) = self.proofs.as_mut() {
+                proofs.chain_proof_unusable.insert(peer);
+            }
+            return;
+        }
+        let last = chain_proof.last;
+        self.storage
+            .write(vec![WriteOp::PutChainProof { chain_proof }]);
+        self.metrics.chain_proofs_verified += 1;
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.chain_proof_last = Some(last);
+        }
+        self.drop_range_proofs_under_chain_proof();
     }
 
     /// The output of the chain proof over the node's ranges followed by `ranges`; `None` if
@@ -896,10 +1065,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let end = self.proofs.as_ref().map(|proofs| proofs.end(genesis));
         if num_accepted > 0 || end != Some(asked_from) {
             self.request_proofs(peer);
-        } else if let Some(proofs) = self.proofs.as_mut() {
-            // It has no more proofs. Its chain proof may have grown by the time it is asked
-            // again, so that request is for ranges.
-            proofs.listed_no_ranges.remove(&peer);
+        } else {
+            if let Some(proofs) = self.proofs.as_mut() {
+                // It has no more proofs. Its chain proof may have grown by the time it is
+                // asked again, so that request is for ranges.
+                proofs.listed_no_ranges.remove(&peer);
+            }
+            // The node is level with the peer's proofs: if it holds ranges with their own
+            // proofs, the peer's chain proof may cover them by now (step 8).
+            self.request_chain_proof(peer);
         }
         // The reply moved the end of the proofs, or was the last one awaited: the syncs take
         // the block data they held back for it (proofs first).
@@ -1278,9 +1452,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// What the node's prover combines next to extend the chain proof (design §8.2, §8.7): the
     /// first ranges with transactions past the end of the chain proof, or from genesis while
-    /// the node holds none, at most `max_ranges` of them. `None` when the chain proof reaches
-    /// the last such range, when `max_ranges` is 0, and from a node without a verifier.
-    pub fn next_chain_proof_step(&self, max_ranges: usize) -> Option<ChainProofStep> {
+    /// the node holds none, at most `max_ranges` of them, and none that ends above
+    /// `max_height`: a prover keeps its chain proof below the blocks a reorg may still
+    /// revert. `None` when the chain proof reaches the last such range, when `max_ranges` is
+    /// 0, and from a node without a verifier.
+    pub fn next_chain_proof_step(
+        &self,
+        max_ranges: usize,
+        max_height: Height,
+    ) -> Option<ChainProofStep> {
         let proofs = self.proofs.as_ref()?;
         let first_new = match proofs.chain_proof_last {
             Some(last) => proofs.links.iter().position(|link| link.last == last)? + 1,
@@ -1288,7 +1468,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         let mut ranges = Vec::new();
         for link in &proofs.links[first_new..] {
-            if ranges.len() == max_ranges {
+            if ranges.len() == max_ranges || link.last_height > max_height {
                 break;
             }
             // A range without transactions has no proof and adds nothing.
@@ -1352,7 +1532,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .links
             .iter()
             .position(|link| link.last == chain_proof.last)
+            .filter(|_| self.chain.is_on_main_chain(chain_proof.last))
             .ok_or(ChainProofRefused::NotARangeEnd)?;
+        // A shorter chain proof in place of a longer one would leave the ranges between their
+        // ends with no proof at all: theirs went when the longer one came (step 8).
+        let held_end = proofs
+            .chain_proof_last
+            .and_then(|last| proofs.links.iter().position(|link| link.last == last));
+        if held_end.is_some_and(|held_end| end <= held_end) {
+            return Err(ChainProofRefused::NotPastHeld);
+        }
         let output = self
             .chain_output(&proofs.links[..=end])
             .ok_or(ChainProofRefused::NoTransactions)?;
@@ -1366,7 +1555,48 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if let Some(proofs) = self.proofs.as_mut() {
             proofs.chain_proof_last = Some(last);
         }
+        self.drop_range_proofs_under_chain_proof();
         Ok(())
+    }
+
+    /// Design §8.4 step 8: deletes the own proof of every range the node's chain proof covers,
+    /// keeping the range and its pairs, if the node is set to. Called once the chain proof is
+    /// stored, so a crash between the two leaves proofs the node could have deleted, no more.
+    fn drop_range_proofs_under_chain_proof(&mut self) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        if !proofs.settings.drop_range_proofs_under_chain_proof {
+            return;
+        }
+        let Some(end) = proofs
+            .chain_proof_last
+            .and_then(|last| proofs.links.iter().position(|link| link.last == last))
+        else {
+            return;
+        };
+        let mut afters = Vec::new();
+        for link in &mut proofs.links[..=end] {
+            // A range without transactions has no proof to delete.
+            if link.has_own_proof && link.output.is_some() {
+                link.has_own_proof = false;
+                afters.push(link.after);
+            }
+        }
+        // A row holds its range's pairs, up to a megabyte: a few rows a write.
+        for chunk in afters.chunks(MAX_RANGE_ROWS_PER_WRITE) {
+            let ops: Vec<WriteOp> = chunk
+                .iter()
+                .filter_map(|after| self.storage.authorization_proof(*after))
+                .map(|mut range| {
+                    range.proof = ProofBytes::default();
+                    WriteOp::PutAuthorizationProof { proof: range }
+                })
+                .collect();
+            self.metrics.range_proofs_dropped_under_chain_proof +=
+                u64::try_from(ops.len()).unwrap_or(u64::MAX);
+            self.storage.write(ops);
+        }
     }
 
     /// The proven sender of `tx_id` and the `after` of its proof, if a held proof covers it and
@@ -1738,6 +1968,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // of the new one.
             proofs.listed_no_ranges.clear();
             proofs.listed_too_much.clear();
+            proofs.chain_proof_unusable.clear();
+            // An answer still on its way is of the ranges before the drop: it is not awaited
+            // any more, so it cannot mark its peer, and the peer is asked again. It still
+            // comes before the answer to that next request, so it is counted to be skipped.
+            for peer in std::mem::take(&mut proofs.chain_proof_requested) {
+                let num_to_ignore = proofs
+                    .chain_proof_answers_to_ignore
+                    .entry(peer)
+                    .or_insert(0);
+                *num_to_ignore = num_to_ignore.saturating_add(1);
+            }
         }
         self.metrics.authorization_proofs_dropped +=
             u64::try_from(dropped.len()).unwrap_or(u64::MAX);
@@ -1764,6 +2005,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proofs.unproven.remove(&peer);
             proofs.listed_no_ranges.remove(&peer);
             proofs.listed_too_much.remove(&peer);
+            proofs.chain_proof_requested.remove(&peer);
+            proofs.chain_proof_answers_to_ignore.remove(&peer);
+            proofs.chain_proof_unusable.remove(&peer);
             proofs.answered_without_proofs.remove(&peer);
             proofs.excused_for_an_unknown_range.remove(&peer);
             proofs.stop_deferring(peer);

@@ -29,6 +29,8 @@ fn test_prove_takes_the_default_policy_and_keeps_no_pool() {
     assert_eq!(config.mode, Mode::Prove);
     assert_eq!(config.format, ProofFormat::Standard);
     assert_eq!(config.policy, RangePolicy::DEFAULT);
+    // A range is combined onto the chain proof once it is 100 blocks deep.
+    assert_eq!(config.chain_proof_depth, 100);
     assert!(!config.devnet.relay_txs);
     assert_eq!(config.devnet.producer_id, None);
     assert_eq!(config.devnet.params.scheme, SignatureScheme::SlhBlake2s128s);
@@ -46,11 +48,14 @@ fn test_prover_flags_are_read_and_the_rest_go_to_the_devnet_parser() {
         "5",
         "--depth",
         "0",
+        "--chain-proof-depth",
+        "7",
         "--insecure-test-proofs",
         "--peer",
         "127.0.0.1:9001",
     ]);
     assert_eq!(config.format, ProofFormat::InsecureTest);
+    assert_eq!(config.chain_proof_depth, 7);
     assert_eq!(
         config.policy,
         RangePolicy {
@@ -76,7 +81,12 @@ fn test_sync_is_a_devnet_node_that_may_mine_and_takes_no_policy() {
     assert_eq!(config.format, ProofFormat::InsecureTest);
     assert_eq!(config.devnet.producer_id, Some(2));
     assert!(config.devnet.relay_txs);
-    for flag in ["--range-txs", "--range-blocks", "--depth"] {
+    for flag in [
+        "--range-txs",
+        "--range-blocks",
+        "--depth",
+        "--chain-proof-depth",
+    ] {
         assert_eq!(
             parse(&["sync", flag, "1"]),
             Err(ProverCliError::NotForSync(flag.to_string()))
@@ -132,6 +142,10 @@ fn test_policy_values_out_of_range_or_malformed_are_refused() {
     assert_eq!(
         parse(&["prove", "--difficulty", "+99999999999999999999999"]),
         out_of_range("--difficulty", 1, u64::MAX, "+99999999999999999999999")
+    );
+    assert_eq!(
+        parse(&["prove", "--chain-proof-depth", "10001"]),
+        out_of_range("--chain-proof-depth", 0, 10_000, "10001")
     );
     assert_eq!(
         parse(&["prove", "--depth", "-1"]),

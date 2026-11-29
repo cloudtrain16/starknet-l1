@@ -37,6 +37,8 @@
 #   RANGE_TXS, RANGE_BLOCKS, PROOF_DEPTH
 #                     (prover) where a range closes: N, K and D of design section 8.7 (default:
 #                     the binary's, 96, 360 and 6)
+#   CHAIN_PROOF_DEPTH (prover) the blocks above a range before it is combined onto the chain
+#                     proof and its own proof dropped (default: the binary's, 100)
 #   PROVER_WORKERS_PORT
 #                     (prover, prover-worker) the port of the prover that its proving workers
 #                     connect to; 0 or unset for a prover that proves in its own pod, which is
@@ -153,6 +155,9 @@ prover)
     fi
     if [ -n "${PROOF_DEPTH:-}" ]; then
         args+=(--depth "$PROOF_DEPTH")
+    fi
+    if [ -n "${CHAIN_PROOF_DEPTH:-}" ]; then
+        args+=(--chain-proof-depth "$CHAIN_PROOF_DEPTH")
     fi
     if [ "${PROVER_WORKERS_PORT:-0}" != 0 ]; then
         args+=(--workers-listen "0.0.0.0:$PROVER_WORKERS_PORT")

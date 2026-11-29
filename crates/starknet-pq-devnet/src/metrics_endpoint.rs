@@ -414,6 +414,11 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Chain proofs a peer served that were verified and kept: one proof for every range up to its end.",
         node.chain_proofs_verified,
     );
+    out.counter(
+        "spq_range_proofs_dropped_under_chain_proof_total",
+        "Ranges' own proofs deleted once the chain proof came to cover them.",
+        node.range_proofs_dropped_under_chain_proof,
+    );
     out.open(
         "spq_blocks_invalid_total",
         "counter",

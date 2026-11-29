@@ -21,7 +21,7 @@ use crate::node::{Action, DisconnectReason, Node, Placement, SubmitOutcome};
 use crate::storage::{MemoryStorage, Storage, WriteOp};
 use crate::transaction::Transaction;
 use crate::transaction::test_support::{address, body, forged, signed_by, transaction};
-use crate::units::{PeerId, Work};
+use crate::units::{Height, PeerId, Work};
 
 type Calls = Arc<Mutex<Vec<Vec<TxSender>>>>;
 
@@ -1376,11 +1376,11 @@ fn the_chain_proof_grows_by_the_ranges_asked_for_and_skips_a_range_without_trans
         last_height: Height(3),
     };
     assert_eq!(node.chain_proof(), None);
-    assert_eq!(node.next_chain_proof_step(0), None);
+    assert_eq!(node.next_chain_proof_step(0, Height(u64::MAX)), None);
     // Every range with transactions, from genesis, when as many are asked for: the second
     // range has none, and is skipped.
     assert_eq!(
-        node.next_chain_proof_step(16),
+        node.next_chain_proof_step(16, Height(u64::MAX)),
         Some(ChainProofStep {
             chain: None,
             ranges: vec![first_range.clone(), third_range.clone()],
@@ -1388,7 +1388,7 @@ fn the_chain_proof_grows_by_the_ranges_asked_for_and_skips_a_range_without_trans
     );
     // One at a time: the chain proof up to the first range is that range's proof.
     assert_eq!(
-        node.next_chain_proof_step(1),
+        node.next_chain_proof_step(1, Height(u64::MAX)),
         Some(ChainProofStep {
             chain: None,
             ranges: vec![first_range],
@@ -1402,7 +1402,7 @@ fn the_chain_proof_grows_by_the_ranges_asked_for_and_skips_a_range_without_trans
 
     // The next range with transactions is the third.
     assert_eq!(
-        node.next_chain_proof_step(16),
+        node.next_chain_proof_step(16, Height(u64::MAX)),
         Some(ChainProofStep {
             chain: Some((first.proof, first_output)),
             ranges: vec![third_range],
@@ -1422,7 +1422,7 @@ fn the_chain_proof_grows_by_the_ranges_asked_for_and_skips_a_range_without_trans
     assert_eq!(node.chain_proof(), Some(whole.clone()));
     assert_eq!(node.storage().chain_proof(), Some(whole));
     // It reaches the last range: nothing is left to combine.
-    assert_eq!(node.next_chain_proof_step(16), None);
+    assert_eq!(node.next_chain_proof_step(16, Height(u64::MAX)), None);
 }
 
 #[test]
@@ -1470,7 +1470,7 @@ fn a_chain_proof_is_refused_with_its_reason_and_the_one_held_stays() {
         plain.add_own_chain_proof(chain_proof_of(blocks[0].hash(), first_output)),
         Err(ChainProofRefused::NoVerifier)
     );
-    assert_eq!(plain.next_chain_proof_step(16), None);
+    assert_eq!(plain.next_chain_proof_step(16, Height(u64::MAX)), None);
     assert_eq!(plain.chain_proof(), None);
 
     // Ranges without a transaction have nothing to prove.
@@ -1483,7 +1483,7 @@ fn a_chain_proof_is_refused_with_its_reason_and_the_one_held_stays() {
         empty.add_own_authorization_proof(proof_of(genesis, std::slice::from_ref(&lone), &[], &[])),
         Ok(())
     );
-    assert_eq!(empty.next_chain_proof_step(16), None);
+    assert_eq!(empty.next_chain_proof_step(16, Height(u64::MAX)), None);
     assert_eq!(
         empty.add_own_chain_proof(chain_proof_of(lone.hash(), first_output)),
         Err(ChainProofRefused::NoTransactions)
@@ -1493,6 +1493,13 @@ fn a_chain_proof_is_refused_with_its_reason_and_the_one_held_stays() {
 #[test]
 fn dropping_the_range_a_chain_proof_ends_at_drops_the_chain_proof() {
     let (mut node, blocks, [first_output, third_output]) = node_with_three_own_ranges();
+    // A node that keeps its ranges' proofs under the chain proof; one that drops them is in
+    // `a_reorg_under_the_chain_proof_drops_the_ranges_whose_proofs_it_replaced`.
+    node.proofs
+        .as_mut()
+        .unwrap()
+        .settings
+        .drop_range_proofs_under_chain_proof = false;
     let verifier = RecordingVerifier {
         verdict: Ok(()),
         calls: Calls::default(),
@@ -1518,7 +1525,7 @@ fn dropping_the_range_a_chain_proof_ends_at_drops_the_chain_proof() {
     assert_eq!(node.chain_proof_height(), None);
     // The prover starts it again from the first range.
     assert_eq!(
-        node.next_chain_proof_step(1)
+        node.next_chain_proof_step(1, Height(u64::MAX))
             .map(|step| (step.chain, step.ranges[0].last)),
         Some((None, blocks[0].hash()))
     );
@@ -1555,13 +1562,14 @@ fn a_restart_keeps_the_chain_proof_only_while_its_last_range_is_held() {
     // The ranges' outputs were computed again from the stored proofs: the next step is the
     // same as before the restart.
     assert_eq!(
-        node.next_chain_proof_step(16).map(|step| (
-            step.chain,
-            step.ranges
-                .iter()
-                .map(|range| (range.output, range.last))
-                .collect::<Vec<_>>()
-        )),
+        node.next_chain_proof_step(16, Height(u64::MAX))
+            .map(|step| (
+                step.chain,
+                step.ranges
+                    .iter()
+                    .map(|range| (range.output, range.last))
+                    .collect::<Vec<_>>()
+            )),
         Some((
             Some((first.proof, first_output)),
             vec![(third_output, blocks[2].hash())]
@@ -1580,6 +1588,593 @@ fn a_restart_keeps_the_chain_proof_only_while_its_last_range_is_held() {
     assert_eq!(node.chain_proof(), None);
 }
 
+/// The chain proof of all three ranges of [`node_with_three_own_ranges`].
+fn chain_proof_of_three_ranges(blocks: &[RelayedBlock], outputs: [ProofOutput; 2]) -> ChainProof {
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    chain_proof_of(
+        blocks[2].hash(),
+        verifier.combined_output(&outputs[0], &outputs[1]),
+    )
+}
+
+/// The proof bytes the node stores for the range that follows `after`.
+fn stored_proof_bytes(node: &TestNode, after: BlockHash) -> Vec<u8> {
+    node.storage()
+        .authorization_proof(after)
+        .expect("the range is stored")
+        .proof
+        .as_slice()
+        .to_vec()
+}
+
+#[test]
+fn a_chain_proof_takes_the_place_of_the_proofs_of_the_ranges_it_covers() {
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let genesis = node.chain().genesis_hash();
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    // By range, whatever order the storage lists them in.
+    let pairs_stored = |node: &TestNode| -> Vec<Vec<TxSender>> {
+        [genesis, hashes[0], hashes[1]]
+            .iter()
+            .map(|after| {
+                node.storage()
+                    .authorization_proof(*after)
+                    .expect("the range is stored")
+                    .tx_senders()
+            })
+            .collect()
+    };
+    let pairs_before = pairs_stored(&node);
+    assert_eq!(stored_proof_bytes(&node, genesis), b"first".to_vec());
+
+    // The chain proof up to the first range: that range's own proof goes, its pairs stay, and
+    // the third range, past the chain proof, keeps its proof.
+    let first = chain_proof_of(hashes[0], outputs[0]);
+    assert_eq!(node.add_own_chain_proof(first.clone()), Ok(()));
+    assert_eq!(stored_proof_bytes(&node, genesis), Vec::<u8>::new());
+    assert_eq!(stored_proof_bytes(&node, hashes[1]), b"third".to_vec());
+    assert_eq!(node.metrics().range_proofs_dropped_under_chain_proof, 1);
+    assert_eq!(pairs_stored(&node), pairs_before);
+    // The next step needs the chain proof and the third range's proof, not the first's.
+    let step = node
+        .next_chain_proof_step(16, Height(u64::MAX))
+        .expect("the third range is past the chain proof");
+    assert_eq!(step.chain, Some((first.proof, outputs[0])));
+    assert_eq!(step.ranges.len(), 1);
+    assert_eq!(step.ranges[0].last, hashes[2]);
+
+    // The chain proof of all three: one proof is all the node holds. The second range has no
+    // transactions and never had a proof: it is not counted.
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    assert_eq!(node.add_own_chain_proof(whole.clone()), Ok(()));
+    assert_eq!(stored_proof_bytes(&node, hashes[1]), Vec::<u8>::new());
+    assert_eq!(node.metrics().range_proofs_dropped_under_chain_proof, 2);
+    assert_eq!(pairs_stored(&node), pairs_before);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(hashes[2])
+    );
+    assert_eq!(node.next_chain_proof_step(16, Height(u64::MAX)), None);
+
+    // It serves the ranges listed with the chain proof, and no range's own proof.
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 2, &[]);
+    node.drain_actions();
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    node.handle_message(asker, Message::GetAuthorizationProofs(genesis), NOW);
+    let served = messages_to(&node.drain_actions(), asker);
+    assert_eq!(served.len(), 2);
+    let Message::ProvenRanges(listed) = &served[0] else {
+        panic!("not a listing: {:?}", served[0]);
+    };
+    assert_eq!(
+        listed
+            .ranges
+            .iter()
+            .map(|range| (range.after, range.last))
+            .collect::<Vec<_>>(),
+        vec![
+            (genesis, hashes[0]),
+            (hashes[0], hashes[1]),
+            (hashes[1], hashes[2])
+        ]
+    );
+    assert_eq!(listed.chain_proof, Some(whole.clone()));
+    assert_eq!(served[1], Message::AuthorizationProofs(vec![]));
+
+    // A restart finds the same: the ranges stand on the stored chain proof.
+    let node = restarted(node);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(hashes[2])
+    );
+    assert_eq!(node.chain_proof(), Some(whole));
+    assert_eq!(pairs_stored(&node), pairs_before);
+}
+
+#[test]
+fn a_node_set_to_keep_its_ranges_proofs_keeps_them_under_the_chain_proof() {
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let genesis = node.chain().genesis_hash();
+    node.proofs
+        .as_mut()
+        .unwrap()
+        .settings
+        .drop_range_proofs_under_chain_proof = false;
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    assert_eq!(node.add_own_chain_proof(whole), Ok(()));
+    assert_eq!(stored_proof_bytes(&node, genesis), b"first".to_vec());
+    assert_eq!(
+        stored_proof_bytes(&node, blocks[1].hash()),
+        b"third".to_vec()
+    );
+    assert_eq!(node.metrics().range_proofs_dropped_under_chain_proof, 0);
+    // And it asks no peer for a chain proof to put in their place.
+    let (source, _) = headers_from_a_peer_of(&mut node, 2, &[], crate::units::ProtocolVersion::V6);
+    node.request_proofs(source);
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    no_more_proofs_from(&mut node, source);
+    let asked = messages_to(&node.drain_actions(), source);
+    assert!(
+        !asked
+            .iter()
+            .any(|message| matches!(message, Message::GetChainProof(_))),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_reorg_under_the_chain_proof_drops_the_ranges_whose_proofs_it_replaced() {
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let genesis = node.chain().genesis_hash();
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    assert_eq!(node.add_own_chain_proof(whole), Ok(()));
+
+    // The third range goes, as on a reorg below its end. The chain proof ended there, and it
+    // was the only proof left of the ranges before it: nothing proves them now, so they go
+    // too, and the prover proves them again from the authorizations it keeps.
+    assert_eq!(
+        node.drop_proofs_from(2),
+        vec![
+            WriteOp::DeleteAuthorizationProof { after: genesis },
+            WriteOp::DeleteAuthorizationProof {
+                after: blocks[0].hash()
+            },
+            WriteOp::DeleteAuthorizationProof {
+                after: blocks[1].hash()
+            },
+            WriteOp::DeleteChainProof,
+        ]
+    );
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(genesis)
+    );
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.next_chain_proof_step(16, Height(u64::MAX)), None);
+}
+
+#[test]
+fn the_chain_proof_stays_at_or_below_the_height_given() {
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let lasts = |node: &TestNode, max_height: u64| -> Option<Vec<BlockHash>> {
+        node.next_chain_proof_step(16, Height(max_height))
+            .map(|step| step.ranges.iter().map(|range| range.last).collect())
+    };
+    // The ranges end at heights 1, 2 and 3; the second has no transactions.
+    assert_eq!(lasts(&node, 0), None);
+    assert_eq!(lasts(&node, 1), Some(vec![blocks[0].hash()]));
+    assert_eq!(lasts(&node, 2), Some(vec![blocks[0].hash()]));
+    assert_eq!(
+        lasts(&node, 3),
+        Some(vec![blocks[0].hash(), blocks[2].hash()])
+    );
+    // Past the chain proof it is the same limit.
+    let first = chain_proof_of(blocks[0].hash(), outputs[0]);
+    assert_eq!(node.add_own_chain_proof(first), Ok(()));
+    assert_eq!(lasts(&node, 2), None);
+    assert_eq!(lasts(&node, 3), Some(vec![blocks[2].hash()]));
+}
+
+/// A node that holds its own proofs of three ranges, and a peer of the version with
+/// `GetChainProof` that has just answered that it has no proof past them. Returns what the
+/// node sent the peer after that answer.
+fn level_with_a_peer_that_serves_chain_proofs() -> (
+    TestNode,
+    Vec<RelayedBlock>,
+    [ProofOutput; 2],
+    PeerId,
+    Vec<Message>,
+) {
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let (source, _) = headers_from_a_peer_of(&mut node, 2, &[], crate::units::ProtocolVersion::V6);
+    // As when the peer's next headers come: it is asked for its ranges, then for proofs, and
+    // has neither past the node's end.
+    node.request_proofs(source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetProvenRanges(blocks[2].hash())]
+    );
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    no_more_proofs_from(&mut node, source);
+    let sent = messages_to(&node.drain_actions(), source);
+    (node, blocks, outputs, source, sent)
+}
+
+#[test]
+fn a_node_level_with_a_peer_swaps_its_ranges_proofs_for_the_peers_chain_proof() {
+    let (mut node, blocks, outputs, source, sent) = level_with_a_peer_that_serves_chain_proofs();
+    let genesis = node.chain().genesis_hash();
+    // It holds ranges with their own proofs and no chain proof: it asks for the peer's.
+    assert_eq!(
+        sent.iter()
+            .filter(|message| matches!(message, Message::GetChainProof(_)))
+            .collect::<Vec<_>>(),
+        vec![&Message::GetChainProof(genesis)]
+    );
+    // An answer from a peer that was not asked is ignored.
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    let unasked = pool_peer(&mut node, 4);
+    node.drain_actions();
+    node.handle_message(unasked, Message::ChainProof(Some(whole.clone())), NOW);
+    assert_eq!(node.chain_proof(), None);
+
+    // The peer's chain proof ends at the node's last range and verifies for the node's ranges:
+    // it is kept in their proofs' place.
+    node.handle_message(source, Message::ChainProof(Some(whole.clone())), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.chain_proof(), Some(whole.clone()));
+    assert_eq!(node.storage().chain_proof(), Some(whole.clone()));
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    assert_eq!(node.metrics().range_proofs_dropped_under_chain_proof, 2);
+    assert_eq!(stored_proof_bytes(&node, genesis), Vec::<u8>::new());
+    assert_eq!(
+        stored_proof_bytes(&node, blocks[1].hash()),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+
+    // The same answer again was not asked for, and nothing is left to swap: the peer is not
+    // asked again when it next has no more proofs.
+    node.handle_message(source, Message::ChainProof(Some(whole.clone())), NOW);
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    node.handle_message(source, Message::GetChainProof(genesis), NOW);
+    node.handle_message(source, Message::GetChainProof(blocks[0].hash()), NOW);
+    node.handle_message(source, Message::GetChainProof(blocks[2].hash()), NOW);
+    node.handle_message(
+        source,
+        Message::GetChainProof(BlockHash::from([9; 32])),
+        NOW,
+    );
+    // It serves it on: to a node that holds no chain proof or a shorter one, not to one that
+    // holds as much, nor from a block that ends no range.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::ChainProof(Some(whole.clone())),
+            Message::ChainProof(Some(whole)),
+            Message::ChainProof(None),
+            Message::ChainProof(None),
+        ]
+    );
+}
+
+#[test]
+fn a_chain_proof_the_node_cannot_use_is_ignored_and_its_peer_not_asked_again() {
+    // Not of the node's ranges; of another format; ending at a block that ends no range of
+    // the node's.
+    type MakeChainProof = fn(&[RelayedBlock], [ProofOutput; 2]) -> ChainProof;
+    let unusable: [MakeChainProof; 3] = [
+        |blocks, outputs| chain_proof_of(blocks[2].hash(), outputs[0]),
+        |blocks, outputs| {
+            let mut other_format = chain_proof_of_three_ranges(blocks, outputs);
+            other_format.format = STANDARD_PROOF_FORMAT + 1;
+            other_format
+        },
+        |blocks, outputs| {
+            let mut ends_elsewhere = chain_proof_of_three_ranges(blocks, outputs);
+            ends_elsewhere.last = BlockHash::from([9; 32]);
+            ends_elsewhere
+        },
+    ];
+    for make in unusable {
+        let (mut node, blocks, outputs, source, _) = level_with_a_peer_that_serves_chain_proofs();
+        let genesis = node.chain().genesis_hash();
+        node.handle_message(
+            source,
+            Message::ChainProof(Some(make(&blocks, outputs))),
+            NOW,
+        );
+        // No penalty: the peer may cut the chain into other ranges.
+        assert_eq!(node.drain_actions(), vec![]);
+        assert_eq!(node.chain_proof(), None);
+        assert_eq!(node.metrics().chain_proofs_verified, 0);
+        assert_eq!(node.metrics().range_proofs_dropped_under_chain_proof, 0);
+        assert_eq!(stored_proof_bytes(&node, genesis), b"first".to_vec());
+        // Each answer is a whole proof: the peer is not asked for it again.
+        node.request_chain_proof(source);
+        assert_eq!(node.drain_actions(), vec![]);
+    }
+}
+
+#[test]
+fn an_own_chain_proof_that_ends_no_further_than_the_one_held_is_refused() {
+    use crate::node::ChainProofRefused;
+
+    let (mut node, blocks, outputs) = node_with_three_own_ranges();
+    let genesis = node.chain().genesis_hash();
+    // A peer's chain proof of all three ranges is kept while the node's prover still
+    // combines one of the first range alone.
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    assert_eq!(node.add_own_chain_proof(whole.clone()), Ok(()));
+    let shorter = chain_proof_of(blocks[0].hash(), outputs[0]);
+    assert_eq!(
+        node.add_own_chain_proof(shorter),
+        Err(ChainProofRefused::NotPastHeld)
+    );
+    assert_eq!(
+        node.add_own_chain_proof(whole.clone()),
+        Err(ChainProofRefused::NotPastHeld)
+    );
+    // The longer one stands, and every range under it is still the node's after a restart:
+    // under the shorter one the third range, whose own proof went, would have had none.
+    assert_eq!(node.chain_proof(), Some(whole.clone()));
+    assert_eq!(stored_proof_bytes(&node, genesis), Vec::<u8>::new());
+    let node = restarted(node);
+    assert_eq!(node.chain_proof(), Some(whole));
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+}
+
+#[test]
+fn the_second_of_two_peers_to_answer_with_the_same_chain_proof_stays_askable() {
+    let (mut node, blocks, outputs, first, _) = level_with_a_peer_that_serves_chain_proofs();
+    let genesis = node.chain().genesis_hash();
+    let (second, _) = headers_from_a_peer_of(&mut node, 3, &[], crate::units::ProtocolVersion::V6);
+    node.request_chain_proof(second);
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![Message::GetChainProof(genesis)]
+    );
+    // Both were asked while the node held no chain proof, and both serve the same one.
+    let first_range = chain_proof_of(blocks[0].hash(), outputs[0]);
+    node.handle_message(first, Message::ChainProof(Some(first_range.clone())), NOW);
+    node.handle_message(second, Message::ChainProof(Some(first_range.clone())), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.chain_proof(), Some(first_range));
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    // The second answer brought nothing new, by no fault of its peer: when that peer's chain
+    // proof has grown it is asked again, from the end of the one the node holds.
+    assert!(
+        !node
+            .proofs
+            .as_ref()
+            .unwrap()
+            .chain_proof_unusable
+            .contains(&second)
+    );
+    node.request_chain_proof(second);
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![Message::GetChainProof(blocks[0].hash())]
+    );
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    node.handle_message(second, Message::ChainProof(Some(whole.clone())), NOW);
+    assert_eq!(node.chain_proof(), Some(whole));
+    assert_eq!(node.metrics().chain_proofs_verified, 2);
+}
+
+#[test]
+fn a_chain_proof_asked_for_before_proofs_were_dropped_is_not_awaited_after() {
+    let (mut node, blocks, outputs, source, _) = level_with_a_peer_that_serves_chain_proofs();
+    let genesis = node.chain().genesis_hash();
+    // The third range goes, as on a reorg below its end, while the answer is on its way,
+    // and the peer is asked again before that answer comes.
+    node.drop_proofs_from(2);
+    node.drain_actions();
+    node.request_chain_proof(source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetChainProof(genesis)]
+    );
+    // The first answer is to the request before the drop, of a range the node no longer
+    // holds. It is not taken for the answer to the second request: it does not mark its
+    // peer, and the second request stays open.
+    let whole = chain_proof_of_three_ranges(&blocks, outputs);
+    node.handle_message(source, Message::ChainProof(Some(whole)), NOW);
+    // The peers are asked for proofs again from the new end, as after any drop; nobody is
+    // disconnected.
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.metrics().chain_proofs_verified, 0);
+    let state = node.proofs.as_ref().unwrap();
+    assert!(!state.chain_proof_unusable.contains(&source));
+    assert!(state.chain_proof_requested.contains(&source));
+    assert!(state.chain_proof_answers_to_ignore.is_empty());
+    // The answer to the second request is of the ranges the node holds now, and is kept.
+    let first_range = chain_proof_of(blocks[0].hash(), outputs[0]);
+    node.handle_message(source, Message::ChainProof(Some(first_range.clone())), NOW);
+    assert_eq!(node.chain_proof(), Some(first_range));
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+
+    // A peer that leaves owes nothing when it comes back.
+    let (mut node, _, _, source, _) = level_with_a_peer_that_serves_chain_proofs();
+    node.drop_proofs_from(2);
+    assert_eq!(
+        node.proofs.as_ref().unwrap().chain_proof_answers_to_ignore[&source],
+        1
+    );
+    node.peer_disconnected(source, NOW);
+    assert!(
+        node.proofs
+            .as_ref()
+            .unwrap()
+            .chain_proof_answers_to_ignore
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_chain_proof_that_ends_on_headers_the_node_gave_up_on_is_not_taken() {
+    use crate::node::ChainProofRefused;
+
+    // A proof of headers whose blocks never came: the range is held, off the current chain,
+    // until the node next asks for proofs.
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (first_source, _) = headers_from(&mut node, 1, &blocks);
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let chain_proof = chain_proof_of(blocks[2].hash(), verifier.list_output(&proof.tx_senders()));
+    node.handle_message(first_source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(node.metrics().authorization_proofs_verified, 1);
+    assert_eq!(node.tip().hash, genesis);
+
+    let (source, _) = headers_from_a_peer_of(&mut node, 2, &[], crate::units::ProtocolVersion::V6);
+    node.drain_actions();
+    node.proofs
+        .as_mut()
+        .unwrap()
+        .chain_proof_requested
+        .insert(source);
+    node.handle_message(source, Message::ChainProof(Some(chain_proof.clone())), NOW);
+    // The range keeps its own proof, and the peer is not marked: on its chain the proof is good.
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.metrics().chain_proofs_verified, 0);
+    assert_eq!(stored_proof_bytes(&node, genesis), b"proof".to_vec());
+    assert!(
+        !node
+            .proofs
+            .as_ref()
+            .unwrap()
+            .chain_proof_unusable
+            .contains(&source)
+    );
+    // The node's own prover is refused the same.
+    assert_eq!(
+        node.add_own_chain_proof(chain_proof),
+        Err(ChainProofRefused::NotARangeEnd)
+    );
+}
+
+#[test]
+fn a_node_still_syncing_takes_the_chain_proof_of_ranges_whose_blocks_are_to_come() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) =
+        headers_from_a_peer_of(&mut node, 1, &blocks, crate::units::ProtocolVersion::V6);
+    // The peer lists no ranges, then serves one range's proof, then has no more.
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    let proof = proof_of(genesis, &blocks, &[&first_tx, &third_tx], b"proof");
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let chain_proof = chain_proof_of(blocks[2].hash(), verifier.list_output(&proof.tx_senders()));
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    node.drain_actions();
+    // Whichever of the two it is asked next, it has nothing past the node's end.
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    no_more_proofs_from(&mut node, source);
+    let asked = messages_to(&node.drain_actions(), source);
+    assert!(
+        asked.contains(&Message::GetChainProof(genesis)),
+        "{asked:?}"
+    );
+    // None of the blocks has come: the range is on the peer's headers, not on the current
+    // chain. Its proof was taken there, and so is the chain proof.
+    assert_eq!(node.tip().hash, genesis);
+    node.handle_message(source, Message::ChainProof(Some(chain_proof.clone())), NOW);
+    assert_eq!(node.chain_proof(), Some(chain_proof));
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    assert_eq!(stored_proof_bytes(&node, genesis), Vec::<u8>::new());
+}
+
+#[test]
+fn a_peer_without_a_chain_proof_yet_is_asked_again_and_an_older_peer_never() {
+    let (mut node, _, _, source, _) = level_with_a_peer_that_serves_chain_proofs();
+    // It has none: nothing changes, and it may be asked the next time.
+    node.handle_message(source, Message::ChainProof(None), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.chain_proof(), None);
+    node.request_chain_proof(source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetChainProof(node.chain().genesis_hash())]
+    );
+    // While that request is open it is not sent again.
+    node.request_chain_proof(source);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    // A peer of the version before has no such message: it is not asked.
+    let (mut node, _, _) = node_with_three_own_ranges();
+    let (older, _) = headers_from_a_peer_with_ranges(&mut node, 2, &[]);
+    node.request_proofs(older);
+    node.handle_message(
+        older,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    no_more_proofs_from(&mut node, older);
+    let sent = messages_to(&node.drain_actions(), older);
+    assert!(
+        !sent
+            .iter()
+            .any(|message| matches!(message, Message::GetChainProof(_))),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_node_without_a_chain_proof_or_a_verifier_serves_none() {
+    let (mut node, blocks, _) = node_with_three_own_ranges();
+    let genesis = node.chain().genesis_hash();
+    let asker = pool_peer(&mut node, 4);
+    node.drain_actions();
+    node.handle_message(asker, Message::GetChainProof(genesis), NOW);
+    node.handle_message(asker, Message::GetChainProof(blocks[0].hash()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![Message::ChainProof(None), Message::ChainProof(None)]
+    );
+    let mut plain = funded_node();
+    let asker = pool_peer(&mut plain, 4);
+    plain.drain_actions();
+    plain.handle_message(asker, Message::GetChainProof(genesis), NOW);
+    assert_eq!(
+        messages_to(&plain.drain_actions(), asker),
+        vec![Message::ChainProof(None)]
+    );
+}
+
 /// Connects peer `id`, which speaks the version that has `GetProvenRanges`, claiming more
 /// work, and delivers the headers of `blocks`. Returns the peer and what the node sent it.
 fn headers_from_a_peer_with_ranges(
@@ -1587,16 +2182,26 @@ fn headers_from_a_peer_with_ranges(
     id: u64,
     blocks: &[RelayedBlock],
 ) -> (PeerId, Vec<Message>) {
+    headers_from_a_peer_of(node, id, blocks, crate::units::ProtocolVersion::V5)
+}
+
+/// Connects peer `id`, which speaks `version`, claiming more work, and delivers the headers
+/// of `blocks`. Returns the peer and what the node sent it.
+fn headers_from_a_peer_of(
+    node: &mut TestNode,
+    id: u64,
+    blocks: &[RelayedBlock],
+    version: crate::units::ProtocolVersion,
+) -> (PeerId, Vec<Message>) {
     use crate::message::Handshake;
     use crate::peer::Direction;
-    use crate::units::ProtocolVersion;
 
     let source = PeerId(id);
     let address =
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, u8::try_from(id).unwrap()));
     node.peer_connected(source, address, Direction::Outbound, NOW);
     let handshake = Message::Handshake(Handshake {
-        version: ProtocolVersion::V5,
+        version,
         network: node.config().network,
         relay_txs: true,
         seals_candidates: false,
