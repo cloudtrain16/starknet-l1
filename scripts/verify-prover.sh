@@ -169,6 +169,20 @@ workers_connected() {
     [ "${connected:-0}" -eq "$num_workers" ]
 }
 
+# The chain proof is one proof for every proven range: it reaches a height, was combined at
+# least once since there are two ranges or more, and no combine failed.
+chain_proof_made() {
+    local height combined failures
+    height=$(metric 2 spq_prover_chain_proof_height)
+    combined=$(metric 2 spq_prover_chain_proofs_combined_total)
+    failures=$(metric 2 spq_prover_chain_proof_failures_total)
+    seen="chain proof height=${height:-?} combines=${combined:-?} failures=${failures:-?}"
+    if [ "${failures:-0}" -gt 0 ]; then
+        fail "the prover could not extend its chain proof ($seen)"
+    fi
+    [ "${height:-0}" -ge 1 ] && [ "${combined:-0}" -ge $((target_ranges - 1)) ]
+}
+
 ranges_proven() {
     local ranges txs failures
     ranges=$(metric 2 spq_prover_ranges_proven_total)
@@ -235,6 +249,7 @@ if [ "$num_workers" -gt 0 ]; then
     step "the prover's $num_workers proving workers are connected" workers_connected
 fi
 step "the prover proves $target_ranges ranges of $range_txs transactions or more" ranges_proven
+step "the prover's chain proof covers those ranges" chain_proof_made
 
 # From the prover alone: blocks fetched from the producer could come before the proofs.
 "$prover_bin" sync --listen "127.0.0.1:$((base_port + 1))" --peer "127.0.0.1:$((base_port + 98))" \

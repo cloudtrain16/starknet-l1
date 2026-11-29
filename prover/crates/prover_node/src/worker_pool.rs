@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +22,8 @@ use tracing::{info, warn};
 use crate::proving_worker::FinishedProof;
 use crate::range_prover::NotProven;
 use crate::worker_protocol::{
-    JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
-    write_message,
+    JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
+    read_message, write_message,
 };
 
 /// What a connection gets to greet as a worker before the prover closes it.
@@ -34,11 +34,25 @@ const JOB_DEADLINE_BASE: Duration = Duration::from_secs(600);
 /// See [`JOB_DEADLINE_BASE`]. A transaction took about 2 seconds on 32 cores (2026-11-22).
 const JOB_DEADLINE_PER_TX: Duration = Duration::from_secs(30);
 
-/// A range waiting for a worker, or on one.
+/// The first number of the jobs that combine proofs. They are numbered apart from the ranges,
+/// far above them, so that abandoning ranges, which is by number, never abandons one: a
+/// combined proof the chain moved under is refused by the node, and costs one fold.
+const FIRST_COMBINE_JOB: u64 = 1 << 63;
+
+/// What a job proves.
+enum JobWork {
+    Range(Vec<Transaction>),
+    Combine {
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+    },
+}
+
+/// A job waiting for a worker, or on one.
 struct Job {
     id: JobId,
-    /// Shared, so that a range given to a second worker is not copied.
-    transactions: Arc<Vec<Transaction>>,
+    /// Shared, so that a job given to a second worker is not copied.
+    work: Arc<JobWork>,
     reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
 }
 
@@ -53,9 +67,35 @@ struct Shared {
     /// Jobs numbered below this are abandoned.
     first_live_job: watch::Receiver<u64>,
     num_workers: AtomicUsize,
+    /// The number of the next job that combines proofs.
+    next_combine_job: AtomicU64,
 }
 
 impl Shared {
+    /// Queues a job for the next free worker: a range behind those that wait, proofs to
+    /// combine ahead of them. A combine is a few folds, and the chain proof would otherwise
+    /// trail every range already waiting, each of which takes many more.
+    fn submit(
+        &self,
+        id: JobId,
+        work: JobWork,
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+        let (reply, answer) = oneshot::channel();
+        let goes_first = matches!(work, JobWork::Combine { .. });
+        let job = Job {
+            id,
+            work: Arc::new(work),
+            reply,
+        };
+        if goes_first {
+            self.waiting().push_front(job);
+        } else {
+            self.waiting().push_back(job);
+        }
+        self.range_waits.notify_one();
+        answer
+    }
+
     fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<Job>> {
         // A panic while the lock is held leaves a queue that is still whole.
         self.waiting
@@ -77,10 +117,20 @@ impl Shared {
         }
     }
 
-    /// Puts back the range of a worker that failed, ahead of the ranges after it.
+    /// Puts back the job of a worker that failed, ahead of the ranges after it. A range goes
+    /// behind the proofs to combine that wait, which go first ([`Self::submit`]).
     fn requeue(&self, job: Job) {
         if job.id.0 >= *self.first_live_job.borrow() {
-            self.waiting().push_front(job);
+            let mut waiting = self.waiting();
+            let position = match job.work.as_ref() {
+                JobWork::Combine { .. } => 0,
+                JobWork::Range(_) => waiting
+                    .iter()
+                    .position(|waits| matches!(waits.work.as_ref(), JobWork::Range(_)))
+                    .unwrap_or(waiting.len()),
+            };
+            waiting.insert(position, job);
+            drop(waiting);
             self.range_waits.notify_one();
         }
     }
@@ -109,6 +159,7 @@ impl WorkerPool {
             range_waits: Notify::new(),
             first_live_job: first_live_job_receiver,
             num_workers: AtomicUsize::new(0),
+            next_combine_job: AtomicU64::new(FIRST_COMBINE_JOB),
         });
         let accepting = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -151,14 +202,15 @@ impl WorkerPool {
         job: JobId,
         transactions: Vec<Transaction>,
     ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
-        let (reply, answer) = oneshot::channel();
-        self.shared.waiting().push_back(Job {
-            id: job,
-            transactions: Arc::new(transactions),
-            reply,
-        });
-        self.shared.range_waits.notify_one();
-        answer
+        self.shared.submit(job, JobWork::Range(transactions))
+    }
+
+    /// A handle that queues proofs to combine on this pool's workers, for a task other than
+    /// the one that gives it ranges.
+    pub fn combiner(&self) -> PoolCombiner {
+        PoolCombiner {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Abandons every job numbered below `first_live_job`: one waiting is dropped, one on a
@@ -168,6 +220,26 @@ impl WorkerPool {
         self.shared
             .waiting()
             .retain(|job| job.id.0 >= first_live_job.0);
+    }
+}
+
+/// Queues proofs to combine on a pool's workers (design §8.2).
+#[derive(Clone)]
+pub struct PoolCombiner {
+    shared: Arc<Shared>,
+}
+
+impl PoolCombiner {
+    /// Queues `first` and `next` for the next free worker to combine, in this order. The
+    /// receiver gets the combined proof, or why there is none.
+    pub fn combine(
+        &self,
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+        let job = self.shared.next_combine_job.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .submit(JobId(job), JobWork::Combine { first, next })
     }
 }
 
@@ -239,14 +311,28 @@ async fn give_jobs(
         if job.id.0 < *first_live_job.borrow_and_update() {
             continue;
         }
-        let prove = ProverMessage::Prove {
-            job: job.id,
-            transactions: job.transactions.to_vec(),
+        // A few folds, for proofs to combine: the base alone.
+        let (prove, time_given) = match job.work.as_ref() {
+            JobWork::Range(transactions) => (
+                ProverMessage::Prove {
+                    job: job.id,
+                    transactions: transactions.clone(),
+                },
+                job_deadline(transactions.len()),
+            ),
+            JobWork::Combine { first, next } => (
+                ProverMessage::Combine {
+                    job: job.id,
+                    first: first.clone(),
+                    next: next.clone(),
+                },
+                JOB_DEADLINE_BASE,
+            ),
         };
         if write_message(writer, &prove).await.is_err() {
             return Some(job);
         }
-        let deadline = tokio::time::sleep(job_deadline(job.transactions.len()));
+        let deadline = tokio::time::sleep(time_given);
         tokio::pin!(deadline);
         let mut is_cancelled = false;
         let answer = loop {

@@ -14,7 +14,7 @@ use ledger_core::{SignatureScheme, Transaction};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::proof_format::ProofFormat;
-use crate::worker_process::{Job, ServeEnded, WorkerConfig, run_worker, serve};
+use crate::worker_process::{Job, JobWork, ServeEnded, WorkerConfig, run_worker, serve};
 use crate::worker_protocol::{
     JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
     write_message,
@@ -196,7 +196,10 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
     };
     write_message(&mut prover, &prove).await.expect("written");
     let job = handed_job(&queued).await;
-    assert_eq!((job.id, &job.transactions), (JobId(7), &range));
+    let JobWork::Range(transactions) = &job.work else {
+        panic!("a range was given");
+    };
+    assert_eq!((job.id, transactions), (JobId(7), &range));
     assert!(!job.is_cancelled.load(Ordering::Acquire));
 
     // The prover goes away while the job is being proven: the job is cancelled, so the

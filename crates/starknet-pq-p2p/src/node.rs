@@ -40,7 +40,7 @@ use crate::waiting::Waiting;
 #[path = "proof_sync.rs"]
 mod proof_sync;
 
-pub use proof_sync::OwnProofRefused;
+pub use proof_sync::{ChainProofRange, ChainProofRefused, ChainProofStep, OwnProofRefused};
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").

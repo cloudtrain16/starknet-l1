@@ -8,7 +8,7 @@ use circuit_prover::prover::{BaseColumnPool, SimdBackend};
 use ledger_core::{AuthorizationError, Digest, SignatureScheme, Transaction};
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
-use crate::authorization_tree::TreeBuilder;
+use crate::authorization_tree::{TreeBuilder, combined_output};
 use crate::proof_config::AuthorizationProofConfig;
 use crate::stwo_backend::{
     BackendError, ProvenNode, deserialize_proof, fold_with_witness, output_value, prove_padded,
@@ -177,6 +177,13 @@ impl AuthorizationProver {
         let right = self.fold_proof(CombinedSide::Right, right_proof, right_output)?;
         let combined = self.prove_fold(&left, &right)?;
         Ok(serialize_proof(&combined.proof))
+    }
+
+    /// The public output of the proof [`Self::combine`] makes of proofs with outputs `left` and
+    /// `right`, in this order: [`crate::AuthorizationVerifier::combined_output`], for a prover
+    /// that combines onto its own result.
+    pub fn combined_output(&self, left: &Digest, right: &Digest) -> Digest {
+        combined_output(left, right, &self.keys.hashes)
     }
 
     /// `proof_bytes` as a node the fold verifies, once it is checked to be a proof of the fold

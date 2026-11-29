@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use starknet_pq_devnet::chain_params::{ChainParams, FundedAccounts};
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ProofBytes,
-    ProofRejected, TxSender,
+    ProofOutput, ProofRejected, TxSender,
 };
 use starknet_pq_p2p::hash::{BlockHash, Digest};
 use starknet_pq_p2p::storage::{MemoryStorage, Storage, WriteOp};
@@ -39,6 +39,18 @@ impl AuthorizationProofVerifier for RefusingVerifier {
     }
 
     fn verify(&self, _tx_senders: &[TxSender], _proof: &[u8]) -> Result<(), ProofRejected> {
+        Err(ProofRejected)
+    }
+
+    fn list_output(&self, _tx_senders: &[TxSender]) -> ProofOutput {
+        ProofOutput([0; 32])
+    }
+
+    fn combined_output(&self, _left: &ProofOutput, _right: &ProofOutput) -> ProofOutput {
+        ProofOutput([0; 32])
+    }
+
+    fn verify_output(&self, _output: &ProofOutput, _proof: &[u8]) -> Result<(), ProofRejected> {
         Err(ProofRejected)
     }
 }

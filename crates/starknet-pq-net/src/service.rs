@@ -9,12 +9,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use starknet_pq_p2p::authorization_proof::AuthorizationProof;
+use starknet_pq_p2p::authorization_proof::{AuthorizationProof, ChainProof};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::message::{Channel, Message};
 use starknet_pq_p2p::node::{
-    Action, Node, NodeMetrics, OwnBlockError, OwnProofRefused, SubmitOutcome,
+    Action, ChainProofRefused, ChainProofStep, Node, NodeMetrics, OwnBlockError, OwnProofRefused,
+    SubmitOutcome,
 };
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
@@ -134,6 +135,13 @@ enum Command {
     AddAuthorizationProof(
         Box<AuthorizationProof>,
         oneshot::Sender<Result<(), OwnProofRefused>>,
+    ),
+    ChainProof(oneshot::Sender<Option<ChainProof>>),
+    ChainProofHeight(oneshot::Sender<Option<Height>>),
+    NextChainProofStep(usize, oneshot::Sender<Option<ChainProofStep>>),
+    AddChainProof(
+        Box<ChainProof>,
+        oneshot::Sender<Result<(), ChainProofRefused>>,
     ),
     Shutdown,
 }
@@ -352,6 +360,37 @@ impl NodeHandle {
         proof: AuthorizationProof,
     ) -> Result<Result<(), OwnProofRefused>, ServiceStopped> {
         self.ask(|reply| Command::AddAuthorizationProof(Box::new(proof), reply))
+            .await
+    }
+
+    /// The node's chain proof, if it holds one (design §8.2).
+    pub async fn chain_proof(&self) -> Result<Option<ChainProof>, ServiceStopped> {
+        self.ask(Command::ChainProof).await
+    }
+
+    /// The height the node's chain proof reaches; `None` while it holds none.
+    pub async fn chain_proof_height(&self) -> Result<Option<Height>, ServiceStopped> {
+        self.ask(Command::ChainProofHeight).await
+    }
+
+    /// What the node's prover combines next to extend its chain proof, by at most `max_ranges`
+    /// ranges; `None` when the chain proof reaches the node's last range with transactions
+    /// (design §8.7).
+    pub async fn next_chain_proof_step(
+        &self,
+        max_ranges: usize,
+    ) -> Result<Option<ChainProofStep>, ServiceStopped> {
+        self.ask(|reply| Command::NextChainProofStep(max_ranges, reply))
+            .await
+    }
+
+    /// Hands the node a chain proof its own prover made, to keep in place of the one before
+    /// (design §8.7).
+    pub async fn add_chain_proof(
+        &self,
+        chain_proof: ChainProof,
+    ) -> Result<Result<(), ChainProofRefused>, ServiceStopped> {
+        self.ask(|reply| Command::AddChainProof(Box::new(chain_proof), reply))
             .await
     }
 
@@ -605,6 +644,18 @@ where
             }
             Command::AddAuthorizationProof(proof, reply) => {
                 let _ = reply.send(self.node.add_own_authorization_proof(*proof));
+            }
+            Command::ChainProof(reply) => {
+                let _ = reply.send(self.node.chain_proof());
+            }
+            Command::ChainProofHeight(reply) => {
+                let _ = reply.send(self.node.chain_proof_height());
+            }
+            Command::NextChainProofStep(max_ranges, reply) => {
+                let _ = reply.send(self.node.next_chain_proof_step(max_ranges));
+            }
+            Command::AddChainProof(chain_proof, reply) => {
+                let _ = reply.send(self.node.add_own_chain_proof(*chain_proof));
             }
             Command::Shutdown => return false,
         }

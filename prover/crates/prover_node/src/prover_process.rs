@@ -10,6 +10,7 @@ use starknet_pq_devnet::metrics_endpoint::Role;
 use starknet_pq_p2p::authorization_proof::AuthorizationProofSettings;
 use starknet_pq_producer::runner::{ProofVerification, RunError};
 
+use crate::chain_proof_loop::ChainProofLoop;
 use crate::cli::{Mode, ProverConfig};
 use crate::proof_format::{DataDirFormatError, bind_data_dir};
 use crate::prover_loop::{DEFAULT_FAILURE_BACKOFF, DEFAULT_POLL_INTERVAL, ProverLoop};
@@ -99,6 +100,7 @@ pub async fn run(
                 .map_err(ProverError::Worker)?;
             RangeProver::on_thread(worker)
         };
+        let combiner = prover.combiner();
         let metrics = Arc::new(ProverMetrics::default());
         let rendered = Arc::clone(&metrics);
         let policy = config.policy;
@@ -106,6 +108,14 @@ pub async fn run(
         extras.extra_metrics = Some(Arc::new(move || rendered.render()));
         extras.on_launch = Some(Box::new(move |handle| {
             tokio::spawn(async move {
+                let chain_proofs = ChainProofLoop {
+                    handle: handle.clone(),
+                    combiner,
+                    format,
+                    metrics: Arc::clone(&metrics),
+                    poll_interval: DEFAULT_POLL_INTERVAL,
+                    failure_backoff: DEFAULT_FAILURE_BACKOFF,
+                };
                 let prover = ProverLoop {
                     handle,
                     prover,
@@ -115,10 +125,14 @@ pub async fn run(
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     failure_backoff: DEFAULT_FAILURE_BACKOFF,
                 };
-                // The loop returns only on a fault, the proving thread's or the node's: the
+                // Either loop returns only on a fault, the proving thread's or the node's: the
                 // run then ends with it, so the process exits instead of serving on without
                 // proving.
-                TaskStopped::from(prover.run().await)
+                let stopped = tokio::select! {
+                    stopped = prover.run() => stopped,
+                    stopped = chain_proofs.run() => stopped,
+                };
+                TaskStopped::from(stopped)
             })
         }));
     }

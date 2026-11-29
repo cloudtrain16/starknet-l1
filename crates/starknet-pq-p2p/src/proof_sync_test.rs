@@ -4,19 +4,20 @@
 use std::sync::{Arc, Mutex};
 
 use crate::authorization_proof::{
-    AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ProofBytes,
-    ProofDefect, ProofRejected, STANDARD_PROOF_FORMAT, TxSender,
+    AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ChainProof,
+    ProofBytes, ProofDefect, ProofOutput, ProofRejected, STANDARD_PROOF_FORMAT, TxSender,
 };
 use crate::block::RelayedBlock;
 use crate::block::test_support::sealed;
-use crate::hash::BlockHash;
+use crate::hash::{BlockHash, TxHash};
+use crate::merkle::tx_list_root;
 use crate::message::{BodiesReply, GetHeaders, Message, TxsReply};
 use crate::node::tests::{
     FUNDS, NOW, TestNode, announce, balance, block_on, connect_with_work, disconnects, funded,
     messages_to, node_with, pool_peer, three_blocks, tx_ids_reply, txs_reply,
 };
 use crate::node::{Action, DisconnectReason, Node, Placement, SubmitOutcome};
-use crate::storage::{MemoryStorage, Storage};
+use crate::storage::{MemoryStorage, Storage, WriteOp};
 use crate::transaction::Transaction;
 use crate::transaction::test_support::{address, body, forged, signed_by, transaction};
 use crate::units::{PeerId, Work};
@@ -37,6 +38,29 @@ impl AuthorizationProofVerifier for RecordingVerifier {
     fn verify(&self, tx_senders: &[TxSender], _proof: &[u8]) -> Result<(), ProofRejected> {
         self.calls.lock().unwrap().push(tx_senders.to_vec());
         self.verdict
+    }
+
+    /// The Merkle root of the list's transaction IDs: one output per list.
+    fn list_output(&self, tx_senders: &[TxSender]) -> ProofOutput {
+        let tx_ids: Vec<TxHash> = tx_senders.iter().map(|pair| pair.tx_id).collect();
+        ProofOutput(*tx_list_root(&tx_ids).as_bytes())
+    }
+
+    /// Each byte of `left`, tripled, plus the byte of `right`: it depends on the order.
+    fn combined_output(&self, left: &ProofOutput, right: &ProofOutput) -> ProofOutput {
+        ProofOutput(std::array::from_fn(|index| {
+            left.0[index].wrapping_mul(3).wrapping_add(right.0[index])
+        }))
+    }
+
+    /// The proof of an output is, here, the output's own bytes.
+    fn verify_output(&self, output: &ProofOutput, proof: &[u8]) -> Result<(), ProofRejected> {
+        self.verdict?;
+        if proof == output.0 {
+            Ok(())
+        } else {
+            Err(ProofRejected)
+        }
     }
 }
 
@@ -1298,6 +1322,261 @@ fn a_node_that_keeps_authorizations_asks_for_proven_transactions_whole_and_verif
         assert_eq!(node.storage().tx(tx_id), Some(transaction.clone()));
         assert_eq!(node.storage().proven_by(tx_id), None);
     }
+}
+
+/// A synced node that holds its own proofs of three ranges, one per block: the first block's
+/// transaction, none (the second block is empty), and the third block's. Returns the outputs
+/// of the first and third ranges' proofs.
+fn node_with_three_own_ranges() -> (TestNode, Vec<RelayedBlock>, [ProofOutput; 2]) {
+    let (mut node, _, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    let ranges = [
+        proof_of(genesis, &blocks[..1], &[&txs[0]], b"first"),
+        proof_of(blocks[0].hash(), &blocks[1..2], &[], &[]),
+        proof_of(blocks[1].hash(), &blocks[2..], &[&txs[1]], b"third"),
+    ];
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let outputs = [0, 2].map(|index| verifier.list_output(&ranges[index].tx_senders()));
+    for range in ranges {
+        assert_eq!(node.add_own_authorization_proof(range), Ok(()));
+    }
+    (node, blocks, outputs)
+}
+
+/// The chain proof ending at `last`, which the test verifier accepts when its bytes are
+/// `output`'s.
+fn chain_proof_of(last: BlockHash, output: ProofOutput) -> ChainProof {
+    ChainProof {
+        format: STANDARD_PROOF_FORMAT,
+        last,
+        proof: ProofBytes::new(output.0.to_vec()).expect("under the cap"),
+    }
+}
+
+#[test]
+fn the_chain_proof_grows_by_the_ranges_asked_for_and_skips_a_range_without_transactions() {
+    use crate::node::{ChainProofRange, ChainProofStep};
+    use crate::units::Height;
+
+    let (mut node, blocks, [first_output, third_output]) = node_with_three_own_ranges();
+    let first_range = ChainProofRange {
+        proof: ProofBytes::new(b"first".to_vec()).unwrap(),
+        output: first_output,
+        last: blocks[0].hash(),
+        last_height: Height(1),
+    };
+    let third_range = ChainProofRange {
+        proof: ProofBytes::new(b"third".to_vec()).unwrap(),
+        output: third_output,
+        last: blocks[2].hash(),
+        last_height: Height(3),
+    };
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.next_chain_proof_step(0), None);
+    // Every range with transactions, from genesis, when as many are asked for: the second
+    // range has none, and is skipped.
+    assert_eq!(
+        node.next_chain_proof_step(16),
+        Some(ChainProofStep {
+            chain: None,
+            ranges: vec![first_range.clone(), third_range.clone()],
+        })
+    );
+    // One at a time: the chain proof up to the first range is that range's proof.
+    assert_eq!(
+        node.next_chain_proof_step(1),
+        Some(ChainProofStep {
+            chain: None,
+            ranges: vec![first_range],
+        })
+    );
+    let first = chain_proof_of(blocks[0].hash(), first_output);
+    assert_eq!(node.chain_proof_height(), None);
+    assert_eq!(node.add_own_chain_proof(first.clone()), Ok(()));
+    assert_eq!(node.chain_proof(), Some(first.clone()));
+    assert_eq!(node.chain_proof_height(), Some(Height(1)));
+
+    // The next range with transactions is the third.
+    assert_eq!(
+        node.next_chain_proof_step(16),
+        Some(ChainProofStep {
+            chain: Some((first.proof, first_output)),
+            ranges: vec![third_range],
+        })
+    );
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let both = verifier.combined_output(&first_output, &third_output);
+    // The same output ends at the second range too, which adds nothing to it.
+    let at_second = chain_proof_of(blocks[1].hash(), first_output);
+    assert_eq!(node.add_own_chain_proof(at_second.clone()), Ok(()));
+    assert_eq!(node.chain_proof(), Some(at_second));
+    let whole = chain_proof_of(blocks[2].hash(), both);
+    assert_eq!(node.add_own_chain_proof(whole.clone()), Ok(()));
+    assert_eq!(node.chain_proof(), Some(whole.clone()));
+    assert_eq!(node.storage().chain_proof(), Some(whole));
+    // It reaches the last range: nothing is left to combine.
+    assert_eq!(node.next_chain_proof_step(16), None);
+}
+
+#[test]
+fn a_chain_proof_is_refused_with_its_reason_and_the_one_held_stays() {
+    use crate::node::ChainProofRefused;
+
+    let (mut node, blocks, [first_output, third_output]) = node_with_three_own_ranges();
+    let first = chain_proof_of(blocks[0].hash(), first_output);
+    assert_eq!(node.add_own_chain_proof(first.clone()), Ok(()));
+
+    // Another format.
+    let mut other_format = chain_proof_of(blocks[2].hash(), third_output);
+    other_format.format = STANDARD_PROOF_FORMAT + 1;
+    assert_eq!(
+        node.add_own_chain_proof(other_format),
+        Err(ChainProofRefused::Format {
+            found: STANDARD_PROOF_FORMAT + 1
+        })
+    );
+    // A block no range of the node ends at.
+    assert_eq!(
+        node.add_own_chain_proof(chain_proof_of(node.chain().genesis_hash(), first_output)),
+        Err(ChainProofRefused::NotARangeEnd)
+    );
+    // The first range's proof is not the chain proof up to the third, nor is the two outputs
+    // combined in the other order.
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    for wrong in [
+        first_output,
+        verifier.combined_output(&third_output, &first_output),
+    ] {
+        assert_eq!(
+            node.add_own_chain_proof(chain_proof_of(blocks[2].hash(), wrong)),
+            Err(ChainProofRefused::Rejected)
+        );
+    }
+    assert_eq!(node.chain_proof(), Some(first));
+
+    // A node without a verifier keeps none, and has nothing to combine.
+    let mut plain = funded_node();
+    assert_eq!(
+        plain.add_own_chain_proof(chain_proof_of(blocks[0].hash(), first_output)),
+        Err(ChainProofRefused::NoVerifier)
+    );
+    assert_eq!(plain.next_chain_proof_step(16), None);
+    assert_eq!(plain.chain_proof(), None);
+
+    // Ranges without a transaction have nothing to prove.
+    let (mut empty, _) = verifying_node(Ok(()));
+    let genesis = empty.tip().hash;
+    let lone = block_on(genesis, &[], 1);
+    let announcer = pool_peer(&mut empty, 3);
+    announce(&mut empty, announcer, &lone);
+    assert_eq!(
+        empty.add_own_authorization_proof(proof_of(genesis, std::slice::from_ref(&lone), &[], &[])),
+        Ok(())
+    );
+    assert_eq!(empty.next_chain_proof_step(16), None);
+    assert_eq!(
+        empty.add_own_chain_proof(chain_proof_of(lone.hash(), first_output)),
+        Err(ChainProofRefused::NoTransactions)
+    );
+}
+
+#[test]
+fn dropping_the_range_a_chain_proof_ends_at_drops_the_chain_proof() {
+    let (mut node, blocks, [first_output, third_output]) = node_with_three_own_ranges();
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let whole = chain_proof_of(
+        blocks[2].hash(),
+        verifier.combined_output(&first_output, &third_output),
+    );
+    assert_eq!(node.add_own_chain_proof(whole), Ok(()));
+
+    // The third range's proof goes, as on a reorg below its end: the chain proof ended there.
+    let ops = node.drop_proofs_from(2);
+    assert_eq!(
+        ops,
+        vec![
+            WriteOp::DeleteAuthorizationProof {
+                after: blocks[1].hash()
+            },
+            WriteOp::DeleteChainProof,
+        ]
+    );
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.chain_proof_height(), None);
+    // The prover starts it again from the first range.
+    assert_eq!(
+        node.next_chain_proof_step(1)
+            .map(|step| (step.chain, step.ranges[0].last)),
+        Some((None, blocks[0].hash()))
+    );
+
+    // A chain proof that ends before the dropped ranges stays.
+    let first = chain_proof_of(blocks[0].hash(), first_output);
+    assert_eq!(node.add_own_chain_proof(first.clone()), Ok(()));
+    assert_eq!(
+        node.drop_proofs_from(1),
+        vec![WriteOp::DeleteAuthorizationProof {
+            after: blocks[0].hash()
+        }]
+    );
+    assert_eq!(node.chain_proof(), Some(first));
+}
+
+#[test]
+fn a_restart_keeps_the_chain_proof_only_while_its_last_range_is_held() {
+    let restart = |node: TestNode| {
+        let storage: MemoryStorage = node.into_storage();
+        let restarted = Node::new(
+            funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]),
+            storage,
+            crate::rules::test_support::rules(),
+            NOW,
+        );
+        with_verifier(restarted, Ok(())).0
+    };
+    let (mut node, blocks, [first_output, third_output]) = node_with_three_own_ranges();
+    let first = chain_proof_of(blocks[0].hash(), first_output);
+    assert_eq!(node.add_own_chain_proof(first.clone()), Ok(()));
+    let mut node = restart(node);
+    assert_eq!(node.chain_proof(), Some(first.clone()));
+    // The ranges' outputs were computed again from the stored proofs: the next step is the
+    // same as before the restart.
+    assert_eq!(
+        node.next_chain_proof_step(16).map(|step| (
+            step.chain,
+            step.ranges
+                .iter()
+                .map(|range| (range.output, range.last))
+                .collect::<Vec<_>>()
+        )),
+        Some((
+            Some((first.proof, first_output)),
+            vec![(third_output, blocks[2].hash())]
+        ))
+    );
+
+    // A stored chain proof whose last range the node no longer holds is not its chain proof.
+    let genesis = node.chain().genesis_hash();
+    node.storage
+        .write(vec![WriteOp::DeleteAuthorizationProof { after: genesis }]);
+    let node = restart(node);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(genesis)
+    );
+    assert_eq!(node.chain_proof(), None);
 }
 
 /// The proof requests among `messages`.

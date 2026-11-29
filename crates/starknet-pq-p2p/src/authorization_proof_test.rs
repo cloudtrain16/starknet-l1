@@ -140,6 +140,54 @@ fn test_proof_bytes_over_the_cap_are_refused() {
 }
 
 #[test]
+fn test_a_chain_proof_is_format_last_then_proof_bytes_and_is_never_empty() {
+    let chain_proof = ChainProof {
+        format: STANDARD_PROOF_FORMAT,
+        last: BlockHash(Digest([0xbb; 32])),
+        proof: ProofBytes::new(vec![7, 8, 9]).expect("under the cap"),
+    };
+    let mut expected = vec![STANDARD_PROOF_FORMAT];
+    expected.extend([0xbb; 32]);
+    expected.extend(3u32.to_le_bytes());
+    expected.extend([7, 8, 9]);
+    assert_eq!(chain_proof.encode(), expected);
+    assert_eq!(decode_exact::<ChainProof>(&expected), Ok(chain_proof));
+
+    // No proof bytes: a chain proof always has some.
+    let mut empty = vec![STANDARD_PROOF_FORMAT];
+    empty.extend([0xbb; 32]);
+    empty.extend(0u32.to_le_bytes());
+    assert_eq!(
+        decode_exact::<ChainProof>(&empty),
+        Err(DecodeError::Empty {
+            type_name: "ChainProof.proof"
+        })
+    );
+    // Cut anywhere, and one byte too long.
+    for num_bytes in [0, 1, 32, 36, expected.len() - 1] {
+        assert!(
+            decode_exact::<ChainProof>(&expected[..num_bytes]).is_err(),
+            "{num_bytes} bytes"
+        );
+    }
+    let mut extended = expected.clone();
+    extended.push(0);
+    assert_eq!(
+        decode_exact::<ChainProof>(&extended),
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
+    );
+    // Proof bytes over the cap are refused by their length.
+    let mut over = vec![STANDARD_PROOF_FORMAT];
+    over.extend([0xbb; 32]);
+    over.extend(
+        u32::try_from(MAX_AUTHORIZATION_PROOF_BYTES + 1)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    assert!(decode_exact::<ChainProof>(&over).is_err());
+}
+
+#[test]
 fn test_a_truncated_proof_is_refused() {
     let encoded = proof(vec![vec![tx_sender(1)]], vec![1, 2, 3]).encode();
     assert_eq!(

@@ -12,8 +12,8 @@ use crate::proving_worker::FinishedProof;
 use crate::range_prover::NotProven;
 use crate::worker_pool::WorkerPool;
 use crate::worker_protocol::{
-    JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
-    write_message,
+    JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
+    read_message, write_message,
 };
 
 const FORMAT: u8 = 255;
@@ -122,6 +122,123 @@ async fn test_a_range_goes_to_a_worker_and_its_proof_comes_back() {
     assert_eq!(
         answer.await,
         Ok(Err(NotProven::Worker(NotProvenReason::CannotBeProven)))
+    );
+}
+
+#[tokio::test]
+async fn test_proofs_to_combine_go_to_a_worker_ahead_of_the_ranges_that_wait() {
+    let pool = pool().await;
+    let mut worker = connect(&pool, FORMAT).await;
+    // One range on the worker, two waiting behind it.
+    let ranges = [transactions(1, 1), transactions(2, 1), transactions(3, 1)];
+    let mut answers = Vec::new();
+    for (job, range) in (0..).zip(&ranges) {
+        answers.push(pool.submit(JobId(job), range.clone()));
+    }
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove {
+            job: JobId(0),
+            transactions: ranges[0].clone()
+        }
+    );
+    // Proofs to combine: a few folds, so they do not wait behind the ranges.
+    let first = ProofToCombine {
+        proof_bytes: vec![1, 2],
+        output: [3; 32],
+    };
+    let next = vec![
+        ProofToCombine {
+            proof_bytes: vec![4],
+            output: [5; 32],
+        },
+        ProofToCombine {
+            proof_bytes: vec![6],
+            output: [7; 32],
+        },
+    ];
+    let combined = pool.combiner().combine(first.clone(), next.clone());
+    write_message(&mut worker, &proven(JobId(0), &[9]))
+        .await
+        .expect("written");
+    assert_eq!(answers.remove(0).await, Ok(Ok(finished(&[9]))));
+    // Numbered apart from the ranges, far above them.
+    let combine_job = JobId(1 << 63);
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Combine {
+            job: combine_job,
+            first,
+            next
+        }
+    );
+    // Abandoning every range leaves the combine on its worker and drops the ranges that
+    // waited: their answers report the sender gone at once.
+    pool.abandon_before(JobId(3));
+    for answer in answers {
+        let answer = tokio::time::timeout(WAIT, answer)
+            .await
+            .expect("an abandoned range is answered within the wait");
+        assert!(answer.is_err());
+    }
+    // No cancel reaches the worker. A fixed wait, to show that nothing comes within it.
+    let nothing = tokio::time::timeout(
+        Duration::from_millis(300),
+        read_message::<_, ProverMessage>(&mut worker, MAX_PROVER_MESSAGE_BYTES),
+    )
+    .await;
+    assert!(nothing.is_err(), "the worker was sent {nothing:?}");
+    write_message(&mut worker, &proven(combine_job, &[7, 7]))
+        .await
+        .expect("written");
+    assert_eq!(combined.await, Ok(Ok(finished(&[7, 7]))));
+}
+
+#[tokio::test]
+async fn test_a_range_put_back_after_its_worker_fails_goes_behind_the_proofs_to_combine() {
+    let pool = pool().await;
+    let mut failing = connect(&pool, FORMAT).await;
+    let range = transactions(1, 1);
+    let _answer = pool.submit(JobId(0), range.clone());
+    assert_eq!(
+        next_message(&mut failing).await,
+        ProverMessage::Prove {
+            job: JobId(0),
+            transactions: range.clone()
+        }
+    );
+    // Proofs to combine start waiting, then the worker that held the range fails.
+    let first = ProofToCombine {
+        proof_bytes: vec![1],
+        output: [2; 32],
+    };
+    let next = vec![ProofToCombine {
+        proof_bytes: vec![3],
+        output: [4; 32],
+    }];
+    let _combined = pool.combiner().combine(first.clone(), next.clone());
+    drop(failing);
+    wait_for_workers(&pool, 0).await;
+    // The next worker gets the combine first, then the range that was put back.
+    let mut worker = connect(&pool, FORMAT).await;
+    let combine_job = JobId(1 << 63);
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Combine {
+            job: combine_job,
+            first,
+            next
+        }
+    );
+    write_message(&mut worker, &proven(combine_job, &[5]))
+        .await
+        .expect("written");
+    assert_eq!(
+        next_message(&mut worker).await,
+        ProverMessage::Prove {
+            job: JobId(0),
+            transactions: range
+        }
     );
 }
 

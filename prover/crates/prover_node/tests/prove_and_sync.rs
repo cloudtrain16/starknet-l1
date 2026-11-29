@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use prover_node::chain_proof_loop::ChainProofLoop;
 use prover_node::proof_format::ProofFormat;
 use prover_node::prover_loop::ProverLoop;
 use prover_node::prover_metrics::ProverMetrics;
@@ -263,6 +264,7 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
          transactions"
     );
     let metrics = Arc::new(ProverMetrics::default());
+    let combiner = range_prover.combiner();
     tokio::spawn(
         ProverLoop {
             handle: prover.handle().clone(),
@@ -301,6 +303,57 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
             .render()
             .contains(&format!("spq_prover_txs_proven_total {total_txs}\n"))
     );
+
+    // The prover combines the ranges' proofs into its chain proof: one proof, of the size of
+    // one range's, for every range with transactions. Its node checked it against them. The
+    // loop starts once every range is proven, so one job folds them all, in order.
+    tokio::spawn(
+        ChainProofLoop {
+            handle: prover.handle().clone(),
+            combiner,
+            format: FORMAT,
+            metrics: Arc::clone(&metrics),
+            poll_interval: Duration::from_millis(200),
+            failure_backoff: Duration::from_secs(1),
+        }
+        .run(),
+    );
+    wait_for("the chain proof reaching the last range", || async {
+        prover
+            .handle()
+            .next_chain_proof_step(1)
+            .await
+            .unwrap()
+            .is_none()
+            && prover.handle().chain_proof().await.unwrap().is_some()
+    })
+    .await;
+    let chain_proof = prover.handle().chain_proof().await.unwrap().unwrap();
+    assert_eq!(chain_proof.format, FORMAT.tag());
+    assert_eq!(
+        chain_proof.proof.as_slice().len() as u64,
+        figures.last_proof_bytes
+    );
+    let chain_proof_height = prover
+        .handle()
+        .header(chain_proof.last)
+        .await
+        .unwrap()
+        .expect("the chain proof ends at a stored block")
+        .height;
+    assert!(
+        (Height(1)..=last_payment_height).contains(&chain_proof_height),
+        "the chain proof ends at {chain_proof_height:?}, the last range with transactions"
+    );
+    // The loop records its figures once the node's reply reaches it, after the node holds the
+    // proof: wait for them.
+    wait_for("the chain proof's figures", || async {
+        metrics.figures().chain_proof_height == chain_proof_height.0
+    })
+    .await;
+    let figures = metrics.figures();
+    assert_eq!(figures.chain_proofs_combined, num_blocks_with_txs - 1);
+    assert_eq!(figures.chain_proof_failures, 0);
 
     // A node with the verifier syncs from the prover alone.
     let verifier = tokio::task::spawn_blocking(|| StwoProofVerifier::new(FORMAT))

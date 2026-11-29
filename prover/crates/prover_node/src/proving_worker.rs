@@ -15,7 +15,8 @@ use ledger_core::Transaction;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
-use crate::range_prover::{NotProven, PendingProof};
+use crate::range_prover::{NotProven, PendingProof, combine_in_order};
+use crate::worker_protocol::ProofToCombine;
 
 /// Blocks pushed and not yet proven before [`ProvingWorker::push`] waits: the worker falls
 /// behind the chain by at most this many blocks' transactions in memory.
@@ -56,6 +57,40 @@ enum WorkerCommand {
         range: RangeId,
         reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
     },
+    /// Combine proofs into one (design §8.2), between two blocks of the open range.
+    Combine {
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+        reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
+    },
+}
+
+/// Queues proofs to combine on the proving thread, for a task other than the one that gives
+/// it ranges.
+#[derive(Clone)]
+pub struct ThreadCombiner {
+    commands: mpsc::Sender<WorkerCommand>,
+}
+
+impl ThreadCombiner {
+    /// Asks the thread to combine `first`, then each of `next` onto the result, once the
+    /// blocks queued before are proven.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkerStopped`] if the thread is gone.
+    pub async fn combine(
+        &self,
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+    ) -> Result<PendingProof, WorkerStopped> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(WorkerCommand::Combine { first, next, reply })
+            .await
+            .map_err(|_| WorkerStopped)?;
+        Ok(PendingProof::new(answer))
+    }
 }
 
 /// The handle of the proving thread. Dropping it stops the thread once the leaf or fold it is
@@ -103,6 +138,13 @@ impl ProvingWorker {
             Err(_) => Err(StartError::Thread(std::io::Error::other(
                 "the proving thread stopped during setup",
             ))),
+        }
+    }
+
+    /// A handle that queues proofs to combine on this thread.
+    pub fn combiner(&self) -> ThreadCombiner {
+        ThreadCombiner {
+            commands: self.commands.clone(),
         }
     }
 
@@ -193,8 +235,23 @@ fn work(
 ) {
     let mut open: Option<OpenProof<'_>> = None;
     while let Some(command) = commands.blocking_recv() {
-        let range = match &command {
-            WorkerCommand::Push { range, .. } | WorkerCommand::Finish { range, .. } => *range,
+        let range = match command {
+            WorkerCommand::Push { range, .. } | WorkerCommand::Finish { range, .. } => range,
+            // No range's: the open range's proof stays as it is.
+            WorkerCommand::Combine { first, next, reply } => {
+                let started = Instant::now();
+                let combined = combine_in_order(prover, &first, &next);
+                // The caller may have stopped waiting; then the proof is not needed.
+                let _ = reply.send(
+                    combined
+                        .map(|proof_bytes| FinishedProof {
+                            proof_bytes,
+                            proving_time: started.elapsed(),
+                        })
+                        .map_err(NotProven::Thread),
+                );
+                continue;
+            }
         };
         // Commands come in the order they were sent, so those of an abandoned range all come
         // before the live range's. A finish of an abandoned range is dropped unanswered.
@@ -226,6 +283,7 @@ fn work(
                     current.proving_time += started.elapsed();
                 }
             }
+            WorkerCommand::Combine { .. } => unreachable!("answered above"),
             WorkerCommand::Finish { reply, .. } => {
                 let finished = open.take().expect("opened above");
                 let started = Instant::now();

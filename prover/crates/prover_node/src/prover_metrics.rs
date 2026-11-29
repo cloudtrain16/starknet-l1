@@ -44,6 +44,15 @@ pub struct ProverFigures {
     pub num_workers: Option<u64>,
     /// The proving time per range kept.
     pub proving_time: Histogram,
+    /// The height the node's chain proof reaches, when the prover last looked; 0 while it
+    /// holds none.
+    pub chain_proof_height: u64,
+    /// Times a range's proof was combined onto the chain proof and the node kept the result.
+    pub chain_proofs_combined: u64,
+    /// Milliseconds spent combining them.
+    pub chain_proof_combining_ms: u64,
+    /// Combines that failed, or chain proofs the node refused.
+    pub chain_proof_failures: u64,
 }
 
 impl Default for ProverFigures {
@@ -61,6 +70,10 @@ impl Default for ProverFigures {
             proof_end_off_chain: false,
             num_workers: None,
             proving_time: Histogram::new(PROVING_TIME_BOUNDS_MS),
+            chain_proof_height: 0,
+            chain_proofs_combined: 0,
+            chain_proof_combining_ms: 0,
+            chain_proof_failures: 0,
         }
     }
 }
@@ -125,6 +138,27 @@ impl ProverMetrics {
         self.lock().num_workers = Some(count(num_workers));
     }
 
+    /// Records that the node kept a chain proof up to `height`, made of `num_folds` proofs
+    /// combined onto the one before in `combining_time`; 0 folds for the chain proof up to the
+    /// first range, which is that range's own proof.
+    pub fn chain_proof_extended(&self, height: u64, num_folds: usize, combining_time: Duration) {
+        let mut figures = self.lock();
+        figures.chain_proof_height = height;
+        figures.chain_proofs_combined += count(num_folds);
+        figures.chain_proof_combining_ms = figures
+            .chain_proof_combining_ms
+            .saturating_add(u64::try_from(combining_time.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    /// Records the height the node's chain proof reaches now; 0 while it holds none.
+    pub fn chain_proof_height(&self, height: u64) {
+        self.lock().chain_proof_height = height;
+    }
+
+    pub fn chain_proof_failure(&self) {
+        self.lock().chain_proof_failures += 1;
+    }
+
     /// The figures in the Prometheus text format, each line with its `# HELP` and `# TYPE`.
     pub fn render(&self) -> String {
         let figures = self.figures();
@@ -186,6 +220,26 @@ impl ProverMetrics {
                 num_workers,
             );
         }
+        out.gauge(
+            "spq_prover_chain_proof_height",
+            "Height the node's chain proof reaches: one proof for every range up to it.",
+            figures.chain_proof_height,
+        );
+        out.counter(
+            "spq_prover_chain_proofs_combined_total",
+            "Times a range's proof was combined onto the chain proof and the node kept it.",
+            figures.chain_proofs_combined,
+        );
+        out.counter(
+            "spq_prover_chain_proof_combining_ms_total",
+            "Milliseconds spent combining ranges' proofs onto the chain proof.",
+            figures.chain_proof_combining_ms,
+        );
+        out.counter(
+            "spq_prover_chain_proof_failures_total",
+            "Combines that failed, and chain proofs the node refused.",
+            figures.chain_proof_failures,
+        );
         out.histogram(
             "spq_prover_proving_seconds",
             "Time the prover spent proving each range kept, not counting waits for blocks.",

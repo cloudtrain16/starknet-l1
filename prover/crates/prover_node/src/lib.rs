@@ -17,10 +17,12 @@
 //!   `spq-prover work` process.
 //! - [`range_prover`]: what proves a prover's ranges, its own thread or its workers.
 //! - [`prover_loop`]: follows the chain, feeds the range prover, and hands proofs to the node.
+//! - [`chain_proof_loop`]: combines each range's proof onto the node's chain proof.
 //! - [`prover_metrics`]: ranges proven, proving time and proof size.
 //! - [`cli`]: the command line.
 //! - [`prover_process`]: the process, on the devnet's run loop.
 
+pub mod chain_proof_loop;
 pub mod cli;
 pub mod proof_format;
 pub mod prover_loop;

@@ -1,7 +1,7 @@
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{Amount, Digest, Nonce, SigningKey};
 use starknet_pq_p2p::authorization_proof::{
-    AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
+    AuthorizationProof, ChainProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
 };
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
@@ -89,6 +89,14 @@ fn proof(after: BlockHash, last: BlockHash, tx_id: TxHash, sender: Address) -> A
 /// Writes that between them use every op: a chain of two blocks with transactions and their
 /// undo records, a side block marked invalid, a reorg of one block, pool changes, accounts and
 /// bans, then authorization proofs and the transactions they authorized.
+fn chain_proof(last: BlockHash, byte: u8) -> ChainProof {
+    ChainProof {
+        format: STANDARD_PROOF_FORMAT,
+        last,
+        proof: ProofBytes::new(vec![byte; 5]).expect("under the cap"),
+    }
+}
+
 fn writes() -> Vec<Vec<WriteOp>> {
     let (tx_a, tx_b, tx_c) = (transaction(1, 0), transaction(2, 0), transaction(3, 0));
     let (id_a, id_b, id_c) = (tx_a.tx_hash(), tx_b.tx_hash(), tx_c.tx_hash());
@@ -242,6 +250,17 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::DeleteTx { tx_id: id_c },
             WriteOp::DeleteAuthorizationProof { after: first_hash },
         ],
+        // The chain proof: stored, replaced, deleted, and stored again.
+        vec![WriteOp::PutChainProof {
+            chain_proof: chain_proof(first_hash, 1),
+        }],
+        vec![WriteOp::PutChainProof {
+            chain_proof: chain_proof(second_hash, 2),
+        }],
+        vec![WriteOp::DeleteChainProof, WriteOp::DeleteChainProof],
+        vec![WriteOp::PutChainProof {
+            chain_proof: chain_proof(first_hash, 3),
+        }],
     ]
 }
 
@@ -281,6 +300,7 @@ struct Contents {
     bans: Vec<(IpAddr, u64)>,
     /// Every stored proof by its `after`, each also read by key.
     authorization_proofs: Vec<AuthorizationProof>,
+    chain_proof: Option<ChainProof>,
 }
 
 fn contents(storage: &impl Storage) -> Contents {
@@ -356,6 +376,7 @@ fn contents(storage: &impl Storage) -> Contents {
             .collect(),
         bans,
         authorization_proofs,
+        chain_proof: storage.chain_proof(),
     }
 }
 
@@ -629,7 +650,9 @@ fn a_file_that_is_not_a_database_is_refused() {
 fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_kept() {
     let directory = TempDir::new().unwrap();
     let mut all_writes = writes();
-    let proof_writes = all_writes.split_off(all_writes.len() - 2);
+    // The last six writes are the ones about proofs: two of range proofs, four of the chain
+    // proof.
+    let proof_writes = all_writes.split_off(all_writes.len() - 6);
     let mut in_memory = MemoryStorage::new();
     {
         let mut on_disk = open(&directory);

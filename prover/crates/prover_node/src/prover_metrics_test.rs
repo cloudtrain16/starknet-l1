@@ -23,6 +23,16 @@ fn test_ranges_are_counted_and_rendered() {
     metrics.failure();
     metrics.heights(5, 12);
     metrics.proof_end_off_chain(true);
+    // The chain proof: up to the first range it is that range's proof, then two combines.
+    metrics.chain_proof_extended(2, 0, Duration::ZERO);
+    metrics.chain_proof_extended(3, 1, Duration::from_millis(3_200));
+    metrics.chain_proof_extended(9, 5, Duration::from_millis(16_000));
+    metrics.chain_proof_height(4);
+    metrics.chain_proof_failure();
+    // The node dropped its chain proof, then held one again: the gauge follows the node.
+    metrics.chain_proof_height(0);
+    assert_eq!(metrics.figures().chain_proof_height, 0);
+    metrics.chain_proof_height(4);
 
     let figures = metrics.figures();
     assert_eq!(figures.ranges_proven, 2);
@@ -35,6 +45,10 @@ fn test_ranges_are_counted_and_rendered() {
     assert!(figures.proof_end_off_chain);
     assert_eq!(figures.proving_time.count(), 2);
     assert_eq!(figures.proving_time.sum_ms(), 4_500);
+    assert_eq!(figures.chain_proof_height, 4);
+    assert_eq!(figures.chain_proofs_combined, 6);
+    assert_eq!(figures.chain_proof_combining_ms, 19_200);
+    assert_eq!(figures.chain_proof_failures, 1);
 
     let text = metrics.render();
     let samples: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
@@ -51,6 +65,10 @@ fn test_ranges_are_counted_and_rendered() {
             "spq_prover_proven_height 5",
             "spq_prover_lag_blocks 7",
             "spq_prover_proof_end_off_chain 1",
+            "spq_prover_chain_proof_height 4",
+            "spq_prover_chain_proofs_combined_total 6",
+            "spq_prover_chain_proof_combining_ms_total 19200",
+            "spq_prover_chain_proof_failures_total 1",
             "spq_prover_proving_seconds_bucket{le=\"1\"} 1",
             "spq_prover_proving_seconds_bucket{le=\"2\"} 1",
             "spq_prover_proving_seconds_bucket{le=\"5\"} 2",
@@ -76,7 +94,7 @@ fn test_ranges_are_counted_and_rendered() {
         .lines()
         .filter(|line| line.starts_with("# HELP "))
         .count();
-    assert_eq!((num_types, num_helps), (11, 11));
+    assert_eq!((num_types, num_helps), (15, 15));
 
     // A prover that proves on workers also says how many are connected.
     assert_eq!(metrics.figures().num_workers, None);

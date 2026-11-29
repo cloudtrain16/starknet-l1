@@ -15,9 +15,10 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::proof_format::ProofFormat;
+use crate::range_prover::combine_in_order;
 use crate::worker_protocol::{
-    JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
-    write_message,
+    JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
+    read_message, write_message,
 };
 
 /// How long a worker waits before it dials its prover again.
@@ -53,10 +54,21 @@ impl fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
-/// A range for the proving thread, with where its answer goes: the connection it came on.
+/// What a job proves.
+enum JobWork {
+    /// The authorizations of a range's transactions.
+    Range(Vec<Transaction>),
+    /// One proof out of two (design §8.2).
+    Combine {
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+    },
+}
+
+/// A job for the proving thread, with where its answer goes: the connection it came on.
 struct Job {
     id: JobId,
-    transactions: Vec<Transaction>,
+    work: JobWork,
     answers: mpsc::UnboundedSender<WorkerMessage>,
     /// Set when the prover cancels this job or the connection it came on ends. It is this
     /// job's alone: the same range given again, on a later connection, is another job.
@@ -177,9 +189,18 @@ async fn serve(
     let mut current: Option<GivenJob> = None;
     let ended = loop {
         match read_message::<_, ProverMessage>(&mut reader, MAX_PROVER_MESSAGE_BYTES).await {
-            Ok(ProverMessage::Prove { job, transactions }) => {
-                // A prover gives a range only once the one before is answered. One that does
-                // not would have the worker hold every range it sends.
+            Ok(message @ (ProverMessage::Prove { .. } | ProverMessage::Combine { .. })) => {
+                let (job, work) = match message {
+                    ProverMessage::Prove { job, transactions } => {
+                        (job, JobWork::Range(transactions))
+                    }
+                    ProverMessage::Combine { job, first, next } => {
+                        (job, JobWork::Combine { first, next })
+                    }
+                    ProverMessage::Cancel { .. } => unreachable!("matched just above"),
+                };
+                // A prover gives a job only once the one before is answered. One that does
+                // not would have the worker hold every job it sends.
                 if current
                     .as_ref()
                     .is_some_and(|given| !given.is_answered.load(Ordering::Acquire))
@@ -195,7 +216,7 @@ async fn serve(
                 };
                 let job = Job {
                     id: job,
-                    transactions,
+                    work,
                     answers: answers.clone(),
                     is_cancelled: Arc::clone(&given.is_cancelled),
                     is_answered: Arc::clone(&given.is_answered),
@@ -235,15 +256,36 @@ async fn serve(
     ended
 }
 
-/// Proves `job`'s transactions, stopping between two of them if the job is cancelled.
+/// Does `job`'s work: proves a range's transactions, stopping between two of them if the job
+/// is cancelled, or combines two proofs.
 fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
     let started = Instant::now();
     let not_proven = |reason| WorkerMessage::NotProven {
         job: job.id,
         reason,
     };
+    let transactions = match &job.work {
+        JobWork::Range(transactions) => transactions,
+        JobWork::Combine { first, next } => {
+            if job.is_cancelled.load(Ordering::Acquire) {
+                return not_proven(NotProvenReason::Cancelled);
+            }
+            let combined = combine_in_order(prover, first, next);
+            return match combined {
+                Ok(proof_bytes) => WorkerMessage::Proven {
+                    job: job.id,
+                    proof_bytes,
+                    proving_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
+                Err(error) => {
+                    warn!(target: "prover", job = job.id.0, ?error, "proofs do not combine");
+                    not_proven(reason_of(error))
+                }
+            };
+        }
+    };
     let mut proof = prover.start();
-    for transaction in &job.transactions {
+    for transaction in transactions {
         if job.is_cancelled.load(Ordering::Acquire) {
             return not_proven(NotProvenReason::Cancelled);
         }
@@ -261,7 +303,7 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
             info!(
                 target: "prover",
                 job = job.id.0,
-                num_txs = job.transactions.len(),
+                num_txs = transactions.len(),
                 proving_ms = u64::try_from(proving_time.as_millis()).unwrap_or(u64::MAX),
                 "range proven"
             );
@@ -281,15 +323,14 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
 /// What a worker tells its prover of a range it could not prove.
 const fn reason_of(error: ProveError) -> NotProvenReason {
     match error {
-        ProveError::UnsupportedScheme { .. } | ProveError::Unauthorized { .. } => {
-            NotProvenReason::CannotBeProven
-        }
-        // A prover sends no empty range, so a worker that finds one is at fault. Proving a
-        // range combines no proofs, so it reports none of them either.
-        ProveError::Empty
-        | ProveError::ProvingFailed
+        // The prover gave something no proof exists of: a transaction that is not authorized,
+        // or a proof to combine that is not a proof of the output given for it.
+        ProveError::UnsupportedScheme { .. }
+        | ProveError::Unauthorized { .. }
         | ProveError::MalformedProof { .. }
-        | ProveError::RejectedProof { .. } => NotProvenReason::ProvingFailed,
+        | ProveError::RejectedProof { .. } => NotProvenReason::CannotBeProven,
+        // A prover sends no empty range, so a worker that finds one is at fault.
+        ProveError::Empty | ProveError::ProvingFailed => NotProvenReason::ProvingFailed,
     }
 }
 

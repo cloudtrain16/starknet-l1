@@ -123,6 +123,53 @@ impl Decode for AuthorizationProof {
     }
 }
 
+/// The public output of a proof, which a verifier computes from what the proof covers: of one
+/// range's list of pairs, or of several ranges' proofs combined into one (design §8.2, "Proofs
+/// combine").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProofOutput(pub [u8; 32]);
+
+/// The chain proof up to a range (design §8.2): the proofs of the node's ranges from genesis to
+/// the one that ends at `last`, combined in chain order into one proof. A range without
+/// transactions has no proof and is not part of it.
+///
+/// Encoded as `format || last || proof`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainProof {
+    /// The proof's format tag (design §8.1).
+    pub format: u8,
+    /// The last block of the last range it covers.
+    pub last: BlockHash,
+    /// The proof, never empty.
+    pub proof: ProofBytes,
+}
+
+impl Encode for ChainProof {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.format);
+        self.last.encode_to(out);
+        self.proof.encode_to(out);
+    }
+}
+
+impl Decode for ChainProof {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let format = reader.read_u8()?;
+        let last = BlockHash::decode_from(reader)?;
+        let proof = ProofBytes::decode_named(reader, "ChainProof.proof")?;
+        if proof.as_slice().is_empty() {
+            return Err(DecodeError::Empty {
+                type_name: "ChainProof.proof",
+            });
+        }
+        Ok(Self {
+            format,
+            last,
+            proof,
+        })
+    }
+}
+
 /// Longest encoded proof, in bytes.
 pub const MAX_AUTHORIZATION_PROOF_ENCODED_BYTES: usize = 1
     + 32
@@ -179,6 +226,23 @@ pub trait AuthorizationProofVerifier {
     ///
     /// [`ProofRejected`] if it does not, including bytes that are not a proof of this format.
     fn verify(&self, tx_senders: &[TxSender], proof: &[u8]) -> Result<(), ProofRejected>;
+
+    /// The public output of the proof of `tx_senders`, in this order: [`Self::verify`] accepts
+    /// a proof of them exactly when [`Self::verify_output`] accepts it for this output.
+    /// `tx_senders` is never empty.
+    fn list_output(&self, tx_senders: &[TxSender]) -> ProofOutput;
+
+    /// The public output of the proof that combines the proof with output `left`, then the one
+    /// with output `right` (design §8.2).
+    fn combined_output(&self, left: &ProofOutput, right: &ProofOutput) -> ProofOutput;
+
+    /// Accepts `proof` only if it is a proof of this format with public output `output`: of a
+    /// list ([`Self::list_output`]) or of proofs combined ([`Self::combined_output`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ProofRejected`] if it is not, including bytes that are not a proof of this format.
+    fn verify_output(&self, output: &ProofOutput, proof: &[u8]) -> Result<(), ProofRejected>;
 }
 
 /// The policy values of a node that verifies proofs (design §8.3, §8.6).

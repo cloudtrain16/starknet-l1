@@ -2,7 +2,10 @@
 //! node built in this workspace supplies to check proofs (design §8.4).
 
 use circuit_proofs::{AuthorizationVerifier, SetupError, TxSender as ProvenPair};
-use starknet_pq_p2p::authorization_proof::{AuthorizationProofVerifier, ProofRejected, TxSender};
+use ledger_core::Digest;
+use starknet_pq_p2p::authorization_proof::{
+    AuthorizationProofVerifier, ProofOutput, ProofRejected, TxSender,
+};
 
 use crate::proof_format::ProofFormat;
 
@@ -33,17 +36,42 @@ impl AuthorizationProofVerifier for StwoProofVerifier {
     }
 
     fn verify(&self, tx_senders: &[TxSender], proof: &[u8]) -> Result<(), ProofRejected> {
-        let pairs: Vec<ProvenPair> = tx_senders
-            .iter()
-            .map(|pair| ProvenPair {
-                tx_hash: pair.tx_id,
-                sender: pair.sender,
-            })
-            .collect();
         self.verifier
-            .verify(proof, &pairs)
+            .verify(proof, &proven_pairs(tx_senders))
             .map_err(|_| ProofRejected)
     }
+
+    fn list_output(&self, tx_senders: &[TxSender]) -> ProofOutput {
+        let output = self
+            .verifier
+            .list_output(&proven_pairs(tx_senders))
+            .expect("the protocol never asks for the output of an empty list");
+        ProofOutput(output.0)
+    }
+
+    fn combined_output(&self, left: &ProofOutput, right: &ProofOutput) -> ProofOutput {
+        ProofOutput(
+            self.verifier
+                .combined_output(&Digest(left.0), &Digest(right.0))
+                .0,
+        )
+    }
+
+    fn verify_output(&self, output: &ProofOutput, proof: &[u8]) -> Result<(), ProofRejected> {
+        self.verifier
+            .verify_output(proof, &Digest(output.0))
+            .map_err(|_| ProofRejected)
+    }
+}
+
+fn proven_pairs(tx_senders: &[TxSender]) -> Vec<ProvenPair> {
+    tx_senders
+        .iter()
+        .map(|pair| ProvenPair {
+            tx_hash: pair.tx_id,
+            sender: pair.sender,
+        })
+        .collect()
 }
 
 #[cfg(test)]

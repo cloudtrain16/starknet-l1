@@ -27,7 +27,7 @@ use ledger_core::{AccountRecord, Transaction, TxBody};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
-use starknet_pq_p2p::authorization_proof::AuthorizationProof;
+use starknet_pq_p2p::authorization_proof::{AuthorizationProof, ChainProof};
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{BlockUndo, ChainTip, Storage, StoredHeader, WriteOp};
@@ -68,6 +68,8 @@ const TX_BODIES: TableDefinition<HashKey, &[u8]> = TableDefinition::new("tx_bodi
 
 const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
+/// The `chain_meta` row of the node's chain proof (design §8.6); absent while it holds none.
+const CHAIN_PROOF_KEY: &str = "chain_proof";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
 pub const FORMAT_VERSION: u64 = 3;
@@ -321,6 +323,12 @@ impl RedbStorage {
                     WriteOp::DeleteAuthorizationProof { after } => {
                         authorization_proofs.remove(after.as_bytes())?;
                     }
+                    WriteOp::PutChainProof { chain_proof } => {
+                        chain_meta.insert(CHAIN_PROOF_KEY, chain_proof.encode().as_slice())?;
+                    }
+                    WriteOp::DeleteChainProof => {
+                        chain_meta.remove(CHAIN_PROOF_KEY)?;
+                    }
                 }
             }
         }
@@ -430,6 +438,11 @@ impl RedbStorage {
         Ok(blocks)
     }
 
+    fn try_chain_meta(&self, key: &str) -> Result<Option<Vec<u8>>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(CHAIN_META)?;
+        Ok(table.get(key)?.map(|row| row.value().to_vec()))
+    }
+
     fn try_main_chain_at(&self, height: Height) -> Result<Option<BlockHash>, redb::Error> {
         let table = self.database.begin_read()?.open_table(MAIN_CHAIN)?;
         Ok(table
@@ -484,7 +497,8 @@ const fn must_survive_a_crash(op: &WriteOp) -> bool {
         | WriteOp::PutPoolMember { .. }
         | WriteOp::DeletePoolMember { .. }
         | WriteOp::PutBan { .. }
-        | WriteOp::PutAuthorizationProof { .. } => false,
+        | WriteOp::PutAuthorizationProof { .. }
+        | WriteOp::PutChainProof { .. } => false,
         WriteOp::PutBlock { .. }
         | WriteOp::SetBlockStatus { .. }
         | WriteOp::ConnectTip { .. }
@@ -492,7 +506,8 @@ const fn must_survive_a_crash(op: &WriteOp) -> bool {
         | WriteOp::PutAccount { .. }
         | WriteOp::PutBlockUndo { .. }
         | WriteOp::DeleteBlockUndo { .. }
-        | WriteOp::DeleteAuthorizationProof { .. } => true,
+        | WriteOp::DeleteAuthorizationProof { .. }
+        | WriteOp::DeleteChainProof => true,
     }
 }
 
@@ -635,6 +650,11 @@ impl Storage for RedbStorage {
             self.try_row(AUTHORIZATION_PROOFS, after.as_bytes()),
         )
         .map(|bytes| or_abort("authorization_proofs", decode_exact(&bytes)))
+    }
+
+    fn chain_proof(&self) -> Option<ChainProof> {
+        or_abort("chain_meta", self.try_chain_meta(CHAIN_PROOF_KEY))
+            .map(|bytes| or_abort("chain_meta", decode_exact(&bytes)))
     }
 
     fn authorization_proofs(&self) -> Vec<AuthorizationProof> {

@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
-use crate::authorization_proof::AuthorizationProof;
+use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::bitcoin_job::BitcoinJob;
 use crate::block::test_support::{header, relayed, seal, seal_with_extra_nonce, sealed};
 use crate::config::test_support::config;
@@ -1518,6 +1518,9 @@ impl Storage for CountingStorage {
     }
     fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
         self.inner.authorization_proofs()
+    }
+    fn chain_proof(&self) -> Option<ChainProof> {
+        self.inner.chain_proof()
     }
 }
 
@@ -4009,6 +4012,9 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
             self.inner.authorization_proofs()
+        }
+        fn chain_proof(&self) -> Option<ChainProof> {
+            self.inner.chain_proof()
         }
         fn seal(&self, block_hash: BlockHash) -> Option<Seal> {
             self.inner.seal(block_hash)

@@ -23,6 +23,14 @@ const FRAME_LEN_BYTES: usize = 4;
 pub const MAX_PROVER_MESSAGE_BYTES: usize =
     16 + MAX_AUTHORIZATION_PROOF_TXS * MAX_TRANSACTION_BYTES;
 const _: () = assert!(MAX_PROVER_MESSAGE_BYTES <= u32::MAX as usize);
+/// Most proofs one [`ProverMessage::Combine`] folds onto its first: a prover that is behind
+/// extends its chain proof by this many ranges per job.
+pub const MAX_PROOFS_PER_COMBINE: usize = 16;
+// The proofs to combine, each with its length and its output, fit a message.
+const _: () = assert!(
+    MAX_PROVER_MESSAGE_BYTES
+        >= 16 + 4 + (1 + MAX_PROOFS_PER_COMBINE) * (4 + MAX_AUTHORIZATION_PROOF_BYTES + 32)
+);
 /// The longest message a prover reads: a proof of the most bytes the peer protocol carries.
 pub const MAX_WORKER_MESSAGE_BYTES: usize = 32 + MAX_AUTHORIZATION_PROOF_BYTES;
 
@@ -43,6 +51,49 @@ pub enum ProverMessage {
     /// The proof of `job` is no longer wanted. The worker still answers the job, with
     /// [`NotProvenReason::Cancelled`] if it stopped in time.
     Cancel { job: JobId },
+    /// Combine proofs into one (design §8.2): `first`, then each of `next` onto the result, in
+    /// order, one fold each. `next` holds 1 to [`MAX_PROOFS_PER_COMBINE`] proofs. Sent only
+    /// once the job before is answered, as [`Self::Prove`] is.
+    Combine {
+        job: JobId,
+        first: ProofToCombine,
+        next: Vec<ProofToCombine>,
+    },
+}
+
+/// A proof given to combine, with the public output it is a proof of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofToCombine {
+    /// Never empty, and at most [`MAX_AUTHORIZATION_PROOF_BYTES`].
+    pub proof_bytes: Vec<u8>,
+    pub output: [u8; 32],
+}
+
+impl Encode for ProofToCombine {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        encode_len(self.proof_bytes.len(), out);
+        out.extend_from_slice(&self.proof_bytes);
+        out.extend_from_slice(&self.output);
+    }
+}
+
+impl Decode for ProofToCombine {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let num_proof_bytes =
+            reader.read_len("ProofToCombine.proof_bytes", MAX_AUTHORIZATION_PROOF_BYTES)?;
+        if num_proof_bytes == 0 {
+            return Err(DecodeError::Empty {
+                type_name: "ProofToCombine.proof_bytes",
+            });
+        }
+        let proof_bytes = reader.take(num_proof_bytes)?.to_vec();
+        let mut output = [0; 32];
+        output.copy_from_slice(reader.take(32)?);
+        Ok(Self {
+            proof_bytes,
+            output,
+        })
+    }
 }
 
 /// Why a worker made no proof of a job.
@@ -51,7 +102,8 @@ pub enum NotProvenReason {
     /// The prover cancelled the job.
     Cancelled,
     /// A transaction of the range is not signed with the scheme the circuit verifies, or is not
-    /// authorized: no proof of this list exists.
+    /// authorized: no proof of this list exists. For proofs to combine: one of them is not a
+    /// proof of the output given for it.
     CannotBeProven,
     /// A circuit did not hold or the proving backend failed: a fault of the worker's build.
     ProvingFailed,
@@ -89,6 +141,12 @@ impl Encode for ProverMessage {
                 out.push(Self::CANCEL_TAG);
                 job.0.encode_to(out);
             }
+            Self::Combine { job, first, next } => {
+                out.push(Self::COMBINE_TAG);
+                job.0.encode_to(out);
+                first.encode_to(out);
+                encode_list(next, out);
+            }
         }
     }
 }
@@ -96,6 +154,7 @@ impl Encode for ProverMessage {
 impl ProverMessage {
     const PROVE_TAG: u8 = 0;
     const CANCEL_TAG: u8 = 1;
+    const COMBINE_TAG: u8 = 2;
 }
 
 impl Decode for ProverMessage {
@@ -118,6 +177,17 @@ impl Decode for ProverMessage {
             Self::CANCEL_TAG => Ok(Self::Cancel {
                 job: JobId(reader.read_u64()?),
             }),
+            Self::COMBINE_TAG => {
+                let job = JobId(reader.read_u64()?);
+                let first = ProofToCombine::decode_from(reader)?;
+                let next = decode_list(reader, "ProverMessage.next", MAX_PROOFS_PER_COMBINE)?;
+                if next.is_empty() {
+                    return Err(DecodeError::Empty {
+                        type_name: "ProverMessage.next",
+                    });
+                }
+                Ok(Self::Combine { job, first, next })
+            }
             tag => Err(DecodeError::UnknownTag {
                 type_name: "ProverMessage",
                 tag,

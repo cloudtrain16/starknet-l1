@@ -15,7 +15,7 @@ use std::net::IpAddr;
 
 pub use ledger_core::AccountRecord;
 
-use crate::authorization_proof::AuthorizationProof;
+use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::seal::Seal;
@@ -135,6 +135,12 @@ pub enum WriteOp {
     PutAuthorizationProof {
         proof: AuthorizationProof,
     },
+    /// Stores the node's one chain proof, in place of the one before (design §8.6).
+    PutChainProof {
+        chain_proof: ChainProof,
+    },
+    /// Deletes the node's chain proof, if it holds one.
+    DeleteChainProof,
     /// Deletes `authorization_proofs[after]` (design §8.6, E12).
     DeleteAuthorizationProof {
         after: BlockHash,
@@ -216,6 +222,9 @@ pub trait Storage {
 
     /// Every stored proof, in no particular order.
     fn authorization_proofs(&self) -> Vec<AuthorizationProof>;
+
+    /// The node's chain proof, if it holds one (design §8.6).
+    fn chain_proof(&self) -> Option<ChainProof>;
 }
 
 /// The tables in process memory. Lost on exit.
@@ -229,6 +238,7 @@ pub struct MemoryStorage {
     /// its signature.
     proven_txs: HashMap<TxHash, BlockHash>,
     authorization_proofs: HashMap<BlockHash, AuthorizationProof>,
+    chain_proof: Option<ChainProof>,
     pool_members: HashMap<TxHash, u64>,
     headers: HashMap<BlockHash, StoredHeader>,
     seals: HashMap<BlockHash, Seal>,
@@ -336,6 +346,12 @@ impl Storage for MemoryStorage {
                 WriteOp::PutAuthorizationProof { proof } => {
                     self.authorization_proofs.insert(proof.after, proof);
                 }
+                WriteOp::PutChainProof { chain_proof } => {
+                    self.chain_proof = Some(chain_proof);
+                }
+                WriteOp::DeleteChainProof => {
+                    self.chain_proof = None;
+                }
                 WriteOp::DeleteAuthorizationProof { after } => {
                     self.authorization_proofs.remove(&after);
                 }
@@ -428,6 +444,10 @@ impl Storage for MemoryStorage {
 
     fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
         self.authorization_proofs.get(&after).cloned()
+    }
+
+    fn chain_proof(&self) -> Option<ChainProof> {
+        self.chain_proof.clone()
     }
 
     fn authorization_proofs(&self) -> Vec<AuthorizationProof> {

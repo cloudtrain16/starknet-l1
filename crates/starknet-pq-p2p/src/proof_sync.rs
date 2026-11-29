@@ -6,9 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use core::fmt;
+
 use crate::authorization_proof::{
-    AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier,
-    MAX_AUTHORIZATION_PROOFS_PER_REPLY, ProofDefect,
+    AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ChainProof,
+    MAX_AUTHORIZATION_PROOFS_PER_REPLY, ProofBytes, ProofDefect, ProofOutput, ProofRejected,
 };
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
@@ -30,6 +32,9 @@ struct ProofLink {
     /// `proof_sources` (design §5.2): disconnected if a body shows the proof is of other pairs.
     /// `None` for the node's own proof, or one held since a restart. Memory only.
     source: Option<PeerId>,
+    /// The output of the range's proof, computed from its pairs when the proof was kept or
+    /// restored; `None` for a range without transactions, which has no proof.
+    output: Option<ProofOutput>,
 }
 
 /// What a node that verifies proofs keeps besides its tables.
@@ -59,6 +64,9 @@ pub(crate) struct ProofSync {
     /// Proofs were dropped since the node last asked every peer: the end of its chain of
     /// proofs moved back, and every peer is asked again from there once the event is handled.
     dropped_since_asked: bool,
+    /// The `last` of the range the node's chain proof ends at (design §8.2): a `last` of
+    /// `links`. `None` while it holds no chain proof.
+    chain_proof_last: Option<BlockHash>,
 }
 
 /// The most rows one write rewrites when a proof arrives for blocks already on the chain
@@ -74,6 +82,59 @@ struct OpenProofRequest {
     /// back the sync ([`Node::proofs_first_height`]); its answer is still taken if it comes.
     first_seen: Option<u64>,
 }
+
+/// What a prover combines to extend its node's chain proof by some ranges (design §8.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainProofStep {
+    /// The node's chain proof and its output; `None` while it holds none, and then the chain
+    /// proof up to the first of `ranges` is that range's own proof.
+    pub chain: Option<(ProofBytes, ProofOutput)>,
+    /// The next ranges with transactions past the end of the chain proof, in chain order: at
+    /// least one. Combined onto the chain proof one after the other, they give the chain
+    /// proof up to the last of them.
+    pub ranges: Vec<ChainProofRange>,
+}
+
+/// One range of a [`ChainProofStep`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainProofRange {
+    /// The range's own proof, and its output.
+    pub proof: ProofBytes,
+    pub output: ProofOutput,
+    /// The range's last block: where a chain proof extended up to it ends.
+    pub last: BlockHash,
+    /// The height of `last`.
+    pub last_height: Height,
+}
+
+/// Why the node did not keep a chain proof its own prover made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainProofRefused {
+    /// The node has no proof verifier.
+    NoVerifier,
+    /// The proof names a format other than the verifier's.
+    Format { found: u8 },
+    /// No range the node holds a proof of ends at the proof's `last`.
+    NotARangeEnd,
+    /// No range up to `last` has a transaction: there is nothing to prove.
+    NoTransactions,
+    /// The verifier rejected the proof for the node's ranges up to `last`.
+    Rejected,
+}
+
+impl fmt::Display for ChainProofRefused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoVerifier => write!(formatter, "the node has no proof verifier"),
+            Self::Format { found } => write!(formatter, "a proof of format {found}"),
+            Self::NotARangeEnd => write!(formatter, "no range of the node ends there"),
+            Self::NoTransactions => write!(formatter, "no range up to there has a transaction"),
+            Self::Rejected => write!(formatter, "the verifier rejected the chain proof"),
+        }
+    }
+}
+
+impl std::error::Error for ChainProofRefused {}
 
 /// Why the node did not keep a proof its own prover made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +219,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             deferred: HashSet::new(),
             deferred_first_seen: None,
             dropped_since_asked: false,
+            chain_proof_last: None,
         };
         let mut after = self.chain.genesis_hash();
         let mut after_height = Height::GENESIS;
@@ -183,15 +245,26 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         .insert(pair.tx_id, (pair.sender, proof.after));
                 }
             }
+            let output = list_output(proofs.verifier.as_ref(), &proof);
             proofs.links.push(ProofLink {
                 after,
                 last: proof.last,
                 last_height,
                 source: None,
+                output,
             });
             after = proof.last;
             after_height = last_height;
         }
+        // A stored chain proof is kept only if it ends at a range the node still holds, in
+        // this format: its ranges were each verified, and it was checked against them when
+        // it was stored.
+        proofs.chain_proof_last = self
+            .storage
+            .chain_proof()
+            .filter(|chain_proof| chain_proof.format == proofs.verifier.format())
+            .map(|chain_proof| chain_proof.last)
+            .filter(|last| proofs.links.iter().any(|link| link.last == *last));
         self.proofs = Some(proofs);
         self
     }
@@ -620,11 +693,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     .insert(pair.tx_id, (pair.sender, proof.after));
             }
         }
+        let output = list_output(proofs.verifier.as_ref(), &proof);
         proofs.links.push(ProofLink {
             after: proof.after,
             last: proof.last,
             last_height: after_height + range_len(&proof),
             source: server,
+            output,
         });
         self.metrics.authorization_proofs_verified += 1;
         // A node that discards authorizations (design §8.8): the range's blocks already on the
@@ -774,6 +849,113 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             ProofCheck::Defect(defect) => Err(OwnProofRefused::Defect(defect)),
             ProofCheck::NotOnChain => Err(OwnProofRefused::NotOnChain),
         }
+    }
+
+    /// The node's chain proof (design §8.2), if it holds one.
+    pub fn chain_proof(&self) -> Option<ChainProof> {
+        self.proofs.as_ref()?.chain_proof_last?;
+        self.storage.chain_proof()
+    }
+
+    /// The height the node's chain proof reaches: that of the last block of the range it ends
+    /// at. `None` while the node holds no chain proof.
+    pub fn chain_proof_height(&self) -> Option<Height> {
+        let proofs = self.proofs.as_ref()?;
+        let last = proofs.chain_proof_last?;
+        proofs
+            .links
+            .iter()
+            .find(|link| link.last == last)
+            .map(|link| link.last_height)
+    }
+
+    /// What the node's prover combines next to extend the chain proof (design §8.2, §8.7): the
+    /// first ranges with transactions past the end of the chain proof, or from genesis while
+    /// the node holds none, at most `max_ranges` of them. `None` when the chain proof reaches
+    /// the last such range, when `max_ranges` is 0, and from a node without a verifier.
+    pub fn next_chain_proof_step(&self, max_ranges: usize) -> Option<ChainProofStep> {
+        let proofs = self.proofs.as_ref()?;
+        let first_new = match proofs.chain_proof_last {
+            Some(last) => proofs.links.iter().position(|link| link.last == last)? + 1,
+            None => 0,
+        };
+        let mut ranges = Vec::new();
+        for link in &proofs.links[first_new..] {
+            if ranges.len() == max_ranges {
+                break;
+            }
+            // A range without transactions has no proof and adds nothing.
+            let Some(output) = link.output else {
+                continue;
+            };
+            let Some(range) = self.storage.authorization_proof(link.after) else {
+                break;
+            };
+            ranges.push(ChainProofRange {
+                proof: range.proof,
+                output,
+                last: link.last,
+                last_height: link.last_height,
+            });
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        let chain = match proofs.chain_proof_last {
+            Some(_) => {
+                let output = self.chain_output(&proofs.links[..first_new])?;
+                Some((self.storage.chain_proof()?.proof, output))
+            }
+            None => None,
+        };
+        Some(ChainProofStep { chain, ranges })
+    }
+
+    /// The output of the chain proof over `links`: their ranges' outputs combined from the
+    /// left, in order, skipping the ranges without transactions. `None` if none has any.
+    fn chain_output(&self, links: &[ProofLink]) -> Option<ProofOutput> {
+        let verifier = &self.proofs.as_ref()?.verifier;
+        let mut outputs = links.iter().filter_map(|link| link.output);
+        let first = outputs.next()?;
+        Some(outputs.fold(first, |chain, next| verifier.combined_output(&chain, &next)))
+    }
+
+    /// Keeps a chain proof the node's own prover made (design §8.2, §8.7), in place of the one
+    /// before. It must end at a range the node holds a proof of, and the verifier must accept
+    /// it for the outputs of the node's ranges up to that one, which the node verified one by
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// The [`ChainProofRefused`] reason; the proof is not kept.
+    pub fn add_own_chain_proof(
+        &mut self,
+        chain_proof: ChainProof,
+    ) -> Result<(), ChainProofRefused> {
+        let proofs = self.proofs.as_ref().ok_or(ChainProofRefused::NoVerifier)?;
+        let found = chain_proof.format;
+        if found != proofs.verifier.format() {
+            return Err(ChainProofRefused::Format { found });
+        }
+        let end = proofs
+            .links
+            .iter()
+            .position(|link| link.last == chain_proof.last)
+            .ok_or(ChainProofRefused::NotARangeEnd)?;
+        let output = self
+            .chain_output(&proofs.links[..=end])
+            .ok_or(ChainProofRefused::NoTransactions)?;
+        proofs
+            .verifier
+            .verify_output(&output, chain_proof.proof.as_slice())
+            .map_err(|ProofRejected| ChainProofRefused::Rejected)?;
+        let last = chain_proof.last;
+        self.storage
+            .write(vec![WriteOp::PutChainProof { chain_proof }]);
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.chain_proof_last = Some(last);
+        }
+        Ok(())
     }
 
     /// The proven sender of `tx_id` and the `after` of its proof, if a held proof covers it and
@@ -1129,10 +1311,20 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         self.metrics.authorization_proofs_dropped +=
             u64::try_from(dropped.len()).unwrap_or(u64::MAX);
-        dropped
+        let mut ops: Vec<WriteOp> = dropped
             .iter()
             .map(|link| WriteOp::DeleteAuthorizationProof { after: link.after })
-            .collect()
+            .collect();
+        // A chain proof that ends at a dropped range covers blocks that left the chain: it
+        // goes too. The prover combines another from the ranges that are left.
+        if proofs
+            .chain_proof_last
+            .is_some_and(|last| dropped.iter().any(|link| link.last == last))
+        {
+            proofs.chain_proof_last = None;
+            ops.push(WriteOp::DeleteChainProof);
+        }
+        ops
     }
 
     /// Forgets the open proof request to a peer that left.
@@ -1144,6 +1336,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proofs.stop_deferring(peer);
         }
     }
+}
+
+/// The output of `proof`'s own proof, by `verifier`; `None` for a range without transactions.
+fn list_output(
+    verifier: &(dyn AuthorizationProofVerifier + Send),
+    proof: &AuthorizationProof,
+) -> Option<ProofOutput> {
+    let tx_senders = proof.tx_senders();
+    (!tx_senders.is_empty()).then(|| verifier.list_output(&tx_senders))
 }
 
 /// The number of blocks of `proof`'s range, at most [`MAX_AUTHORIZATION_PROOF_BLOCKS`] once
