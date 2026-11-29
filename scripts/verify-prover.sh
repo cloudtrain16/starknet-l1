@@ -201,16 +201,18 @@ ranges_proven() {
 proven_txs_floor=$((target_ranges * range_txs))
 
 took_proofs() {
-    local proofs authorized bodies
+    local proofs authorized bodies chain_proofs
     proofs=$(metric 4 spq_authorization_proofs_verified_total)
     authorized=$(metric 4 spq_txs_authorized_by_proof_total)
     bodies=$(metric 4 'spq_messages_total{message="Bodies",direction="received"}')
-    seen="syncer proofs verified=${proofs:-?} transactions taken on a proof=${authorized:-?}"
-    seen+=" bodies replies=${bodies:-?}"
+    chain_proofs=$(metric 4 spq_chain_proofs_verified_total)
+    seen="syncer ranges taken=${proofs:-?} transactions taken on a proof=${authorized:-?}"
+    seen+=" bodies replies=${bodies:-?} chain proofs verified=${chain_proofs:-?}"
     # The proven transactions came without authorizations, in `Bodies` replies: at least one,
-    # since the requests of consecutive blocks join into one message.
+    # since the requests of consecutive blocks join into one message. And the ranges came on
+    # the prover's one chain proof, not each with its own.
     [ "${proofs:-0}" -ge "$target_ranges" ] && [ "${authorized:-0}" -ge "$proven_txs_floor" ] &&
-        [ "${bodies:-0}" -ge 1 ]
+        [ "${bodies:-0}" -ge 1 ] && [ "${chain_proofs:-0}" -ge 1 ]
 }
 
 # Two samples of one process are not atomic, so the tip is read as (height, hash prefix) and

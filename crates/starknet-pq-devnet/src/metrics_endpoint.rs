@@ -396,7 +396,7 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
     );
     out.counter(
         "spq_authorization_proofs_verified_total",
-        "Authorization proofs checked and kept.",
+        "Ranges held proven: by their own proof, checked, or under a verified chain proof.",
         node.authorization_proofs_verified,
     );
     out.counter(
@@ -408,6 +408,11 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "spq_authorizations_discarded_total",
         "Authorizations of transactions of proven blocks discarded, their bodies kept.",
         node.authorizations_discarded,
+    );
+    out.counter(
+        "spq_chain_proofs_verified_total",
+        "Chain proofs a peer served that were verified and kept: one proof for every range up to its end.",
+        node.chain_proofs_verified,
     );
     out.open(
         "spq_blocks_invalid_total",

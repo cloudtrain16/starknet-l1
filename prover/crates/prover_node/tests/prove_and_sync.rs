@@ -374,6 +374,13 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
     assert_eq!(synced.authorization_proofs_verified, figures.ranges_proven);
     assert_eq!(synced.txs_authorized_by_proof, total_txs);
     assert_eq!(synced.signatures_verified, 0);
+    // It took the ranges on the prover's one chain proof: it verified that proof once, holds
+    // it, and holds no range's own proof of the ranges it covers.
+    assert_eq!(synced.chain_proofs_verified, 1);
+    assert_eq!(
+        syncing.handle().chain_proof().await.unwrap(),
+        Some(chain_proof)
+    );
     assert_eq!(accounts(&syncing).await, accounts(&prover).await);
     assert_eq!(
         syncing.handle().authorization_proofs_end().await.unwrap(),
@@ -391,6 +398,14 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
     assert_eq!(messages[kind("Bodies")].num_received, num_body_requests);
     assert_eq!(messages[kind("GetTxs")].num_sent, 0);
     assert_eq!(messages[kind("Txs")].num_received, 0);
+    // The ranges came listed, without their proofs: at most a few kilobytes of pairs and one
+    // proof, where each range's own proof is as large as that one.
+    assert!(messages[kind("ProvenRanges")].num_received >= 1);
+    assert!(
+        messages[kind("AuthorizationProofs")].received_bytes < figures.last_proof_bytes,
+        "the syncing node received {} bytes of range proofs",
+        messages[kind("AuthorizationProofs")].received_bytes
+    );
     // The prover still holds every authorization; the syncing node holds none.
     for block_hash in blocks_with_txs(prover.handle()).await {
         let held = prover

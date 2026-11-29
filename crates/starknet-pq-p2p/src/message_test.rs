@@ -1,5 +1,7 @@
 use super::*;
-use crate::authorization_proof::{ProofBytes, STANDARD_PROOF_FORMAT, TxSender};
+use crate::authorization_proof::{
+    ChainProof, ProofBytes, ProvenRange, STANDARD_PROOF_FORMAT, TxSender,
+};
 use crate::block::test_support::{header, relayed, sealed};
 use crate::transaction::test_support::transaction;
 use ledger_core::decode_exact;
@@ -88,8 +90,35 @@ fn every_message_round_trips() {
             not_found: vec![TxHash::from([17; 32])],
         }),
         Message::Bodies(BodiesReply::default()),
+        Message::GetProvenRanges(BlockHash::from([18; 32])),
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        Message::ProvenRanges(ProvenRangesReply {
+            ranges: vec![
+                ProvenRange {
+                    after: BlockHash::from([19; 32]),
+                    last: BlockHash::from([20; 32]),
+                    blocks: vec![
+                        vec![TxSender {
+                            tx_id: TxHash::from([21; 32]),
+                            sender: crate::hash::Address::from([22; 32]),
+                        }],
+                        vec![],
+                    ],
+                },
+                ProvenRange {
+                    after: BlockHash::from([20; 32]),
+                    last: BlockHash::from([23; 32]),
+                    blocks: vec![vec![]],
+                },
+            ],
+            chain_proof: Some(ChainProof {
+                format: 0,
+                last: BlockHash::from([23; 32]),
+                proof: ProofBytes::new(vec![1, 2, 3]).expect("under the cap"),
+            }),
+        }),
     ];
-    let mut kinds_seen = [false; 15];
+    let mut kinds_seen = [false; 17];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -103,7 +132,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 15]);
+    assert_eq!(kinds_seen, [true; 17]);
 }
 
 #[test]
@@ -126,6 +155,8 @@ fn kinds_are_named_in_tag_order() {
             "CandidateSeal",
             "GetBodies",
             "Bodies",
+            "GetProvenRanges",
+            "ProvenRanges",
         ]
     );
     assert_eq!(
@@ -139,10 +170,10 @@ fn kinds_are_named_in_tag_order() {
 #[test]
 fn unknown_tags_are_rejected() {
     assert_eq!(
-        decode_exact::<Message>(&[15]),
+        decode_exact::<Message>(&[17]),
         Err(DecodeError::UnknownTag {
             type_name: "Message",
-            tag: 15
+            tag: 17
         })
     );
     let mut bytes = vec![Message::GET_HEADERS_TAG];

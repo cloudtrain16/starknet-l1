@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::authorization_proof::{
     AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ChainProof,
-    ProofBytes, ProofDefect, ProofOutput, ProofRejected, STANDARD_PROOF_FORMAT, TxSender,
+    ProofBytes, ProofDefect, ProofOutput, ProofRejected, ProvenRange, ProvenRangesReply,
+    STANDARD_PROOF_FORMAT, TxSender,
 };
 use crate::block::RelayedBlock;
 use crate::block::test_support::sealed;
@@ -1579,11 +1580,890 @@ fn a_restart_keeps_the_chain_proof_only_while_its_last_range_is_held() {
     assert_eq!(node.chain_proof(), None);
 }
 
-/// The proof requests among `messages`.
+/// Connects peer `id`, which speaks the version that has `GetProvenRanges`, claiming more
+/// work, and delivers the headers of `blocks`. Returns the peer and what the node sent it.
+fn headers_from_a_peer_with_ranges(
+    node: &mut TestNode,
+    id: u64,
+    blocks: &[RelayedBlock],
+) -> (PeerId, Vec<Message>) {
+    use crate::message::Handshake;
+    use crate::peer::Direction;
+    use crate::units::ProtocolVersion;
+
+    let source = PeerId(id);
+    let address =
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, u8::try_from(id).unwrap()));
+    node.peer_connected(source, address, Direction::Outbound, NOW);
+    let handshake = Message::Handshake(Handshake {
+        version: ProtocolVersion::V5,
+        network: node.config().network,
+        relay_txs: true,
+        seals_candidates: false,
+        tip: node.tip().hash,
+        work: Work(4),
+    });
+    node.handle_message(source, handshake, NOW);
+    node.drain_actions();
+    let headers = blocks.iter().map(|block| sealed(block.header)).collect();
+    node.handle_message(source, Message::Headers(headers), NOW);
+    (source, messages_to(&node.drain_actions(), source))
+}
+
+/// The three ranges of [`three_blocks`], one per block, as a peer lists them for its chain
+/// proof, and that chain proof for the test verifier: the first block's transaction, none, and
+/// the third block's.
+fn three_ranges_and_their_chain_proof(
+    genesis: BlockHash,
+    blocks: &[RelayedBlock],
+    first_tx: &Transaction,
+    third_tx: &Transaction,
+) -> (Vec<ProvenRange>, ChainProof) {
+    let ranges: Vec<ProvenRange> = [
+        proof_of(genesis, &blocks[..1], &[first_tx], &[]),
+        proof_of(blocks[0].hash(), &blocks[1..2], &[], &[]),
+        proof_of(blocks[1].hash(), &blocks[2..], &[third_tx], &[]),
+    ]
+    .into_iter()
+    .map(|range| ProvenRange {
+        after: range.after,
+        last: range.last,
+        blocks: range.blocks,
+    })
+    .collect();
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let output_of = |range: &ProvenRange| {
+        let pairs: Vec<TxSender> = range.blocks.iter().flatten().copied().collect();
+        verifier.list_output(&pairs)
+    };
+    let output = verifier.combined_output(&output_of(&ranges[0]), &output_of(&ranges[2]));
+    (ranges, chain_proof_of(blocks[2].hash(), output))
+}
+
+#[test]
+fn a_node_takes_a_peers_ranges_on_its_one_chain_proof_and_serves_them_on() {
+    let (mut node, calls) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    let (source, asked) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    // A peer of this version is asked for its ranges and their one proof, not for proofs.
+    assert_eq!(asked[1], Message::GetProvenRanges(genesis));
+    assert_eq!(asked.len(), 2);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+
+    // The first page lists one range and no proof yet: nothing is kept, the blocks still
+    // wait, and the node asks on from the end of what was listed.
+    let first_page = ProvenRangesReply {
+        ranges: ranges[..1].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(first_page), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetProvenRanges(hashes[0])]
+    );
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(genesis)
+    );
+
+    // The last page brings the proof: one check, of an output, for all three ranges.
+    let last_page = ProvenRangesReply {
+        ranges: ranges[1..].to_vec(),
+        chain_proof: Some(chain_proof.clone()),
+    };
+    node.handle_message(source, Message::ProvenRanges(last_page), NOW);
+    assert_eq!(*calls.lock().unwrap(), Vec::<Vec<TxSender>>::new());
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    assert_eq!(node.metrics().authorization_proofs_verified, 3);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(hashes[2])
+    );
+    assert_eq!(node.chain_proof(), Some(chain_proof.clone()));
+    // Each range is stored without a proof of its own.
+    for range in node.storage().authorization_proofs() {
+        assert_eq!(range.proof.as_slice(), &[] as &[u8]);
+    }
+    // The peer is asked for what lies past its chain proof, and the covered blocks are fetched.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![
+            Message::GetProvenRanges(hashes[2]),
+            Message::GetBlockTxIds(hashes.clone()),
+        ]
+    );
+    // Nothing past it under a chain proof: the peer is asked for the ranges' own proofs.
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetAuthorizationProofs(hashes[2])]
+    );
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.drain_actions();
+    // The bodies come alone, and no signature is verified.
+    node.handle_message(source, tx_ids_reply(&blocks), NOW);
+    answer(&mut node, source, &first_tx);
+    answer(&mut node, source, &third_tx);
+    assert_eq!(node.tip().hash, hashes[2]);
+    assert_eq!(node.metrics().signatures_verified, 0);
+    assert_eq!(node.metrics().txs_authorized_by_proof, 2);
+
+    // It serves another node the same way: the ranges, then the proof with the last of them.
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 2, &[]);
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    node.handle_message(asker, Message::GetProvenRanges(hashes[0]), NOW);
+    node.handle_message(asker, Message::GetProvenRanges(hashes[2]), NOW);
+    // It holds no range's own proof, so it serves none.
+    node.handle_message(asker, Message::GetAuthorizationProofs(genesis), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: ranges.clone(),
+                chain_proof: Some(chain_proof.clone()),
+            }),
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: ranges[1..].to_vec(),
+                chain_proof: Some(chain_proof),
+            }),
+            Message::ProvenRanges(ProvenRangesReply::default()),
+            Message::AuthorizationProofs(vec![]),
+        ]
+    );
+}
+
+#[test]
+fn a_peer_that_listed_no_ranges_is_asked_for_proofs_until_it_has_no_more() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, _) = three_blocks(genesis);
+    let hashes: Vec<BlockHash> = blocks.iter().map(RelayedBlock::hash).collect();
+    let (source, asked) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    assert_eq!(asked[1], Message::GetProvenRanges(genesis));
+    // No chain proof: the peer is asked for the ranges' own proofs.
+    node.handle_message(
+        source,
+        Message::ProvenRanges(ProvenRangesReply::default()),
+        NOW,
+    );
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    // A proof comes: the next request is for proofs again, with no question about ranges
+    // in between.
+    let proof = proof_of(genesis, &blocks[..1], &[&first_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    let sent = messages_to(&node.drain_actions(), source);
+    assert_eq!(sent[0], Message::GetAuthorizationProofs(hashes[0]));
+    assert!(!sent.contains(&Message::GetProvenRanges(hashes[0])));
+    // It has no more proofs. When its headers have the node ask again, its chain proof may
+    // have grown: it is asked for ranges.
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+    node.drain_actions();
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetProvenRanges(hashes[0])]
+    );
+}
+
+#[test]
+fn a_chain_proof_that_is_not_of_the_ranges_listed_disconnects_its_server() {
+    let rejected = DisconnectReason::InvalidAuthorizationProof {
+        defect: ProofDefect::Rejected,
+    };
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+
+    // The proof of the first range alone, for all three.
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let pairs: Vec<TxSender> = ranges[0].blocks.iter().flatten().copied().collect();
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let of_one_range = chain_proof_of(blocks[2].hash(), verifier.list_output(&pairs));
+    let reply = ProvenRangesReply {
+        ranges: ranges.clone(),
+        chain_proof: Some(of_one_range),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(disconnects(&node.drain_actions()), vec![(source, rejected)]);
+
+    // The right proof, said to end before the last range listed.
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 2, &blocks);
+    let mut ends_early = chain_proof.clone();
+    ends_early.last = blocks[1].hash();
+    let reply = ProvenRangesReply {
+        ranges: ranges.clone(),
+        chain_proof: Some(ends_early),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(disconnects(&node.drain_actions()), vec![(source, rejected)]);
+
+    // A range whose pairs are not the ones its block's header commits to.
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 3, &blocks);
+    let mut other_pairs = ranges.clone();
+    other_pairs[0].blocks[0][0].tx_id = third_tx.tx_hash();
+    let reply = ProvenRangesReply {
+        ranges: other_pairs,
+        chain_proof: Some(chain_proof.clone()),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            source,
+            DisconnectReason::InvalidAuthorizationProof {
+                defect: ProofDefect::Commitment
+            }
+        )]
+    );
+
+    // A chain proof with no range listed: it ends at the last range listed, so it is of
+    // nothing.
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 5, &blocks);
+    let reply = ProvenRangesReply {
+        ranges: vec![],
+        chain_proof: Some(chain_proof.clone()),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(disconnects(&node.drain_actions()), vec![(source, rejected)]);
+
+    // Nothing was kept of any of them, and a reply nobody asked for is ignored.
+    assert_eq!(node.storage().authorization_proofs(), vec![]);
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.metrics().chain_proofs_verified, 0);
+    let unasked = pool_peer(&mut node, 4);
+    let reply = ProvenRangesReply {
+        ranges,
+        chain_proof: Some(chain_proof),
+    };
+    node.handle_message(unasked, Message::ProvenRanges(reply), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.storage().authorization_proofs(), vec![]);
+}
+
+#[test]
+fn ranges_past_what_the_node_holds_unproven_are_asked_for_one_proof_at_a_time() {
+    // Room for four pairs or blocks of ranges without their proof.
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let settings = AuthorizationProofSettings {
+        max_unproven_pairs: 4,
+        ..AuthorizationProofSettings::DEFAULT
+    };
+    let mut node = funded_node().with_authorization_proofs(Box::new(verifier), settings);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let reply = ProvenRangesReply {
+        ranges,
+        chain_proof: Some(chain_proof),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    // Three blocks and two pairs are over the room, a block counting as a pair does: nothing
+    // is kept, and the peer is asked for proofs.
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    assert_eq!(node.storage().authorization_proofs(), vec![]);
+    assert_eq!(node.chain_proof(), None);
+}
+
+#[test]
+fn a_listing_the_nodes_proofs_moved_under_is_dropped_and_its_peer_asked_again() {
+    let (mut node, _, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &txs[0], &txs[1]);
+    // A peer lists the first range; its chain proof is still to come.
+    let (source, asked) = headers_from_a_peer_with_ranges(&mut node, 5, &[]);
+    assert_eq!(asked, vec![]);
+    node.request_proofs(source);
+    node.drain_actions();
+    let first_page = ProvenRangesReply {
+        ranges: ranges[..1].to_vec(),
+        chain_proof: None,
+    };
+    // The listing's wait starts at the first tick that finds its request open.
+    node.tick(NOW);
+    node.handle_message(source, Message::ProvenRanges(first_page), NOW);
+    node.drain_actions();
+    // Meanwhile the node's own prover proves that range: the end of its proofs moves.
+    let own = proof_of(genesis, &blocks[..1], &[&txs[0]], b"own");
+    assert_eq!(node.add_own_authorization_proof(own), Ok(()));
+
+    // The rest of the listing, with the proof of all three ranges. Checked against the
+    // node's range and the three listed it would be refused; the peer is honest, so what it
+    // listed is dropped and it is asked again, from the node's new end.
+    let last_page = ProvenRangesReply {
+        ranges: ranges[1..].to_vec(),
+        chain_proof: Some(chain_proof),
+    };
+    node.handle_message(source, Message::ProvenRanges(last_page), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(
+        messages_to(&actions, source),
+        vec![Message::GetProvenRanges(blocks[0].hash())]
+    );
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[0].hash())
+    );
+    assert_eq!(node.metrics().chain_proofs_verified, 0);
+    // The request it is asked again with goes on with the listing's wait: it began at the
+    // first tick, so it holds the syncs back until one timeout from then, not from now.
+    let timeout = node.config().request_timeout_secs;
+    assert_eq!(
+        node.proofs.as_ref().unwrap().requested[&source].first_seen,
+        Some(NOW)
+    );
+    assert_eq!(node.proofs_first_height(NOW + timeout), None);
+}
+
+#[test]
+fn a_first_page_from_before_the_nodes_proofs_moved_has_its_peer_asked_again_from_the_end() {
+    let (mut node, _, blocks, txs) = synced_node(Ok(()));
+    let genesis = node.chain().genesis_hash();
+    let (ranges, _) = three_ranges_and_their_chain_proof(genesis, &blocks, &txs[0], &txs[1]);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 5, &[]);
+    node.request_proofs(source);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetProvenRanges(genesis)]
+    );
+    // The node's own prover proves the first range before the peer answers.
+    let own = proof_of(genesis, &blocks[..1], &[&txs[0]], b"own");
+    assert_eq!(node.add_own_authorization_proof(own), Ok(()));
+    // The peer's first page starts at genesis, where it was asked from: it no longer follows
+    // the node's proofs. It is dropped, and the peer is asked again from where they end now.
+    let page = ProvenRangesReply {
+        ranges: ranges[..1].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(page.clone()), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(
+        messages_to(&actions, source),
+        vec![Message::GetProvenRanges(blocks[0].hash())]
+    );
+    // The same page again answers a request made from the node's end with ranges from
+    // elsewhere: it is dropped, and the peer is not asked in a loop.
+    node.handle_message(source, Message::ProvenRanges(page), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(messages_to(&actions, source), vec![]);
+}
+
+#[test]
+fn a_page_that_does_not_follow_the_ones_before_it_is_dropped_without_asking_again() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, _) = three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    // A first page that follows, then the same page again where the second range belongs.
+    let page = ProvenRangesReply {
+        ranges: ranges[..1].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(page.clone()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source),
+        vec![Message::GetProvenRanges(blocks[0].hash())]
+    );
+    node.handle_message(source, Message::ProvenRanges(page.clone()), NOW);
+    // The listing is dropped, and the peer is not asked again: alternating the two pages
+    // would otherwise keep a request open with it, and the syncs waiting, for ever.
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(proof_requests(messages_to(&actions, source)), vec![]);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 0);
+    assert_eq!(node.proofs_first_height(NOW), None);
+    // A page it sends on its own after that is not asked for, and is ignored.
+    node.handle_message(source, Message::ProvenRanges(page), NOW);
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![]
+    );
+}
+
+#[test]
+fn a_peer_whose_listing_is_over_the_room_is_asked_for_proofs_until_proofs_are_dropped() {
+    let verifier = RecordingVerifier {
+        verdict: Ok(()),
+        calls: Calls::default(),
+    };
+    let settings = AuthorizationProofSettings {
+        max_unproven_pairs: 4,
+        ..AuthorizationProofSettings::DEFAULT
+    };
+    let mut node = funded_node().with_authorization_proofs(Box::new(verifier), settings);
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let reply = ProvenRangesReply {
+        ranges,
+        chain_proof: Some(chain_proof),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    // A proof comes: the next request is for proofs, not for the listing that would pass the
+    // room again.
+    let proof = proof_of(genesis, &blocks[..1], &[&first_tx], b"proof");
+    node.handle_message(source, Message::AuthorizationProofs(vec![proof]), NOW);
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![Message::GetAuthorizationProofs(blocks[0].hash())]
+    );
+    assert!(
+        node.proofs
+            .as_ref()
+            .unwrap()
+            .listed_too_much
+            .contains(&source)
+    );
+    // Once the node's proofs are dropped, what the peer could list from the new end is
+    // another matter: it is asked for ranges again.
+    node.handle_message(source, Message::AuthorizationProofs(vec![]), NOW);
+    let ops = node.drop_proofs_from(0);
+    assert_eq!(
+        ops,
+        vec![WriteOp::DeleteAuthorizationProof { after: genesis }]
+    );
+    node.storage.write(ops);
+    node.ask_again_after_dropped_proofs();
+    assert_eq!(
+        proof_requests(messages_to(&node.drain_actions(), source)),
+        vec![Message::GetProvenRanges(genesis)]
+    );
+}
+
+/// A node with a verifier restarted on `node`'s storage.
+fn restarted(node: TestNode) -> TestNode {
+    let storage: MemoryStorage = node.into_storage();
+    let restarted = Node::new(
+        funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]),
+        storage,
+        crate::rules::test_support::rules(),
+        NOW,
+    );
+    with_verifier(restarted, Ok(())).0
+}
+
+/// `num_pairs` pairs no transaction has, for a stored range: serving reads the rows as they
+/// are.
+fn stored_pairs(seed: u8, num_pairs: usize) -> Vec<TxSender> {
+    (0..num_pairs)
+        .map(|index| {
+            let mut tx_id = [seed; 32];
+            tx_id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            TxSender {
+                tx_id: TxHash::from(tx_id),
+                sender: address(seed),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_reply_of_ranges_holds_at_most_the_pairs_of_one_proof_and_the_last_brings_the_chain_proof() {
+    use crate::authorization_proof::MAX_AUTHORIZATION_PROOF_TXS;
+
+    // Three stored ranges, one per block, under a chain proof that ends at the third. The
+    // first two hold exactly the pairs one reply carries, or one more.
+    let serving = |num_second_range_pairs: usize| {
+        let (mut node, _, blocks, _) = synced_node(Ok(()));
+        let genesis = node.chain().genesis_hash();
+        let range =
+            |after: BlockHash, block: &RelayedBlock, pairs: Vec<TxSender>| AuthorizationProof {
+                format: STANDARD_PROOF_FORMAT,
+                after,
+                last: block.hash(),
+                blocks: vec![pairs],
+                proof: ProofBytes::new(b"own".to_vec()).expect("under the cap"),
+            };
+        let ranges = vec![
+            range(genesis, &blocks[0], stored_pairs(1, 16_000)),
+            range(
+                blocks[0].hash(),
+                &blocks[1],
+                stored_pairs(2, num_second_range_pairs),
+            ),
+            range(blocks[1].hash(), &blocks[2], stored_pairs(3, 1)),
+        ];
+        let chain_proof = chain_proof_of(blocks[2].hash(), ProofOutput([7; 32]));
+        let mut ops: Vec<WriteOp> = ranges
+            .iter()
+            .cloned()
+            .map(|proof| WriteOp::PutAuthorizationProof { proof })
+            .collect();
+        ops.push(WriteOp::PutChainProof {
+            chain_proof: chain_proof.clone(),
+        });
+        node.storage.write(ops);
+        let listed: Vec<ProvenRange> = ranges
+            .into_iter()
+            .map(|range| ProvenRange {
+                after: range.after,
+                last: range.last,
+                blocks: range.blocks,
+            })
+            .collect();
+        (restarted(node), genesis, blocks, listed, chain_proof)
+    };
+
+    // Exactly the cap: the first two ranges go in one reply, with no proof yet; the third
+    // comes with the chain proof when asked from the end of the second.
+    assert_eq!(MAX_AUTHORIZATION_PROOF_TXS, 16_384);
+    let (mut node, genesis, blocks, listed, chain_proof) = serving(384);
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 2, &[]);
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    node.handle_message(asker, Message::GetProvenRanges(blocks[1].hash()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: listed[..2].to_vec(),
+                chain_proof: None,
+            }),
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: listed[2..].to_vec(),
+                chain_proof: Some(chain_proof),
+            }),
+        ]
+    );
+
+    // One pair over: the second range waits for the next reply.
+    let (mut node, genesis, _, listed, _) = serving(385);
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 2, &[]);
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![Message::ProvenRanges(ProvenRangesReply {
+            ranges: listed[..1].to_vec(),
+            chain_proof: None,
+        })]
+    );
+}
+
+#[test]
+fn a_reply_of_ranges_holds_at_most_64_of_them() {
+    use crate::authorization_proof::MAX_PROVEN_RANGES_PER_REPLY;
+
+    // Seventy blocks without transactions, each a range of its own, under a chain proof that
+    // ends at the block numbered `chain_proof_end`.
+    let serving = |chain_proof_end: usize| {
+        let (mut node, _) = verifying_node(Ok(()));
+        let genesis = node.tip().hash;
+        let announcer = pool_peer(&mut node, 3);
+        let mut blocks: Vec<RelayedBlock> = Vec::new();
+        for seed in 1..=70 {
+            let parent = blocks.last().map_or(genesis, RelayedBlock::hash);
+            let block = block_on(parent, &[], seed);
+            announce(&mut node, announcer, &block);
+            assert_eq!(
+                node.add_own_authorization_proof(proof_of(
+                    parent,
+                    std::slice::from_ref(&block),
+                    &[],
+                    &[]
+                )),
+                Ok(())
+            );
+            blocks.push(block);
+        }
+        assert_eq!(node.tip().hash, blocks[69].hash());
+        let chain_proof = chain_proof_of(blocks[chain_proof_end - 1].hash(), ProofOutput([7; 32]));
+        node.storage.write(vec![WriteOp::PutChainProof {
+            chain_proof: chain_proof.clone(),
+        }]);
+        let listed: Vec<ProvenRange> = blocks
+            .iter()
+            .map(|block| ProvenRange {
+                after: block.header.parent_hash,
+                last: block.hash(),
+                blocks: vec![vec![]],
+            })
+            .collect();
+        (restarted(node), genesis, blocks, listed, chain_proof)
+    };
+    assert_eq!(MAX_PROVEN_RANGES_PER_REPLY, 64);
+
+    // The chain proof ends past the first reply: 64 ranges, then the six left with the proof.
+    let (mut node, genesis, blocks, listed, chain_proof) = serving(70);
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 4, &[]);
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    node.handle_message(asker, Message::GetProvenRanges(blocks[63].hash()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: listed[..64].to_vec(),
+                chain_proof: None,
+            }),
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: listed[64..].to_vec(),
+                chain_proof: Some(chain_proof),
+            }),
+        ]
+    );
+
+    // The chain proof ends exactly at the 64th range: one reply, with the proof. The ranges
+    // past the chain proof are not listed.
+    let (mut node, genesis, blocks, listed, chain_proof) = serving(64);
+    let (asker, _) = headers_from_a_peer_with_ranges(&mut node, 4, &[]);
+    node.handle_message(asker, Message::GetProvenRanges(genesis), NOW);
+    node.handle_message(asker, Message::GetProvenRanges(blocks[63].hash()), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), asker),
+        vec![
+            Message::ProvenRanges(ProvenRangesReply {
+                ranges: listed[..64].to_vec(),
+                chain_proof: Some(chain_proof),
+            }),
+            Message::ProvenRanges(ProvenRangesReply::default()),
+        ]
+    );
+}
+
+#[test]
+fn a_listing_holds_the_syncs_back_for_one_timeout_in_all_and_then_lets_its_ranges_go() {
+    use crate::units::Height;
+
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, _) = three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let timeout = node.config().request_timeout_secs;
+    // The peer's headers end here, so that no header request is left to time out.
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.drain_actions();
+    // The wait starts at the first tick that finds the request open.
+    node.tick(NOW);
+    assert_eq!(node.proofs_first_height(NOW), Some(Height::GENESIS));
+
+    // A page comes just before the wait ends. The request for the next page is part of the
+    // same listing: it does not start the wait again.
+    let page = ProvenRangesReply {
+        ranges: ranges[..1].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(page), NOW + timeout - 1);
+    // The next page is awaited from the first tick that finds its request open.
+    node.tick(NOW + timeout - 1);
+    assert_eq!(
+        node.proofs_first_height(NOW + timeout - 1),
+        Some(Height::GENESIS)
+    );
+    assert_eq!(node.proofs_first_height(NOW + timeout), None);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 1);
+
+    // The syncs go on, and the ranges are kept while the next page may come, for one timeout.
+    node.tick(NOW + timeout);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 1);
+    node.tick(NOW + 2 * timeout - 2);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 1);
+    // It does not come: the ranges the peer listed are let go.
+    let late = NOW + 2 * timeout - 1;
+    node.tick(late);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 0);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+
+    // The page comes after all. What it extends is gone, and asking for the listing again
+    // would go the same way: the peer is asked for the ranges' own proofs, once, and that
+    // request holds nothing back.
+    let late_page = ProvenRangesReply {
+        ranges: ranges[1..2].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(late_page), late);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(
+        proof_requests(messages_to(&actions, source)),
+        vec![Message::GetAuthorizationProofs(genesis)]
+    );
+    assert_eq!(node.proofs_first_height(late), None);
+    assert_eq!(node.proofs.as_ref().unwrap().unproven.len(), 0);
+    // Another page of the listing nobody waits for any more is ignored.
+    let stray_page = ProvenRangesReply {
+        ranges: ranges[2..].to_vec(),
+        chain_proof: None,
+    };
+    node.handle_message(source, Message::ProvenRanges(stray_page), late);
+    assert_eq!(node.drain_actions(), vec![]);
+}
+
+#[test]
+fn a_listing_longer_than_the_wait_completes_while_its_pages_keep_coming() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let timeout = node.config().request_timeout_secs;
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.drain_actions();
+    node.tick(NOW);
+
+    // Three pages, each just within the timeout of the one before: twice the wait in all.
+    let mut at = NOW;
+    for (index, range) in ranges.iter().enumerate() {
+        at += timeout - 1;
+        node.tick(at);
+        let page = ProvenRangesReply {
+            ranges: vec![range.clone()],
+            chain_proof: (index == 2).then(|| chain_proof.clone()),
+        };
+        node.handle_message(source, Message::ProvenRanges(page), at);
+        // The request for the next page is first found open here.
+        node.tick(at);
+    }
+    assert!(at > NOW + 2 * timeout);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    // The syncs stopped waiting after one timeout, and the chain proof is kept all the same.
+    assert_eq!(node.chain_proof(), Some(chain_proof));
+    assert_eq!(node.metrics().chain_proofs_verified, 1);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+}
+
+#[test]
+fn dropping_the_chain_proof_drops_the_ranges_taken_on_it() {
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let reply = ProvenRangesReply {
+        ranges,
+        chain_proof: Some(chain_proof),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+    assert_eq!(node.proofs.as_ref().unwrap().proven_senders.len(), 2);
+
+    // The last range goes, as on a reorg below its end. The chain proof ended there, and it
+    // was the only proof of the two ranges before it: they go too, with their pairs.
+    let ops = node.drop_proofs_from(2);
+    assert_eq!(
+        ops,
+        vec![
+            WriteOp::DeleteAuthorizationProof { after: genesis },
+            WriteOp::DeleteAuthorizationProof {
+                after: blocks[0].hash()
+            },
+            WriteOp::DeleteAuthorizationProof {
+                after: blocks[1].hash()
+            },
+            WriteOp::DeleteChainProof,
+        ]
+    );
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(genesis)
+    );
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.proofs.as_ref().unwrap().proven_senders.len(), 0);
+}
+
+#[test]
+fn a_restart_trusts_ranges_without_their_own_proof_only_under_the_stored_chain_proof() {
+    let restart = |node: TestNode| {
+        let storage: MemoryStorage = node.into_storage();
+        let restarted = Node::new(
+            funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]),
+            storage,
+            crate::rules::test_support::rules(),
+            NOW,
+        );
+        with_verifier(restarted, Ok(())).0
+    };
+    let (mut node, _) = verifying_node(Ok(()));
+    let genesis = node.tip().hash;
+    let (blocks, first_tx, third_tx) = three_blocks(genesis);
+    let (source, _) = headers_from_a_peer_with_ranges(&mut node, 1, &blocks);
+    let (ranges, chain_proof) =
+        three_ranges_and_their_chain_proof(genesis, &blocks, &first_tx, &third_tx);
+    let reply = ProvenRangesReply {
+        ranges,
+        chain_proof: Some(chain_proof.clone()),
+    };
+    node.handle_message(source, Message::ProvenRanges(reply), NOW);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+
+    // The chain proof is stored with them: they are the node's after a restart, with the
+    // pairs whose bodies are still to come.
+    let mut node = restart(node);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(blocks[2].hash())
+    );
+    assert_eq!(node.chain_proof(), Some(chain_proof));
+    assert_eq!(node.proofs.as_ref().unwrap().proven_senders.len(), 2);
+
+    // Without it, a range that has transactions and no proof of its own proves nothing: the
+    // chain of proofs ends before the first of them.
+    node.storage.write(vec![WriteOp::DeleteChainProof]);
+    let node = restart(node);
+    assert_eq!(
+        node.authorization_proofs_end().map(|end| end.0),
+        Some(genesis)
+    );
+    assert_eq!(node.chain_proof(), None);
+    assert_eq!(node.proofs.as_ref().unwrap().proven_senders.len(), 0);
+}
+
+/// The requests for proofs or for ranges among `messages`.
 fn proof_requests(messages: Vec<Message>) -> Vec<Message> {
     messages
         .into_iter()
-        .filter(|message| matches!(message, Message::GetAuthorizationProofs(_)))
+        .filter(|message| {
+            matches!(
+                message,
+                Message::GetAuthorizationProofs(_) | Message::GetProvenRanges(_)
+            )
+        })
         .collect()
 }
 

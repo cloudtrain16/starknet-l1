@@ -10,7 +10,8 @@ use core::fmt;
 
 use crate::authorization_proof::{
     AuthorizationProof, AuthorizationProofSettings, AuthorizationProofVerifier, ChainProof,
-    MAX_AUTHORIZATION_PROOFS_PER_REPLY, ProofBytes, ProofDefect, ProofOutput, ProofRejected,
+    MAX_AUTHORIZATION_PROOF_TXS, MAX_AUTHORIZATION_PROOFS_PER_REPLY, MAX_PROVEN_RANGES_PER_REPLY,
+    ProofBytes, ProofDefect, ProofOutput, ProofRejected, ProvenRange, ProvenRangesReply,
 };
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
@@ -20,7 +21,7 @@ use crate::node::{DisconnectReason, Node};
 use crate::rules::ConsensusRules;
 use crate::storage::{Storage, StoredHeader, WriteOp};
 use crate::transaction::{Transaction, TxBody};
-use crate::units::{Height, PeerId};
+use crate::units::{Height, PeerId, ProtocolVersion};
 
 /// One proof of the node's chain of proofs: its range, the height of its last block, and the
 /// peer that served it.
@@ -35,6 +36,10 @@ struct ProofLink {
     /// The output of the range's proof, computed from its pairs when the proof was kept or
     /// restored; `None` for a range without transactions, which has no proof.
     output: Option<ProofOutput>,
+    /// Whether the node holds the range's own proof. It does not for a range with
+    /// transactions that it took on a chain proof (design §8.4): such a range is served to a
+    /// peer that asks for ranges, never as a proof.
+    has_own_proof: bool,
 }
 
 /// What a node that verifies proofs keeps besides its tables.
@@ -67,6 +72,17 @@ pub(crate) struct ProofSync {
     /// The `last` of the range the node's chain proof ends at (design §8.2): a `last` of
     /// `links`. `None` while it holds no chain proof.
     chain_proof_last: Option<BlockHash>,
+    /// The ranges each peer listed so far in answer to `GetProvenRanges`, until its chain
+    /// proof comes (design §8.4). Memory only, at most `max_unproven_pairs` pairs a peer.
+    unproven: HashMap<PeerId, UnprovenRanges>,
+    /// Peers that listed no range when last asked: they are asked for proofs, without asking
+    /// for ranges before each request, until a reply of theirs brings no proof either, or the
+    /// node's proofs are dropped.
+    listed_no_ranges: HashSet<PeerId>,
+    /// Peers whose listing passed `max_unproven_pairs`: they are asked for proofs, never for
+    /// ranges, until the node's proofs are dropped. Listing again would bring the same ranges
+    /// to the same end.
+    listed_too_much: HashSet<PeerId>,
 }
 
 /// The most rows one write rewrites when a proof arrives for blocks already on the chain
@@ -75,12 +91,38 @@ const MAX_DISCARDS_PER_WRITE: usize = 1_024;
 
 /// A proof request whose reply has not arrived.
 struct OpenProofRequest {
-    /// The end of the node's chain of proofs when it asked: the `after` it sent.
+    /// What was asked for.
+    kind: ProofRequestKind,
+    /// The end of the node's chain of proofs when it asked: the `after` it sent. For ranges
+    /// past the first reply, the end of the ranges the peer listed so far.
     after: BlockHash,
     /// When a tick first found the request open, in seconds since the Unix epoch; `None`
     /// until that tick. A request open for `request_timeout_secs` since then no longer holds
     /// back the sync ([`Node::proofs_first_height`]); its answer is still taken if it comes.
     first_seen: Option<u64>,
+    /// When a tick first found this request open, whatever came before it: for a listing,
+    /// the wait for this page, where `first_seen` is the wait of the whole listing.
+    page_first_seen: Option<u64>,
+    /// A listing whose page was awaited for `request_timeout_secs`: the ranges it gave so far
+    /// were let go, so the page cannot extend them.
+    is_let_go: bool,
+}
+
+/// The two requests a node makes for proofs (design §8.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofRequestKind {
+    /// `GetAuthorizationProofs`: each range with its own proof.
+    Proofs,
+    /// `GetProvenRanges`: the ranges a chain proof covers, and that one proof.
+    Ranges,
+}
+
+/// The ranges a peer listed, checked against the headers, whose chain proof has not come.
+#[derive(Default)]
+struct UnprovenRanges {
+    /// In chain order, each with no proof bytes.
+    ranges: Vec<AuthorizationProof>,
+    num_pairs: usize,
 }
 
 /// What a prover combines to extend its node's chain proof by some ranges (design §8.2).
@@ -220,6 +262,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             deferred_first_seen: None,
             dropped_since_asked: false,
             chain_proof_last: None,
+            unproven: HashMap::new(),
+            listed_no_ranges: HashSet::new(),
+            listed_too_much: HashSet::new(),
         };
         let mut after = self.chain.genesis_hash();
         let mut after_height = Height::GENESIS;
@@ -237,14 +282,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 break;
             }
             let last_height = after_height + range_len(&proof);
-            let held_senders = self.held_senders(&proof);
-            for (pair, held_sender) in proof.blocks.iter().flatten().zip(held_senders) {
-                if held_sender.is_none() {
-                    proofs
-                        .proven_senders
-                        .insert(pair.tx_id, (pair.sender, proof.after));
-                }
-            }
             let output = list_output(proofs.verifier.as_ref(), &proof);
             proofs.links.push(ProofLink {
                 after,
@@ -252,6 +289,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 last_height,
                 source: None,
                 output,
+                has_own_proof: output.is_none() || !proof.proof.is_empty(),
             });
             after = proof.last;
             after_height = last_height;
@@ -265,6 +303,31 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .filter(|chain_proof| chain_proof.format == proofs.verifier.format())
             .map(|chain_proof| chain_proof.last)
             .filter(|last| proofs.links.iter().any(|link| link.last == *last));
+        // A range taken on a chain proof has no proof of its own: it is the node's to trust
+        // only while the stored chain proof reaches it. The chain of proofs ends before the
+        // first one it does not reach.
+        let chain_proof_end = proofs
+            .chain_proof_last
+            .and_then(|last| proofs.links.iter().position(|link| link.last == last));
+        let first_unproven = proofs.links.iter().enumerate().position(|(index, link)| {
+            !link.has_own_proof && chain_proof_end.is_none_or(|end| index > end)
+        });
+        if let Some(first_unproven) = first_unproven {
+            proofs.links.truncate(first_unproven);
+        }
+        for link in &proofs.links {
+            let Some(proof) = self.storage.authorization_proof(link.after) else {
+                continue;
+            };
+            let held_senders = self.held_senders(&proof);
+            for (pair, held_sender) in proof.blocks.iter().flatten().zip(held_senders) {
+                if held_sender.is_none() {
+                    proofs
+                        .proven_senders
+                        .insert(pair.tx_id, (pair.sender, proof.after));
+                }
+            }
+        }
         self.proofs = Some(proofs);
         self
     }
@@ -322,15 +385,56 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         }
         proofs.stop_deferring(peer);
+        // A peer that speaks of chain proofs is asked for its ranges and their one proof
+        // first, and for each range's own proof only once it has none to list (design §8.4).
+        let takes_range_requests = self
+            .peers
+            .get(&peer)
+            .and_then(|state| state.version)
+            .is_some_and(|version| version >= ProtocolVersion::V5);
+        let kind = if takes_range_requests
+            && !proofs.listed_no_ranges.contains(&peer)
+            && !proofs.listed_too_much.contains(&peer)
+        {
+            ProofRequestKind::Ranges
+        } else {
+            ProofRequestKind::Proofs
+        };
         let after = proofs.end(genesis);
+        proofs.unproven.remove(&peer);
+        self.open_proof_request(peer, kind, after, None);
+    }
+
+    /// Sends `peer` the request of `kind` from `after`, and notes it open. `first_seen` is
+    /// `None` for a new request, and the wait's start for one that goes on with a listing, so
+    /// that a peer does not hold the syncs back afresh with every page.
+    fn open_proof_request(
+        &mut self,
+        peer: PeerId,
+        kind: ProofRequestKind,
+        after: BlockHash,
+        first_seen: Option<u64>,
+    ) {
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
         proofs.requested.insert(
             peer,
             OpenProofRequest {
+                kind,
                 after,
-                first_seen: None,
+                first_seen,
+                page_first_seen: None,
+                is_let_go: false,
             },
         );
-        self.send(peer, Message::GetAuthorizationProofs(after));
+        self.send(
+            peer,
+            match kind {
+                ProofRequestKind::Proofs => Message::GetAuthorizationProofs(after),
+                ProofRequestKind::Ranges => Message::GetProvenRanges(after),
+            },
+        );
     }
 
     /// Design §8.4, "proofs first": the height up to which a sync fetches block data for now,
@@ -373,8 +477,20 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(proofs) = self.proofs.as_mut() else {
             return;
         };
-        for request in proofs.requested.values_mut() {
+        let timeout = self.config.request_timeout_secs;
+        for (peer, request) in &mut proofs.requested {
             request.first_seen.get_or_insert(now);
+            let page_first_seen = *request.page_first_seen.get_or_insert(now);
+            // A listing is kept while its pages come, each within the timeout, even past the
+            // wait that holds the syncs back. One whose page does not come is let go: the
+            // ranges it gave so far are dropped, and the page, if it comes, has the peer
+            // asked for proofs instead.
+            if request.kind == ProofRequestKind::Ranges
+                && now >= page_first_seen.saturating_add(timeout)
+            {
+                proofs.unproven.remove(peer);
+                request.is_let_go = true;
+            }
         }
         if !proofs.deferred.is_empty() {
             proofs.deferred_first_seen.get_or_insert(now);
@@ -419,7 +535,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             && let Some(start) = proofs.links.iter().position(|link| link.after == after)
         {
             for link in &proofs.links[start..] {
+                // A range the node took on a chain proof has no proof to serve.
                 if reply.len() == proofs.settings.max_proofs_per_reply
+                    || !link.has_own_proof
                     || !self.chain.is_on_main_chain(link.last)
                 {
                     break;
@@ -431,6 +549,257 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
         }
         self.send(peer, Message::AuthorizationProofs(reply));
+    }
+
+    /// Design §8.4, serving the ranges of the chain proof: the ranges from the one whose
+    /// `after` is `after` up to the one the node's chain proof ends at, while they are on the
+    /// current chain and fit a reply, each without a proof of its own; and the chain proof with
+    /// the reply that reaches its end. Nothing from a node without a chain proof, or whose
+    /// chain proof ends before `after`.
+    pub(crate) fn on_get_proven_ranges(&mut self, peer: PeerId, after: BlockHash) {
+        let mut reply = ProvenRangesReply::default();
+        if let Some(proofs) = &self.proofs
+            && let Some(chain_proof_last) = proofs.chain_proof_last
+            && let Some(end) = proofs
+                .links
+                .iter()
+                .position(|link| link.last == chain_proof_last)
+            && let Some(start) = proofs.links.iter().position(|link| link.after == after)
+            && start <= end
+        {
+            let mut num_pairs = 0;
+            for (index, link) in proofs.links.iter().enumerate().take(end + 1).skip(start) {
+                if reply.ranges.len() == MAX_PROVEN_RANGES_PER_REPLY
+                    || !self.chain.is_on_main_chain(link.last)
+                {
+                    break;
+                }
+                let Some(proof) = self.storage.authorization_proof(link.after) else {
+                    break;
+                };
+                // One range always fits: a stored range holds at most the cap.
+                let num_range_pairs: usize = proof.blocks.iter().map(Vec::len).sum();
+                if !reply.ranges.is_empty()
+                    && num_pairs + num_range_pairs > MAX_AUTHORIZATION_PROOF_TXS
+                {
+                    break;
+                }
+                num_pairs += num_range_pairs;
+                reply.ranges.push(ProvenRange {
+                    after: proof.after,
+                    last: proof.last,
+                    blocks: proof.blocks,
+                });
+                if index == end {
+                    reply.chain_proof = self.storage.chain_proof();
+                }
+            }
+            // Without the proof that covers them the last page says nothing: send none of it.
+            if reply.ranges.len() == end + 1 - start && reply.chain_proof.is_none() {
+                reply.ranges.clear();
+            }
+        }
+        self.send(peer, Message::ProvenRanges(reply));
+    }
+
+    /// Design §8.4, a reply of ranges and, with the last of them, their chain proof. Each range
+    /// is checked against the headers as a proof is, but for the verifier, and held until the
+    /// chain proof comes; then the one proof is checked against every range the node holds
+    /// and the ones just listed, and those are kept. A reply not asked for is ignored.
+    pub(crate) fn on_proven_ranges(&mut self, peer: PeerId, reply: ProvenRangesReply, now: u64) {
+        let genesis = self.chain.genesis_hash();
+        let Some(proofs) = self.proofs.as_mut() else {
+            return;
+        };
+        if proofs
+            .requested
+            .get(&peer)
+            .is_none_or(|request| request.kind != ProofRequestKind::Ranges)
+        {
+            return;
+        }
+        // The wait this listing began with goes on with its next page.
+        let Some(OpenProofRequest {
+            after: asked_from,
+            first_seen: listing_first_seen,
+            is_let_go,
+            ..
+        }) = proofs.requested.remove(&peer)
+        else {
+            return;
+        };
+        let mut unproven = proofs.unproven.remove(&peer).unwrap_or_default();
+        let format = proofs.verifier.format();
+        let end = proofs.end(genesis);
+        let max_unproven_pairs = proofs.settings.max_unproven_pairs;
+        if is_let_go {
+            // The page was awaited for the whole timeout and what it extends is gone. Asking
+            // for the listing again would have a slow peer listed for ever: it is asked for
+            // each range's own proof, as one that lists nothing, within the listing's wait.
+            proofs.listed_no_ranges.insert(peer);
+            self.open_proof_request(peer, ProofRequestKind::Proofs, end, listing_first_seen);
+            return;
+        }
+        if unproven
+            .ranges
+            .first()
+            .is_some_and(|first| first.after != end)
+        {
+            // The node's chain of proofs moved since the peer began listing (another peer's
+            // proofs, the node's own prover, a reorg): the ranges it listed no longer follow
+            // the node's, and its chain proof would be checked against the wrong ones. They
+            // are dropped, with no fault of the peer's, and it is asked again from the new end,
+            // within the wait the listing began with.
+            self.open_proof_request(peer, ProofRequestKind::Ranges, end, listing_first_seen);
+            return;
+        }
+        if reply.ranges.is_empty() {
+            // A chain proof ends at the last range listed: one with no range is of nothing.
+            if reply.chain_proof.is_some() {
+                self.disconnect(
+                    peer,
+                    DisconnectReason::InvalidAuthorizationProof {
+                        defect: ProofDefect::Rejected,
+                    },
+                    now,
+                );
+                return;
+            }
+            // The peer has no chain proof past the node's proofs, or none at all: it is asked
+            // for each range's own proof (step 1), and for those after it without asking for
+            // ranges in between.
+            proofs.listed_no_ranges.insert(peer);
+            self.open_proof_request(peer, ProofRequestKind::Proofs, end, None);
+            return;
+        }
+        // The peers' syncs do not change while the reply is handled.
+        let synced = self.synced_headers();
+        for range in reply.ranges {
+            let expected_after = unproven.ranges.last().map_or(end, |range| range.last);
+            if range.after != expected_after {
+                // Not the ranges that follow: what the peer listed is dropped.
+                // - In the middle of a listing that still starts at the node's end (checked
+                //   above), the peer listed something else than what it was asked: it is
+                //   asked again at its next headers, not now, or a peer could alternate a
+                //   page that follows with one that does not for ever.
+                // - With nothing listed, if the node asked from elsewhere than where its
+                //   proofs end now (they moved before the first page), the peer is asked again
+                //   from the end.
+                //   The wait the listing began with goes on, so this holds nothing back anew.
+                // - If it asked from the end, the peer answered another question.
+                if unproven.ranges.is_empty() && asked_from != end {
+                    self.open_proof_request(
+                        peer,
+                        ProofRequestKind::Ranges,
+                        end,
+                        listing_first_seen,
+                    );
+                } else {
+                    self.schedule_all_syncs(now);
+                }
+                return;
+            }
+            let range = range.into_unproven(format);
+            match self.check_unproven_range(&synced, peer, &range) {
+                // Headers the peer has not sent yet, or another fork: as for a proof.
+                ProofCheck::NotOnChain => {
+                    self.schedule_all_syncs(now);
+                    return;
+                }
+                ProofCheck::Defect(defect) => {
+                    self.disconnect(
+                        peer,
+                        DisconnectReason::InvalidAuthorizationProof { defect },
+                        now,
+                    );
+                    return;
+                }
+                ProofCheck::Valid { .. } => {}
+            }
+            // A block counts as a pair does: a range of blocks without transactions holds
+            // memory too.
+            unproven.num_pairs +=
+                range.blocks.len() + range.blocks.iter().map(Vec::len).sum::<usize>();
+            if unproven.num_pairs > max_unproven_pairs {
+                // More than the node holds unproven: this peer's ranges are taken one proof
+                // at a time, from here on.
+                if let Some(proofs) = self.proofs.as_mut() {
+                    proofs.listed_too_much.insert(peer);
+                }
+                self.open_proof_request(peer, ProofRequestKind::Proofs, end, None);
+                return;
+            }
+            unproven.ranges.push(range);
+        }
+        let listed_end = unproven
+            .ranges
+            .last()
+            .map_or(end, |range: &AuthorizationProof| range.last);
+        let Some(chain_proof) = reply.chain_proof else {
+            // More ranges lie between these and the end of the peer's chain proof.
+            if let Some(proofs) = self.proofs.as_mut() {
+                proofs.unproven.insert(peer, unproven);
+            }
+            self.open_proof_request(
+                peer,
+                ProofRequestKind::Ranges,
+                listed_end,
+                listing_first_seen,
+            );
+            return;
+        };
+        // The one proof, for the ranges the node holds and the ones the peer listed.
+        let is_proven = chain_proof.format == format
+            && chain_proof.last == listed_end
+            && self
+                .output_with(&unproven.ranges)
+                .is_some_and(|output| self.accepts_output(&output, chain_proof.proof.as_slice()));
+        if !is_proven {
+            self.disconnect(
+                peer,
+                DisconnectReason::InvalidAuthorizationProof {
+                    defect: ProofDefect::Rejected,
+                },
+                now,
+            );
+            return;
+        }
+        for range in unproven.ranges {
+            let held_senders = self.held_senders(&range);
+            self.keep_proof(&synced, Some(peer), range, &held_senders);
+        }
+        let last = chain_proof.last;
+        self.storage
+            .write(vec![WriteOp::PutChainProof { chain_proof }]);
+        self.metrics.chain_proofs_verified += 1;
+        if let Some(proofs) = self.proofs.as_mut() {
+            proofs.chain_proof_last = Some(last);
+            proofs.answered_without_proofs.remove(&peer);
+            proofs.excused_for_an_unknown_range.remove(&peer);
+        }
+        // What lies past the chain proof: the peer is asked again, from the new end.
+        self.request_proofs(peer);
+        self.schedule_all_syncs(now);
+    }
+
+    /// The output of the chain proof over the node's ranges followed by `ranges`; `None` if
+    /// none of them has a transaction.
+    fn output_with(&self, ranges: &[AuthorizationProof]) -> Option<ProofOutput> {
+        let proofs = self.proofs.as_ref()?;
+        let verifier = proofs.verifier.as_ref();
+        let held = proofs.links.iter().filter_map(|link| link.output);
+        let listed = ranges
+            .iter()
+            .filter_map(|range| list_output(verifier, range));
+        let mut outputs = held.chain(listed);
+        let first = outputs.next()?;
+        Some(outputs.fold(first, |chain, next| verifier.combined_output(&chain, &next)))
+    }
+
+    fn accepts_output(&self, output: &ProofOutput, proof: &[u8]) -> bool {
+        self.proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.verifier.verify_output(output, proof).is_ok())
     }
 
     /// Design §8.4 steps 2 and 3: checks each proof in order and keeps those that extend the
@@ -445,6 +814,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(proofs) = self.proofs.as_mut() else {
             return;
         };
+        if proofs
+            .requested
+            .get(&peer)
+            .is_none_or(|request| request.kind != ProofRequestKind::Proofs)
+        {
+            return;
+        }
         let Some(OpenProofRequest {
             after: asked_from, ..
         }) = proofs.requested.remove(&peer)
@@ -488,7 +864,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     return;
                 }
                 ProofCheck::Valid { held_senders } => {
-                    self.keep_proof(Some(peer), proof, &held_senders);
+                    self.keep_proof(&synced, Some(peer), proof, &held_senders);
                     num_accepted += 1;
                     num_held += 1;
                 }
@@ -520,6 +896,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let end = self.proofs.as_ref().map(|proofs| proofs.end(genesis));
         if num_accepted > 0 || end != Some(asked_from) {
             self.request_proofs(peer);
+        } else if let Some(proofs) = self.proofs.as_mut() {
+            // It has no more proofs. Its chain proof may have grown by the time it is asked
+            // again, so that request is for ranges.
+            proofs.listed_no_ranges.remove(&peer);
         }
         // The reply moved the end of the proofs, or was the last one awaited: the syncs take
         // the block data they held back for it (proofs first).
@@ -539,15 +919,32 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(headers) = self.range_headers(synced, peer, proof) else {
             return ProofCheck::NotOnChain;
         };
-        self.check_against(proof, headers)
+        self.check_against(proof, headers, true)
+    }
+
+    /// [`Self::check_proof`] of a range a peer listed for its chain proof: every check but the
+    /// verifier's, since the range comes with no proof of its own (design §8.4).
+    fn check_unproven_range(
+        &self,
+        synced: &SyncedHeaders,
+        peer: PeerId,
+        range: &AuthorizationProof,
+    ) -> ProofCheck {
+        let Some(headers) = self.range_headers(synced, peer, range) else {
+            return ProofCheck::NotOnChain;
+        };
+        self.check_against(range, headers, false)
     }
 
     /// The checks of design §8.4 step 2 once the range is found on the chain, in order, with
     /// `headers` its blocks' headers (`None` if the range does not have one block per entry).
+    /// With `has_own_proof` false the proof bytes are not looked at: the range is one a chain
+    /// proof is to cover.
     fn check_against(
         &self,
         proof: &AuthorizationProof,
         headers: Option<Vec<BlockHeader>>,
+        has_own_proof: bool,
     ) -> ProofCheck {
         let proofs = self
             .proofs
@@ -578,6 +975,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .any(|(pair, held_sender)| held_sender.is_some_and(|sender| sender != pair.sender))
         {
             return ProofCheck::Defect(ProofDefect::SenderMismatch);
+        }
+        if !has_own_proof {
+            return ProofCheck::Valid { held_senders };
         }
         let tx_senders = proof.tx_senders();
         if tx_senders.is_empty() {
@@ -674,6 +1074,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// it; `None` for the node's own proof (design §8.7).
     fn keep_proof(
         &mut self,
+        synced: &SyncedHeaders,
         server: Option<PeerId>,
         proof: AuthorizationProof,
         held_senders: &[Option<Address>],
@@ -700,12 +1101,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             last_height: after_height + range_len(&proof),
             source: server,
             output,
+            has_own_proof: output.is_none() || !proof.proof.is_empty(),
         });
         self.metrics.authorization_proofs_verified += 1;
         // A node that discards authorizations (design §8.8): the range's blocks already on the
         // current chain keep their bodies only, the others when they join it (E4). A prover's
         // node keeps them.
-        let discards = self.discard_range_authorizations(proof.after, proof.last);
+        let discards = self.discard_range_authorizations(synced, proof.after, proof.last);
         self.storage
             .write(vec![WriteOp::PutAuthorizationProof { proof }]);
         // In writes of bounded size: a range holds up to thousands of transactions. A write
@@ -717,16 +1119,20 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Design §8.8 for the blocks of the range `(after, last)` on the current chain: the writes
     /// that replace each of their transactions held with its authorization by its body.
-    fn discard_range_authorizations(&mut self, after: BlockHash, last: BlockHash) -> Vec<WriteOp> {
+    fn discard_range_authorizations(
+        &mut self,
+        synced: &SyncedHeaders,
+        after: BlockHash,
+        last: BlockHash,
+    ) -> Vec<WriteOp> {
         let mut ops = Vec::new();
         if !self.discards_proven_authorizations() {
             return ops;
         }
-        let synced = self.synced_headers();
         let mut tx_ids = Vec::new();
         let mut block_hash = last;
         while block_hash != after {
-            let Some(view) = self.known_header(&synced, block_hash) else {
+            let Some(view) = self.known_header(synced, block_hash) else {
                 break;
             };
             if self.chain.is_on_main_chain(block_hash) {
@@ -841,9 +1247,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         headers.reverse();
         let headers =
             (block_hash == proof.after && headers.len() == proof.blocks.len()).then_some(headers);
-        match self.check_against(&proof, headers) {
+        match self.check_against(&proof, headers, true) {
             ProofCheck::Valid { held_senders } => {
-                self.keep_proof(None, proof, &held_senders);
+                let synced = self.synced_headers();
+                self.keep_proof(&synced, None, proof, &held_senders);
                 Ok(())
             }
             ProofCheck::Defect(defect) => Err(OwnProofRefused::Defect(defect)),
@@ -888,6 +1295,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let Some(output) = link.output else {
                 continue;
             };
+            // A range taken on a chain proof has no proof of its own to combine.
+            if !link.has_own_proof {
+                break;
+            }
             let Some(range) = self.storage.authorization_proof(link.after) else {
                 break;
             };
@@ -1301,6 +1712,20 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .proofs
             .as_mut()
             .expect("only a node with a verifier drops proofs");
+        // If the chain proof ends at a range that goes, it goes too (below), and with it what
+        // made the ranges the node took on it the node's: those go from the first of them,
+        // as after a restart without the chain proof.
+        let chain_proof_end = proofs
+            .chain_proof_last
+            .and_then(|last| proofs.links.iter().position(|link| link.last == last));
+        let index = match chain_proof_end {
+            Some(end) if end >= index => proofs
+                .links
+                .iter()
+                .position(|link| !link.has_own_proof)
+                .map_or(index, |first_without| first_without.min(index)),
+            _ => index,
+        };
         let dropped: Vec<ProofLink> = proofs.links.split_off(index);
         let afters: HashSet<BlockHash> = dropped.iter().map(|link| link.after).collect();
         proofs
@@ -1308,6 +1733,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .retain(|_, (_, after)| !afters.contains(after));
         if !dropped.is_empty() {
             proofs.dropped_since_asked = true;
+            // Every peer is asked again from the end the proofs moved back to (step 1), and
+            // for ranges first: what a peer had or could list past the old end says nothing
+            // of the new one.
+            proofs.listed_no_ranges.clear();
+            proofs.listed_too_much.clear();
         }
         self.metrics.authorization_proofs_dropped +=
             u64::try_from(dropped.len()).unwrap_or(u64::MAX);
@@ -1331,6 +1761,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     pub(crate) fn proofs_forget_peer(&mut self, peer: PeerId) {
         if let Some(proofs) = self.proofs.as_mut() {
             proofs.requested.remove(&peer);
+            proofs.unproven.remove(&peer);
+            proofs.listed_no_ranges.remove(&peer);
+            proofs.listed_too_much.remove(&peer);
             proofs.answered_without_proofs.remove(&peer);
             proofs.excused_for_an_unknown_range.remove(&peer);
             proofs.stop_deferring(peer);

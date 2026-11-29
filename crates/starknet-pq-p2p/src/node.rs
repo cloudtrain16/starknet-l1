@@ -157,7 +157,9 @@ pub struct NodeMetrics {
     /// Bytes of the transactions held for pending blocks alone, as encoded: a level, not a
     /// count.
     pub held_bytes: u64,
-    /// Authorization proofs checked and kept (design §8.4).
+    /// Ranges the node came to hold proven: by a proof of their own that passed every check of
+    /// design §8.4 step 2, the node's own prover's included, or as one of the ranges a chain
+    /// proof it verified covers (step 7), which have no proof of their own.
     pub authorization_proofs_verified: u64,
     /// Authorization proofs dropped by a reorg, a body of another sender, or headers the node
     /// gave up on (design §8.5).
@@ -166,6 +168,9 @@ pub struct NodeMetrics {
     pub txs_authorized_by_proof: u64,
     /// Authorizations of proven blocks' transactions discarded, their bodies kept (design §8.8).
     pub authorizations_discarded: u64,
+    /// Chain proofs a peer served that the node verified and kept: each stands for the proofs
+    /// of every range up to its end (design §8.4).
+    pub chain_proofs_verified: u64,
     /// Times fork choice looked at every stored block. It does so only in the first fork
     /// choice after a start: once to begin with, and once more for each block that fails state
     /// validation in it.
@@ -646,6 +651,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             Message::GetBodies(tx_ids) => self.on_get_bodies(peer, &tx_ids),
             Message::Bodies(reply) => self.on_bodies(peer, reply, now),
+            Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
+            Message::ProvenRanges(reply) => self.on_proven_ranges(peer, reply, now),
         }
         self.forget_past_held_cap(now);
         self.ask_again_after_dropped_proofs();

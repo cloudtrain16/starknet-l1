@@ -170,6 +170,114 @@ impl Decode for ChainProof {
     }
 }
 
+/// Most ranges in one `ProvenRanges` reply.
+pub const MAX_PROVEN_RANGES_PER_REPLY: usize = 64;
+
+/// The ranges a chain proof covers, from where the asker's proofs end, in chain order, each as
+/// an [`AuthorizationProof`] is but without proof bytes; and the chain proof itself with the
+/// reply whose last range it ends at (design §8.4, "one proof for the ranges").
+///
+/// Encoded as a `u32` count of ranges, each `after || last || blocks` as in an
+/// [`AuthorizationProof`], then one byte, 0 or 1, and the chain proof if 1. Decoding enforces
+/// [`MAX_PROVEN_RANGES_PER_REPLY`], [`MAX_AUTHORIZATION_PROOF_BLOCKS`] per range, and
+/// [`MAX_AUTHORIZATION_PROOF_TXS`] over all the ranges of the reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProvenRangesReply {
+    pub ranges: Vec<ProvenRange>,
+    pub chain_proof: Option<ChainProof>,
+}
+
+/// One range a chain proof covers: what an [`AuthorizationProof`] says of it, without a proof
+/// of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenRange {
+    pub after: BlockHash,
+    pub last: BlockHash,
+    /// One entry per block of the range, in chain order: the block's pairs, in block order.
+    pub blocks: Vec<Vec<TxSender>>,
+}
+
+impl ProvenRange {
+    /// The range as a proof with no proof bytes, of `format`: how the node checks it against
+    /// its headers and stores it.
+    pub fn into_unproven(self, format: u8) -> AuthorizationProof {
+        AuthorizationProof {
+            format,
+            after: self.after,
+            last: self.last,
+            blocks: self.blocks,
+            proof: ProofBytes::default(),
+        }
+    }
+}
+
+impl Encode for ProvenRangesReply {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        encode_len(self.ranges.len(), out);
+        for range in &self.ranges {
+            range.after.encode_to(out);
+            range.last.encode_to(out);
+            encode_len(range.blocks.len(), out);
+            for block in &range.blocks {
+                encode_list(block, out);
+            }
+        }
+        match &self.chain_proof {
+            None => out.push(0),
+            Some(chain_proof) => {
+                out.push(1);
+                chain_proof.encode_to(out);
+            }
+        }
+    }
+}
+
+impl Decode for ProvenRangesReply {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let num_ranges = reader.read_len("ProvenRanges.ranges", MAX_PROVEN_RANGES_PER_REPLY)?;
+        // No allocation is larger than the bytes left can fill: a count is a peer's claim
+        // until the items it counts are read. A range is at least 68 bytes, a block 4, a pair
+        // 64.
+        let mut ranges = Vec::with_capacity(num_ranges.min(reader.remaining_len() / 68));
+        let mut txs_left = MAX_AUTHORIZATION_PROOF_TXS;
+        for _ in 0..num_ranges {
+            let after = BlockHash::decode_from(reader)?;
+            let last = BlockHash::decode_from(reader)?;
+            let num_blocks =
+                reader.read_len("ProvenRanges.blocks", MAX_AUTHORIZATION_PROOF_BLOCKS)?;
+            let mut blocks = Vec::with_capacity(num_blocks.min(reader.remaining_len() / 4));
+            for _ in 0..num_blocks {
+                let num_txs = reader.read_len("ProvenRanges.txs", txs_left)?;
+                txs_left -= num_txs;
+                let mut block = Vec::with_capacity(num_txs.min(reader.remaining_len() / 64));
+                for _ in 0..num_txs {
+                    block.push(TxSender::decode_from(reader)?);
+                }
+                blocks.push(block);
+            }
+            ranges.push(ProvenRange {
+                after,
+                last,
+                blocks,
+            });
+        }
+        let chain_proof = match reader.read_u8()? {
+            0 => None,
+            1 => Some(ChainProof::decode_from(reader)?),
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "ProvenRanges.chain_proof",
+                    tag,
+                });
+            }
+        };
+        Ok(Self {
+            ranges,
+            chain_proof,
+        })
+    }
+}
+
 /// Longest encoded proof, in bytes.
 pub const MAX_AUTHORIZATION_PROOF_ENCODED_BYTES: usize = 1
     + 32
@@ -258,6 +366,13 @@ pub struct AuthorizationProofSettings {
     /// §8.8, original design §6.2). A prover keeps them, so that it can prove a range again after a reorg
     /// drops its proof.
     pub discard_proven_authorizations: bool,
+    /// Most pairs, with a block counting as one, that the node holds of ranges a peer listed
+    /// and whose chain proof has not come (design §8.4): 64 bytes each, in memory. A peer whose
+    /// chain proof would need more is asked for its ranges' own proofs instead. When the chain
+    /// proof comes, every listed pair whose body the node lacks joins `proven_senders` at
+    /// once, so this is also the most one chain proof adds there, past `max_proven_senders`,
+    /// which only holds back the next request.
+    pub max_unproven_pairs: usize,
 }
 
 impl AuthorizationProofSettings {
@@ -268,6 +383,7 @@ impl AuthorizationProofSettings {
         max_proofs_per_reply: MAX_AUTHORIZATION_PROOFS_PER_REPLY,
         max_proven_senders: 2 * MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_TXS,
         discard_proven_authorizations: true,
+        max_unproven_pairs: 1 << 21,
     };
 }
 

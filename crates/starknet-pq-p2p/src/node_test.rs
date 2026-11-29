@@ -252,7 +252,14 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
     let mut node = new_node();
     node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
     let sent = messages_to(&node.drain_actions(), PeerId(1));
-    assert_eq!(sent, vec![handshake(&node, true, Work(1))]);
+    // The node says the highest version it speaks. The peers of these tests speak version 4,
+    // so that a sync with proofs asks them for each range's proof; the tests of a peer that
+    // lists ranges for a chain proof connect one of version 5.
+    let Message::Handshake(mut expected) = handshake(&node, true, Work(1)) else {
+        unreachable!("a handshake");
+    };
+    expected.version = ProtocolVersion::V5;
+    assert_eq!(sent, vec![Message::Handshake(expected)]);
 
     // A message before the handshake.
     node.handle_message(PeerId(1), Message::GetTxs(vec![]), NOW);

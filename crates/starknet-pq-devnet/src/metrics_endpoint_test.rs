@@ -65,6 +65,7 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
             authorization_proofs_dropped: 18,
             txs_authorized_by_proof: 19,
             authorizations_discarded: 20,
+            chain_proofs_verified: 21,
             stored_block_scans: 3,
         },
         waiting_size: 13,
@@ -135,6 +136,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (0, 0),
         (0, 0),
+        (0, 0),
+        (0, 0),
     ];
     let bytes = [
         (0, 0),
@@ -142,6 +145,8 @@ fn message_samples() -> Vec<String> {
         (0, 0),
         (160_000, 168_000),
         (6_000, 6_200),
+        (0, 0),
+        (0, 0),
         (0, 0),
         (0, 0),
         (0, 0),
@@ -271,6 +276,7 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
         "spq_authorization_proofs_verified_total 17",
         "spq_authorization_proofs_dropped_total 18",
         "spq_authorizations_discarded_total 20",
+        "spq_chain_proofs_verified_total 21",
         "spq_blocks_invalid_total{validation=\"stateless\"} 7",
         "spq_blocks_invalid_total{validation=\"state\"} 8",
         "spq_chain_blocks_connected_total 33",
@@ -404,8 +410,8 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         num_metrics += 1;
     }
     // 29 of every process, 8 new with the chain's and the messages', 9 and 2 of the wallet, and
-    // 4 of authorization proofs.
-    assert_eq!(num_metrics, 29 + 8 + 9 + 2 + 4);
+    // 5 of authorization proofs.
+    assert_eq!(num_metrics, 29 + 8 + 9 + 2 + 5);
 }
 
 #[test]
