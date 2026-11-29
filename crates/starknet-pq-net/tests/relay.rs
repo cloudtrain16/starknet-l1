@@ -8,8 +8,9 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use ledger_core::SigningKey;
+use starknet_pq_net::framing::{read_message, write_message};
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, start};
-use starknet_pq_net::transport::NoSessionAuth;
+use starknet_pq_net::transport::{NoSessionAuth, dial};
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
 };
@@ -18,7 +19,7 @@ use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::merkle::tx_list_root;
-use starknet_pq_p2p::message::Message;
+use starknet_pq_p2p::message::{Handshake, MAX_TX_IDS_PER_REQUEST, Message, TxsReply};
 use starknet_pq_p2p::node::{Node, OwnProofRefused, Placement, Refusal, SubmitOutcome};
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
@@ -27,7 +28,7 @@ use starknet_pq_p2p::storage::MemoryStorage;
 use starknet_pq_p2p::transaction::{
     Amount, Nonce, SignatureScheme, Transaction, Transfer, Transfers, TxBody, tx_gas,
 };
-use starknet_pq_p2p::units::{Height, NetworkId, ProtocolVersion, Target};
+use starknet_pq_p2p::units::{Height, NetworkId, ProtocolVersion, Target, Work};
 use starknet_pq_p2p::waiting::WaitingLimits;
 
 const NETWORK: NetworkId = NetworkId(7);
@@ -397,6 +398,81 @@ async fn other_network_peers_are_dropped_after_the_handshake() {
     assert!(connected);
     wait_for("disconnect", || async {
         node.num_peers().await.unwrap() == 0
+    })
+    .await;
+}
+
+/// A peer that asks for more replies at once than the node queues to it, and reads none of
+/// them until the queue is full, is answered in full and stays connected (design §2, "One
+/// message for many IDs").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
+    // More than the 64 replies the service queues to a peer, by enough that the replies no
+    // socket buffer absorbs still overflow it.
+    const NUM_REQUESTS: u64 = 300;
+    let node = spawn_node(true, false).await;
+    let tx = payment(0, Address::from([9; 32]), 100);
+    let tx_id = tx.tx_hash();
+    assert_eq!(
+        node.submit_transaction(tx.clone()).await.unwrap(),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+
+    let link = dial(node.local_addr().unwrap(), NETWORK, WAIT)
+        .await
+        .unwrap();
+    let (mut control, mut bulk) = (link.control, link.bulk);
+    let genesis_hash = genesis().hash();
+    let handshake = Message::Handshake(Handshake {
+        version: ProtocolVersion::V3,
+        network: NETWORK,
+        relay_txs: false,
+        seals_candidates: false,
+        tip: genesis_hash,
+        work: Work::default(),
+    });
+    write_message(&mut control, &handshake).await.unwrap();
+    // Each reply carries the transaction as many times as a request can name it, so the
+    // replies together are far more than the sockets buffer.
+    let request = Message::GetTxs(vec![tx_id; MAX_TX_IDS_PER_REQUEST]);
+    let requests = tokio::spawn(async move {
+        for _ in 0..NUM_REQUESTS {
+            write_message(&mut control, &request).await.unwrap();
+        }
+        // Kept open: closing it would end the peer.
+        control
+    });
+
+    let kind = |name: &str| {
+        Message::KIND_NAMES
+            .iter()
+            .position(|kind_name| *kind_name == name)
+            .unwrap()
+    };
+    wait_for("a full reply queue", || async {
+        let stats = node.message_stats();
+        stats[kind("GetTxs")].num_received >= stats[kind("Txs")].num_sent + 64
+    })
+    .await;
+
+    let expected_reply = Message::Txs(TxsReply {
+        txs: vec![tx; MAX_TX_IDS_PER_REQUEST],
+        not_found: vec![],
+    });
+    for num_read in 0..NUM_REQUESTS {
+        let (reply, _) = tokio::time::timeout(WAIT, read_message(&mut bulk))
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {num_read} replies"))
+            .unwrap_or_else(|error| {
+                panic!("the node dropped us after {num_read} replies: {error}")
+            });
+        assert_eq!(reply, expected_reply, "reply {num_read}");
+    }
+    let _control = requests.await.unwrap();
+    assert_eq!(node.num_peers().await.unwrap(), 1);
+    // The writer counts a reply once it is written, which can be after we read it.
+    wait_for("every reply counted as sent", || async {
+        node.message_stats()[kind("Txs")].num_sent == NUM_REQUESTS
     })
     .await;
 }

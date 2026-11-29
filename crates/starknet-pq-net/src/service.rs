@@ -35,7 +35,9 @@ use crate::transport::{Acceptor, PeerLink, SessionAuthenticator, dial};
 
 /// Messages queued to a peer's control connection before it is considered stalled.
 const CONTROL_QUEUE: usize = 256;
-/// Messages queued to a peer's bulk connection before it is considered stalled.
+/// Replies queued to a peer's bulk connection, written or not, before the node stops reading
+/// the peer's requests (design §2, "One message for many IDs"): a peer may ask for more than
+/// this at once, and is then served as fast as it reads.
 const BULK_QUEUE: usize = 64;
 /// Events kept for a slow subscriber before it starts missing some.
 const EVENT_QUEUE: usize = 256;
@@ -401,7 +403,9 @@ impl NodeHandle {
 }
 
 enum Inbound {
-    Message(PeerId, Box<Message>),
+    /// A message a peer sent. One from its control connection comes with the place in the
+    /// peer's bulk queue that its reader reserved for the reply.
+    Message(PeerId, Box<Message>, Option<mpsc::OwnedPermit<Message>>),
     Gone(PeerId),
 }
 
@@ -521,31 +525,43 @@ where
     async fn run(mut self) {
         let mut ticker = tokio::time::interval(self.config.tick_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        self.dispatch_actions();
+        self.dispatch_actions(None);
         loop {
-            tokio::select! {
+            let reply_slot = tokio::select! {
                 Some(inbound) = self.inbound_rx.recv() => match inbound {
-                    Inbound::Message(peer, message) => {
+                    Inbound::Message(peer, message, reply_slot) => {
                         let kind = message.kind();
                         let started = Instant::now();
                         self.node.handle_message(peer, *message, now_secs());
                         self.message_stats.record_handling(kind, started.elapsed());
+                        reply_slot.map(|reply_slot| (peer, reply_slot))
                     }
-                    Inbound::Gone(peer) => self.peer_gone(peer),
+                    Inbound::Gone(peer) => {
+                        self.peer_gone(peer);
+                        None
+                    }
                 },
                 Some(command) = self.commands_rx.recv() => {
                     if !self.handle_command(command) {
                         break;
                     }
+                    None
                 }
-                Some(link) = self.links_rx.recv() => self.handle_link_event(link),
-                Some(link) = accept(self.acceptor.as_mut()) => self.on_inbound(link),
+                Some(link) = self.links_rx.recv() => {
+                    self.handle_link_event(link);
+                    None
+                }
+                Some(link) = accept(self.acceptor.as_mut()) => {
+                    self.on_inbound(link);
+                    None
+                }
                 _ = ticker.tick() => {
                     self.node.tick(now_secs());
                     self.refill_dials();
+                    None
                 }
-            }
-            self.dispatch_actions();
+            };
+            self.dispatch_actions(reply_slot);
         }
         for (_, peer) in self.peers.drain() {
             peer.close();
@@ -755,17 +771,22 @@ where
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let tasks = vec![
+            // Requests arrive on the control connection and their replies leave on the bulk
+            // one. The bulk reader reserves nothing: it carries the peer's replies, and two
+            // nodes that each waited for the other's bulk queue would wait forever.
             tokio::spawn(reader_task(
                 peer,
                 control_reader,
                 self.inbound_tx.clone(),
                 Arc::clone(&self.message_stats),
+                Some(bulk_tx.clone()),
             )),
             tokio::spawn(reader_task(
                 peer,
                 bulk_reader,
                 self.inbound_tx.clone(),
                 Arc::clone(&self.message_stats),
+                None,
             )),
             tokio::spawn(writer_task(
                 peer,
@@ -820,18 +841,27 @@ where
         true
     }
 
-    fn dispatch_actions(&mut self) {
+    /// Carries out what the node asked for. `reply_slot` is the place reserved in a peer's bulk
+    /// queue for the reply to the message just handled, when that message was a peer's on its
+    /// control connection: the reply takes it, and a message that has none frees it here.
+    fn dispatch_actions(&mut self, mut reply_slot: Option<(PeerId, mpsc::OwnedPermit<Message>)>) {
         for action in self.node.drain_actions() {
             match action {
                 Action::Send { peer, message } => {
                     let Some(connected) = self.peers.get(&peer) else {
                         continue;
                     };
-                    let queue = match message.channel() {
-                        Channel::Control => &connected.control,
-                        Channel::Bulk => &connected.bulk,
+                    let queued = match message.channel() {
+                        Channel::Control => connected.control.try_send(message),
+                        Channel::Bulk => match reply_slot.take_if(|(asker, _)| *asker == peer) {
+                            Some((_, reserved)) => {
+                                reserved.send(message);
+                                Ok(())
+                            }
+                            None => connected.bulk.try_send(message),
+                        },
                     };
-                    if let Err(error) = queue.try_send(message) {
+                    if let Err(error) = queued {
                         warn!(target: "net::service", %peer, %error, "send queue stalled, dropping peer");
                         self.peer_gone(peer);
                     }
@@ -872,13 +902,26 @@ async fn reader_task(
     mut reader: tokio::net::tcp::OwnedReadHalf,
     inbound: mpsc::Sender<Inbound>,
     message_stats: Arc<MessageStats>,
+    reply_queue: Option<mpsc::Sender<Message>>,
 ) {
     loop {
+        // A place in `reply_queue` is reserved before each message is read, whatever the
+        // message: its bulk reply takes the place, and a message that has none frees it once
+        // handled. So a peer that asks faster than it reads the replies is read more slowly,
+        // not dropped, and while the queue is full none of its messages here is read.
+        let reply_slot = match &reply_queue {
+            Some(reply_queue) => match reply_queue.clone().reserve_owned().await {
+                Ok(reply_slot) => Some(reply_slot),
+                // The writer of the replies ended, and reported the peer gone.
+                Err(_) => return,
+            },
+            None => None,
+        };
         match read_message(&mut reader).await {
             Ok((message, frame_bytes)) => {
                 message_stats.record_received(message.kind(), frame_bytes);
                 if inbound
-                    .send(Inbound::Message(peer, Box::new(message)))
+                    .send(Inbound::Message(peer, Box::new(message), reply_slot))
                     .await
                     .is_err()
                 {
