@@ -126,21 +126,10 @@ impl Decode for Target {
     }
 }
 
-/// Which StarknetPQ network a node belongs to (the same value as in its discovery record).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NetworkId(pub u64);
-
-impl Encode for NetworkId {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        self.0.encode_to(out);
-    }
-}
-
-impl Decode for NetworkId {
-    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        reader.read_u64().map(Self)
-    }
-}
+/// Which StarknetPQ network a node belongs to (the same value as in its discovery record). It
+/// is the ledger crate's, the one a transaction names, so that a node compares the two as one
+/// type.
+pub use ledger_core::NetworkId;
 
 /// A version of the peer protocol. Two peers speak the highest version both support.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

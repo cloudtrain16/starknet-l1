@@ -8,10 +8,20 @@
 //! [`crate::transaction::Transaction`] once the block producer moves to the account design;
 //! until then both exist and the node uses only the old one.
 
-use crate::account_definition::{AccountDeclaration, DefinitionChange};
-use crate::authorization::{Authorization, AuthorizationError};
-use crate::hash::DomainTag;
-use crate::transaction::{Address, Amount, Nonce, Transfers, TxHash};
+use core::fmt;
+
+use crate::LedgerHasher;
+use crate::account_definition::{
+    AccountDeclaration, AccountDefinition, DefinitionChange, MAX_ACCOUNT_DECLARATION_BYTES,
+    MAX_DEFINITION_CHANGE_BYTES,
+};
+use crate::authorization::{Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES};
+use crate::encoding::{Decode, DecodeError, Encode, Reader};
+use crate::hash::{DIGEST_LEN, DomainTag, LedgerHash};
+use crate::transaction::{
+    AMOUNT_BYTES, Address, Amount, MAX_RECIPIENTS, NONCE_BYTES, Nonce, TRANSFER_BYTES, Transfers,
+    TxHash,
+};
 
 /// Domain tag of an action's hash.
 pub const ACTION_HASH_TAG: DomainTag = DomainTag::new("SNPQ/ACTION/v0");
@@ -50,8 +60,9 @@ impl TransactionVersion {
     }
 }
 
-/// Which StarknetPQ network a transaction is for: its chain id. The value is the one a node of
-/// that network announces as its network id in the peer protocol. Every body carries it next to
+/// Which StarknetPQ network a transaction is for: its chain id. It is the peer protocol's
+/// network id, the same type: the peer crate re-exports this one, for a node's handshake and
+/// its discovery record. Every body carries it next to
 /// the version, so it is part of the hash that is signed: a transaction signed for one network
 /// is not valid on another, even where the account has the same address and nonce. A node
 /// rejects a transaction whose network is not its own.
@@ -59,6 +70,70 @@ impl TransactionVersion {
 /// Encoded as a `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NetworkId(pub u64);
+
+impl fmt::Display for TransactionVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.number().fmt(formatter)
+    }
+}
+
+impl Encode for TransactionVersion {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.number());
+    }
+}
+
+impl Decode for TransactionVersion {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let tag = reader.read_u8()?;
+        Self::from_number(tag).ok_or(DecodeError::UnknownTag {
+            type_name: "TransactionVersion",
+            tag,
+        })
+    }
+}
+
+impl Encode for NetworkId {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.0.encode_to(out);
+    }
+}
+
+impl Decode for NetworkId {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        reader.read_u64().map(Self)
+    }
+}
+
+/// Bytes of an encoded [`TransactionVersion`].
+const VERSION_BYTES: usize = 1;
+/// Bytes of an encoded [`NetworkId`].
+const NETWORK_BYTES: usize = 8;
+/// Bytes of the fixed part of an encoded [`ActionBody`]: the version, the network, the sender,
+/// the nonce, the two prices, the declaration's tag and the action's tag.
+const ACTION_BODY_FIXED_BYTES: usize =
+    VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN + NONCE_BYTES + 2 * AMOUNT_BYTES + 1 + 1;
+/// Bytes of an encoded [`Transfers`] with [`MAX_RECIPIENTS`] transfers, with its `u32` count.
+const MAX_TRANSFERS_BYTES: usize = 4 + MAX_RECIPIENTS * TRANSFER_BYTES;
+/// Longest payload of an [`Action`]: the longer of a full transfer list and a definition change.
+const MAX_ACTION_PAYLOAD_BYTES: usize = if MAX_TRANSFERS_BYTES > MAX_DEFINITION_CHANGE_BYTES {
+    MAX_TRANSFERS_BYTES
+} else {
+    MAX_DEFINITION_CHANGE_BYTES
+};
+/// Longest encoded [`ActionBody`], in bytes: a declaration and the longest action. Every field
+/// is capped, so no body encodes longer.
+pub const MAX_ACTION_BODY_BYTES: usize =
+    ACTION_BODY_FIXED_BYTES + MAX_ACCOUNT_DECLARATION_BYTES + MAX_ACTION_PAYLOAD_BYTES;
+/// Longest encoded [`ActionAuthorization`], in bytes: the owner's authorization, the custody
+/// authorization's tag and the custody authorization.
+pub const MAX_ACTION_AUTHORIZATION_BYTES: usize = 2 * MAX_AUTHORIZATION_BYTES + 1;
+/// Bytes of an encoded [`CancelBody`]: the version, the network, the pending transaction's
+/// hash, the two prices.
+pub const CANCEL_BODY_BYTES: usize = VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN + 2 * AMOUNT_BYTES;
+/// Bytes of an encoded [`ExecuteBody`]: the version, the network, the pending transaction's
+/// hash.
+pub const EXECUTE_BODY_BYTES: usize = VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN;
 
 /// Highest alert level (requirements parameter `MAX_ALERT_LEVEL`): the number of levels above
 /// [`AlertLevel::None`].
@@ -103,6 +178,34 @@ impl AlertLevel {
     }
 }
 
+impl fmt::Display for AlertLevel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.number().fmt(formatter)
+    }
+}
+
+impl Encode for AlertLevel {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.number());
+    }
+}
+
+impl Decode for AlertLevel {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let tag = reader.read_u8()?;
+        Self::from_number(tag).ok_or(DecodeError::UnknownTag {
+            type_name: "AlertLevel",
+            tag,
+        })
+    }
+}
+
+const ACTION_TRANSFERS: u8 = 0;
+const ACTION_CHANGE_DEFINITION: u8 = 1;
+const ACTION_ALERT: u8 = 2;
+const DECLARATION_ABSENT: u8 = 0;
+const DECLARATION_PRESENT: u8 = 1;
+
 /// What an account's transaction does when it executes: one of the three, never more.
 ///
 /// Encoded as one tag byte (0 transfers, 1 definition change, 2 alert), then the payload.
@@ -119,9 +222,60 @@ pub enum Action {
     Alert(AlertLevel),
 }
 
+impl Action {
+    const fn tag(&self) -> u8 {
+        match self {
+            Self::Transfers(_) => ACTION_TRANSFERS,
+            Self::ChangeDefinition(_) => ACTION_CHANGE_DEFINITION,
+            Self::Alert(_) => ACTION_ALERT,
+        }
+    }
+
+    /// The payload's encoded length, after the tag.
+    fn payload_encoded_len(&self) -> usize {
+        match self {
+            Self::Transfers(transfers) => 4 + transfers.len() * TRANSFER_BYTES,
+            Self::ChangeDefinition(change) => change.encoded_len(),
+            Self::Alert(_) => 1,
+        }
+    }
+}
+
+impl Encode for Action {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.tag());
+        match self {
+            Self::Transfers(transfers) => transfers.encode_to(out),
+            Self::ChangeDefinition(change) => change.encode_to(out),
+            Self::Alert(level) => level.encode_to(out),
+        }
+    }
+}
+
+impl Decode for Action {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match reader.read_u8()? {
+            ACTION_TRANSFERS => {
+                Self::Transfers(Transfers::decode_named(reader, "ActionBody.transfers")?)
+            }
+            ACTION_CHANGE_DEFINITION => {
+                Self::ChangeDefinition(DefinitionChange::decode_from(reader)?)
+            }
+            ACTION_ALERT => Self::Alert(AlertLevel::decode_from(reader)?),
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "Action",
+                    tag,
+                });
+            }
+        })
+    }
+}
+
 /// What an account signs to send an action (section 5.2). The action executes at once when the
 /// account has no delay, and otherwise waits in the account's pending transactions until an
-/// execute or a cancel names it.
+/// execute or a cancel names it. An [`Action::Alert`] is the exception: it never waits, whatever
+/// the account's delay, and executes first in its block (AS-N-13).
 ///
 /// Encoded as its fields in declaration order: the version, the network, the sender, the
 /// nonce, the two prices, the declaration as one byte (0 absent, 1 present) then the
@@ -143,12 +297,90 @@ pub struct ActionBody {
     pub priority: Amount,
     /// The sender's definition with its salt, present exactly when `nonce` is 0: the account's
     /// first transaction declares the account (section 4), and may act in the same transaction.
-    /// The declaration must hash to `sender`; the node writes the definition to the account's
-    /// record, and from then on reads the keys, the delay and the guardians there. The nonce is
-    /// the body's, not part of the declaration.
+    /// A decoder rejects a body with a declaration at another nonce, or none at nonce 0. The
+    /// declaration must hash to `sender`, which [`Transaction::verify`] checks; the node writes
+    /// the definition to the account's record, and from then on reads the keys, the delay and
+    /// the guardians there. The nonce is the body's, not part of the declaration.
     pub declaration: Option<AccountDeclaration>,
     pub action: Action,
 }
+
+impl ActionBody {
+    /// The action's hash: the ledger hash under [`ACTION_HASH_TAG`] of the body's encoding. The
+    /// authorization is not part of it.
+    pub fn action_hash(&self) -> TxHash {
+        TxHash(LedgerHasher::hash(ACTION_HASH_TAG, &self.encode()))
+    }
+
+    /// The length of the body's canonical encoding, in bytes, computed without encoding it.
+    pub fn encoded_len(&self) -> usize {
+        ACTION_BODY_FIXED_BYTES
+            + self
+                .declaration
+                .as_ref()
+                .map_or(0, AccountDeclaration::encoded_len)
+            + self.action.payload_encoded_len()
+    }
+}
+
+impl Encode for ActionBody {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.version.encode_to(out);
+        self.network.encode_to(out);
+        self.sender.encode_to(out);
+        self.nonce.encode_to(out);
+        self.price.encode_to(out);
+        self.priority.encode_to(out);
+        match &self.declaration {
+            None => out.push(DECLARATION_ABSENT),
+            Some(declaration) => {
+                out.push(DECLARATION_PRESENT);
+                declaration.encode_to(out);
+            }
+        }
+        self.action.encode_to(out);
+    }
+}
+
+impl Decode for ActionBody {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let version = TransactionVersion::decode_from(reader)?;
+        let network = NetworkId::decode_from(reader)?;
+        let sender = Address::decode_from(reader)?;
+        let nonce = Nonce::decode_from(reader)?;
+        let price = Amount::decode_from(reader)?;
+        let priority = Amount::decode_from(reader)?;
+        let declaration = match reader.read_u8()? {
+            DECLARATION_ABSENT => None,
+            DECLARATION_PRESENT => Some(AccountDeclaration::decode_from(reader)?),
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "ActionBody.declaration",
+                    tag,
+                });
+            }
+        };
+        if (nonce.0 == 0) != declaration.is_some() {
+            return Err(DecodeError::Invalid {
+                type_name: "ActionBody",
+                reason: "a declaration is present exactly at nonce 0",
+            });
+        }
+        Ok(Self {
+            version,
+            network,
+            sender,
+            nonce,
+            price,
+            priority,
+            declaration,
+            action: Action::decode_from(reader)?,
+        })
+    }
+}
+
+const CUSTODY_ABSENT: u8 = 0;
+const CUSTODY_PRESENT: u8 = 1;
 
 /// Who authorizes an action: the sender's keys, and the custody guardian of the sender's
 /// definition when it co-signs (section 5.2; AS-N-09). Every signature is on the body's hash.
@@ -163,6 +395,36 @@ pub struct ActionAuthorization {
     /// The custody guardian's authorization. With it, a transfer executes without the delay
     /// (AS-N-09); the node applies AS-N-08 to a definition change.
     pub custody: Option<Authorization>,
+}
+
+impl Encode for ActionAuthorization {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.owner.encode_to(out);
+        match &self.custody {
+            None => out.push(CUSTODY_ABSENT),
+            Some(custody) => {
+                out.push(CUSTODY_PRESENT);
+                custody.encode_to(out);
+            }
+        }
+    }
+}
+
+impl Decode for ActionAuthorization {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let owner = Authorization::decode_from(reader)?;
+        let custody = match reader.read_u8()? {
+            CUSTODY_ABSENT => None,
+            CUSTODY_PRESENT => Some(Authorization::decode_from(reader)?),
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "ActionAuthorization.custody",
+                    tag,
+                });
+            }
+        };
+        Ok(Self { owner, custody })
+    }
 }
 
 /// What the account signs to cancel one of its pending transactions (section 5.5). Valid while
@@ -185,6 +447,35 @@ pub struct CancelBody {
     pub priority: Amount,
 }
 
+impl CancelBody {
+    /// The cancel's hash: the ledger hash under [`CANCEL_HASH_TAG`] of the body's encoding.
+    pub fn cancel_hash(&self) -> TxHash {
+        TxHash(LedgerHasher::hash(CANCEL_HASH_TAG, &self.encode()))
+    }
+}
+
+impl Encode for CancelBody {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.version.encode_to(out);
+        self.network.encode_to(out);
+        self.pending.encode_to(out);
+        self.price.encode_to(out);
+        self.priority.encode_to(out);
+    }
+}
+
+impl Decode for CancelBody {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            version: TransactionVersion::decode_from(reader)?,
+            network: NetworkId::decode_from(reader)?,
+            pending: TxHash::decode_from(reader)?,
+            price: Amount::decode_from(reader)?,
+            priority: Amount::decode_from(reader)?,
+        })
+    }
+}
+
 /// What executes a pending transaction once its delay passed (section 5.3). Nobody signs it:
 /// the pending transaction was authorized when it was announced, and the entry is valid at
 /// most once. Its hash depends on the version, the network and the pending transaction's hash
@@ -202,6 +493,31 @@ pub struct ExecuteBody {
     pub pending: TxHash,
 }
 
+impl ExecuteBody {
+    /// The execute's hash: the ledger hash under [`EXECUTE_HASH_TAG`] of the body's encoding.
+    pub fn execute_hash(&self) -> TxHash {
+        TxHash(LedgerHasher::hash(EXECUTE_HASH_TAG, &self.encode()))
+    }
+}
+
+impl Encode for ExecuteBody {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.version.encode_to(out);
+        self.network.encode_to(out);
+        self.pending.encode_to(out);
+    }
+}
+
+impl Decode for ExecuteBody {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            version: TransactionVersion::decode_from(reader)?,
+            network: NetworkId::decode_from(reader)?,
+            pending: TxHash::decode_from(reader)?,
+        })
+    }
+}
+
 /// Why a transaction's authorizations do not authorize it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError {
@@ -210,13 +526,61 @@ pub enum VerifyError {
     /// An action carries a custody authorization, but the sender's definition names no
     /// custody guardian.
     NoCustodyGuardian,
+    /// The owner's key, the key of `key_address`, is not one of the definition's keys.
+    NotAnAccountKey { key_address: Address },
+    /// The definition asks for `threshold` of its keys, and an authorization carries one
+    /// signature.
+    ThresholdNotMet { threshold: u8 },
+    /// An action's declaration hashes to `declared`, not to the body's sender.
+    DeclarationNotSenders { declared: Address },
+    /// An action carries a declaration, and the definition it is verified under is another.
+    DefinitionNotDeclared,
 }
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authorization(error) => error.fmt(formatter),
+            Self::NoCustodyGuardian => formatter
+                .write_str("a custody authorization for an account with no custody guardian"),
+            Self::NotAnAccountKey { key_address } => write!(
+                formatter,
+                "the key of {key_address} is not a key of the account's definition"
+            ),
+            Self::ThresholdNotMet { threshold } => write!(
+                formatter,
+                "the definition asks for {threshold} signatures and an authorization carries one"
+            ),
+            Self::DeclarationNotSenders { declared } => {
+                write!(
+                    formatter,
+                    "the declaration is the one of {declared}, not of the sender"
+                )
+            }
+            Self::DefinitionNotDeclared => {
+                formatter.write_str("the definition is not the one the action declares")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+impl From<AuthorizationError> for VerifyError {
+    fn from(error: AuthorizationError) -> Self {
+        Self::Authorization(error)
+    }
+}
+
+const KIND_ACTION: u8 = 0;
+const KIND_CANCEL: u8 = 1;
+const KIND_EXECUTE: u8 = 2;
 
 /// A transaction of the account design: one of three kinds (section 5.1).
 ///
-/// Identified by the hash of its body under its kind's tag, never by the authorization. As for
-/// [`crate::transaction::Transaction`], the derived equality compares the whole value: key maps
-/// and deduplication on the hash.
+/// Identified by [`Self::tx_hash`], the hash of its body under its kind's tag, never by the
+/// authorization. As for [`crate::transaction::Transaction`], the derived equality compares the
+/// whole value: key maps and deduplication on the hash.
 ///
 /// Encoded as one kind byte (0 action, 1 cancel, 2 execute), then the body, then the
 /// authorization for the kinds that carry one, with no framing between them.
@@ -237,3 +601,151 @@ pub enum Transaction {
     /// Executes a pending transaction (section 5.3).
     Execute { body: ExecuteBody },
 }
+
+impl Transaction {
+    /// Longest encoding of any kind, in bytes: the kind byte, the longest action body and the
+    /// longest action authorization. A cancel is shorter, since its body is fixed-size and
+    /// small and it carries one authorization.
+    pub const MAX_ENCODED_BYTES: usize = 1 + MAX_ACTION_BODY_BYTES + MAX_ACTION_AUTHORIZATION_BYTES;
+
+    /// The hash the transaction is identified by: its body's hash under its kind's tag.
+    pub fn tx_hash(&self) -> TxHash {
+        match self {
+            Self::Action { body, .. } => body.action_hash(),
+            Self::Cancel { body, .. } => body.cancel_hash(),
+            Self::Execute { body } => body.execute_hash(),
+        }
+    }
+
+    /// The account the body names as the one whose definition authorizes the transaction: the
+    /// sender of an action. `None` for a cancel and an execute, which name only the pending
+    /// transaction; its sender is read from the state.
+    pub fn sender(&self) -> Option<Address> {
+        match self {
+            Self::Action { body, .. } => Some(body.sender),
+            Self::Cancel { .. } | Self::Execute { .. } => None,
+        }
+    }
+
+    /// Whether the authorizations authorize the transaction under `definition`, the definition
+    /// of the account that must authorize it: the one the state holds for [`Self::sender`], or
+    /// for the pending transaction's sender for a cancel. An account's first action carries its
+    /// declaration, and the state holds nothing yet: `definition` is then the declaration's, and
+    /// this checks that it is, and that the declaration hashes to the sender. For any other
+    /// action the caller answers for `definition` being the sender's, since a definition does
+    /// not name its account.
+    ///
+    /// The owner's authorization, and a cancel's, is a signature on [`Self::tx_hash`] by one of
+    /// the definition's keys. An action's custody authorization is checked against the
+    /// definition's custody guardian, whose address is its key's. An execute always verifies.
+    ///
+    /// TODO: a definition whose threshold is above 1 is refused, since an [`Authorization`]
+    /// carries one signature; it must carry at least `threshold` of them (AS-N-01, AS-N-12).
+    /// The custody guardian is to be checked under its own definition (AS-N-09).
+    pub fn verify(&self, definition: &AccountDefinition) -> Result<(), VerifyError> {
+        let tx_hash = self.tx_hash();
+        match self {
+            Self::Action {
+                body,
+                authorization,
+            } => {
+                if let Some(declaration) = &body.declaration {
+                    let declared = declaration.address();
+                    if declared != body.sender {
+                        return Err(VerifyError::DeclarationNotSenders { declared });
+                    }
+                    if declaration.definition != *definition {
+                        return Err(VerifyError::DefinitionNotDeclared);
+                    }
+                }
+                verify_owner(&authorization.owner, definition, &tx_hash)?;
+                match (&authorization.custody, definition.custody_guardian()) {
+                    (None, _) => Ok(()),
+                    (Some(custody), Some(guardian)) => Ok(custody.verify_tx(&guardian, &tx_hash)?),
+                    (Some(_), None) => Err(VerifyError::NoCustodyGuardian),
+                }
+            }
+            Self::Cancel { authorization, .. } => verify_owner(authorization, definition, &tx_hash),
+            Self::Execute { .. } => Ok(()),
+        }
+    }
+
+    const fn kind_byte(&self) -> u8 {
+        match self {
+            Self::Action { .. } => KIND_ACTION,
+            Self::Cancel { .. } => KIND_CANCEL,
+            Self::Execute { .. } => KIND_EXECUTE,
+        }
+    }
+}
+
+/// Whether `authorization` is the account's own on `tx_hash` under `definition`: a signature by
+/// one of its keys, where one signature meets its threshold.
+fn verify_owner(
+    authorization: &Authorization,
+    definition: &AccountDefinition,
+    tx_hash: &TxHash,
+) -> Result<(), VerifyError> {
+    let threshold = definition.threshold();
+    if threshold > 1 {
+        return Err(VerifyError::ThresholdNotMet { threshold });
+    }
+    let public_key = authorization.public_key();
+    if !definition.keys().contains(public_key) {
+        return Err(VerifyError::NotAnAccountKey {
+            key_address: public_key.address(),
+        });
+    }
+    Ok(authorization.verify_tx_signature(tx_hash)?)
+}
+
+impl Encode for Transaction {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.kind_byte());
+        match self {
+            Self::Action {
+                body,
+                authorization,
+            } => {
+                body.encode_to(out);
+                authorization.encode_to(out);
+            }
+            Self::Cancel {
+                body,
+                authorization,
+            } => {
+                body.encode_to(out);
+                authorization.encode_to(out);
+            }
+            Self::Execute { body } => body.encode_to(out),
+        }
+    }
+}
+
+impl Decode for Transaction {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match reader.read_u8()? {
+            KIND_ACTION => Self::Action {
+                body: Box::new(ActionBody::decode_from(reader)?),
+                authorization: ActionAuthorization::decode_from(reader)?,
+            },
+            KIND_CANCEL => Self::Cancel {
+                body: CancelBody::decode_from(reader)?,
+                authorization: Authorization::decode_from(reader)?,
+            },
+            KIND_EXECUTE => Self::Execute {
+                body: ExecuteBody::decode_from(reader)?,
+            },
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "Transaction",
+                    tag,
+                });
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "transaction_kinds_test.rs"]
+mod transaction_kinds_test;

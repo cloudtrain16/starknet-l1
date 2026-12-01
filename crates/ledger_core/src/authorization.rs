@@ -398,6 +398,13 @@ impl Authorization {
         self.verify(sender, tx_hash.as_bytes(), TX_AUTHORIZATION_CONTEXT)
     }
 
+    /// Whether the signature verifies on `tx_hash` under [`TX_AUTHORIZATION_CONTEXT`] for the
+    /// authorization's own key. It says nothing about whose key that is: the caller checks the
+    /// key against the account's definition ([`Self::public_key`]).
+    pub fn verify_tx_signature(&self, tx_hash: &TxHash) -> Result<(), AuthorizationError> {
+        self.verify_signature(tx_hash.as_bytes(), TX_AUTHORIZATION_CONTEXT)
+    }
+
     fn verify(
         &self,
         account: &Address,
@@ -408,6 +415,10 @@ impl Authorization {
         if key_address != *account {
             return Err(AuthorizationError::KeyMismatch { key_address });
         }
+        self.verify_signature(message, context)
+    }
+
+    fn verify_signature(&self, message: &[u8], context: &[u8]) -> Result<(), AuthorizationError> {
         let key_bytes = self.public_key.as_bytes();
         let signature_bytes = self.signature.as_bytes();
         match self.scheme() {

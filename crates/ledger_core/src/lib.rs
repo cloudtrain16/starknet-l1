@@ -19,6 +19,7 @@ pub mod transaction_kinds;
 pub use account::AccountRecord;
 pub use account_definition::{
     AccountDeclaration, AccountDefinition, AccountDefinitionError, DefinitionChange,
+    MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
     MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, MIN_DELAY_SECONDS, Salt,
 };
 pub use authorization::{

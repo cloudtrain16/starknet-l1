@@ -40,6 +40,13 @@ pub enum DecodeError {
     Empty { type_name: &'static str },
     /// The encoding of a `type_name` would be longer than its cap of `cap` bytes.
     TooLong { type_name: &'static str, cap: usize },
+    /// The bytes decoded to fields that are not a `type_name`, for `reason`: a value the type
+    /// cannot hold, such as a threshold above the number of keys. Rejected rather than
+    /// normalized, so every value has one encoding.
+    Invalid {
+        type_name: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -63,6 +70,9 @@ impl fmt::Display for DecodeError {
                 cap,
             } => write!(formatter, "{type_name} length {len} is above the cap {cap}"),
             Self::Empty { type_name } => write!(formatter, "{type_name} must not be empty"),
+            Self::Invalid { type_name, reason } => {
+                write!(formatter, "invalid {type_name}: {reason}")
+            }
             Self::TooLong { type_name, cap } => {
                 write!(formatter, "{type_name} encoding is longer than {cap} bytes")
             }
