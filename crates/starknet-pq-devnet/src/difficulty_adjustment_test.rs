@@ -45,10 +45,17 @@ impl Chain {
         }
     }
 
-    /// The target the rule gives the next block.
-    fn next_target(&self) -> Target {
+    /// The target the rule gives the next block; `None` if the rule reads a header the chain
+    /// does not hold.
+    fn next_target_if_known(&self) -> Option<Target> {
         self.adjustment
             .next_target(&self.tip, &|hash| self.headers.get(&hash).copied())
+    }
+
+    /// The target the rule gives the next block of a chain that holds all its headers.
+    fn next_target(&self) -> Target {
+        self.next_target_if_known()
+            .expect("the chain holds all its headers")
     }
 
     /// Adds a block stamped `timestamp` with the target the rule gives it, and returns that
@@ -225,9 +232,14 @@ fn the_target_stays_between_one_and_the_easiest() {
 }
 
 #[test]
-fn a_period_that_cannot_be_measured_keeps_the_target() {
+fn a_period_with_an_unknown_header_has_no_known_target() {
     let mut chain = Chain::new(ADJUSTMENT, START_TARGET);
     chain.mine_to(10, START, 30);
+    // With every header, the period's blocks came twice too fast.
+    assert_eq!(
+        chain.next_target_if_known(),
+        Some(Target(START_TARGET.0 / 2))
+    );
     // The node does not know block 4.
     let block_4 = chain
         .headers
@@ -237,8 +249,11 @@ fn a_period_that_cannot_be_measured_keeps_the_target() {
         .header
         .hash();
     chain.headers.remove(&block_4);
-    assert_eq!(chain.next_target(), START_TARGET);
+    assert_eq!(chain.next_target_if_known(), None);
+}
 
+#[test]
+fn a_period_of_one_block_keeps_the_target_after_genesis() {
     // A period of one block has no interval to measure after genesis.
     let every_block = DifficultyAdjustment {
         block_interval_secs: 60,

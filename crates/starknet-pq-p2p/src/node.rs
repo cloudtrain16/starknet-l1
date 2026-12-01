@@ -255,12 +255,23 @@ pub enum OwnBlockError {
     TransactionGone,
 }
 
+/// Why a header does not pass the checks that need its parent ([`Node::check_header`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderRefusal {
+    /// A protocol violation: the reason to disconnect the peer that sent the header.
+    Violation(DisconnectReason),
+    /// The difficulty rule reads an ancestor of the header that this node holds neither stored
+    /// nor pending, so the target the header must carry is unknown. Not a fault of the peer's:
+    /// the node forgot the ancestor.
+    UnknownAncestor,
+}
+
 /// The outcome of handling a block (an announcement or a synced header with its ID list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockOutcome {
     /// Already stored, pending or known invalid.
     Known,
-    /// The parent is neither stored nor pending.
+    /// The parent, or an ancestor the difficulty rule reads, is neither stored nor pending.
     UnknownParent,
     /// Failed a check; the peer was disconnected if the check was a protocol violation.
     Rejected,
@@ -1025,9 +1036,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let parent = *self.chain.get(tip.hash).expect("tip is stored");
         let header_check =
             self.check_header_without_seal(&header, &parent, &|hash| self.block_view(hash));
-        if let Err(reason) = header_check {
-            self.disconnect(peer, reason, now);
-            return;
+        match header_check {
+            Ok(()) => {}
+            Err(HeaderRefusal::Violation(reason)) => {
+                self.disconnect(peer, reason, now);
+                return;
+            }
+            // The tip's ancestors are all stored, so only a rule that reads further than
+            // genesis gives no target here. A candidate that cannot be judged is not kept.
+            Err(HeaderRefusal::UnknownAncestor) => return,
         }
         let state = self.peers.get_mut(&peer).expect("a handshaken peer");
         if state.candidate != Some(header) {
@@ -1860,10 +1877,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.mark_invalid(block_hash);
                 return BlockOutcome::Rejected;
             }
-            if origin == BlockOrigin::Announce {
-                self.request_headers(peer, now);
-            }
-            return BlockOutcome::UnknownParent;
+            return self.unknown_parent(peer, origin, now);
         };
         let height = parent.height + 1;
 
@@ -1886,9 +1900,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         let header_check =
             self.check_header(&header, &block.seal, &parent, &|hash| self.block_view(hash));
-        if let Err(reason) = header_check {
-            self.disconnect(peer, reason, now);
-            return BlockOutcome::Rejected;
+        match header_check {
+            Ok(()) => {}
+            Err(HeaderRefusal::Violation(reason)) => {
+                self.disconnect(peer, reason, now);
+                return BlockOutcome::Rejected;
+            }
+            // The block hangs from headers this node does not hold, as one with an unknown
+            // parent does.
+            Err(HeaderRefusal::UnknownAncestor) => {
+                return self.unknown_parent(peer, origin, now);
+            }
         }
         // The IDs themselves are read only now: hashing them and looking for a repeat grow with
         // the block, and until here the header could have cost its sender nothing.
@@ -2150,6 +2172,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
         }
         Ok((from_waiting, missing))
+    }
+
+    /// Design §4.5 step 2: a block that hangs from headers this node does not hold. An
+    /// announced one starts a header sync with `peer`; one of a sync ends that sync, which its
+    /// caller does.
+    fn unknown_parent(&mut self, peer: PeerId, origin: BlockOrigin, now: u64) -> BlockOutcome {
+        if origin == BlockOrigin::Announce {
+            self.request_headers(peer, now);
+        }
+        BlockOutcome::UnknownParent
     }
 
     /// Records that `block_hash` failed stateless validation (design §4.5 steps 4 and 9).
@@ -2695,17 +2727,25 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// the base price (design §4.5 step 3, §3.5 step 1). The block hash does not cover the
     /// seal, so a seal that fails says nothing about the block: the caller must not mark the
     /// block invalid for it. `ancestor` resolves the headers before
-    /// `parent`, for a difficulty rule that looks at several blocks. A failure is the reason
-    /// to disconnect the peer that sent the header. One function for a relayed block and for
-    /// a header of a sync, so that the two cannot come to disagree.
+    /// `parent`, for a difficulty rule that looks at several blocks. A failure is a
+    /// [`HeaderRefusal`]. One function for a relayed block and for a header of a sync, so that
+    /// the two cannot come to disagree.
+    ///
+    /// A target the rule cannot give ([`HeaderRefusal::UnknownAncestor`]) is reported last: the
+    /// seal is checked against the target the header carries and the base price against the
+    /// parent's, neither of which needs the missing ancestor, so a header that fails either is
+    /// a violation all the same.
     fn check_header(
         &self,
         header: &BlockHeader,
         seal: &Seal,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Result<(), DisconnectReason> {
-        self.check_target(header, parent, ancestor)?;
+    ) -> Result<(), HeaderRefusal> {
+        let target_check = self.check_target(header, parent, ancestor);
+        if let Err(HeaderRefusal::Violation(_)) = target_check {
+            return target_check;
+        }
         if seal
             .check(
                 &header.hash(),
@@ -2714,9 +2754,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             )
             .is_err()
         {
-            return Err(DisconnectReason::InvalidProofOfWork);
+            return Err(HeaderRefusal::Violation(
+                DisconnectReason::InvalidProofOfWork,
+            ));
         }
-        self.check_base_price(header, parent)
+        self.check_base_price(header, parent)?;
+        target_check
     }
 
     /// [`Self::check_header`] for a block candidate, which has no seal yet: the same checks in
@@ -2726,9 +2769,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         header: &BlockHeader,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Result<(), DisconnectReason> {
-        self.check_target(header, parent, ancestor)?;
-        self.check_base_price(header, parent)
+    ) -> Result<(), HeaderRefusal> {
+        let target_check = self.check_target(header, parent, ancestor);
+        if let Err(HeaderRefusal::Violation(_)) = target_check {
+            return target_check;
+        }
+        self.check_base_price(header, parent)?;
+        target_check
     }
 
     fn check_target(
@@ -2736,9 +2783,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         header: &BlockHeader,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Result<(), DisconnectReason> {
-        if header.difficulty_target != self.rules.next_target(parent, ancestor) {
-            return Err(DisconnectReason::WrongTarget);
+    ) -> Result<(), HeaderRefusal> {
+        let Some(target) = self.rules.next_target(parent, ancestor) else {
+            return Err(HeaderRefusal::UnknownAncestor);
+        };
+        if header.difficulty_target != target {
+            return Err(HeaderRefusal::Violation(DisconnectReason::WrongTarget));
         }
         Ok(())
     }
@@ -2747,9 +2797,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         &self,
         header: &BlockHeader,
         parent: &StoredHeader,
-    ) -> Result<(), DisconnectReason> {
+    ) -> Result<(), HeaderRefusal> {
         if header.base_price != self.rules.next_base_price(&parent.header) {
-            return Err(DisconnectReason::WrongBasePrice);
+            return Err(HeaderRefusal::Violation(DisconnectReason::WrongBasePrice));
         }
         Ok(())
     }
@@ -2815,9 +2865,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let header_check = self.check_header(&header, &seal, &parent, &|hash| {
                 views.get(&hash).copied().or_else(|| self.block_view(hash))
             });
-            if let Err(reason) = header_check {
-                self.disconnect(peer, reason, now);
-                return;
+            match header_check {
+                Ok(()) => {}
+                Err(HeaderRefusal::Violation(reason)) => {
+                    self.disconnect(peer, reason, now);
+                    return;
+                }
+                Err(HeaderRefusal::UnknownAncestor) => {
+                    // The header's parent is known; an ancestor the difficulty rule reads is
+                    // not: a pending block this node forgot since, by age or past the
+                    // held-bytes cap (§4.5 step 8). No fault of the peer's. As when a queued
+                    // header's parent is gone, the sync ends here; the peer's next
+                    // announcement of a heavier chain starts another.
+                    self.abandon_header_queue(peer);
+                    self.schedule_sync(peer, now);
+                    return;
+                }
             }
             let block_hash = header.hash();
             let view = StoredHeader {
@@ -2961,9 +3024,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     break;
                 }
                 BlockOutcome::UnknownParent => {
-                    // Its headers linked when they arrived (design §3.5 step 1), so the parent
-                    // is a pending block this node forgot since, by age or past the held-bytes
-                    // cap (§4.5 step 8): no fault of the peer's. The sync ends here; the peer's
+                    // Its headers linked when they arrived (design §3.5 step 1), so the parent,
+                    // or an ancestor the difficulty rule reads, is a pending block this node
+                    // forgot since, by age or past the held-bytes cap (§4.5 step 8): no fault
+                    // of the peer's. The sync ends here; the peer's
                     // next announcement of a heavier chain starts another. A page already
                     // asked for continues from the old position and may not link: if so, it
                     // is dropped when it arrives.
@@ -3143,7 +3207,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Builds the next template and emits it if it changed, or if `force` (a new tip or
-    /// timestamp). Emits `Template(None)` when block production must stop.
+    /// timestamp). Emits `Template(None)` when block production must stop: while the node is
+    /// not synced, or when the difficulty rule cannot say the target of the tip's child.
     ///
     /// The selection is made again every time; the block's gas and the root of its ID list
     /// are read and computed only when the tip or the selection changed, since they are
@@ -3157,12 +3222,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         };
         let tip = self.chain.tip();
-        let template = self.is_synced().then(|| {
+        let template = self.is_synced().then_some(()).and_then(|()| {
             let tip_header = self.chain.get(tip.hash).expect("tip is stored");
             let base_price = self.rules.next_base_price(&tip_header.header);
+            // Every ancestor of the tip is in the chain, so only a rule that reads further
+            // than genesis gives no target here. There is then no block to build.
             let target = self
                 .rules
-                .next_target(tip_header, &|hash| self.chain.get(hash).copied());
+                .next_target(tip_header, &|hash| self.chain.get(hash).copied())?;
             // Design §6.2: pool transactions that are mature and eligible, their `price` at
             // or above the base price. Each is valid on the tip's state and the pool has one
             // per sender, so any selection passes the Nonce and Balance rules.
@@ -3214,7 +3281,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     tx_list_commitment: tx_list_root(&tx_ids),
                 }
             });
-            build_template_with(
+            Some(build_template_with(
                 TemplateInputs {
                     parent: tip,
                     base_price,
@@ -3226,7 +3293,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 },
                 tx_ids,
                 content,
-            )
+            ))
         });
         let changed = match (&producer.template, &template) {
             (None, None) => false,

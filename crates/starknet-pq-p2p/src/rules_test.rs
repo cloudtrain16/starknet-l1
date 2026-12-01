@@ -181,7 +181,7 @@ fn fixed_target_rules_read_the_parent_header() {
         total_work: Work(1),
         status: BlockStatus::Stored,
     };
-    assert_eq!(rules.next_target(&parent, &|_| None), Target(7));
+    assert_eq!(rules.next_target(&parent, &|_| None), Some(Target(7)));
     assert_eq!(
         rules.next_base_price(&BlockHeader {
             gas: 1_000,

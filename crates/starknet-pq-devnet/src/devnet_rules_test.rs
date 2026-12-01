@@ -47,7 +47,7 @@ fn a_fixed_difficulty_gives_every_block_the_start_target() {
         stored(7, EASED_TARGET),
         stored(60, EASED_TARGET),
     ] {
-        assert_eq!(fixed.next_target(&parent, &no_ancestor), START_TARGET);
+        assert_eq!(fixed.next_target(&parent, &no_ancestor), Some(START_TARGET));
     }
 }
 
@@ -76,9 +76,15 @@ fn an_adjusted_difficulty_gives_every_block_the_target_of_the_adjustment() {
         );
     }
     // Inside a period that is the parent's target, not the start one.
-    assert_eq!(adjusted.next_target(&chain[2], &ancestor), EASED_TARGET);
+    assert_eq!(
+        adjusted.next_target(&chain[2], &ancestor),
+        Some(EASED_TARGET)
+    );
     // At the end of the first period, three on-time intervals keep it.
-    assert_eq!(adjusted.next_target(&chain[4], &ancestor), EASED_TARGET);
+    assert_eq!(
+        adjusted.next_target(&chain[4], &ancestor),
+        Some(EASED_TARGET)
+    );
     // A period that took no time tightens it: the child of block 4 stamped as block 1 is.
     let burst = StoredHeader {
         header: BlockHeader {
@@ -89,7 +95,9 @@ fn an_adjusted_difficulty_gives_every_block_the_target_of_the_adjustment() {
     };
     assert_eq!(
         adjusted.next_target(&burst, &ancestor),
-        Target(EASED_TARGET.0 / 180 * 45 + EASED_TARGET.0 % 180 * 45 / 180)
+        Some(Target(
+            EASED_TARGET.0 / 180 * 45 + EASED_TARGET.0 % 180 * 45 / 180
+        ))
     );
 }
 

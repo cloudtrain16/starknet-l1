@@ -22,12 +22,14 @@ pub trait ConsensusRules {
     fn chain_id(&self) -> ChainId;
 
     /// The target a child of `parent` must carry (the Work rule). `ancestor` resolves the
-    /// parent's ancestors, for adjustments that look at several blocks.
+    /// parent's ancestors, for adjustments that look at several blocks. `None` when `ancestor`
+    /// does not know a header the rule reads: the target is then unknown, and a header cannot
+    /// be judged by it.
     fn next_target(
         &self,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Target;
+    ) -> Option<Target>;
 
     /// The base price a child of `parent` must carry (the Price rule), from the parent's base
     /// price and gas.
@@ -234,8 +236,8 @@ impl ConsensusRules for FixedTargetRules {
         &self,
         _parent: &StoredHeader,
         _ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Target {
-        self.target
+    ) -> Option<Target> {
+        Some(self.target)
     }
 
     fn next_base_price(&self, parent: &BlockHeader) -> u64 {

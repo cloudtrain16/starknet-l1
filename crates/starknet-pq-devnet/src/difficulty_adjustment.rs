@@ -54,18 +54,20 @@ impl DifficultyAdjustment {
     /// genesis block's timestamp is a constant of the network and not the time anything was
     /// mined at. A last block stamped before the first counts as no time at all.
     ///
-    /// Every other block carries its parent's target. So does a block whose period cannot be
-    /// measured because `ancestor` does not know one of its headers; a node keeps every header
-    /// of a chain it validates, so that is not a case that arises.
+    /// Every other block carries its parent's target.
+    ///
+    /// `None` for a block whose period cannot be measured because `ancestor` does not know one
+    /// of its headers. A node holds every header of its own chain; of a peer's chain it can
+    /// have forgotten some, and then it cannot tell which target the block must carry.
     pub fn next_target(
         &self,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Target {
+    ) -> Option<Target> {
         let parent_target = parent.header.difficulty_target;
         let parent_height = parent.height.0;
         if parent_height == 0 || !parent_height.is_multiple_of(self.period_blocks) {
-            return parent_target;
+            return Some(parent_target);
         }
         // The block the period is measured from: the last one of the period before, or the
         // first block of the chain.
@@ -73,14 +75,11 @@ impl DifficultyAdjustment {
         let num_intervals = parent_height - first_height;
         let expected_secs = num_intervals.saturating_mul(self.block_interval_secs);
         if expected_secs == 0 {
-            return parent_target;
+            return Some(parent_target);
         }
         let mut first = *parent;
         for _ in 0..num_intervals {
-            match ancestor(first.header.parent_hash) {
-                Some(stored) => first = stored,
-                None => return parent_target,
-            }
+            first = ancestor(first.header.parent_hash)?;
         }
         let actual_secs = parent
             .header
@@ -97,7 +96,7 @@ impl DifficultyAdjustment {
             u128::from(actual_secs),
             u128::from(expected_secs),
         );
-        Target(target.max(1))
+        Some(Target(target.max(1)))
     }
 }
 

@@ -32,10 +32,10 @@ impl ConsensusRules for DevnetRules {
         &self,
         parent: &StoredHeader,
         ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
-    ) -> Target {
+    ) -> Option<Target> {
         match &self.difficulty_adjustment {
             Some(difficulty_adjustment) => difficulty_adjustment.next_target(parent, ancestor),
-            None => self.start_target,
+            None => Some(self.start_target),
         }
     }
 

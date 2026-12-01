@@ -5205,3 +5205,217 @@ fn a_long_chain_of_pending_blocks_is_stored_when_its_first_block_completes() {
     assert_eq!(node.tip().height, Height(NUM_BLOCKS_BEHIND as u64 + 1));
     assert!(node.pending().is_empty());
 }
+
+/// A difficulty rule that, like the devnet's at the end of a period, reads a header before the
+/// parent: the target is the easiest when it knows the parent's parent, and unknown otherwise.
+struct ReadsTheParentsParent(FixedTargetRules);
+
+impl ConsensusRules for ReadsTheParentsParent {
+    fn chain_id(&self) -> crate::seal::ChainId {
+        self.0.chain_id()
+    }
+
+    fn next_target(
+        &self,
+        parent: &StoredHeader,
+        ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
+    ) -> Option<Target> {
+        (parent.height == Height::GENESIS || ancestor(parent.header.parent_hash).is_some())
+            .then_some(Target::EASIEST)
+    }
+
+    fn next_base_price(&self, parent: &BlockHeader) -> u64 {
+        self.0.next_base_price(parent)
+    }
+
+    fn block_reward(&self, header: &BlockHeader) -> u128 {
+        self.0.block_reward(header)
+    }
+}
+
+/// The headers of `blocks`, each with its seal.
+fn sealed_headers(blocks: &[RelayedBlock]) -> Vec<SealedHeader> {
+    blocks.iter().map(|block| sealed(block.header)).collect()
+}
+
+/// A node under [`ReadsTheParentsParent`] whose header sync with a peer resumes from the last
+/// header the peer sent, after the pending blocks under it were forgotten (the test above).
+/// Returns the node, the peer, the blocks of the peer's chain, the number of them whose headers
+/// the node was sent, and the time the node forgot them at. The peer's next page hangs from
+/// the last header, which the node kept; the header before that one is forgotten, so the rule
+/// cannot say which target the page's first header must carry.
+fn node_resuming_a_sync_past_forgotten_headers() -> (
+    Node<MemoryStorage, ReadsTheParentsParent>,
+    PeerId,
+    Vec<RelayedBlock>,
+    usize,
+    u64,
+) {
+    let config = funded(&[(1, FUNDS)]);
+    let mut node = Node::new(
+        config.clone(),
+        MemoryStorage::new(),
+        ReadsTheParentsParent(rules()),
+        NOW,
+    );
+    node.drain_actions();
+    let genesis = node.tip().hash;
+    let peer = PeerId(1);
+    node.peer_connected(peer, ip(1), Direction::Outbound, NOW);
+    node.handle_message(
+        peer,
+        Message::Handshake(Handshake {
+            version: config.max_version,
+            network: config.network,
+            relay_txs: true,
+            seals_candidates: false,
+            tip: genesis,
+            work: Work(u128::MAX),
+        }),
+        NOW,
+    );
+    node.drain_actions();
+
+    // The peer announces as many blocks as its header backlog may hold and withholds a
+    // transaction of the first, so all of them are pending. Its chain goes on beyond them.
+    let num_pending = config.max_pending_headers_per_peer;
+    let page_len = config.max_headers_per_reply;
+    let withheld = transaction(1, 0, 2, 2, 100);
+    let mut blocks = vec![block_on(genesis, &[&withheld], 1)];
+    for block_nonce in 2..=(num_pending as u64 + 2) {
+        let parent_hash = blocks.last().expect("one block above").hash();
+        blocks.push(block_on(parent_hash, &[], block_nonce));
+    }
+    for block in &blocks[..num_pending] {
+        node.handle_message(peer, Message::BlockAnnounce(block.clone()), NOW);
+    }
+    assert_eq!(node.pending().len(), num_pending);
+    // A full page of headers the node holds as pending blocks pauses the header sync.
+    node.handle_message(
+        peer,
+        Message::Headers(sealed_headers(&blocks[..page_len])),
+        NOW,
+    );
+    assert!(node.peer(peer).unwrap().headers_paused);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+
+    // The pending blocks are forgotten, and the header sync resumes from the last header.
+    let forgotten_at = NOW + config.pending_forget_intervals * config.block_interval_secs + 1;
+    node.tick(forgotten_at);
+    let actions = node.drain_actions();
+    assert!(node.pending().is_empty());
+    assert_eq!(
+        messages_to(&actions, peer),
+        vec![Message::GetHeaders(GetHeaders {
+            locator: vec![blocks[page_len - 1].hash(), genesis],
+            stop_hash: None
+        })]
+    );
+
+    (node, peer, blocks, page_len, forgotten_at)
+}
+
+/// The peer's honest next page of a sync resumed past forgotten headers: the difficulty rule
+/// cannot say which target it must carry, so the sync ends with no fault of the peer's. The
+/// node used to take the parent's target for the unknown one and disconnect the peer for
+/// `WrongTarget`.
+#[test]
+fn a_page_whose_target_needs_a_forgotten_header_ends_the_sync_without_a_fault() {
+    let (mut node, peer, blocks, page_len, forgotten_at) =
+        node_resuming_a_sync_past_forgotten_headers();
+    node.handle_message(
+        peer,
+        Message::Headers(sealed_headers(&blocks[page_len..page_len + 2])),
+        forgotten_at,
+    );
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(messages_to(&actions, peer), vec![]);
+    assert_eq!(node.num_peers(), 1);
+    let state = node.peer(peer).unwrap();
+    assert!(!state.is_syncing());
+    assert_eq!(state.last_header, None);
+    assert!(state.header_queue.is_empty());
+}
+
+/// A header whose target is unknown is still held to the checks that do not need the missing
+/// ancestor: the seal, against the target the header carries, and the base price. A peer does
+/// not get junk past them by sending it where the node cannot judge the target.
+#[test]
+fn a_header_whose_target_is_unknown_is_still_refused_for_its_seal_or_base_price() {
+    let (_, _, blocks, page_len, _) = node_resuming_a_sync_past_forgotten_headers();
+    let honest = blocks[page_len].header;
+    let cases = [
+        (
+            // The seal of another header.
+            SealedHeader {
+                header: honest,
+                seal: sealed(blocks[0].header).seal,
+            },
+            DisconnectReason::InvalidProofOfWork,
+        ),
+        (
+            sealed(BlockHeader {
+                base_price: honest.base_price + 1,
+                ..honest
+            }),
+            DisconnectReason::WrongBasePrice,
+        ),
+    ];
+    for (sealed_header, reason) in cases {
+        let (mut node, peer, _, _, forgotten_at) = node_resuming_a_sync_past_forgotten_headers();
+        node.handle_message(peer, Message::Headers(vec![sealed_header]), forgotten_at);
+        assert_eq!(
+            disconnects(&node.drain_actions()),
+            vec![(peer, reason)],
+            "{reason:?}"
+        );
+    }
+}
+
+/// A difficulty rule that knows no target at all, as one that reads further back than genesis
+/// would for the first blocks.
+struct KnowsNoTarget(FixedTargetRules);
+
+impl ConsensusRules for KnowsNoTarget {
+    fn chain_id(&self) -> crate::seal::ChainId {
+        self.0.chain_id()
+    }
+
+    fn next_target(
+        &self,
+        _parent: &StoredHeader,
+        _ancestor: &dyn Fn(BlockHash) -> Option<StoredHeader>,
+    ) -> Option<Target> {
+        None
+    }
+
+    fn next_base_price(&self, parent: &BlockHeader) -> u64 {
+        self.0.next_base_price(parent)
+    }
+
+    fn block_reward(&self, header: &BlockHeader) -> u128 {
+        self.0.block_reward(header)
+    }
+}
+
+/// A producer whose rule cannot say the target of the tip's child has no block to build: it
+/// offers no template. It used to panic.
+#[test]
+fn a_producer_whose_rule_knows_no_target_offers_no_template() {
+    let mut node = Node::new(
+        with_producer(funded(&[(1, FUNDS)])),
+        MemoryStorage::new(),
+        KnowsNoTarget(rules()),
+        NOW,
+    );
+    node.tick(NOW);
+    node.tick(NOW + 1);
+    assert!(node.is_synced());
+    assert_eq!(node.template(), None);
+    let offered: Vec<Template> = templates(&node.drain_actions())
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(offered, vec![]);
+}

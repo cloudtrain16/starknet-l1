@@ -129,7 +129,7 @@ fn assert_every_target_follows_the_rule(
     for block in &by_height[1..] {
         let parent = by_hash[&block.header.parent_hash];
         assert_eq!(
-            block.header.difficulty_target,
+            Some(block.header.difficulty_target),
             adjustment.next_target(&parent, &|hash| by_hash.get(&hash).copied()),
             "at height {}",
             block.height
