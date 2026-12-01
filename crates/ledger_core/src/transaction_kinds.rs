@@ -110,9 +110,10 @@ const VERSION_BYTES: usize = 1;
 /// Bytes of an encoded [`NetworkId`].
 const NETWORK_BYTES: usize = 8;
 /// Bytes of the fixed part of an encoded [`ActionBody`]: the version, the network, the sender,
-/// the nonce, the two prices, the declaration's tag and the action's tag.
+/// the nonce, the two prices, whether it is signed with the custodian, the declaration's tag
+/// and the action's tag.
 const ACTION_BODY_FIXED_BYTES: usize =
-    VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN + NONCE_BYTES + 2 * AMOUNT_BYTES + 1 + 1;
+    VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN + NONCE_BYTES + 2 * AMOUNT_BYTES + 1 + 1 + 1;
 /// Bytes of an encoded [`Transfers`] with [`MAX_RECIPIENTS`] transfers, with its `u32` count.
 const MAX_TRANSFERS_BYTES: usize = 4 + MAX_RECIPIENTS * TRANSFER_BYTES;
 /// Longest payload of an [`Action`]: the longer of a full transfer list and a definition change.
@@ -278,8 +279,9 @@ impl Decode for Action {
 /// the account's delay, and executes first in its block (AS-N-13).
 ///
 /// Encoded as its fields in declaration order: the version, the network, the sender, the
-/// nonce, the two prices, the declaration as one byte (0 absent, 1 present) then the
-/// declaration when present, and the action.
+/// nonce, the two prices, whether it is signed with the custodian as one byte (0 no, 1 yes),
+/// the declaration as one byte (0 absent, 1 present) then the declaration when present, and
+/// the action.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionBody {
     /// The format of this body.
@@ -295,6 +297,12 @@ pub struct ActionBody {
     pub price: Amount,
     /// The most of `price`, per unit of gas, that goes to the block's producer.
     pub priority: Amount,
+    /// Whether the custody guardian of the sender's definition signs this action beside the
+    /// sender (AS-N-09). It is part of the hash both sign, so nobody can strip the custody
+    /// authorization from a transaction, or add one, and keep it valid: an action carries a
+    /// custody authorization exactly when this is set, which a decoder and
+    /// [`Transaction::verify`] check.
+    pub signed_with_custodian: bool,
     /// The sender's definition with its salt, present exactly when `nonce` is 0: the account's
     /// first transaction declares the account (section 4), and may act in the same transaction.
     /// A decoder rejects a body with a declaration at another nonce, or none at nonce 0. The
@@ -331,6 +339,7 @@ impl Encode for ActionBody {
         self.nonce.encode_to(out);
         self.price.encode_to(out);
         self.priority.encode_to(out);
+        out.push(u8::from(self.signed_with_custodian));
         match &self.declaration {
             None => out.push(DECLARATION_ABSENT),
             Some(declaration) => {
@@ -350,6 +359,16 @@ impl Decode for ActionBody {
         let nonce = Nonce::decode_from(reader)?;
         let price = Amount::decode_from(reader)?;
         let priority = Amount::decode_from(reader)?;
+        let signed_with_custodian = match reader.read_u8()? {
+            0 => false,
+            1 => true,
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "ActionBody.signed_with_custodian",
+                    tag,
+                });
+            }
+        };
         let declaration = match reader.read_u8()? {
             DECLARATION_ABSENT => None,
             DECLARATION_PRESENT => Some(AccountDeclaration::decode_from(reader)?),
@@ -373,6 +392,7 @@ impl Decode for ActionBody {
             nonce,
             price,
             priority,
+            signed_with_custodian,
             declaration,
             action: Action::decode_from(reader)?,
         })
@@ -392,7 +412,8 @@ const CUSTODY_PRESENT: u8 = 1;
 pub struct ActionAuthorization {
     /// The sender's authorization.
     pub owner: Authorization,
-    /// The custody guardian's authorization. With it, a transfer executes without the delay
+    /// The custody guardian's authorization, present exactly when the body's
+    /// `signed_with_custodian` is set. With it, a transfer executes without the delay
     /// (AS-N-09); the node applies AS-N-08 to a definition change.
     pub custody: Option<Authorization>,
 }
@@ -535,6 +556,12 @@ pub enum VerifyError {
     DeclarationNotSenders { declared: Address },
     /// An action carries a declaration, and the definition it is verified under is another.
     DefinitionNotDeclared,
+    /// An action's body says whether it is signed with the custodian, and the authorization
+    /// says otherwise.
+    CustodyMismatch {
+        signed_with_custodian: bool,
+        authorization_present: bool,
+    },
 }
 
 impl fmt::Display for VerifyError {
@@ -560,6 +587,13 @@ impl fmt::Display for VerifyError {
             Self::DefinitionNotDeclared => {
                 formatter.write_str("the definition is not the one the action declares")
             }
+            Self::CustodyMismatch {
+                signed_with_custodian,
+                authorization_present,
+            } => write!(
+                formatter,
+                "the body says signed with the custodian: {signed_with_custodian}, and a custody authorization is present: {authorization_present}"
+            ),
         }
     }
 }
@@ -583,7 +617,8 @@ const KIND_EXECUTE: u8 = 2;
 /// whole value: key maps and deduplication on the hash.
 ///
 /// Encoded as one kind byte (0 action, 1 cancel, 2 execute), then the body, then the
-/// authorization for the kinds that carry one, with no framing between them.
+/// authorization for the kinds that carry one, with no framing between them. An action whose
+/// body and authorization disagree on the custodian's signature does not decode.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transaction {
     /// An account's action: executed at once, or announced in the block that includes it and
@@ -658,6 +693,13 @@ impl Transaction {
                         return Err(VerifyError::DefinitionNotDeclared);
                     }
                 }
+                let authorization_present = authorization.custody.is_some();
+                if body.signed_with_custodian != authorization_present {
+                    return Err(VerifyError::CustodyMismatch {
+                        signed_with_custodian: body.signed_with_custodian,
+                        authorization_present,
+                    });
+                }
                 verify_owner(&authorization.owner, definition, &tx_hash)?;
                 match (&authorization.custody, definition.custody_guardian()) {
                     (None, _) => Ok(()),
@@ -725,10 +767,20 @@ impl Encode for Transaction {
 impl Decode for Transaction {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(match reader.read_u8()? {
-            KIND_ACTION => Self::Action {
-                body: Box::new(ActionBody::decode_from(reader)?),
-                authorization: ActionAuthorization::decode_from(reader)?,
-            },
+            KIND_ACTION => {
+                let body = Box::new(ActionBody::decode_from(reader)?);
+                let authorization = ActionAuthorization::decode_from(reader)?;
+                if body.signed_with_custodian != authorization.custody.is_some() {
+                    return Err(DecodeError::Invalid {
+                        type_name: "Transaction",
+                        reason: "an action carries a custody authorization exactly when its body says so",
+                    });
+                }
+                Self::Action {
+                    body,
+                    authorization,
+                }
+            }
             KIND_CANCEL => Self::Cancel {
                 body: CancelBody::decode_from(reader)?,
                 authorization: Authorization::decode_from(reader)?,

@@ -65,6 +65,7 @@ fn sample_action_body(sender: Address) -> ActionBody {
         nonce: Nonce(7),
         price: Amount(5),
         priority: Amount(3),
+        signed_with_custodian: false,
         declaration: None,
         action: Action::Transfers(one_transfer()),
     }
@@ -143,6 +144,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
     expected.extend(7u64.to_le_bytes());
     expected.extend(5u128.to_le_bytes());
     expected.extend(3u128.to_le_bytes());
+    expected.push(0); // Not signed with the custodian.
     expected.push(0); // No declaration.
     expected.push(0); // Transfers.
     expected.extend(one_transfer().encode());
@@ -160,6 +162,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
         nonce: Nonce(0),
         price: Amount(5),
         priority: Amount(3),
+        signed_with_custodian: false,
         declaration: Some(declaration.clone()),
         action: Action::Transfers(one_transfer()),
     };
@@ -170,6 +173,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
     expected.extend(0u64.to_le_bytes());
     expected.extend(5u128.to_le_bytes());
     expected.extend(3u128.to_le_bytes());
+    expected.push(0); // Not signed with the custodian.
     expected.push(1); // A declaration follows.
     expected.extend(declaration.encode());
     expected.push(0); // Transfers.
@@ -191,6 +195,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
         nonce: Nonce(7),
         price: Amount(5),
         priority: Amount(3),
+        signed_with_custodian: false,
         declaration: None,
         action: Action::ChangeDefinition(change.clone()),
     };
@@ -201,6 +206,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
     expected.extend(7u64.to_le_bytes());
     expected.extend(5u128.to_le_bytes());
     expected.extend(3u128.to_le_bytes());
+    expected.push(0); // Not signed with the custodian.
     expected.push(0);
     expected.push(1); // A definition change.
     expected.extend(change.encode());
@@ -216,6 +222,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
         nonce: Nonce(8),
         price: Amount(5),
         priority: Amount(3),
+        signed_with_custodian: false,
         declaration: None,
         action: Action::Alert(AlertLevel::Medium),
     };
@@ -226,6 +233,7 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
     expected.extend(8u64.to_le_bytes());
     expected.extend(5u128.to_le_bytes());
     expected.extend(3u128.to_le_bytes());
+    expected.push(0); // Not signed with the custodian.
     expected.push(0);
     expected.push(2); // An alert.
     expected.push(2); // Medium.
@@ -248,7 +256,8 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
 #[test]
 fn an_action_is_one_of_three_and_the_declaration_is_optional() {
     let body = sample_action_body(Address(digest(0x11)));
-    let declaration_tag_at = 1 + 8 + DIGEST_LEN + NONCE_BYTES + 2 * AMOUNT_BYTES;
+    let custodian_byte_at = 1 + 8 + DIGEST_LEN + NONCE_BYTES + 2 * AMOUNT_BYTES;
+    let declaration_tag_at = custodian_byte_at + 1;
     let action_tag_at = declaration_tag_at + 1;
     let mut encoded = body.encode();
     assert_eq!(encoded[action_tag_at], 0);
@@ -267,6 +276,16 @@ fn an_action_is_one_of_three_and_the_declaration_is_optional() {
         decode_exact::<ActionBody>(&encoded),
         Err(DecodeError::UnknownTag {
             type_name: "ActionBody.declaration",
+            tag: 2
+        })
+    );
+    let mut encoded = body.encode();
+    assert_eq!(encoded[custodian_byte_at], 0);
+    encoded[custodian_byte_at] = 2;
+    assert_eq!(
+        decode_exact::<ActionBody>(&encoded),
+        Err(DecodeError::UnknownTag {
+            type_name: "ActionBody.signed_with_custodian",
             tag: 2
         })
     );
@@ -459,7 +478,22 @@ fn an_action_authorization_is_the_owners_then_the_custodians() {
 fn the_custody_authorization_verifies_against_the_definitions_custodian() {
     let signer = key(1);
     let guardian = key(2);
-    let body = sample_action_body(signer.address());
+    let body = ActionBody {
+        signed_with_custodian: true,
+        ..sample_action_body(signer.address())
+    };
+    let mut flagged = Vec::new();
+    flagged.push(0); // Version 0.
+    flagged.extend(9u64.to_le_bytes()); // The network.
+    flagged.extend(signer.address().encode());
+    flagged.extend(7u64.to_le_bytes());
+    flagged.extend(5u128.to_le_bytes());
+    flagged.extend(3u128.to_le_bytes());
+    flagged.extend([1]); // Signed with the custodian.
+    flagged.push(0); // No declaration.
+    flagged.push(0); // Transfers.
+    flagged.extend(one_transfer().encode());
+    assert_eq!(body.encode(), flagged);
     let authorization = with_custody_authorization(&signer, &body, &guardian);
     let transaction = Transaction::Action {
         body: Box::new(body.clone()),
@@ -489,16 +523,49 @@ fn the_custody_authorization_verifies_against_the_definitions_custodian() {
         transaction.verify(&definition_of(&signer)),
         Err(VerifyError::NoCustodyGuardian)
     );
-    // No custody authorization: the custodian, if any, plays no part.
+    // Not signed with the custodian: the custodian, if any, plays no part.
+    let alone_body = sample_action_body(signer.address());
     let alone = Transaction::Action {
-        body: Box::new(body.clone()),
-        authorization: owner_only(&signer, &body),
+        authorization: owner_only(&signer, &alone_body),
+        body: Box::new(alone_body.clone()),
     };
     assert_eq!(
         alone.verify(&definition_with_custodian(&signer, guardian.address())),
         Ok(())
     );
     assert_eq!(alone.verify(&definition_of(&signer)), Ok(()));
+
+    // The body and the authorization disagree: the custody authorization stripped from a
+    // body that says it is there, and one added to a body that says it is not. Neither
+    // verifies, and neither decodes.
+    let mismatch = Err(DecodeError::Invalid {
+        type_name: "Transaction",
+        reason: "an action carries a custody authorization exactly when its body says so",
+    });
+    let stripped = Transaction::Action {
+        body: Box::new(body.clone()),
+        authorization: owner_only(&signer, &body),
+    };
+    assert_eq!(
+        stripped.verify(&definition_with_custodian(&signer, guardian.address())),
+        Err(VerifyError::CustodyMismatch {
+            signed_with_custodian: true,
+            authorization_present: false
+        })
+    );
+    assert_eq!(decode_exact::<Transaction>(&stripped.encode()), mismatch);
+    let added = Transaction::Action {
+        authorization: with_custody_authorization(&signer, &alone_body, &guardian),
+        body: Box::new(alone_body),
+    };
+    assert_eq!(
+        added.verify(&definition_with_custodian(&signer, guardian.address())),
+        Err(VerifyError::CustodyMismatch {
+            signed_with_custodian: false,
+            authorization_present: true
+        })
+    );
+    assert_eq!(decode_exact::<Transaction>(&added.encode()), mismatch);
 
     // The owner's authorization by the guardian's key, with the guardian's right.
     let forged = Transaction::Action {
@@ -732,6 +799,7 @@ fn the_hash_is_the_bodys_hash_under_the_kinds_tag_and_differs_per_kind() {
     action_preimage.extend(7u64.to_le_bytes());
     action_preimage.extend(5u128.to_le_bytes());
     action_preimage.extend(3u128.to_le_bytes());
+    action_preimage.push(0); // Not signed with the custodian.
     action_preimage.push(0); // No declaration.
     action_preimage.push(0); // Transfers.
     action_preimage.extend(1u32.to_le_bytes());
@@ -894,6 +962,14 @@ fn verify_errors_display_their_cause() {
         format!("the declaration is the one of {account}, not of the sender")
     );
     assert_eq!(
+        VerifyError::CustodyMismatch {
+            signed_with_custodian: true,
+            authorization_present: false
+        }
+        .to_string(),
+        "the body says signed with the custodian: true, and a custody authorization is present: false"
+    );
+    assert_eq!(
         VerifyError::DefinitionNotDeclared.to_string(),
         "the definition is not the one the action declares"
     );
@@ -945,7 +1021,13 @@ fn arb_declaration() -> impl Strategy<Value = AccountDeclaration> {
 
 fn arb_action_body() -> impl Strategy<Value = ActionBody> {
     (
-        (arb_address(), any::<u64>(), any::<u128>(), any::<u128>()),
+        (
+            arb_address(),
+            any::<u64>(),
+            any::<u128>(),
+            any::<u128>(),
+            any::<bool>(),
+        ),
         prop::option::of(arb_declaration()),
         prop_oneof![
             arb_transfers().prop_map(Action::Transfers),
@@ -964,19 +1046,22 @@ fn arb_action_body() -> impl Strategy<Value = ActionBody> {
         ],
     )
         .prop_map(
-            |((sender, nonce, price, priority), declaration, action)| ActionBody {
-                version: TransactionVersion::V0,
-                network: TEST_NETWORK,
-                sender,
-                nonce: Nonce(if declaration.is_some() {
-                    0
-                } else {
-                    nonce.max(1)
-                }),
-                price: Amount(price),
-                priority: Amount(priority),
-                declaration,
-                action,
+            |((sender, nonce, price, priority, signed_with_custodian), declaration, action)| {
+                ActionBody {
+                    version: TransactionVersion::V0,
+                    network: TEST_NETWORK,
+                    sender,
+                    nonce: Nonce(if declaration.is_some() {
+                        0
+                    } else {
+                        nonce.max(1)
+                    }),
+                    price: Amount(price),
+                    priority: Amount(priority),
+                    signed_with_custodian,
+                    declaration,
+                    action,
+                }
             },
         )
 }
@@ -1025,12 +1110,11 @@ proptest! {
         action in arb_action_body(),
         cancel in arb_cancel_body(),
         execute in arb_execute_body(),
-        custody_signs in any::<bool>(),
     ) {
         let authorization = key(1).authorize_tx(&cancel.cancel_hash()).expect("signs");
         let action_authorization = ActionAuthorization {
             owner: authorization.clone(),
-            custody: custody_signs.then(|| authorization.clone()),
+            custody: action.signed_with_custodian.then(|| authorization.clone()),
         };
         for transaction in [
             Transaction::Action { body: Box::new(action), authorization: action_authorization },
