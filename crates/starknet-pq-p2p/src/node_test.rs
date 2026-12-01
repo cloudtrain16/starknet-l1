@@ -5167,3 +5167,41 @@ fn a_sweep_that_evicts_a_pool_transaction_into_held_goes_over_the_order_again() 
     assert!(node.pending().held_bytes() <= node.config().max_held_bytes);
     assert!(!node.pending().contains(lists_pooled.hash()));
 }
+
+/// A long chain of pending blocks behind one that waits for a transaction is stored in one go
+/// when the transaction arrives, on a stack that does not grow with the chain. When each block
+/// was validated from within its parent's validation, a chain of 2,000 overflowed the 2 MiB
+/// stack the service runs on; the thread here has an eighth of that, so a shorter chain shows it.
+#[test]
+fn a_long_chain_of_pending_blocks_is_stored_when_its_first_block_completes() {
+    const NUM_BLOCKS_BEHIND: usize = 300;
+    const STACK_BYTES: usize = 256 * 1024;
+    let mut config = funded(&[(1, FUNDS), (2, FUNDS)]);
+    config.max_pending_blocks_per_peer = NUM_BLOCKS_BEHIND + 1;
+    let mut node = node_with(config);
+    let peer = pool_peer(&mut node, 1);
+    let withheld = transaction(1, 0, 2, 2, 100);
+    let first = block_on(node.tip().hash, &[&withheld], 1);
+    announce(&mut node, peer, &first);
+    let mut tip_hash = first.hash();
+    for block_nonce in (2..).take(NUM_BLOCKS_BEHIND) {
+        let block = block_on(tip_hash, &[], block_nonce);
+        announce(&mut node, peer, &block);
+        tip_hash = block.hash();
+    }
+    assert_eq!(node.pending().len(), NUM_BLOCKS_BEHIND + 1);
+
+    let reply = txs_reply(&[&withheld]);
+    let node = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            node.handle_message(peer, reply, NOW);
+            node
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(node.tip().hash, tip_hash);
+    assert_eq!(node.tip().height, Height(NUM_BLOCKS_BEHIND as u64 + 1));
+    assert!(node.pending().is_empty());
+}

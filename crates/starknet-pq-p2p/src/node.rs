@@ -2007,14 +2007,28 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// Step 9: stateless validation completes once nothing is missing; then E3, releasing
     /// the children, and fork choice with state validation (step 10).
     fn try_validate(&mut self, block_hash: BlockHash, now: u64) {
+        // A stack in place of recursion: a chain of pending blocks behind `block_hash` is as
+        // long as the pending caps of every peer allow, which is deeper than a thread's stack.
+        let mut released = vec![block_hash];
+        while let Some(block_hash) = released.pop() {
+            if self.store_if_complete(block_hash, now) {
+                // Reversed, so the children are taken in the order `take_children` gives.
+                released.extend(self.pending.take_children(block_hash).into_iter().rev());
+            }
+        }
+    }
+
+    /// [`Self::try_validate`] for one block, without its children. `true` if the block was
+    /// stored, which releases them.
+    fn store_if_complete(&mut self, block_hash: BlockHash, now: u64) -> bool {
         let Some(pending) = self.pending.get(block_hash) else {
-            return;
+            return false;
         };
         if !pending.missing.is_empty() {
-            return;
+            return false;
         }
         let Some(parent) = self.chain.get(pending.header.parent_hash) else {
-            return;
+            return false;
         };
         let header = pending.header;
         let height = pending.height;
@@ -2023,7 +2037,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             && self.check_block_rules(&header, &tx_ids).is_ok();
         if !valid {
             self.drop_pending_subtree(block_hash, true, now);
-            return;
+            return false;
         }
 
         // E3: the block reaches the tables, with the transactions held for it in memory. Its
@@ -2055,10 +2069,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
         self.activate_best_chain(block_hash, now);
         self.pending_resolved(block_hash, now);
-
-        for child in self.pending.take_children(block_hash) {
-            self.try_validate(child, now);
-        }
+        true
     }
 
     /// Announces the tip once if it was never announced: for a tip reached by sync, once the
