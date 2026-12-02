@@ -9,7 +9,7 @@
 use crate::authorization::{AuthorizationError, MAX_AUTHORIZATION_BYTES, SignatureScheme};
 use crate::transaction::{
     MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TRANSACTION_BYTES, MAX_TX_BODY_BYTES,
-    MIN_TX_BODY_BYTES,
+    MIN_TX_BODY_BYTES, have_positive_amounts,
 };
 use crate::{
     Address, Amount, DecodeError, Definition, DefinitionError, Digest, DomainTag, Encode,
@@ -230,6 +230,25 @@ fn test_positive_amounts_rejects_a_zero_transfer() {
     assert!(!body.has_positive_amounts());
     body.transfers = transfers(vec![]);
     assert!(body.has_positive_amounts());
+
+    // The rule on a list of transfers alone, which the transaction kinds share.
+    let amounts = |amounts: &[u128]| -> Vec<Transfer> {
+        amounts
+            .iter()
+            .map(|amount| Transfer {
+                recipient: Address(digest(0x33)),
+                amount: Amount(*amount),
+            })
+            .collect()
+    };
+    assert!(have_positive_amounts(&[]));
+    assert!(have_positive_amounts(&amounts(&[1, u128::MAX])));
+    for with_a_zero in [&[0][..], &[0, 1], &[1, 0], &[1, 0, 1]] {
+        assert!(
+            !have_positive_amounts(&amounts(with_a_zero)),
+            "{with_a_zero:?}"
+        );
+    }
 }
 
 proptest! {

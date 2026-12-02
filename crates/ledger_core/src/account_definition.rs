@@ -386,14 +386,20 @@ impl Decode for AccountDefinition {
 /// A change to some fields of an account's definition (section 6): a field that does not change
 /// is absent, and a list that changes is given whole, so the signers see exactly what they
 /// approve. Applied to the current definition
-/// ([`AccountDefinition::with_change`]), the result must be a definition (AS-N-05); the node
-/// also applies AS-N-07 and AS-N-15 to a shorter delay and to the removal of a guardian.
+/// ([`AccountDefinition::with_change`]), the result must be a definition (AS-N-05).
+///
+/// The node applies a change to the account's definition when the block that includes the
+/// request executes, whether the change then takes effect or waits, and refuses one whose
+/// result is no definition or is not one the network allows
+/// ([`DelayParams::allows`](crate::DelayParams::allows)). So a change that waits is one that
+/// applies: the definition cannot change under it, since a change that takes effect drops
+/// every other delayed action of the account (`docs/P2P_DESIGN.md`, item 30).
 ///
 /// Encoded as its fields in declaration order, each as one byte (0 absent, 1 present) then the
 /// value when present; the custody guardian's byte is 0 absent, 1 cleared, 2 set, then the
 /// address when set. A list is capped by its type, so no change encodes longer than
 /// [`MAX_DEFINITION_CHANGE_BYTES`]; its order, and every other rule, is checked when the change
-/// is applied.
+/// is applied to a definition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct DefinitionChange {
     /// The hashes of the keys that sign from the change on.

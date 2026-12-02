@@ -208,6 +208,13 @@ impl Decode for Transfer {
 /// The transfers of one transaction, at most [`MAX_RECIPIENTS`].
 pub type Transfers = BoundedVec<Transfer, MAX_RECIPIENTS>;
 
+/// Whether every one of `transfers` moves a positive amount (the Amount rule); true of no
+/// transfers. A zero amount would move nothing and create an empty record, which the state
+/// cannot tell from no record.
+pub fn have_positive_amounts(transfers: &[Transfer]) -> bool {
+    transfers.iter().all(|transfer| *transfer.amount > 0)
+}
+
 /// An account definition: an authorization program with its parameters (Section 2.1), 1 to
 /// [`MAX_DEFINITION_BYTES`] bytes. Opaque here, since the definition language is open (Section 8).
 /// Never empty, so a body's empty definition field always means "no change".
@@ -328,13 +335,9 @@ impl TxBody {
             .map(Amount)
     }
 
-    /// Whether every transfer moves a positive amount (the Amount rule). A zero amount would
-    /// move nothing and create an empty record, which the state cannot tell from no record.
+    /// Whether every transfer moves a positive amount ([`have_positive_amounts`]).
     pub fn has_positive_amounts(&self) -> bool {
-        self.transfers
-            .as_slice()
-            .iter()
-            .all(|transfer| *transfer.amount > 0)
+        have_positive_amounts(self.transfers.as_slice())
     }
 
     /// The priority fee per unit of gas in a block at `base_price` (original design §2.4): what `price`

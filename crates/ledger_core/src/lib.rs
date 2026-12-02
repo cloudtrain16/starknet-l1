@@ -61,6 +61,6 @@ pub use transaction::{
     MAX_TX_BODY_BYTES, Nonce, Transaction, Transfer, Transfers, TxBody, TxHash,
 };
 pub use transaction_kinds::{
-    Action, ActionAuthorization, ActionBody, AlertLevel, CancelBody, ExecuteBody, MAX_ALERT_LEVEL,
-    NetworkId, TransactionVersion, VerifyError,
+    AccountAuthorization, Action, ActionBody, ActionBodyError, AlertLevel, CancelBody, ExecuteBody,
+    MAX_ALERT_LEVEL, NetworkId, TransactionVersion, VerifyError,
 };
