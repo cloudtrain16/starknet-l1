@@ -106,3 +106,51 @@ fn test_ranges_are_counted_and_rendered() {
         "{text}"
     );
 }
+
+/// The dashboard in `deploy/k8s/dashboard.json` queries metrics by name: every `spq_prover_`
+/// name in it must be one the prover exposes, or its panel stays empty without anyone
+/// noticing. Its other `spq_` names are a node's, which `starknet-pq-devnet` checks.
+#[test]
+fn test_the_dashboard_queries_only_metrics_the_prover_exposes() {
+    let metrics = ProverMetrics::default();
+    // Only a prover that proves on workers says how many are connected.
+    metrics.workers(1);
+    let exposition = metrics.render();
+    let mut exposed = Vec::new();
+    for line in exposition.lines() {
+        let Some(declared) = line.strip_prefix("# TYPE ") else {
+            continue;
+        };
+        let (name, kind) = declared.split_once(' ').unwrap();
+        if kind == "histogram" {
+            exposed.extend(["_bucket", "_sum", "_count"].map(|suffix| format!("{name}{suffix}")));
+        } else {
+            exposed.push(name.to_string());
+        }
+    }
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../deploy/k8s/dashboard.json");
+    let dashboard = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut queried: Vec<&str> = dashboard
+        .match_indices("spq_prover_")
+        .map(|(start, _)| {
+            let name = &dashboard[start..];
+            let end = name
+                .find(|character: char| !(character.is_ascii_lowercase() || character == '_'))
+                .unwrap_or(name.len());
+            &name[..end]
+        })
+        .collect();
+    queried.sort_unstable();
+    queried.dedup();
+    // The dashboard has a group on the prover: it reads a good part of what is exposed.
+    assert!(queried.len() >= 10, "{queried:?}");
+    for name in queried {
+        assert!(
+            exposed.iter().any(|exposed_name| exposed_name == name),
+            "{name} is not exposed"
+        );
+    }
+}
