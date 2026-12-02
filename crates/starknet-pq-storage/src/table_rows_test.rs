@@ -1,9 +1,11 @@
-use ledger_core::Digest;
-use ledger_core::transaction::Definition;
+use ledger_core::{Digest, MAX_ALERT_LEVEL};
 use starknet_pq_p2p::hash::Address;
 use starknet_pq_p2p::units::Target;
 
 use super::*;
+use crate::generated_delayed_rows::{
+    delayed_transfer, generated_delayed_action, generated_slots, slots_of,
+};
 
 fn stored_header(status: BlockStatus) -> StoredHeader {
     StoredHeader {
@@ -66,13 +68,16 @@ fn a_chain_tip_and_a_transaction_id_list_round_trip() {
 }
 
 #[test]
-fn an_account_round_trips_with_and_without_a_written_definition() {
-    for definition in [None, Some(Definition::new(vec![1, 2, 3]).unwrap())] {
-        let record = AccountRecord {
-            balance: Amount(u128::MAX),
-            nonce: Nonce(77),
-            definition,
-        };
+fn an_account_row_is_the_balance_the_nonce_and_the_alert_level_in_25_bytes() {
+    let record = account(0x0102, 3, AlertLevel::Medium);
+    let mut expected = 0x0102_u128.to_le_bytes().to_vec();
+    expected.extend_from_slice(&3_u64.to_le_bytes());
+    expected.push(2);
+    let bytes = encode_account(&record);
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), 25);
+    for alert_level in AlertLevel::ALL {
+        let record = account(u128::MAX, 77, alert_level);
         let bytes = encode_account(&record);
         let mut reader = Reader::new(&bytes);
         assert_eq!(decode_account(&mut reader), Ok(record));
@@ -81,37 +86,61 @@ fn an_account_round_trips_with_and_without_a_written_definition() {
 }
 
 #[test]
-fn an_account_with_an_empty_written_definition_is_refused() {
-    let mut bytes = encode_account(&AccountRecord::default());
-    *bytes.last_mut().unwrap() = 1;
+fn an_account_row_written_before_the_alert_level_reads_with_no_alert() {
+    // The last byte was the tag of the definition, and every row held 0, the default one.
+    let mut bytes = 500_u128.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&4_u64.to_le_bytes());
+    bytes.push(0);
     assert_eq!(
         decode_account(&mut Reader::new(&bytes)),
-        Err(DecodeError::Empty {
-            type_name: "Definition"
-        })
+        Ok(account(500, 4, AlertLevel::None))
     );
+    assert_eq!(encode_account(&account(500, 4, AlertLevel::None)), bytes);
 }
 
-fn account(balance: u128, nonce: u64, definition: Option<Vec<u8>>) -> AccountRecord {
-    AccountRecord {
-        balance: Amount(balance),
-        nonce: Nonce(nonce),
-        definition: definition.map(|bytes| Definition::new(bytes).unwrap()),
+#[test]
+fn an_account_row_with_a_level_above_the_highest_or_cut_short_is_refused() {
+    let mut bytes = encode_account(&account(1, 0, AlertLevel::None));
+    *bytes.last_mut().unwrap() = MAX_ALERT_LEVEL + 1;
+    assert_eq!(
+        decode_account(&mut Reader::new(&bytes)),
+        Err(DecodeError::UnknownTag {
+            type_name: "AlertLevel",
+            tag: MAX_ALERT_LEVEL + 1
+        })
+    );
+    for len in 0..bytes.len() {
+        assert!(matches!(
+            decode_account(&mut Reader::new(&bytes[..len])),
+            Err(DecodeError::UnexpectedEnd { .. })
+        ));
     }
 }
 
-/// An undo record of four rows in key order: two that existed, one of them with a written
-/// definition, and two that were absent.
+fn account(balance: u128, nonce: u64, alert_level: AlertLevel) -> AccountRecord {
+    AccountRecord {
+        balance: Amount(balance),
+        nonce: Nonce(nonce),
+        alert_level,
+    }
+}
+
+/// An undo record of rows of every state table in key order, some that existed and some
+/// that were absent.
 fn sample_block_undo() -> BlockUndo {
     BlockUndo {
         rows_before: vec![
-            StateRow::Account(Address(Digest([1; 32])), account(700, 3, None)),
+            StateRow::Account(Address(Digest([1; 32])), account(700, 3, AlertLevel::None)),
             StateRow::Account(
                 Address(Digest([2; 32])),
-                account(u128::MAX, u64::MAX, Some(vec![9, 8, 7])),
+                account(u128::MAX, u64::MAX, AlertLevel::High),
             ),
             StateRow::Account(Address(Digest([3; 32])), AccountRecord::default()),
             StateRow::Account(Address(Digest([4; 32])), AccountRecord::default()),
+            StateRow::DelayedAction(TxHash::from([1; 32]), Some(delayed_transfer(1))),
+            StateRow::DelayedAction(TxHash::from([6; 32]), None),
+            StateRow::DelayedByAccount(Address(Digest([1; 32])), slots_of(&[1, 5])),
+            StateRow::DelayedByAccount(Address(Digest([7; 32])), DelayedSlots::default()),
         ],
     }
 }
@@ -134,24 +163,39 @@ fn block_undo_bytes(entries: &[Vec<u8>]) -> Vec<u8> {
     bytes
 }
 
-/// An entry of the `accounts` table at the address of 32 bytes `address_byte`, whose row was
+/// The tags of the state tables in an undo entry.
+const ACCOUNTS: u8 = 0;
+const DELAYED_ACTIONS: u8 = 2;
+const DELAYED_BY_ACCOUNT: u8 = 3;
+
+/// An entry of the table tagged `table` at the key of 32 bytes `key_byte`, whose row was
 /// absent before the block.
-fn absent_entry(address_byte: u8) -> Vec<u8> {
-    let mut entry = vec![0];
-    entry.extend_from_slice(&[address_byte; 32]);
+fn absent_entry_of(table: u8, key_byte: u8) -> Vec<u8> {
+    let mut entry = vec![table];
+    entry.extend_from_slice(&[key_byte; 32]);
     entry.push(0);
     entry
 }
 
-/// An entry of the `accounts` table at the address of 32 bytes `address_byte`, whose row was
+/// An entry of the table tagged `table` at the key of 32 bytes `key_byte`, whose row was
 /// `row` before the block.
-fn present_entry(address_byte: u8, row: &[u8]) -> Vec<u8> {
-    let mut entry = vec![0];
-    entry.extend_from_slice(&[address_byte; 32]);
+fn present_entry_of(table: u8, key_byte: u8, row: &[u8]) -> Vec<u8> {
+    let mut entry = vec![table];
+    entry.extend_from_slice(&[key_byte; 32]);
     entry.push(1);
     entry.extend_from_slice(&u32::try_from(row.len()).unwrap().to_le_bytes());
     entry.extend_from_slice(row);
     entry
+}
+
+/// An entry of the `accounts` table whose row was absent before the block.
+fn absent_entry(address_byte: u8) -> Vec<u8> {
+    absent_entry_of(ACCOUNTS, address_byte)
+}
+
+/// An entry of the `accounts` table whose row was `row` before the block.
+fn present_entry(address_byte: u8, row: &[u8]) -> Vec<u8> {
+    present_entry_of(ACCOUNTS, address_byte, row)
 }
 
 #[test]
@@ -172,13 +216,16 @@ fn a_block_undo_round_trips_with_and_without_records() {
 fn a_block_undo_is_a_count_then_per_entry_a_table_tag_a_key_and_the_earlier_value() {
     let undo = BlockUndo {
         rows_before: vec![
-            StateRow::Account(Address(Digest([0xa1; 32])), account(0x0102, 3, None)),
+            StateRow::Account(
+                Address(Digest([0xa1; 32])),
+                account(0x0102, 3, AlertLevel::None),
+            ),
             StateRow::Account(Address(Digest([0xa2; 32])), AccountRecord::default()),
         ],
     };
     let mut expected = vec![2, 0, 0, 0];
     // The first entry: the `accounts` table, the address, the mark of a row that existed,
-    // and the row with its length: a balance of 16 bytes, a nonce of 8 and the definition tag.
+    // and the row with its length: a balance of 16 bytes, a nonce of 8 and the alert level.
     expected.push(0);
     expected.extend_from_slice(&[0xa1; 32]);
     expected.push(1);
@@ -194,7 +241,7 @@ fn a_block_undo_is_a_count_then_per_entry_a_table_tag_a_key_and_the_earlier_valu
     // The helpers of the tests below build the same bytes.
     assert_eq!(
         block_undo_bytes(&[
-            present_entry(0xa1, &encode_account(&account(0x0102, 3, None))),
+            present_entry(0xa1, &encode_account(&account(0x0102, 3, AlertLevel::None))),
             absent_entry(0xa2),
         ]),
         expected
@@ -220,15 +267,19 @@ fn a_truncated_block_undo_is_refused() {
 
 #[test]
 fn a_block_undo_entry_of_an_unknown_table_is_refused() {
-    let mut entry = absent_entry(5);
-    entry[0] = 1;
-    assert_eq!(
-        decode_whole_block_undo(&block_undo_bytes(&[absent_entry(4), entry])),
-        Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
-            type_name: "state table",
-            tag: 1,
-        }))
-    );
+    // 1 is kept for the table of the definitions accounts wrote; 4 follows the last table.
+    for tag in [1, 4, u8::MAX] {
+        assert_eq!(
+            decode_whole_block_undo(&block_undo_bytes(&[
+                absent_entry(4),
+                absent_entry_of(tag, 5)
+            ])),
+            Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
+                type_name: "state table",
+                tag,
+            }))
+        );
+    }
 }
 
 #[test]
@@ -246,7 +297,7 @@ fn a_block_undo_entry_with_an_unknown_presence_mark_is_refused() {
 
 #[test]
 fn block_undo_entries_out_of_key_order_are_refused() {
-    let row = encode_account(&account(1, 0, None));
+    let row = encode_account(&account(1, 0, AlertLevel::None));
     // In order, the entries decode.
     assert!(
         decode_whole_block_undo(&block_undo_bytes(&[
@@ -275,7 +326,7 @@ fn block_undo_entries_out_of_key_order_are_refused() {
 
 #[test]
 fn a_repeated_block_undo_entry_is_refused() {
-    let row = encode_account(&account(1, 0, None));
+    let row = encode_account(&account(1, 0, AlertLevel::None));
     // The same key twice, with the same value or with another.
     for second in [absent_entry(2), present_entry(2, &row)] {
         assert_eq!(
@@ -304,8 +355,8 @@ fn a_block_undo_entry_marked_present_with_the_empty_record_is_refused() {
 
 #[test]
 fn a_block_undo_entry_whose_row_is_longer_than_its_record_or_malformed_is_refused() {
-    // A row without a written definition ends at the definition tag.
-    let mut long_row = encode_account(&account(1, 0, None));
+    // An account row ends at the alert level.
+    let mut long_row = encode_account(&account(1, 0, AlertLevel::None));
     long_row.push(0);
     assert_eq!(
         decode_whole_block_undo(&block_undo_bytes(&[present_entry(1, &long_row)])),
@@ -314,7 +365,7 @@ fn a_block_undo_entry_whose_row_is_longer_than_its_record_or_malformed_is_refuse
         }))
     );
     // A row cut short inside the entry, with the next entry's bytes after it.
-    let short_row = &encode_account(&account(1, 0, None))[..24];
+    let short_row = &encode_account(&account(1, 0, AlertLevel::None))[..24];
     assert_eq!(
         decode_whole_block_undo(&block_undo_bytes(&[
             present_entry(1, short_row),
@@ -325,15 +376,12 @@ fn a_block_undo_entry_whose_row_is_longer_than_its_record_or_malformed_is_refuse
             remaining: 0
         }))
     );
-    let mut unknown_definition_tag = encode_account(&account(1, 0, None));
-    *unknown_definition_tag.last_mut().unwrap() = 7;
+    let mut unknown_alert_level = encode_account(&account(1, 0, AlertLevel::None));
+    *unknown_alert_level.last_mut().unwrap() = 7;
     assert_eq!(
-        decode_whole_block_undo(&block_undo_bytes(&[present_entry(
-            1,
-            &unknown_definition_tag
-        )])),
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry(1, &unknown_alert_level)])),
         Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
-            type_name: "AccountRecord definition",
+            type_name: "AlertLevel",
             tag: 7
         }))
     );
@@ -388,31 +436,52 @@ fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord
     (
         any::<u128>(),
         any::<u64>(),
-        proptest::option::of(proptest::collection::vec(any::<u8>(), 1..40)),
+        proptest::sample::select(AlertLevel::ALL.to_vec()),
     )
-        .prop_map(|(balance, nonce, definition)| account(balance, nonce, definition))
+        .prop_map(|(balance, nonce, alert_level)| account(balance, nonce, alert_level))
         .prop_filter("the empty record is the absent row", |record| {
             *record != AccountRecord::default()
         })
 }
 
-/// An undo record as the executor makes one: rows of distinct keys in key order, each absent
-/// or holding a record.
+/// An undo record as the executor makes one: rows of every state table, of distinct keys in
+/// key order, each absent or holding a row.
 fn generated_block_undo() -> impl proptest::strategy::Strategy<Value = BlockUndo> {
     use proptest::prelude::*;
-    proptest::collection::btree_map(
-        any::<[u8; 32]>(),
-        proptest::option::of(generated_record()),
-        0..8,
+    (
+        proptest::collection::btree_map(
+            any::<[u8; 32]>(),
+            proptest::option::of(generated_record()),
+            0..5,
+        ),
+        proptest::collection::btree_map(
+            any::<[u8; 32]>(),
+            proptest::option::of(generated_delayed_action()),
+            0..4,
+        ),
+        proptest::collection::btree_map(
+            any::<[u8; 32]>(),
+            // A present entry holds a row, so not the slots with none used.
+            proptest::option::of(
+                generated_slots().prop_filter("an absent row", |slots| !slots.is_empty()),
+            ),
+            0..4,
+        ),
     )
-    .prop_map(|rows| BlockUndo {
-        rows_before: rows
-            .into_iter()
-            .map(|(address, record)| {
-                StateRow::Account(Address(Digest(address)), record.unwrap_or_default())
-            })
-            .collect(),
-    })
+        .prop_map(|(accounts, delayed_actions, slots_by_account)| BlockUndo {
+            rows_before: accounts
+                .into_iter()
+                .map(|(address, record)| {
+                    StateRow::Account(Address(Digest(address)), record.unwrap_or_default())
+                })
+                .chain(delayed_actions.into_iter().map(|(hash, delayed_action)| {
+                    StateRow::DelayedAction(TxHash::from(hash), delayed_action)
+                }))
+                .chain(slots_by_account.into_iter().map(|(address, slots)| {
+                    StateRow::DelayedByAccount(Address(Digest(address)), slots.unwrap_or_default())
+                }))
+                .collect(),
+        })
 }
 
 proptest::proptest! {
@@ -450,6 +519,136 @@ proptest::proptest! {
             proptest::prop_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }
+}
+
+#[test]
+fn a_block_undo_holds_rows_of_the_delayed_tables_under_their_own_tags() {
+    let delayed = delayed_transfer(1);
+    let slots = slots_of(&[4]);
+    let undo = BlockUndo {
+        rows_before: vec![
+            StateRow::DelayedAction(TxHash::from([0xb1; 32]), Some(delayed.clone())),
+            StateRow::DelayedAction(TxHash::from([0xb2; 32]), None),
+            StateRow::DelayedByAccount(Address(Digest([0xc1; 32])), slots.clone()),
+            StateRow::DelayedByAccount(Address(Digest([0xc2; 32])), DelayedSlots::default()),
+        ],
+    };
+    // Each row is its table's own encoding: the action's, and the slots'.
+    let expected = block_undo_bytes(&[
+        present_entry_of(DELAYED_ACTIONS, 0xb1, &delayed.encode()),
+        absent_entry_of(DELAYED_ACTIONS, 0xb2),
+        present_entry_of(DELAYED_BY_ACCOUNT, 0xc1, &slots.encode()),
+        absent_entry_of(DELAYED_BY_ACCOUNT, 0xc2),
+    ]);
+    assert_eq!(encode_block_undo(&undo), expected);
+    assert_eq!(expected[4], 2);
+    assert_eq!(decode_whole_block_undo(&expected), Ok(undo));
+}
+
+#[test]
+fn block_undo_entries_order_by_table_before_key() {
+    // The same 32 bytes are three keys, one per table, in the order of the tables.
+    let in_order = [
+        absent_entry_of(ACCOUNTS, 9),
+        absent_entry_of(DELAYED_ACTIONS, 9),
+        absent_entry_of(DELAYED_BY_ACCOUNT, 9),
+    ];
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&in_order)),
+        Ok(BlockUndo {
+            rows_before: vec![
+                StateRow::Account(Address(Digest([9; 32])), AccountRecord::default()),
+                StateRow::DelayedAction(TxHash::from([9; 32]), None),
+                StateRow::DelayedByAccount(Address(Digest([9; 32])), DelayedSlots::default()),
+            ],
+        })
+    );
+    // A lower key in a later table is in order; a later table before an earlier one is not.
+    assert!(
+        decode_whole_block_undo(&block_undo_bytes(&[
+            absent_entry_of(ACCOUNTS, 9),
+            absent_entry_of(DELAYED_ACTIONS, 1),
+        ]))
+        .is_ok()
+    );
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[
+            absent_entry_of(DELAYED_BY_ACCOUNT, 1),
+            absent_entry_of(DELAYED_ACTIONS, 9),
+        ])),
+        Err(BlockUndoDecodeError::OutOfKeyOrder { index: 1 })
+    );
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[
+            absent_entry_of(DELAYED_ACTIONS, 9),
+            present_entry_of(DELAYED_ACTIONS, 9, &delayed_transfer(1).encode()),
+        ])),
+        Err(BlockUndoDecodeError::RepeatedEntry { index: 1 })
+    );
+}
+
+#[test]
+fn a_block_undo_entry_marked_present_with_no_slot_used_is_refused() {
+    // The slots with none used have one encoding in an undo record: the absent mark.
+    let empty_slots = DelayedSlots::default().encode();
+    assert_eq!(empty_slots, [0; 3]);
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry_of(
+            DELAYED_BY_ACCOUNT,
+            1,
+            &empty_slots
+        )])),
+        Err(BlockUndoDecodeError::AbsentValueMarkedPresent { index: 0 })
+    );
+}
+
+#[test]
+fn a_block_undo_entry_whose_delayed_row_is_malformed_is_refused() {
+    // The custodian byte follows the 32-byte account; 2 is neither no nor yes.
+    let mut unknown_custodian_byte = delayed_transfer(1).encode();
+    unknown_custodian_byte[32] = 2;
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry_of(
+            DELAYED_ACTIONS,
+            1,
+            &unknown_custodian_byte
+        )])),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
+            type_name: "DelayedAction.signed_with_custodian",
+            tag: 2
+        }))
+    );
+    let mut long_action = delayed_transfer(1).encode();
+    long_action.push(0);
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry_of(
+            DELAYED_ACTIONS,
+            1,
+            &long_action
+        )])),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::TrailingBytes {
+            num_bytes: 1
+        }))
+    );
+    // Slots where one request is in two of them: two transfer slots of time 1 under the
+    // same hash, no slot of definition changes and no lowering.
+    let mut request_twice = vec![2];
+    for _ in 0..2 {
+        request_twice.extend_from_slice(&1_u64.to_le_bytes());
+        request_twice.extend_from_slice(&[5; 32]);
+    }
+    request_twice.extend_from_slice(&[0, 0]);
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry_of(
+            DELAYED_BY_ACCOUNT,
+            1,
+            &request_twice
+        )])),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::Invalid {
+            type_name: "DelayedSlots",
+            reason: "one request hash in two slots",
+        }))
+    );
 }
 
 #[test]

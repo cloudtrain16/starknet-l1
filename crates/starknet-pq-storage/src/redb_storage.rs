@@ -1,7 +1,7 @@
 //! [`Storage`] in a redb database file.
 //!
 //! One [`Storage::write`] call is one redb write transaction, so it is applied whole or not at
-//! all, also across a crash. A write that changes the chain or the account state, or deletes an
+//! all, also across a crash. A write that changes the chain or the execution state, or deletes an
 //! authorization proof, is synced to disk before the call returns. A write that only changes the
 //! transaction pool or the bans, adds an authorization proof, or holds a transaction taken on
 //! one, is not: it reaches the disk with the next synced write, and a crash before that loses
@@ -23,7 +23,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
-use ledger_core::{AccountRecord, Transaction, TxBody};
+use ledger_core::{AccountRecord, DelayedAction, DelayedSlots, Transaction, TxBody};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
@@ -54,6 +54,13 @@ const TX_BLOCKS: MultimapTableDefinition<HashKey, HashKey> =
     MultimapTableDefinition::new("tx_blocks");
 const MAIN_CHAIN: TableDefinition<u64, HashKey> = TableDefinition::new("main_chain");
 const ACCOUNTS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("accounts");
+/// Request hash → the encoded action that waits out a delay (design §4.2). A file written
+/// before it gains it empty.
+const DELAYED_ACTIONS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("delayed_actions");
+/// Address → the encoded slots of the account's delayed actions (design §4.2); no row for an
+/// account with none used. A file written before it gains it empty.
+const DELAYED_BY_ACCOUNT: TableDefinition<HashKey, &[u8]> =
+    TableDefinition::new("delayed_by_account");
 const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
@@ -176,6 +183,8 @@ impl RedbStorage {
             transaction.open_multimap_table(TX_BLOCKS)?;
             transaction.open_table(MAIN_CHAIN)?;
             transaction.open_table(ACCOUNTS)?;
+            transaction.open_table(DELAYED_ACTIONS)?;
+            transaction.open_table(DELAYED_BY_ACCOUNT)?;
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
             transaction.open_table(AUTHORIZATION_PROOFS)?;
@@ -230,6 +239,8 @@ impl RedbStorage {
             let mut tx_blocks = transaction.open_multimap_table(TX_BLOCKS)?;
             let mut main_chain = transaction.open_table(MAIN_CHAIN)?;
             let mut accounts = transaction.open_table(ACCOUNTS)?;
+            let mut delayed_actions = transaction.open_table(DELAYED_ACTIONS)?;
+            let mut delayed_by_account = transaction.open_table(DELAYED_BY_ACCOUNT)?;
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
             let mut bans = transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
@@ -311,6 +322,22 @@ impl RedbStorage {
                                     address.as_bytes(),
                                     encode_account(&record).as_slice(),
                                 )?;
+                            }
+                            StateRow::DelayedAction(request_hash, None) => {
+                                delayed_actions.remove(request_hash.as_bytes())?;
+                            }
+                            StateRow::DelayedAction(request_hash, Some(delayed_action)) => {
+                                delayed_actions.insert(
+                                    request_hash.as_bytes(),
+                                    delayed_action.encode().as_slice(),
+                                )?;
+                            }
+                            StateRow::DelayedByAccount(address, _) if absent => {
+                                delayed_by_account.remove(address.as_bytes())?;
+                            }
+                            StateRow::DelayedByAccount(address, slots) => {
+                                delayed_by_account
+                                    .insert(address.as_bytes(), slots.encode().as_slice())?;
                             }
                         }
                     }
@@ -494,7 +521,7 @@ impl RedbStorage {
 }
 
 /// Whether a write holding the op is synced to disk before it returns: one that changes the
-/// chain or the account state, or deletes an authorization proof, which a crash must not bring
+/// chain or the execution state, or deletes an authorization proof, which a crash must not bring
 /// back to be served again. The pool, the bans, an added proof and a body taken on one cost only
 /// a fetch when lost.
 const fn must_survive_a_crash(op: &WriteOp) -> bool {
@@ -547,6 +574,25 @@ impl StateStorage for RedbStorage {
     fn account(&self, address: Address) -> AccountRecord {
         self.row(ACCOUNTS, "accounts", address.as_bytes(), decode_account)
             .unwrap_or_default()
+    }
+
+    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
+        self.row(
+            DELAYED_ACTIONS,
+            "delayed_actions",
+            request_hash.as_bytes(),
+            DelayedAction::decode_from,
+        )
+    }
+
+    fn delayed_by_account(&self, address: Address) -> DelayedSlots {
+        self.row(
+            DELAYED_BY_ACCOUNT,
+            "delayed_by_account",
+            address.as_bytes(),
+            DelayedSlots::decode_from,
+        )
+        .unwrap_or_default()
     }
 }
 

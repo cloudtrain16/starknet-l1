@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 27d723697dc23483e98bdadcc238414faf647192f0e868c5767182533d7dd68d # shrinks to steps = [Take { tag: Transfers, hash_byte: 1 }, Take { tag: Transfers, hash_byte: 11 }, Take { tag: Transfers, hash_byte: 4 }, Cancel { hash_byte: 11 }, Empty { hash_byte: 4 }]

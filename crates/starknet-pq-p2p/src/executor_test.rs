@@ -1,8 +1,8 @@
 use super::*;
 use crate::block::test_support::header;
-use crate::hash::BlockHash;
+use crate::hash::{BlockHash, TxHash};
 use crate::rules::test_support::rules;
-use crate::storage::{MemoryStorage, Storage};
+use crate::storage::{AlertLevel, DelayedAction, DelayedSlots, MemoryStorage, Storage};
 use crate::transaction::test_support::{
     MAX_BASE_PRICE, address, body, one_transfer_gas, one_transfer_gas_creating, signed_by,
     transaction,
@@ -30,7 +30,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
     AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
-        definition: None,
+        alert_level: AlertLevel::None,
     }
 }
 
@@ -653,12 +653,60 @@ fn a_full_cache_is_dropped_and_the_table_still_answers() {
     );
 }
 
+#[test]
+fn rows_the_cache_does_not_hold_take_no_room_in_it() {
+    // A cache of two records that holds one. A block's rows are then one account and two rows
+    // of the delayed tables, which the cache does not take: the two records fit, so the first
+    // is kept. Nothing is written to the storage, so a kept record shows as itself and a
+    // dropped one as the empty record.
+    let storage = MemoryStorage::new();
+    let mut executor = Executor::new(2);
+    let header = block(9, 0);
+    executor.revert(
+        &header,
+        BlockUndo {
+            rows_before: vec![StateRow::Account(address(1), record(700, 3))],
+        },
+    );
+    assert_eq!(executor.view(&storage, address(1)), record(700, 3));
+    executor.revert(
+        &header,
+        BlockUndo {
+            rows_before: vec![
+                StateRow::Account(address(2), record(500, 1)),
+                StateRow::DelayedAction(TxHash::from([4; 32]), None),
+                StateRow::DelayedByAccount(address(2), DelayedSlots::default()),
+            ],
+        },
+    );
+    assert_eq!(executor.view(&storage, address(1)), record(700, 3));
+    assert_eq!(executor.view(&storage, address(2)), record(500, 1));
+    // A third record does not fit, and the cache is dropped before it takes it.
+    executor.revert(
+        &header,
+        BlockUndo {
+            rows_before: vec![StateRow::Account(address(3), record(100, 0))],
+        },
+    );
+    assert_eq!(
+        executor.view(&storage, address(1)),
+        AccountRecord::default()
+    );
+    assert_eq!(executor.view(&storage, address(3)), record(100, 0));
+}
+
 /// The execution state alone, with no table of node storage behind it.
 struct AccountsOnly(HashMap<Address, AccountRecord>);
 
 impl StateStorage for AccountsOnly {
     fn account(&self, address: Address) -> AccountRecord {
         self.0.get(&address).cloned().unwrap_or_default()
+    }
+    fn delayed_action(&self, _request_hash: TxHash) -> Option<DelayedAction> {
+        None
+    }
+    fn delayed_by_account(&self, _address: Address) -> DelayedSlots {
+        DelayedSlots::default()
     }
 }
 
@@ -781,7 +829,7 @@ fn generated_block() -> impl proptest::strategy::Strategy<Value = GeneratedBlock
 }
 
 /// A record of a generated account before the first block: none, or one that can pay for
-/// many transactions, with any nonce and sometimes a written definition.
+/// many transactions, with a small nonce and any alert level.
 fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord> {
     use proptest::prelude::*;
     prop_oneof![
@@ -789,15 +837,12 @@ fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord
         4 => (
             1_000_000_000u128..1_000_000_000_000,
             0u64..5,
-            proptest::option::weighted(0.2, proptest::collection::vec(any::<u8>(), 1..8)),
+            proptest::sample::select(AlertLevel::ALL.to_vec()),
         )
-            .prop_map(|(balance, nonce, definition)| AccountRecord {
+            .prop_map(|(balance, nonce, alert_level)| AccountRecord {
                 balance: Amount(balance),
                 nonce: Nonce(nonce),
-                definition: definition.map(|bytes| {
-                    ledger_core::transaction::Definition::new(bytes)
-                        .expect("a short definition, not empty")
-                }),
+                alert_level,
             }),
     ]
 }
@@ -860,6 +905,9 @@ fn total_balance(storage: &MemoryStorage) -> u128 {
         .iter()
         .map(|row| match row {
             StateRow::Account(_, record) => *record.balance,
+            // No generated block writes these: the rules that do come with the
+            // transactions that request, release and cancel a delayed action.
+            StateRow::DelayedAction(..) | StateRow::DelayedByAccount(..) => 0,
         })
         .sum()
 }
@@ -935,7 +983,9 @@ proptest::proptest! {
             prop_assert!(undo_keys.windows(2).all(|pair| pair[0] < pair[1]), "{undo_keys:?}");
             // Each entry is the row as the table held it before the block.
             for row_before in &undo.rows_before {
-                let StateRow::Account(address, record_before) = row_before;
+                let StateRow::Account(address, record_before) = row_before else {
+                    panic!("a generated block writes account rows alone: {row_before:?}");
+                };
                 prop_assert_eq!(record_before, &storage.account(*address));
             }
             let total_before = total_balance(&storage);
@@ -956,4 +1006,70 @@ proptest::proptest! {
             prop_assert_eq!(storage.num_block_undos(), applied.len());
         }
     }
+}
+
+#[test]
+fn revert_writes_back_the_rows_of_every_state_table() {
+    use std::num::NonZeroU64;
+
+    use ledger_core::{Action, DelayedSlot};
+
+    let mut executor = Executor::new(16);
+    let header = block(9, 0);
+    let (waiting_hash, created_hash) = (TxHash::from([4; 32]), TxHash::from([5; 32]));
+    let lowering = DelayedAction::new(
+        address(1),
+        false,
+        Amount(1),
+        Amount(0),
+        Action::Alert(AlertLevel::None),
+    )
+    .unwrap();
+    let slots = DelayedSlots::new(
+        vec![],
+        vec![],
+        DelayedSlot::Waiting {
+            requested_at: NonZeroU64::new(5).expect("5 is above zero"),
+            request_hash: waiting_hash,
+        },
+    )
+    .unwrap();
+    // What a block that released one action and requested another would leave behind: the
+    // account as it was, the action it removed, the one it created (absent before), and the
+    // account's slots as they were.
+    let mut rows_before = vec![
+        StateRow::Account(address(1), record(FUNDS, 2)),
+        StateRow::DelayedAction(waiting_hash, Some(lowering.clone())),
+        StateRow::DelayedAction(created_hash, None),
+        StateRow::DelayedByAccount(address(1), slots.clone()),
+    ];
+    rows_before.sort_by_key(StateRow::key);
+
+    let ops = executor.revert(
+        &header,
+        BlockUndo {
+            rows_before: rows_before.clone(),
+        },
+    );
+    let mut expected: Vec<WriteOp> = rows_before.into_iter().map(WriteOp::PutStateRow).collect();
+    expected.push(WriteOp::DeleteBlockUndo {
+        block_hash: header.hash(),
+    });
+    assert_eq!(ops, expected);
+
+    // On a state where the block's own rows stand, the writes put every table back.
+    let mut storage = MemoryStorage::new();
+    storage.write(vec![
+        WriteOp::PutStateRow(StateRow::Account(address(1), record(1, 3))),
+        WriteOp::PutStateRow(StateRow::DelayedAction(
+            created_hash,
+            Some(lowering.clone()),
+        )),
+    ]);
+    storage.write(ops);
+    assert_eq!(executor.view(&storage, address(1)), record(FUNDS, 2));
+    assert_eq!(storage.account(address(1)), record(FUNDS, 2));
+    assert_eq!(storage.delayed_action(waiting_hash), Some(lowering));
+    assert_eq!(storage.delayed_action(created_hash), None);
+    assert_eq!(storage.delayed_by_account(address(1)), slots);
 }

@@ -1,13 +1,15 @@
 //! StarknetPQ ledger core: what wallets, block producers and nodes share. That is transactions
 //! (a body and the sender's authorization of it), their canonical encoding and hashes, account
-//! records, authorization under the default definition with a configurable signature scheme,
-//! and gas.
+//! records, the actions that wait out a delay, authorization under the default definition with
+//! a configurable signature scheme, and gas.
 //!
 //! Section numbers in the docs refer to the StarknetPQ design (November 2026 draft).
 
 pub mod account;
 pub mod account_definition;
 pub mod authorization;
+pub mod delayed_action;
+pub mod delayed_slots;
 pub mod encoding;
 pub mod gas;
 pub mod hash;
@@ -25,6 +27,11 @@ pub use account_definition::{
 pub use authorization::{
     Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
     SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
+};
+pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
+pub use delayed_slots::{
+    DELAYED_SLOT_BYTES, DelayedSlot, DelayedSlots, DelayedSlotsError, MAX_DELAYED_TRANSFER_SLOTS,
+    MAX_PENDING_CHANGES, SlotOfRequest, TakeSlotError,
 };
 pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,

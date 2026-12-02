@@ -31,7 +31,7 @@ use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
 use crate::storage::{
-    AccountRecord, BlockStatus, ChainTip, StateRow, Storage, StoredHeader, WriteOp,
+    AccountRecord, AlertLevel, BlockStatus, ChainTip, StateRow, Storage, StoredHeader, WriteOp,
 };
 use crate::transaction::{
     Amount, Nonce, Transaction, TxBody, authorization_digest, size_bytes, tx_min_gas,
@@ -411,7 +411,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         AccountRecord {
                             balance: Amount(*balance),
                             nonce: Nonce(0),
-                            definition: None,
+                            alert_level: AlertLevel::None,
                         },
                     ))
                 }));

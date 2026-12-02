@@ -16,6 +16,29 @@ fn test_reader_reports_short_input() {
 }
 
 #[test]
+fn test_reader_reads_a_flag_as_zero_or_one_and_nothing_else() {
+    let mut reader = Reader::new(&[0, 1, 2, u8::MAX]);
+    assert_eq!(reader.read_bool("a flag"), Ok(false));
+    assert_eq!(reader.read_bool("a flag"), Ok(true));
+    for tag in [2, u8::MAX] {
+        assert_eq!(
+            reader.read_bool("a flag"),
+            Err(DecodeError::UnknownTag {
+                type_name: "a flag",
+                tag
+            })
+        );
+    }
+    assert_eq!(
+        reader.read_bool("a flag"),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 1,
+            remaining: 0
+        })
+    );
+}
+
+#[test]
 fn test_reader_reads_little_endian_u64() {
     let mut reader = Reader::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(reader.read_u64(), Ok(0x0807_0605_0403_0201));

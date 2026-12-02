@@ -1,10 +1,33 @@
 use std::net::{IpAddr, Ipv4Addr};
 
+use std::num::NonZeroU64;
+
+use ledger_core::{Action, DelayedSlot};
+
 use super::*;
 use crate::authorization_proof::AuthorizationProof;
 use crate::block::test_support::{header, seal};
 use crate::transaction::test_support::{address, transaction};
 use crate::transaction::{Amount, Nonce};
+
+/// The middle one of three addresses, in address order.
+fn median_address(mut addresses: [Address; 3]) -> Address {
+    addresses.sort();
+    addresses[1]
+}
+
+fn delayed_action(account: Address, action: Action) -> DelayedAction {
+    DelayedAction::new(account, false, Amount(9), Amount(2), action)
+        .expect("an action signed by the account's keys alone is one of any kind")
+}
+
+/// A slot whose action waits under the request hash of `byte`s, requested at second 1,000.
+fn waiting_slot(byte: u8) -> DelayedSlot {
+    DelayedSlot::Waiting {
+        requested_at: NonZeroU64::new(1_000).expect("1,000 is above zero"),
+        request_hash: TxHash::from([byte; 32]),
+    }
+}
 
 fn stored(parent: BlockHash, height: u64, work: u128) -> StoredHeader {
     StoredHeader {
@@ -116,7 +139,7 @@ fn block_undo_records_are_kept_per_block() {
             AccountRecord {
                 balance: Amount(700),
                 nonce: Nonce(3),
-                definition: None,
+                alert_level: AlertLevel::None,
             },
         ),
         StateRow::Account(address(2), AccountRecord::default()),
@@ -168,7 +191,7 @@ fn main_chain_tip_accounts_and_bans() {
     let record = AccountRecord {
         balance: Amount(50),
         nonce: Nonce(2),
-        definition: None,
+        alert_level: AlertLevel::None,
     };
     storage.write(vec![WriteOp::PutStateRow(StateRow::Account(
         address(1),
@@ -192,7 +215,7 @@ fn a_state_row_with_the_absent_value_is_no_row_and_the_rows_read_in_key_order() 
     let record = |balance: u128, nonce: u64| AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
-        definition: None,
+        alert_level: AlertLevel::None,
     };
     // A record with a nonce and no balance is a record: only the empty one is absent.
     let rows = [
@@ -213,16 +236,15 @@ fn a_state_row_with_the_absent_value_is_no_row_and_the_rows_read_in_key_order() 
     in_key_order.sort_by_key(StateRow::key);
     assert_eq!(storage.state_rows(), in_key_order);
     // Key order is address order.
-    let addresses: Vec<Address> = storage
-        .state_rows()
-        .iter()
-        .map(|row| match row {
-            StateRow::Account(address, _) => *address,
-        })
-        .collect();
-    let mut sorted_addresses = addresses.clone();
-    sorted_addresses.sort();
-    assert_eq!(addresses, sorted_addresses);
+    let keys: Vec<StateRowKey> = storage.state_rows().iter().map(StateRow::key).collect();
+    assert_eq!(
+        keys,
+        vec![
+            StateRowKey::Account(address(1).min(address(2)).min(address(3))),
+            StateRowKey::Account(median_address([address(1), address(2), address(3)])),
+            StateRowKey::Account(address(1).max(address(2)).max(address(3))),
+        ]
+    );
 
     // The absent value deletes the row, and deleting it again changes nothing.
     for _ in 0..2 {
@@ -322,4 +344,88 @@ fn authorization_proofs_are_kept_by_their_after() {
         after: BlockHash::from([2; 32]),
     }]);
     assert_eq!(storage.authorization_proofs(), vec![first]);
+}
+
+#[test]
+fn delayed_actions_and_their_slots_are_rows_of_their_own_tables() {
+    let mut storage = MemoryStorage::new();
+    let (first_hash, second_hash) = (TxHash::from([1; 32]), TxHash::from([2; 32]));
+    let account = address(1);
+    assert_eq!(storage.delayed_action(first_hash), None);
+    assert_eq!(storage.delayed_by_account(account), DelayedSlots::default());
+
+    let lowering = delayed_action(account, Action::Alert(AlertLevel::Low));
+    let clearing = delayed_action(account, Action::Alert(AlertLevel::None));
+    // The storage keeps the rows it is given: which action may sit in which slot is the
+    // executor's rule, not the table's.
+    let slots = DelayedSlots::new(vec![waiting_slot(1)], vec![], waiting_slot(2)).unwrap();
+    let rows = [
+        StateRow::DelayedByAccount(account, slots.clone()),
+        StateRow::DelayedAction(second_hash, Some(clearing.clone())),
+        StateRow::DelayedAction(first_hash, Some(lowering.clone())),
+    ];
+    assert!(rows.iter().all(|row| !row.is_absent()));
+    storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
+    assert_eq!(storage.delayed_action(first_hash), Some(lowering.clone()));
+    assert_eq!(storage.delayed_action(second_hash), Some(clearing.clone()));
+    assert_eq!(storage.delayed_by_account(account), slots);
+    // The tables are apart: an address is no request hash, and neither is an account row.
+    assert_eq!(storage.delayed_action(TxHash(account.0)), None);
+    assert_eq!(storage.account(account), AccountRecord::default());
+    assert_eq!(storage.num_accounts(), 0);
+    // Rows read by table, then by key: the actions before the slots.
+    assert_eq!(
+        storage.state_rows(),
+        vec![
+            StateRow::DelayedAction(first_hash, Some(lowering)),
+            StateRow::DelayedAction(second_hash, Some(clearing.clone())),
+            StateRow::DelayedByAccount(account, slots),
+        ]
+    );
+
+    // A write replaces a row, and the absent value of each table deletes it.
+    let absent_action = StateRow::DelayedAction(first_hash, None);
+    let absent_slots = StateRow::DelayedByAccount(account, DelayedSlots::default());
+    assert!(absent_action.is_absent());
+    assert!(absent_slots.is_absent());
+    let fewer_slots = DelayedSlots::new(vec![], vec![], waiting_slot(2)).unwrap();
+    storage.write(vec![
+        WriteOp::PutStateRow(absent_action.clone()),
+        WriteOp::PutStateRow(StateRow::DelayedByAccount(account, fewer_slots.clone())),
+    ]);
+    assert_eq!(storage.delayed_action(first_hash), None);
+    assert_eq!(storage.delayed_by_account(account), fewer_slots);
+    for _ in 0..2 {
+        storage.write(vec![
+            WriteOp::PutStateRow(absent_action.clone()),
+            WriteOp::PutStateRow(absent_slots.clone()),
+        ]);
+        assert_eq!(storage.delayed_by_account(account), DelayedSlots::default());
+        assert_eq!(
+            storage.state_rows(),
+            vec![StateRow::DelayedAction(second_hash, Some(clearing.clone()))]
+        );
+    }
+}
+
+#[test]
+fn state_row_keys_order_by_table_then_by_key() {
+    let (low, high) = ([0; 32], [0xff; 32]);
+    let keys = [
+        StateRowKey::Account(Address::from(low)),
+        StateRowKey::Account(Address::from(high)),
+        StateRowKey::DelayedAction(TxHash::from(low)),
+        StateRowKey::DelayedAction(TxHash::from(high)),
+        StateRowKey::DelayedByAccount(Address::from(low)),
+        StateRowKey::DelayedByAccount(Address::from(high)),
+    ];
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
+    assert_eq!(
+        StateRow::DelayedAction(TxHash::from(low), None).key(),
+        keys[2]
+    );
+    assert_eq!(
+        StateRow::DelayedByAccount(Address::from(high), DelayedSlots::default()).key(),
+        keys[5]
+    );
 }

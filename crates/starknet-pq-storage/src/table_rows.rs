@@ -8,8 +8,7 @@ use std::net::IpAddr;
 use ledger_core::encoding::{
     Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
 };
-use ledger_core::transaction::{Definition, DefinitionError, MAX_DEFINITION_BYTES};
-use ledger_core::{AccountRecord, Amount, Nonce};
+use ledger_core::{AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StateRow, StoredHeader};
@@ -17,11 +16,14 @@ use starknet_pq_p2p::units::{Height, Work};
 
 const STATUS_STORED: u8 = 0;
 const STATUS_STATE_INVALID: u8 = 1;
-const DEFINITION_DEFAULT: u8 = 0;
-const DEFINITION_WRITTEN: u8 = 1;
 /// The tag of the `accounts` table in a `block_undo` entry. Tags follow the order of
 /// `StateRowKey`'s variants, so that the order of the encoded entries is the key order.
 const STATE_TABLE_ACCOUNTS: u8 = 0;
+// Tag 1 is kept for the table of the definitions accounts wrote, which sorts here.
+/// The tag of the `delayed_actions` table in a `block_undo` entry.
+const STATE_TABLE_DELAYED_ACTIONS: u8 = 2;
+/// The tag of the `delayed_by_account` table in a `block_undo` entry.
+const STATE_TABLE_DELAYED_BY_ACCOUNT: u8 = 3;
 /// The mark of a `block_undo` entry whose row did not exist before the block.
 const ROW_ABSENT: u8 = 0;
 /// The mark of a `block_undo` entry whose row existed before the block; the row follows.
@@ -86,49 +88,19 @@ pub fn decode_tx_ids(reader: &mut Reader<'_>) -> Result<Vec<TxHash>, DecodeError
     decode_list(reader, "block transaction IDs", usize::MAX)
 }
 
+/// An `accounts` row: the balance, the nonce and the alert level, 25 bytes.
 pub fn encode_account(record: &AccountRecord) -> Vec<u8> {
     let mut out = record.balance.encode();
     record.nonce.encode_to(&mut out);
-    match &record.definition {
-        None => out.push(DEFINITION_DEFAULT),
-        Some(definition) => {
-            out.push(DEFINITION_WRITTEN);
-            out.extend_from_slice(definition.as_slice());
-        }
-    }
+    record.alert_level.encode_to(&mut out);
     out
 }
 
-/// The definition, when written, is the rest of the row.
 pub fn decode_account(reader: &mut Reader<'_>) -> Result<AccountRecord, DecodeError> {
-    let balance = Amount::decode_from(reader)?;
-    let nonce = Nonce::decode_from(reader)?;
-    let definition = match reader.read_u8()? {
-        DEFINITION_DEFAULT => None,
-        DEFINITION_WRITTEN => {
-            let bytes = reader.take(reader.remaining_len())?.to_vec();
-            Some(Definition::new(bytes).map_err(|error| match error {
-                DefinitionError::Empty => DecodeError::Empty {
-                    type_name: "Definition",
-                },
-                DefinitionError::OverCap { len } => DecodeError::LengthOverCap {
-                    type_name: "Definition",
-                    len: u64::try_from(len).unwrap_or(u64::MAX),
-                    cap: MAX_DEFINITION_BYTES,
-                },
-            })?)
-        }
-        tag => {
-            return Err(DecodeError::UnknownTag {
-                type_name: "AccountRecord definition",
-                tag,
-            });
-        }
-    };
     Ok(AccountRecord {
-        balance,
-        nonce,
-        definition,
+        balance: Amount::decode_from(reader)?,
+        nonce: Nonce::decode_from(reader)?,
+        alert_level: AlertLevel::decode_from(reader)?,
     })
 }
 
@@ -174,29 +146,71 @@ impl From<DecodeError> for BlockUndoDecodeError {
 }
 
 /// A `block_undo` row: a `u32` count of entries, then each entry of
-/// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`), its key in
-/// that table (the address), and its earlier value: the byte 0 for a row that was absent, or
-/// the byte 1 and the length-prefixed row of the table.
+/// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`, 2 for
+/// `delayed_actions`, 3 for `delayed_by_account`), its key in that table (an address or a
+/// request hash), and its earlier value: the byte 0 for a row that was absent, or the byte 1
+/// and the length-prefixed row of the table.
 pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
     let mut out = Vec::new();
     encode_len(undo.rows_before.len(), &mut out);
     for row_before in &undo.rows_before {
-        match row_before {
-            StateRow::Account(address, record) => {
-                out.push(STATE_TABLE_ACCOUNTS);
-                address.encode_to(&mut out);
-                if row_before.is_absent() {
-                    out.push(ROW_ABSENT);
-                } else {
-                    out.push(ROW_PRESENT);
-                    let row = encode_account(record);
-                    encode_len(row.len(), &mut out);
-                    out.extend_from_slice(&row);
-                }
+        // The table's tag, the row's key in it, and the row as the table holds it.
+        let (table, key, row) = match row_before {
+            StateRow::Account(address, record) => (
+                STATE_TABLE_ACCOUNTS,
+                address.0,
+                Some(encode_account(record)),
+            ),
+            StateRow::DelayedAction(request_hash, delayed_action) => (
+                STATE_TABLE_DELAYED_ACTIONS,
+                request_hash.0,
+                delayed_action.as_ref().map(DelayedAction::encode),
+            ),
+            StateRow::DelayedByAccount(address, slots) => (
+                STATE_TABLE_DELAYED_BY_ACCOUNT,
+                address.0,
+                Some(slots.encode()),
+            ),
+        };
+        out.push(table);
+        key.encode_to(&mut out);
+        // A row that was absent is the absent mark, whatever value stands for it.
+        let row = row.filter(|_| !row_before.is_absent());
+        match row {
+            None => out.push(ROW_ABSENT),
+            Some(row) => {
+                out.push(ROW_PRESENT);
+                encode_len(row.len(), &mut out);
+                out.extend_from_slice(&row);
             }
         }
     }
     out
+}
+
+/// The earlier value of a `block_undo` entry: `None` for the absent mark, or the row decoded
+/// by `decode_row`, which must use every byte of the row's length.
+fn decode_row_before<T>(
+    reader: &mut Reader<'_>,
+    row_name: &'static str,
+    decode_row: impl FnOnce(&mut Reader<'_>) -> Result<T, DecodeError>,
+) -> Result<Option<T>, DecodeError> {
+    match reader.read_u8()? {
+        ROW_ABSENT => Ok(None),
+        ROW_PRESENT => {
+            let row_len = reader.read_len(row_name, usize::MAX)?;
+            let mut row = Reader::new(reader.take(row_len)?);
+            let value = decode_row(&mut row)?;
+            match row.remaining_len() {
+                0 => Ok(Some(value)),
+                num_bytes => Err(DecodeError::TrailingBytes { num_bytes }),
+            }
+        }
+        tag => Err(DecodeError::UnknownTag {
+            type_name: "undo entry presence",
+            tag,
+        }),
+    }
 }
 
 /// Reads a `block_undo` row. The entries must be in key order with no key twice, and an
@@ -212,36 +226,36 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
     let mut rows_before: Vec<StateRow> =
         Vec::with_capacity(num_entries.min(reader.remaining_len()));
     for index in 0..num_entries {
-        let row_before = match reader.read_u8()? {
+        // With each row, whether the entry carried it or the absent mark.
+        let (row_before, was_present) = match reader.read_u8()? {
             STATE_TABLE_ACCOUNTS => {
                 let address = Address::decode_from(reader)?;
-                let record = match reader.read_u8()? {
-                    ROW_ABSENT => AccountRecord::default(),
-                    ROW_PRESENT => {
-                        let row_len = reader.read_len("AccountRecord row", usize::MAX)?;
-                        let mut row = Reader::new(reader.take(row_len)?);
-                        let record = decode_account(&mut row)?;
-                        if row.remaining_len() != 0 {
-                            return Err(DecodeError::TrailingBytes {
-                                num_bytes: row.remaining_len(),
-                            }
-                            .into());
-                        }
-                        // The absent mark is the one encoding of a row that was absent.
-                        if record == AccountRecord::default() {
-                            return Err(BlockUndoDecodeError::AbsentValueMarkedPresent { index });
-                        }
-                        record
-                    }
-                    tag => {
-                        return Err(DecodeError::UnknownTag {
-                            type_name: "undo entry presence",
-                            tag,
-                        }
-                        .into());
-                    }
-                };
-                StateRow::Account(address, record)
+                let record = decode_row_before(reader, "AccountRecord row", decode_account)?;
+                let was_present = record.is_some();
+                (
+                    StateRow::Account(address, record.unwrap_or_default()),
+                    was_present,
+                )
+            }
+            STATE_TABLE_DELAYED_ACTIONS => {
+                let request_hash = TxHash::decode_from(reader)?;
+                let delayed_action =
+                    decode_row_before(reader, "DelayedAction row", DelayedAction::decode_from)?;
+                let was_present = delayed_action.is_some();
+                (
+                    StateRow::DelayedAction(request_hash, delayed_action),
+                    was_present,
+                )
+            }
+            STATE_TABLE_DELAYED_BY_ACCOUNT => {
+                let address = Address::decode_from(reader)?;
+                let delayed_slots =
+                    decode_row_before(reader, "DelayedSlots row", DelayedSlots::decode_from)?;
+                let was_present = delayed_slots.is_some();
+                (
+                    StateRow::DelayedByAccount(address, delayed_slots.unwrap_or_default()),
+                    was_present,
+                )
             }
             tag => {
                 return Err(DecodeError::UnknownTag {
@@ -251,6 +265,10 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
                 .into());
             }
         };
+        // The absent mark is the one encoding of a row that was absent.
+        if was_present && row_before.is_absent() {
+            return Err(BlockUndoDecodeError::AbsentValueMarkedPresent { index });
+        }
         if let Some(previous) = rows_before.last() {
             match row_before.key().cmp(&previous.key()) {
                 Ordering::Greater => {}

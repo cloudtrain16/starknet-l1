@@ -1,8 +1,9 @@
 //! The node's tables (design §5.1) behind a general trait, with an in-memory implementation.
 //!
 //! The tables are two groups. The execution state is what the rules read when a block is
-//! applied: the `accounts` table, read through [`StateStorage`], which is all the executor is
-//! given. Node storage is every other table, read through [`Storage`], which extends it.
+//! applied: the tables `accounts`, `delayed_actions` and `delayed_by_account`, read through
+//! [`StateStorage`], which is all the executor is given. Node storage is every other table,
+//! read through [`Storage`], which extends it.
 //!
 //! The tables are authoritative and every in-memory map of the node is a cache of them: the
 //! node rebuilds its maps from a [`Storage`] at start (design §5.3 E9). The writes of one event
@@ -17,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
-pub use ledger_core::AccountRecord;
+pub use ledger_core::{AccountRecord, AlertLevel, DelayedAction, DelayedSlots};
 
 use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::block::BlockHeader;
@@ -57,9 +58,17 @@ pub struct ChainTip {
 /// the key of one table with a value of another (design §4.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateRow {
-    /// `accounts[address] = record`. The empty record (no balance, nonce zero, the default
-    /// definition) is the absent row.
+    /// `accounts[address] = record`. The empty record (no balance, nonce zero, no alert) is
+    /// the absent row.
     Account(Address, AccountRecord),
+    /// `delayed_actions[request_hash] = delayed_action`: an action that waits out a delay,
+    /// under the hash of the request that asked for it. `None` is the absent row.
+    DelayedAction(TxHash, Option<DelayedAction>),
+    /// `delayed_by_account[address] = slots`: the account's slots, one per action that waits
+    /// and one per canceled action. A canceled slot stays in the row after its wait has
+    /// passed too, until the next request of its kind takes it or a definition change clears
+    /// the row. The slots with none used are the absent row.
+    DelayedByAccount(Address, DelayedSlots),
 }
 
 impl StateRow {
@@ -67,6 +76,8 @@ impl StateRow {
     pub const fn key(&self) -> StateRowKey {
         match self {
             Self::Account(address, _) => StateRowKey::Account(*address),
+            Self::DelayedAction(request_hash, _) => StateRowKey::DelayedAction(*request_hash),
+            Self::DelayedByAccount(address, _) => StateRowKey::DelayedByAccount(*address),
         }
     }
 
@@ -74,6 +85,8 @@ impl StateRow {
     pub fn is_absent(&self) -> bool {
         match self {
             Self::Account(_, record) => *record == AccountRecord::default(),
+            Self::DelayedAction(_, delayed_action) => delayed_action.is_none(),
+            Self::DelayedByAccount(_, slots) => slots.is_empty(),
         }
     }
 }
@@ -85,6 +98,10 @@ impl StateRow {
 pub enum StateRowKey {
     /// The row of `accounts` at this address.
     Account(Address),
+    /// The row of `delayed_actions` under this request hash.
+    DelayedAction(TxHash),
+    /// The row of `delayed_by_account` at this address.
+    DelayedByAccount(Address),
 }
 
 /// What a block of the current chain did to the execution state, kept so that the block can
@@ -187,6 +204,15 @@ pub enum WriteOp {
 pub trait StateStorage {
     /// The account's record after the tip; the empty record for an address with no row.
     fn account(&self, address: Address) -> AccountRecord;
+
+    /// The action that waits under `request_hash`, the hash of the request that asked for it;
+    /// `None` when no action waits there.
+    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction>;
+
+    /// The slots of the account at `address`, every one in its row, by position: those of its
+    /// actions that wait, with the time of each request, and those of its canceled actions,
+    /// which the rate limit reads. The slots with none used for an account with no row.
+    fn delayed_by_account(&self, address: Address) -> DelayedSlots;
 }
 
 /// The node's tables (design §5.1): the execution state, and node storage, which holds what
@@ -287,6 +313,8 @@ pub struct MemoryStorage {
     main_chain: BTreeMap<Height, BlockHash>,
     tip: Option<ChainTip>,
     accounts: HashMap<Address, AccountRecord>,
+    delayed_actions: HashMap<TxHash, DelayedAction>,
+    delayed_by_account: HashMap<Address, DelayedSlots>,
     block_undo: HashMap<BlockHash, BlockUndo>,
     bans: HashMap<IpAddr, u64>,
 }
@@ -312,6 +340,18 @@ impl MemoryStorage {
             .accounts
             .iter()
             .map(|(address, record)| StateRow::Account(*address, record.clone()))
+            .chain(
+                self.delayed_actions
+                    .iter()
+                    .map(|(request_hash, delayed_action)| {
+                        StateRow::DelayedAction(*request_hash, Some(delayed_action.clone()))
+                    }),
+            )
+            .chain(
+                self.delayed_by_account
+                    .iter()
+                    .map(|(address, slots)| StateRow::DelayedByAccount(*address, slots.clone())),
+            )
             .collect();
         rows.sort_by_key(StateRow::key);
         rows
@@ -326,6 +366,17 @@ impl MemoryStorage {
 impl StateStorage for MemoryStorage {
     fn account(&self, address: Address) -> AccountRecord {
         self.accounts.get(&address).cloned().unwrap_or_default()
+    }
+
+    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
+        self.delayed_actions.get(&request_hash).cloned()
+    }
+
+    fn delayed_by_account(&self, address: Address) -> DelayedSlots {
+        self.delayed_by_account
+            .get(&address)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -392,6 +443,18 @@ impl Storage for MemoryStorage {
                         }
                         StateRow::Account(address, record) => {
                             self.accounts.insert(address, record);
+                        }
+                        StateRow::DelayedAction(request_hash, None) => {
+                            self.delayed_actions.remove(&request_hash);
+                        }
+                        StateRow::DelayedAction(request_hash, Some(delayed_action)) => {
+                            self.delayed_actions.insert(request_hash, delayed_action);
+                        }
+                        StateRow::DelayedByAccount(address, _) if absent => {
+                            self.delayed_by_account.remove(&address);
+                        }
+                        StateRow::DelayedByAccount(address, slots) => {
+                            self.delayed_by_account.insert(address, slots);
                         }
                     }
                 }

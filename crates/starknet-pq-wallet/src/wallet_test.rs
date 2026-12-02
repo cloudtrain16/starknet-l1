@@ -1,4 +1,4 @@
-use ledger_core::{Transfer, tx_max_gas};
+use ledger_core::{AlertLevel, Transfer, tx_max_gas};
 
 use super::*;
 
@@ -24,7 +24,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
     AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
-        definition: None,
+        alert_level: AlertLevel::None,
     }
 }
 

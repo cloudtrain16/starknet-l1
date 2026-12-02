@@ -152,6 +152,16 @@ impl<'a> Reader<'a> {
         Ok(self.take_array::<1>()?[0])
     }
 
+    /// Reads the one-byte flag of `type_name`: 0 is `false` and 1 is `true`. Any other byte is
+    /// [`DecodeError::UnknownTag`], so a flag has one encoding.
+    pub fn read_bool(&mut self, type_name: &'static str) -> Result<bool, DecodeError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            tag => Err(DecodeError::UnknownTag { type_name, tag }),
+        }
+    }
+
     /// Reads a little-endian `u16`.
     pub fn read_u16(&mut self) -> Result<u16, DecodeError> {
         Ok(u16::from_le_bytes(self.take_array()?))

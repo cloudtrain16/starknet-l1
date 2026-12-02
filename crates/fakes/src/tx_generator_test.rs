@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 
-use ledger_core::{Address, Amount, Digest, Nonce, SignatureScheme, tx_max_cost, tx_max_gas};
+use ledger_core::{
+    Address, AlertLevel, Amount, Digest, Nonce, SignatureScheme, tx_max_cost, tx_max_gas,
+};
 
 use crate::{FakeTxGenerator, MAX_FAKE_PRICE, MAX_FAKE_PRIORITY, MIN_FAKE_PRICE, funded_record};
 
@@ -26,7 +28,7 @@ fn test_generated_transactions_are_authorized_and_funded_exactly() {
             tx_max_cost(body, tx_max_gas(body))
         );
         assert_eq!(fake.transaction.verify(), Ok(()));
-        assert_eq!(fake.sender_record.definition, None);
+        assert_eq!(fake.sender_record.alert_level, AlertLevel::None);
     }
 }
 

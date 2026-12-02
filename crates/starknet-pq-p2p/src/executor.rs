@@ -1,15 +1,16 @@
 //! The executor (design §4.2): the account state after the current tip, and the two operations
 //! that move it with the tip.
 //!
-//! The state lives in the `accounts` table; the executor keeps a cache of records in front of
-//! it. It reads the execution state alone, through [`StateStorage`]: executing a block needs
-//! the state and the block, and nothing of node storage. [`Executor::apply`] is a block's
-//! state validation: it checks the Nonce, Balance and Gas rules transaction by transaction and
-//! either changes the state or reports the block invalid and leaves the state untouched. It
-//! also returns the block's undo record: every state row the block wrote, as it was before the
-//! block. [`Executor::revert`] undoes the tip block from that record, which the caller reads
-//! from node storage. Both return the writes, which the node puts in the same storage write as
-//! the tip move.
+//! The state lives in the tables `accounts`, `delayed_actions` and `delayed_by_account`; the
+//! executor keeps a cache of account records in front of the first, and reads the other two
+//! from the storage. It reads the execution state alone, through [`StateStorage`]: executing a
+//! block needs the state and the block, and nothing of node storage. [`Executor::apply`] is a
+//! block's state validation: it checks the Nonce, Balance and Gas rules transaction by
+//! transaction and either changes the state or reports the block invalid and leaves the state
+//! untouched. It also returns the block's undo record: every state row the block wrote, as it
+//! was before the block. [`Executor::revert`] undoes the tip block from that record, which the
+//! caller reads from node storage. Both return the writes, which the node puts in the same
+//! storage write as the tip move.
 //!
 //! Gas is a function of a transaction's body and of the state it executes against (design
 //! §4.1): a transfer to an address with no record creates the record and pays for it. A record
@@ -320,9 +321,14 @@ impl Executor {
         tx_gas(body, num_created)
     }
 
-    /// Moves `rows` into the cache and returns them as writes, in key order.
+    /// Returns `rows` as writes, in key order, and moves the account rows among them into the
+    /// cache. A row of another state table is written and not cached.
     fn commit(&mut self, mut rows: Vec<StateRow>) -> Vec<WriteOp> {
-        if self.cache.len().saturating_add(rows.len()) > self.cache_capacity {
+        let num_account_rows = rows
+            .iter()
+            .filter(|row| matches!(row, StateRow::Account(..)))
+            .count();
+        if self.cache.len().saturating_add(num_account_rows) > self.cache_capacity {
             self.cache.clear();
         }
         rows.sort_by_key(StateRow::key);
@@ -333,6 +339,9 @@ impl Executor {
                         StateRow::Account(address, record) => {
                             self.cache.insert(*address, record.clone());
                         }
+                        // The cache holds account records alone: a row of another state
+                        // table is read from the storage each time.
+                        StateRow::DelayedAction(..) | StateRow::DelayedByAccount(..) => {}
                     }
                 }
                 WriteOp::PutStateRow(row)

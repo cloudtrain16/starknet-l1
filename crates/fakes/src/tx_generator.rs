@@ -1,8 +1,8 @@
 //! Fake signed transactions, and the account records that fund them.
 
 use ledger_core::{
-    AccountRecord, Address, Amount, Definition, Nonce, SignatureScheme, SigningError, Transaction,
-    Transfer, Transfers, TxBody, tx_max_cost, tx_max_gas,
+    AccountRecord, Address, AlertLevel, Amount, Definition, Nonce, SignatureScheme, SigningError,
+    Transaction, Transfer, Transfers, TxBody, tx_max_cost, tx_max_gas,
 };
 
 use crate::fake_account::FakeAccount;
@@ -25,13 +25,12 @@ pub struct FakeTx {
 }
 
 /// The record that funds `body` in every state: the nonce is `body`'s, the balance is the most
-/// the transaction can cost where every recipient is a new record, and the definition is the
-/// default. `None` if that cost overflows a `u128`.
+/// the transaction can cost where every recipient is a new record, and no alert. `None` if that cost overflows a `u128`.
 pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
     Some(AccountRecord {
         balance: tx_max_cost(body, tx_max_gas(body))?,
         nonce: body.nonce,
-        definition: None,
+        alert_level: AlertLevel::None,
     })
 }
 

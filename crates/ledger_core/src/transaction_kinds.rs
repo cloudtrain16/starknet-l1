@@ -359,16 +359,7 @@ impl Decode for ActionBody {
         let nonce = Nonce::decode_from(reader)?;
         let price = Amount::decode_from(reader)?;
         let priority = Amount::decode_from(reader)?;
-        let signed_with_custodian = match reader.read_u8()? {
-            0 => false,
-            1 => true,
-            tag => {
-                return Err(DecodeError::UnknownTag {
-                    type_name: "ActionBody.signed_with_custodian",
-                    tag,
-                });
-            }
-        };
+        let signed_with_custodian = reader.read_bool("ActionBody.signed_with_custodian")?;
         let declaration = match reader.read_u8()? {
             DECLARATION_ABSENT => None,
             DECLARATION_PRESENT => Some(AccountDeclaration::decode_from(reader)?),
