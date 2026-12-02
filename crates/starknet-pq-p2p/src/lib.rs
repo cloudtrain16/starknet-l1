@@ -20,6 +20,7 @@
 pub mod authorization_proof;
 pub mod bitcoin_job;
 pub mod block;
+mod block_state;
 pub mod chain;
 pub mod config;
 pub mod executor;
@@ -36,5 +37,6 @@ pub mod rules;
 pub mod seal;
 pub mod storage;
 pub mod transaction;
+pub mod tx_execution;
 pub mod units;
 pub mod waiting;

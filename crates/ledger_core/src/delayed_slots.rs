@@ -8,7 +8,8 @@
 //!
 //! The operations here are the three a rule needs: a request takes a slot, a release empties
 //! one, and a cancel keeps its time. When each applies, and for how long a canceled slot stays
-//! taken, is the rule's to say (`docs/P2P_DESIGN.md`, item 30): no rule calls them yet.
+//! taken, is the rule's to say (`docs/P2P_DESIGN.md`, item 30). The executor's rules for the
+//! transaction kinds call them; the node does not call those rules yet.
 
 use core::fmt;
 use core::num::NonZeroU64;

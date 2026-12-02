@@ -1,0 +1,189 @@
+use super::*;
+use crate::storage::MemoryStorage;
+
+#[test]
+fn a_table_in_a_block_reads_the_tip_once_and_then_what_the_block_wrote() {
+    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
+    let mut num_reads_at_tip = 0;
+    let mut read_at_tip = |value: u32| {
+        num_reads_at_tip += 1;
+        value
+    };
+    // The first read of a row is the tip's, and the next is not asked of the tip again.
+    assert_eq!(table.read(1, || read_at_tip(10)), 10);
+    assert_eq!(table.read(1, || read_at_tip(99)), 10);
+    // A written row reads as written, however often it is written.
+    table.write(1, 11, || unreachable!("read before"));
+    assert_eq!(table.read(1, || read_at_tip(99)), 11);
+    table.write(1, 12, || unreachable!("read before"));
+    assert_eq!(table.read(1, || read_at_tip(99)), 12);
+    // Another row, read and never written.
+    assert_eq!(table.read(2, || read_at_tip(20)), 20);
+    assert_eq!(num_reads_at_tip, 2);
+    // What the block wrote: the row once, as it is now and as it was at the tip. The row
+    // it only read is no part of it.
+    assert_eq!(table.into_written().collect::<Vec<_>>(), vec![(1, 12, 10)]);
+}
+
+#[test]
+fn a_write_of_a_row_the_block_never_read_keeps_its_value_at_the_tip() {
+    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
+    let mut num_reads_at_tip = 0;
+    let mut read_at_tip = |value: u32| {
+        num_reads_at_tip += 1;
+        value
+    };
+    // The first write asks the tip once; the next write, and a read, do not ask again.
+    table.write(1, 11, || read_at_tip(10));
+    table.write(1, 12, || read_at_tip(99));
+    assert_eq!(table.read(1, || read_at_tip(99)), 12);
+    // Taken back to the tip's value, the row reads as the tip has it.
+    table.rollback();
+    assert_eq!(table.read(1, || read_at_tip(99)), 10);
+    table.write(1, 13, || read_at_tip(99));
+    assert_eq!(num_reads_at_tip, 1);
+    assert_eq!(table.into_written().collect::<Vec<_>>(), vec![(1, 13, 10)]);
+}
+
+#[test]
+fn a_table_in_a_block_that_wrote_nothing_has_written_nothing() {
+    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
+    assert_eq!(table.read(1, || 10), 10);
+    assert_eq!(table.into_written().count(), 0);
+}
+
+#[test]
+fn a_rollback_takes_back_the_writes_since_the_checkpoint_and_no_others() {
+    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
+    // Before the checkpoint: row 1 written, row 2 read.
+    assert_eq!(table.read(1, || 10), 10);
+    table.write(1, 11, || unreachable!("read before"));
+    assert_eq!(table.read(2, || 20), 20);
+    table.checkpoint();
+    // After it: row 1 written twice more, row 2 written for the first time, row 3 read and
+    // written, and row 4 written without a read.
+    table.write(1, 12, || unreachable!("read before"));
+    table.write(1, 13, || unreachable!("read before"));
+    table.write(2, 21, || unreachable!("read before"));
+    assert_eq!(table.read(3, || 30), 30);
+    table.write(3, 31, || unreachable!("read before"));
+    table.write(4, 41, || 40);
+    table.rollback();
+    // Row 1 is as the checkpoint left it, and rows 2 and 3 are the tip's again, which is not
+    // asked for a second time.
+    assert_eq!(table.read(1, || unreachable!("written")), 11);
+    assert_eq!(table.read(2, || unreachable!("read before")), 20);
+    assert_eq!(table.read(3, || unreachable!("read before")), 30);
+    assert_eq!(table.read(4, || unreachable!("written before")), 40);
+    // A second rollback has nothing to take back.
+    table.rollback();
+    assert_eq!(table.into_written().collect::<Vec<_>>(), vec![(1, 11, 10)]);
+}
+
+#[test]
+fn a_rollback_with_no_checkpoint_takes_back_every_write() {
+    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
+    assert_eq!(table.read(1, || 10), 10);
+    table.write(1, 11, || unreachable!("read before"));
+    table.rollback();
+    assert_eq!(table.read(1, || unreachable!("read before")), 10);
+    assert_eq!(table.into_written().count(), 0);
+}
+
+fn address(byte: u8) -> Address {
+    Address(crate::hash::Digest([byte; 32]))
+}
+
+#[test]
+fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() {
+    let executor = Executor::new(16);
+    let storage = MemoryStorage::default();
+    let mut state = BlockState::new(&executor, &storage);
+    let request_hash = TxHash(crate::hash::Digest([7; 32]));
+    // An empty state reads as absent rows.
+    assert_eq!(state.account(address(1)), AccountRecord::default());
+    assert!(!state.account_exists(address(1)));
+    assert_eq!(state.account_config(address(1)), None);
+    assert_eq!(state.delayed_action(request_hash), None);
+    assert_eq!(
+        state.delayed_by_account(address(1)),
+        DelayedSlots::default()
+    );
+
+    // One row of each of two tables is written, the higher address first.
+    let funded = |balance: u128| AccountRecord {
+        balance: ledger_core::Amount(balance),
+        ..AccountRecord::default()
+    };
+    assert_eq!(state.account(address(2)), AccountRecord::default());
+    state.set_account(address(2), funded(5));
+    state.set_account(address(1), funded(3));
+    assert!(state.account_exists(address(1)));
+    let definition = AccountDefinition::new(
+        vec![ledger_core::KeyHash(crate::hash::Digest([9; 32]))],
+        1,
+        0,
+        vec![],
+        None,
+    )
+    .expect("one key of one");
+    state.set_account_config(address(1), Some(definition.clone()));
+    assert_eq!(state.account_config(address(1)), Some(definition.clone()));
+
+    // A transaction that fails is taken back, in every table: a row the block had written, and
+    // rows it reads for the first time after the checkpoint.
+    state.checkpoint();
+    state.set_account(address(1), funded(99));
+    state.set_account_config(address(1), None);
+    let delayed_action = DelayedAction::new(
+        address(1),
+        false,
+        ledger_core::Amount(4),
+        ledger_core::Amount(3),
+        ledger_core::Action::Alert(ledger_core::AlertLevel::Low),
+    )
+    .expect("an alert the keys alone requested");
+    assert_eq!(state.delayed_action(request_hash), None);
+    state.set_delayed_action(request_hash, Some(delayed_action));
+    let mut slots = state.delayed_by_account(address(2));
+    assert_eq!(slots, DelayedSlots::default());
+    slots
+        .take_slot(
+            ledger_core::ActionTag::Alert,
+            request_hash,
+            core::num::NonZeroU64::MIN,
+            2,
+            0,
+        )
+        .expect("a free lowering slot");
+    state.set_delayed_by_account(address(2), slots);
+    state.rollback();
+    assert_eq!(state.account(address(1)), funded(3));
+    assert_eq!(state.account_config(address(1)), Some(definition.clone()));
+    assert_eq!(state.delayed_action(request_hash), None);
+    assert_eq!(
+        state.delayed_by_account(address(2)),
+        DelayedSlots::default()
+    );
+
+    let (rows, rows_at_tip) = state.into_rows();
+    let mut rows = rows;
+    rows.sort_by_key(StateRow::key);
+    assert_eq!(
+        rows,
+        vec![
+            StateRow::Account(address(1), funded(3)),
+            StateRow::Account(address(2), funded(5)),
+            StateRow::AccountConfig(address(1), Some(definition)),
+        ]
+    );
+    // The undo record's rows: each as it was at the tip, by table and then by key.
+    assert_eq!(
+        rows_at_tip,
+        vec![
+            StateRow::Account(address(1), AccountRecord::default()),
+            StateRow::Account(address(2), AccountRecord::default()),
+            StateRow::AccountConfig(address(1), None),
+        ]
+    );
+}

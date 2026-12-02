@@ -215,6 +215,15 @@ pub fn have_positive_amounts(transfers: &[Transfer]) -> bool {
     transfers.iter().all(|transfer| *transfer.amount > 0)
 }
 
+/// The sum of the amounts of `transfers`, or `None` if it overflows a `u128`: what they take
+/// from the sender's balance, in the original design's transaction and in the transaction kinds alike.
+pub fn total_amount(transfers: &[Transfer]) -> Option<Amount> {
+    transfers
+        .iter()
+        .try_fold(0u128, |total, transfer| total.checked_add(*transfer.amount))
+        .map(Amount)
+}
+
 /// An account definition: an authorization program with its parameters (Section 2.1), 1 to
 /// [`MAX_DEFINITION_BYTES`] bytes. Opaque here, since the definition language is open (Section 8).
 /// Never empty, so a body's empty definition field always means "no change".
@@ -326,13 +335,9 @@ impl TxBody {
             + self.definition.as_ref().map_or(0, Definition::len)
     }
 
-    /// The sum of the transfer amounts, or `None` if it overflows a `u128`.
+    /// The sum of the transfer amounts ([`total_amount`]), or `None` if it overflows a `u128`.
     pub fn total_transferred(&self) -> Option<Amount> {
-        self.transfers
-            .as_slice()
-            .iter()
-            .try_fold(0u128, |total, transfer| total.checked_add(*transfer.amount))
-            .map(Amount)
+        total_amount(self.transfers.as_slice())
     }
 
     /// Whether every transfer moves a positive amount ([`have_positive_amounts`]).

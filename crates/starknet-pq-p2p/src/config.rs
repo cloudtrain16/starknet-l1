@@ -59,7 +59,8 @@ pub struct NodeConfig {
     /// What the network sets for delayed actions (item 30 of the list of differences from
     /// the original design): the slots an account has for delayed transfers, the shortest delay an
     /// account may set, and the delay of each alert level. Rules of the network, the same on
-    /// every node. No rule reads them yet.
+    /// every node. The executor's rules for the transaction kinds read them; the node does not
+    /// call those rules yet.
     pub delay_params: DelayParams,
     /// At most this many transactions per block (design §4.5 step 3, size); at most
     /// [`MAX_TXS_PER_BLOCK_WIRE`].

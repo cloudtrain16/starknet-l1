@@ -17,8 +17,8 @@
 //! key hashes and its list of AI guardians are sorted with no repeats, so every definition has one
 //! encoding. One rule of the table is not the type's: the shortest delay an account may set is
 //! a parameter of the network, so a definition is to be held to it where it enters a
-//! network's state ([`DelayParams::allows`](crate::DelayParams::allows)). No rule does yet:
-//! none writes a definition to the state.
+//! network's state ([`DelayParams::allows`](crate::DelayParams::allows)). The executor's rules
+//! for the transaction kinds do; the node does not call them yet.
 //!
 //! The bounds `MAX_KEYS`, `MAX_GUARDIANS` and `MAX_DELAY_SECONDS` are the requirements'
 //! parameters; their values here are placeholders.

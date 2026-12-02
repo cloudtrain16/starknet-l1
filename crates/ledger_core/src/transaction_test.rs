@@ -9,7 +9,7 @@
 use crate::authorization::{AuthorizationError, MAX_AUTHORIZATION_BYTES, SignatureScheme};
 use crate::transaction::{
     MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TRANSACTION_BYTES, MAX_TX_BODY_BYTES,
-    MIN_TX_BODY_BYTES, have_positive_amounts,
+    MIN_TX_BODY_BYTES, have_positive_amounts, total_amount,
 };
 use crate::{
     Address, Amount, DecodeError, Definition, DefinitionError, Digest, DomainTag, Encode,
@@ -137,6 +137,31 @@ fn test_total_transferred_sums_the_amounts_and_reports_overflow() {
         ..sample_body()
     };
     assert_eq!(overflowing.total_transferred(), None);
+}
+
+#[test]
+fn test_total_amount_sums_a_list_of_transfers_and_reports_overflow() {
+    // The sum on a list of transfers alone, which the transaction kinds share.
+    let transfers_of = |amounts: &[u128]| -> Vec<Transfer> {
+        amounts
+            .iter()
+            .map(|amount| Transfer {
+                recipient: Address(digest(0x33)),
+                amount: Amount(*amount),
+            })
+            .collect()
+    };
+    assert_eq!(total_amount(&[]), Some(Amount(0)));
+    assert_eq!(
+        total_amount(&transfers_of(&[1, 2, 999])),
+        Some(Amount(1_002))
+    );
+    assert_eq!(
+        total_amount(&transfers_of(&[u128::MAX - 1, 1])),
+        Some(Amount(u128::MAX))
+    );
+    assert_eq!(total_amount(&transfers_of(&[u128::MAX, 1])), None);
+    assert_eq!(total_amount(&transfers_of(&[1, u128::MAX, 0])), None);
 }
 
 #[test]

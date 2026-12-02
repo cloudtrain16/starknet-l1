@@ -88,37 +88,6 @@ fn revert(executor: &mut Executor, storage: &MemoryStorage, header: &BlockHeader
 }
 
 #[test]
-fn a_table_in_a_block_reads_the_tip_once_and_then_what_the_block_wrote() {
-    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
-    let mut num_reads_at_tip = 0;
-    let mut read_at_tip = |value: u32| {
-        num_reads_at_tip += 1;
-        value
-    };
-    // The first read of a row is the tip's, and the next is not asked of the tip again.
-    assert_eq!(table.read(1, || read_at_tip(10)), 10);
-    assert_eq!(table.read(1, || read_at_tip(99)), 10);
-    // A written row reads as written, however often it is written.
-    table.write(1, 11);
-    assert_eq!(table.read(1, || read_at_tip(99)), 11);
-    table.write(1, 12);
-    assert_eq!(table.read(1, || read_at_tip(99)), 12);
-    // Another row, read and never written.
-    assert_eq!(table.read(2, || read_at_tip(20)), 20);
-    assert_eq!(num_reads_at_tip, 2);
-    // What the block wrote: the row once, as it is now and as it was at the tip. The row
-    // it only read is no part of it.
-    assert_eq!(table.into_written().collect::<Vec<_>>(), vec![(1, 12, 10)]);
-}
-
-#[test]
-fn a_table_in_a_block_that_wrote_nothing_has_written_nothing() {
-    let mut table: TableInBlock<u8, u32> = TableInBlock::new();
-    assert_eq!(table.read(1, || 10), 10);
-    assert_eq!(table.into_written().count(), 0);
-}
-
-#[test]
 fn apply_moves_amounts_burns_the_base_fee_and_pays_the_producer_the_priority_fee_and_the_reward() {
     let mut storage = funded(&[(1, FUNDS)]);
     let mut executor = Executor::new(16);

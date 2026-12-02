@@ -19,16 +19,18 @@
 //! What a transaction pays (design §4.2, §6.4): its gas at the block's base price, which is
 //! burned, and its gas at its priority fee, which goes to the block's producer.
 
-use core::hash::Hash;
 use std::collections::{HashMap, HashSet};
 
 use crate::block::BlockHeader;
+use crate::block_state::BlockState;
 use crate::hash::Address;
 use crate::rules::ConsensusRules;
 use crate::storage::{AccountRecord, BlockUndo, StateRow, StateStorage, WriteOp};
 use crate::transaction::{
-    Amount, Nonce, Transaction, TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost,
+    Amount, Nonce, Transaction, TransactionBody, TxBody, num_created_records, tx_debit, tx_gas,
+    tx_max_cost,
 };
+use crate::tx_execution::{ExecutionParams, Pricing, Signers, TxFailure, execute_tx};
 
 /// The gas limits of the Gas rule (design §4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +64,16 @@ pub enum StateFailure {
     GasAboveLimit,
     /// A balance or a nonce would overflow.
     Overflow { index: usize },
+    /// A transaction of the account design is invalid at its point ([`Executor::apply_kinds`]).
+    Tx { index: usize, failure: TxFailure },
+}
+
+/// A transaction of the account design as a block executes it: its body, and the keys whose
+/// signatures on it were verified or proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedBody<'a> {
+    pub body: &'a TransactionBody,
+    pub signers: Signers<'a>,
 }
 
 /// How a transaction stands against the state at the tip (design §4.4 step 4).
@@ -78,109 +90,6 @@ pub enum TxStateCheck {
     GasAboveMax,
     /// The right nonce, but the balance does not cover it.
     BalanceNotCovered,
-}
-
-/// One state table as a block sees it while it executes: the tip's rows, with the rows the
-/// block has written so far on top.
-#[derive(Debug)]
-struct TableInBlock<K, V> {
-    /// Every row the block read, as it was at the tip: read from the tip's state once, and
-    /// kept for the undo record.
-    at_tip: HashMap<K, V>,
-    /// Every row the block wrote, as it is now.
-    written: HashMap<K, V>,
-}
-
-impl<K: Copy + Eq + Hash, V: Clone> TableInBlock<K, V> {
-    fn new() -> Self {
-        Self {
-            at_tip: HashMap::new(),
-            written: HashMap::new(),
-        }
-    }
-
-    /// The row under `key` as the block sees it now. A row the block has not written is the
-    /// tip's, which `read_at_tip` gives the first time the block asks for it.
-    fn read(&mut self, key: K, read_at_tip: impl FnOnce() -> V) -> V {
-        if let Some(written) = self.written.get(&key) {
-            return written.clone();
-        }
-        self.at_tip.entry(key).or_insert_with(read_at_tip).clone()
-    }
-
-    /// Writes `value` under `key`, a row the block has read: its value at the tip is what
-    /// the undo record keeps.
-    fn write(&mut self, key: K, value: V) {
-        self.written.insert(key, value);
-    }
-
-    /// Every row the block wrote, once however many times it wrote it: its key, its value
-    /// now, and its value at the tip.
-    fn into_written(mut self) -> impl Iterator<Item = (K, V, V)> {
-        self.written.into_iter().map(move |(key, value)| {
-            let value_at_tip = self
-                .at_tip
-                .remove(&key)
-                .expect("a row is read before it is written");
-            (key, value, value_at_tip)
-        })
-    }
-}
-
-/// The state a block executes against (design §4.2): the tip's state, with the rows the block
-/// has written so far on top, one [`TableInBlock`] per state table the rules read.
-struct BlockState<'a, S> {
-    executor: &'a Executor,
-    storage: &'a S,
-    accounts: TableInBlock<Address, AccountRecord>,
-}
-
-impl<'a, S: StateStorage> BlockState<'a, S> {
-    fn new(executor: &'a Executor, storage: &'a S) -> Self {
-        Self {
-            executor,
-            storage,
-            accounts: TableInBlock::new(),
-        }
-    }
-
-    /// The record of `address` as the block sees it now.
-    fn account(&mut self, address: Address) -> AccountRecord {
-        let (executor, storage) = (self.executor, self.storage);
-        self.accounts
-            .read(address, || executor.view(storage, address))
-    }
-
-    /// Writes the record of `address`, which the block has read.
-    fn set_account(&mut self, address: Address, record: AccountRecord) {
-        self.accounts.write(address, record);
-    }
-
-    /// The gas of `body` in the state as the block sees it now.
-    fn gas(&mut self, body: &TxBody) -> u64 {
-        let num_created = num_created_records(body, |address| {
-            self.account(*address) != AccountRecord::default()
-        });
-        tx_gas(body, num_created)
-    }
-
-    /// The rows the block wrote, in no order, and the same rows as they were at the tip, in
-    /// key order, as the undo record holds them: one entry per row, however many times the
-    /// block wrote it. The writes are put in key order when they are committed.
-    fn into_rows(self) -> (Vec<StateRow>, Vec<StateRow>) {
-        let (rows, mut rows_at_tip): (Vec<StateRow>, Vec<StateRow>) = self
-            .accounts
-            .into_written()
-            .map(|(address, record, record_at_tip)| {
-                (
-                    StateRow::Account(address, record),
-                    StateRow::Account(address, record_at_tip),
-                )
-            })
-            .unzip();
-        rows_at_tip.sort_by_key(StateRow::key);
-        (rows, rows_at_tip)
-    }
 }
 
 /// The account state after the tip, as a cache over the `accounts` table.
@@ -295,7 +204,7 @@ impl Executor {
                 });
             }
             // Before the transaction changes anything: the state it executes against.
-            let gas = state.gas(body);
+            let gas = gas_in(&mut state, body);
             if gas > limits.gas_max {
                 return Err(StateFailure::GasAboveMax { index });
             }
@@ -330,35 +239,108 @@ impl Executor {
                 state.set_account(transfer.recipient, recipient);
             }
         }
-        // The Gas rule on the block: the header's gas is the sum, within the limit.
-        if gas_sum != u128::from(header.gas) {
-            return Err(StateFailure::GasMismatch {
-                header_gas: header.gas,
-                found: gas_sum,
-            });
-        }
-        if header.gas > limits.block_gas_limit {
-            return Err(StateFailure::GasAboveLimit);
-        }
-        // The reward and the priority fees are credited after the transactions: the producer
-        // cannot spend them in the same block.
-        let overflow = StateFailure::Overflow {
-            index: bodies.len(),
+        let block_totals = BlockTotals {
+            num_txs: bodies.len(),
+            gas_sum,
+            priority_fees,
         };
-        let income = priority_fees
-            .checked_add(rules.block_reward(header))
-            .ok_or(overflow)?;
-        let mut producer = state.account(header.reward_address);
-        producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
-        state.set_account(header.reward_address, producer);
-
+        close_block(
+            &mut state,
+            rules,
+            limits.block_gas_limit,
+            header,
+            block_totals,
+        )?;
         let (rows, rows_before) = state.into_rows();
+        Ok(self.write_block(header, rows, rows_before))
+    }
+
+    /// Applies the block after the tip, where its transactions are of the account design:
+    /// `transactions` in order, each with the keys that signed it, then the producer's income.
+    /// The rules of each transaction are [`crate::tx_execution`]'s, in a block of the header's
+    /// timestamp and base price. As for [`Self::apply`], on success the state is the one after
+    /// the block and the returned writes hold every state row the block wrote and then its
+    /// undo record, and on failure the state is unchanged.
+    ///
+    /// The node does not call it yet: it runs on the transaction of [`Self::apply`].
+    pub fn apply_kinds(
+        &mut self,
+        storage: &impl StateStorage,
+        rules: &impl ConsensusRules,
+        params: &ExecutionParams,
+        block_gas_limit: u64,
+        header: &BlockHeader,
+        transactions: &[SignedBody<'_>],
+    ) -> Result<Vec<WriteOp>, StateFailure> {
+        let pricing = Pricing::InBlock {
+            base_price: u128::from(header.base_price),
+        };
+        let mut state = BlockState::new(self, storage);
+        let mut gas_sum = 0u128;
+        let mut priority_fees = 0u128;
+        for (index, transaction) in transactions.iter().enumerate() {
+            let outcome = execute_tx(
+                &mut state,
+                params,
+                pricing,
+                header.timestamp,
+                transaction.body,
+                transaction.signers,
+            )
+            .map_err(|failure| StateFailure::Tx { index, failure })?;
+            gas_sum += u128::from(outcome.gas);
+            priority_fees = priority_fees
+                .checked_add(outcome.priority_fee)
+                .ok_or(StateFailure::Overflow { index })?;
+        }
+        let block_totals = BlockTotals {
+            num_txs: transactions.len(),
+            gas_sum,
+            priority_fees,
+        };
+        close_block(&mut state, rules, block_gas_limit, header, block_totals)?;
+        let (rows, rows_before) = state.into_rows();
+        Ok(self.write_block(header, rows, rows_before))
+    }
+
+    /// Checks one transaction of the account design against the state at the tip, as
+    /// admission does (design §4.4 step 4): every rule of [`crate::tx_execution`], with the
+    /// most the transaction can pay in place of its fee, in a block that would be stamped
+    /// `now`, in seconds since the Unix epoch. Returns its gas at the tip's state. Nothing is
+    /// written.
+    pub fn check_kind_at_tip(
+        &self,
+        storage: &impl StateStorage,
+        params: &ExecutionParams,
+        now: u64,
+        transaction: SignedBody<'_>,
+    ) -> Result<u64, TxFailure> {
+        let mut state = BlockState::new(self, storage);
+        execute_tx(
+            &mut state,
+            params,
+            Pricing::AtMost,
+            now,
+            transaction.body,
+            transaction.signers,
+        )
+        .map(|outcome| outcome.gas)
+    }
+
+    /// The writes of a block that passed: the rows it wrote, which also go to the cache, and
+    /// then its undo record, the same rows as they were before the block.
+    fn write_block(
+        &mut self,
+        header: &BlockHeader,
+        rows: Vec<StateRow>,
+        rows_before: Vec<StateRow>,
+    ) -> Vec<WriteOp> {
         let mut ops = self.commit(rows);
         ops.push(WriteOp::PutBlockUndo {
             block_hash: header.hash(),
             undo: BlockUndo { rows_before },
         });
-        Ok(ops)
+        ops
     }
 
     /// Reverts the tip block, whose header is `header`, from `undo`, its undo record: every
@@ -403,6 +385,56 @@ impl Executor {
             })
             .collect()
     }
+}
+
+/// What the transactions of a block came to.
+#[derive(Clone, Copy, Debug)]
+struct BlockTotals {
+    num_txs: usize,
+    /// The sum of their gas.
+    gas_sum: u128,
+    /// The sum of the producer's part of their fees.
+    priority_fees: u128,
+}
+
+/// What follows a block's last transaction: the Gas rule on the block, then the producer's
+/// income.
+fn close_block(
+    state: &mut BlockState<'_, impl StateStorage>,
+    rules: &impl ConsensusRules,
+    block_gas_limit: u64,
+    header: &BlockHeader,
+    block_totals: BlockTotals,
+) -> Result<(), StateFailure> {
+    // The Gas rule on the block: the header's gas is the sum, within the limit.
+    if block_totals.gas_sum != u128::from(header.gas) {
+        return Err(StateFailure::GasMismatch {
+            header_gas: header.gas,
+            found: block_totals.gas_sum,
+        });
+    }
+    if header.gas > block_gas_limit {
+        return Err(StateFailure::GasAboveLimit);
+    }
+    // The reward and the priority fees are credited after the transactions: the producer
+    // cannot spend them in the same block.
+    let overflow = StateFailure::Overflow {
+        index: block_totals.num_txs,
+    };
+    let income = block_totals
+        .priority_fees
+        .checked_add(rules.block_reward(header))
+        .ok_or(overflow)?;
+    let mut producer = state.account(header.reward_address);
+    producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
+    state.set_account(header.reward_address, producer);
+    Ok(())
+}
+
+/// The gas of `body` in the state as the block sees it now.
+fn gas_in(state: &mut BlockState<'_, impl StateStorage>, body: &TxBody) -> u64 {
+    let num_created = num_created_records(body, |address| state.account_exists(*address));
+    tx_gas(body, num_created)
 }
 
 #[cfg(test)]
