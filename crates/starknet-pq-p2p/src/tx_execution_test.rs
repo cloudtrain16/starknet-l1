@@ -1,6 +1,6 @@
 use ledger_core::{
-    AccountDeclaration, AlertDelays, DelayedSlot, DelayedSlots, Digest, KIND_GAS_MAX, Salt,
-    TransactionVersion,
+    AccountDeclaration, AccountDefinitionError, AlertDelays, DefinitionChange, DelayedSlot,
+    DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_SECONDS, Salt, TransactionVersion,
 };
 
 use super::*;
@@ -1416,7 +1416,8 @@ fn a_release_that_fails_on_the_price_or_the_balance_is_valid_again_later() {
 
 /// The six cases of the alert rule in the node storage layout design: an account with a delay
 /// of 48 hours, an AI guardian and a custody guardian, which requests a transfer at hour 0.
-/// The guardian's level, which no alert of this change can set yet, is set between blocks.
+/// The guardian's level is set between blocks, behind the rules' back, so that each case has
+/// exactly the history it names.
 struct AlertCase {
     world: World,
     guardian: TestAccount,
@@ -1918,30 +1919,30 @@ fn a_delayed_action_that_breaks_the_states_rules_is_neither_canceled_nor_release
         assert_eq!(world.failure(START + 200, end), TxFailure::NoDefinition);
     }
 
-    // A definition change that waits, whose rules are not built yet.
-    let change = DelayedAction::new(
-        delayed.address,
-        false,
-        Amount(PRICE),
-        Amount(PRIORITY),
-        Action::ChangeDefinition(ledger_core::DefinitionChange {
-            delay_seconds: Some(200),
-            ..ledger_core::DefinitionChange::default()
-        }),
-    )
-    .expect("a definition change");
+    // A slot that names a request under which no action waits. A definition change that
+    // takes effect drops every delayed action of its account, and a raise the lowering that
+    // waits: both find the slot's action missing.
+    let plain_account = plain(2);
     let mut world = World::new();
-    world.declare(&delayed);
-    world.seed(vec![
-        StateRow::DelayedAction(request_hash, Some(change)),
-        StateRow::DelayedByAccount(
-            delayed.address,
-            DelayedSlots::new(Vec::new(), vec![slot], DelayedSlot::Empty).expect("one slot"),
-        ),
-    ]);
-    for end in &ends {
-        assert_eq!(world.failure(START + 200, end), TxFailure::KindNotBuilt);
-    }
+    world.declare(&plain_account);
+    world.seed(vec![StateRow::DelayedByAccount(
+        plain_account.address,
+        DelayedSlots::new(vec![slot], Vec::new(), DelayedSlot::Empty).expect("one slot"),
+    )]);
+    assert_eq!(
+        world.failure(START + 200, &change(&plain_account, 1, delay_change(200))),
+        TxFailure::NoActionOfSlot
+    );
+    let mut world = World::new();
+    world.declare(&plain_account);
+    world.seed(vec![StateRow::DelayedByAccount(
+        plain_account.address,
+        DelayedSlots::new(Vec::new(), Vec::new(), slot).expect("one slot"),
+    )]);
+    assert_eq!(
+        world.failure(START + 200, &alert(&plain_account, 1, AlertLevel::Low)),
+        TxFailure::NoActionOfSlot
+    );
 }
 
 #[test]
@@ -2032,26 +2033,6 @@ fn amounts_and_fees_that_do_not_fit_are_invalid() {
 }
 
 #[test]
-fn the_kinds_that_are_not_built_are_refused() {
-    let alice = plain(1);
-    let mut world = World::new();
-    world.declare(&alice);
-    for not_built in [
-        Action::Alert(AlertLevel::Low),
-        Action::ChangeDefinition(ledger_core::DefinitionChange::default()),
-    ] {
-        let body = ActionBody {
-            action: not_built,
-            ..transfer_body(&alice, 1, &[])
-        };
-        assert_eq!(
-            world.failure(START, &action(&alice, body)),
-            TxFailure::KindNotBuilt
-        );
-    }
-}
-
-#[test]
 fn a_block_of_the_kinds_keeps_the_gas_rule_and_fails_whole() {
     let alice = plain(1);
     let mut world = World::new();
@@ -2124,6 +2105,955 @@ fn the_gas_of_a_transaction_reads_what_the_ones_before_it_wrote() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Definition changes and alerts.
+// ---------------------------------------------------------------------------------------------
+
+/// The gas of the gas table: `num_signatures` verifications, a body of `body_bytes`, the
+/// payer's balance change, and `effect` for what the transaction does.
+const fn table_gas(num_signatures: u64, body_bytes: u64, effect: u64) -> u64 {
+    num_signatures * 50_000 + body_bytes * 16 + 500 + effect
+}
+
+/// The bytes of a definition of `num_keys` keys, `num_ai_guardians` AI guardians and, when
+/// `has_custodian`, a custody guardian: 18 and 32 for each.
+const fn definition_bytes(num_keys: u64, num_ai_guardians: u64, has_custodian: bool) -> u64 {
+    18 + 32 * (num_keys + num_ai_guardians + if has_custodian { 1 } else { 0 })
+}
+
+/// The body of an alert's action is 85 bytes, and of a change of the delay alone 97.
+const ALERT_BODY_BYTES: u64 = 85;
+const DELAY_CHANGE_BODY_BYTES: u64 = 97;
+
+fn change_body(sender: &TestAccount, nonce: u64, change: DefinitionChange) -> ActionBody {
+    ActionBody {
+        action: Action::ChangeDefinition(change),
+        ..transfer_body(sender, nonce, &[])
+    }
+}
+
+/// A definition change of `sender` at `nonce`, signed by its key.
+fn change(sender: &TestAccount, nonce: u64, change: DefinitionChange) -> Tx {
+    action(sender, change_body(sender, nonce, change))
+}
+
+/// The same change, signed with the custodian `custodian` too.
+fn co_signed_change(
+    sender: &TestAccount,
+    custodian: &TestAccount,
+    nonce: u64,
+    change: DefinitionChange,
+) -> Tx {
+    let body = ActionBody {
+        signed_with_custodian: true,
+        ..change_body(sender, nonce, change)
+    };
+    action(sender, body).with_custodian_signers(&[custodian.key_hash])
+}
+
+/// An alert of `sender` at `nonce` to `level`, signed by its key.
+fn alert(sender: &TestAccount, nonce: u64, level: AlertLevel) -> Tx {
+    let body = ActionBody {
+        action: Action::Alert(level),
+        ..transfer_body(sender, nonce, &[])
+    };
+    action(sender, body)
+}
+
+/// A change of the delay alone.
+fn delay_change(delay_seconds: u64) -> DefinitionChange {
+    DefinitionChange {
+        delay_seconds: Some(delay_seconds),
+        ..DefinitionChange::default()
+    }
+}
+
+/// A change of the keys alone, to `key_hashes` in the order a definition needs.
+fn key_change(key_hashes: &[KeyHash]) -> DefinitionChange {
+    let mut key_hashes = key_hashes.to_vec();
+    key_hashes.sort();
+    DefinitionChange {
+        key_hashes: Some(ledger_core::BoundedVec::new(key_hashes).expect("at most eight")),
+        ..DefinitionChange::default()
+    }
+}
+
+/// `definition` with `change` applied, which the test knows to be valid.
+fn changed(definition: &AccountDefinition, change: &DefinitionChange) -> AccountDefinition {
+    definition
+        .with_change(change)
+        .expect("the test's change gives a definition")
+}
+
+#[test]
+fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_request() {
+    let custodian = plain(7);
+    let two_of_two = two_key_account(2);
+    // The same changes on an account whose change takes effect at once, and on one whose
+    // change waits: each is refused at the request, and nothing is stored.
+    let delayed = account(3, 100, vec![], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&two_of_two);
+    world.declare(&delayed);
+    world.declare(&custodian);
+
+    // One key where two of two must sign, signed by both of the two.
+    assert_eq!(
+        world.failure(
+            START,
+            &change(&two_of_two, 1, key_change(&[key_hash(1)]))
+                .with_owner_signers(&sender_keys(&two_of_two))
+        ),
+        TxFailure::ChangeInvalid(AccountDefinitionError::ThresholdOutOfRange {
+            threshold: 2,
+            num_keys: 1
+        })
+    );
+    // A list out of order.
+    let unsorted = DefinitionChange {
+        key_hashes: Some(
+            ledger_core::BoundedVec::new(vec![key_hash(5), key_hash(4)]).expect("two"),
+        ),
+        ..DefinitionChange::default()
+    };
+    for (sender, nonce) in [(&two_of_two, 1), (&delayed, 1)] {
+        let tx = change(sender, nonce, unsorted.clone()).with_owner_signers(&sender_keys(sender));
+        assert_eq!(
+            world.failure(START, &tx),
+            TxFailure::ChangeInvalid(AccountDefinitionError::KeysNotSorted)
+        );
+    }
+    // A threshold of none.
+    assert_eq!(
+        world.failure(
+            START,
+            &change(
+                &delayed,
+                1,
+                DefinitionChange {
+                    threshold: Some(0),
+                    ..DefinitionChange::default()
+                }
+            )
+        ),
+        TxFailure::ChangeInvalid(AccountDefinitionError::ThresholdOutOfRange {
+            threshold: 0,
+            num_keys: 1
+        })
+    );
+    // A delay past the longest, and one under the network's shortest, which is a minute.
+    assert_eq!(
+        world.failure(
+            START,
+            &change(&delayed, 1, delay_change(MAX_DELAY_SECONDS + 1))
+        ),
+        TxFailure::ChangeInvalid(AccountDefinitionError::DelayTooLong {
+            delay_seconds: MAX_DELAY_SECONDS + 1
+        })
+    );
+    for delay_seconds in [1, 59] {
+        assert_eq!(
+            world.failure(START, &change(&delayed, 1, delay_change(delay_seconds))),
+            TxFailure::DelayNotAllowed { delay_seconds }
+        );
+    }
+    // A change that changes nothing: the empty one, and one that names the delay there is.
+    for nothing in [DefinitionChange::default(), delay_change(100)] {
+        assert_eq!(
+            world.failure(START, &change(&delayed, 1, nothing)),
+            TxFailure::ChangesNothing
+        );
+    }
+    // The account as its own custody guardian.
+    let to_itself = DefinitionChange {
+        custody_guardian: Some(Some(delayed.address)),
+        ..DefinitionChange::default()
+    };
+    assert_eq!(
+        world.failure(START, &change(&delayed, 1, to_itself)),
+        TxFailure::CustodianIsSelf
+    );
+    assert_eq!(
+        world.definition(delayed.address),
+        Some(delayed.definition().clone())
+    );
+    assert_eq!(world.slots(delayed.address), DelayedSlots::default());
+
+    // A delay of none, of the shortest, and of the longest are all allowed.
+    for (nonce, delay_seconds) in [(1, 0), (2, 60), (3, MAX_DELAY_SECONDS)] {
+        world
+            .apply(
+                START,
+                &[change(&delayed, nonce, delay_change(delay_seconds))],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        world
+            .slots(delayed.address)
+            .list(ActionTag::ChangeDefinition)
+            .len(),
+        3
+    );
+}
+
+/// The hashes of the keys of `account`'s definition, for a test whose signers are all of them.
+fn sender_keys(account: &TestAccount) -> Vec<KeyHash> {
+    account.definition().key_hashes().to_vec()
+}
+
+/// An account with a delay, an AI guardian and a custody guardian, where every kind of delayed
+/// action of its waits: two transfers, of which the first is canceled, a definition change,
+/// and an alert lowering. Returns the world, the requests that wait, and the canceled one.
+struct Loaded {
+    world: World,
+    custodial: TestAccount,
+    custodian: TestAccount,
+    recipient: Address,
+    /// The second transfer, of 20, which waits.
+    transfer: TxHash,
+    /// The first transfer, of 10, which was canceled.
+    canceled: TxHash,
+    change: TxHash,
+    lowering: TxHash,
+}
+
+fn loaded() -> Loaded {
+    let recipient = fresh(0x51);
+    let guardian = plain(8);
+    let custodian = plain(7);
+    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&custodial);
+    world.declare(&custodian);
+    let first = transfer(&custodial, 1, &[(recipient, 10)]);
+    let second = transfer(&custodial, 2, &[(recipient, 20)]);
+    world
+        .apply(START, &[first.clone(), second.clone()])
+        .unwrap();
+    world
+        .apply(START + 1, &[cancel(&custodial, first.tx_hash())])
+        .unwrap();
+    let waiting_change = change(&custodial, 3, delay_change(200));
+    world
+        .apply(START + 2, core::slice::from_ref(&waiting_change))
+        .unwrap();
+    // It raises its own level, and lowers it again: the lowering waits.
+    let lowering = alert(&custodial, 5, AlertLevel::Low);
+    world
+        .apply(
+            START + 3,
+            &[alert(&custodial, 4, AlertLevel::Medium), lowering.clone()],
+        )
+        .unwrap();
+    let slots = world.slots(custodial.address);
+    assert_eq!(slots.waiting().count(), 3);
+    assert_eq!(
+        slots.list(ActionTag::Transfers)[0],
+        DelayedSlot::Canceled {
+            requested_at: time(START)
+        }
+    );
+    Loaded {
+        world,
+        custodial,
+        custodian,
+        recipient,
+        transfer: second.tx_hash(),
+        canceled: first.tx_hash(),
+        change: waiting_change.tx_hash(),
+        lowering: lowering.tx_hash(),
+    }
+}
+
+#[test]
+fn a_change_at_once_replaces_the_definition_and_drops_every_delayed_action() {
+    let Loaded {
+        mut world,
+        custodial,
+        custodian,
+        recipient,
+        transfer,
+        canceled,
+        change: waiting_change,
+        lowering,
+    } = loaded();
+    let record_before = world.record(custodial.address);
+    let slots_before = world.slots(custodial.address);
+    let definition_before = world.definition(custodial.address);
+    assert_eq!(record_before.alert_level, AlertLevel::Medium);
+
+    // Signed with the custodian and under no alert, it has nothing to wait for.
+    let rotation = key_change(&[key_hash(9)]);
+    let applied = world
+        .apply(
+            START + 4,
+            &[co_signed_change(
+                &custodial,
+                &custodian,
+                6,
+                rotation.clone(),
+            )],
+        )
+        .unwrap();
+    // Two signatures, a body of 84 and the change's 41 bytes, and the new definition's 114.
+    let gas = table_gas(2, 84 + 41, definition_bytes(1, 1, true) * 64);
+    assert_eq!(applied.gas, vec![gas]);
+    assert_eq!(
+        world.definition(custodial.address),
+        Some(changed(custodial.definition(), &rotation))
+    );
+    // Every delayed action is gone, the waiting transfer's 20 is back, every slot is free,
+    // the canceled one too, and the level the lowering would have set is not.
+    for request_hash in [transfer, canceled, waiting_change, lowering] {
+        assert_eq!(world.delayed_action(request_hash), None);
+    }
+    assert_eq!(world.slots(custodial.address), DelayedSlots::default());
+    assert_eq!(
+        world.record(custodial.address),
+        AccountRecord {
+            balance: Amount(*record_before.balance + 20 - fee(gas)),
+            nonce: Nonce(7),
+            alert_level: AlertLevel::Medium,
+        }
+    );
+    assert_eq!(world.balance(recipient), 0);
+
+    // Undone: the old definition, the index row with its canceled slot, and every action.
+    world.revert(&applied);
+    assert_eq!(world.record(custodial.address), record_before);
+    assert_eq!(world.slots(custodial.address), slots_before);
+    assert_eq!(world.definition(custodial.address), definition_before);
+    for request_hash in [transfer, waiting_change, lowering] {
+        assert!(world.delayed_action(request_hash).is_some());
+    }
+}
+
+#[test]
+fn old_keys_sign_nothing_once_a_rotation_takes_effect() {
+    let recipient = fresh(0x51);
+    let alice = plain(1);
+    let mut world = World::new();
+    world.declare(&alice);
+    let rotation = change(&alice, 1, key_change(&[key_hash(9)]));
+    // In the block of the rotation, after it: the old key is no key of the account.
+    let by_old_key = transfer(&alice, 2, &[(recipient, 5)]);
+    let by_new_key = by_old_key.clone().with_owner_signers(&[key_hash(9)]);
+    assert_eq!(
+        world.apply(START, &[rotation.clone(), by_old_key.clone()]),
+        Err(StateFailure::Tx {
+            index: 1,
+            failure: TxFailure::NotAKey {
+                role: SignerRole::Owner,
+                key_hash: key_hash(1)
+            }
+        })
+    );
+    world.apply(START, &[rotation, by_new_key]).unwrap();
+    assert_eq!(world.balance(recipient), 5);
+
+    // A rotation that waits: before its release the old key signs, and after it the new one.
+    let delayed = account(2, 100, vec![], None);
+    world.declare(&delayed);
+    let waiting = change(&delayed, 1, key_change(&[key_hash(9)]));
+    world.apply(START, core::slice::from_ref(&waiting)).unwrap();
+    let before = alert(&delayed, 2, AlertLevel::Low);
+    let after_old = alert(&delayed, 3, AlertLevel::Medium);
+    let after_new = after_old.clone().with_owner_signers(&[key_hash(9)]);
+    assert_eq!(
+        world.apply(
+            START + 100,
+            &[before.clone(), release(waiting.tx_hash()), after_old]
+        ),
+        Err(StateFailure::Tx {
+            index: 2,
+            failure: TxFailure::NotAKey {
+                role: SignerRole::Owner,
+                key_hash: key_hash(2)
+            }
+        })
+    );
+    world
+        .apply(
+            START + 100,
+            &[before, release(waiting.tx_hash()), after_new],
+        )
+        .unwrap();
+    assert_eq!(
+        world.record(delayed.address).alert_level,
+        AlertLevel::Medium
+    );
+}
+
+#[test]
+fn a_fifth_delayed_change_is_invalid_while_four_wait() {
+    let delayed = account(1, 100, vec![], None);
+    let mut world = World::new();
+    world.declare(&delayed);
+    let changes: Vec<Tx> = (1..=4)
+        .map(|nonce| change(&delayed, nonce, delay_change(100 + nonce * 100)))
+        .collect();
+    world.apply(START, &changes).unwrap();
+    assert_eq!(
+        world.failure(START + 1, &change(&delayed, 5, delay_change(900))),
+        TxFailure::Slot(TakeSlotError::NoFreeSlot)
+    );
+    // The network's transfer slots, two here, are no limit on changes, and the reverse.
+    world
+        .apply(
+            START + 1,
+            &[
+                transfer(&delayed, 5, &[(fresh(0x51), 1)]),
+                transfer(&delayed, 6, &[(fresh(0x51), 1)]),
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_co_signed_change_executes_with_no_alert_and_waits_under_one() {
+    let guardian = plain(8);
+    let custodian = plain(7);
+    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let new_delay = delay_change(300);
+    for (guardian_level, waits) in [(AlertLevel::None, false), (AlertLevel::Low, true)] {
+        let mut world = World::new();
+        world.declare(&custodial);
+        world.declare(&custodian);
+        world.set_alert_level(guardian.address, guardian_level);
+        let tx = co_signed_change(&custodial, &custodian, 1, new_delay.clone());
+        let applied = world.apply(START, core::slice::from_ref(&tx)).unwrap();
+        if waits {
+            assert_eq!(
+                applied.gas,
+                vec![table_gas(2, DELAY_CHANGE_BODY_BYTES, 20_000)]
+            );
+            assert_eq!(
+                world.definition(custodial.address),
+                Some(custodial.definition().clone())
+            );
+            // Level 1 holds it 24 hours, not the account's 100 seconds.
+            assert_eq!(
+                world.failure(START + 24 * HOUR - 1, &release(tx.tx_hash())),
+                TxFailure::NotDue {
+                    release_point: Some(START + 24 * HOUR)
+                }
+            );
+            let released = world
+                .apply(START + 24 * HOUR, &[release(tx.tx_hash())])
+                .unwrap();
+            // An execute's 41 bytes and the new definition's 114: no signature.
+            assert_eq!(
+                released.gas,
+                vec![table_gas(0, 41, definition_bytes(1, 1, true) * 64)]
+            );
+        } else {
+            assert_eq!(
+                applied.gas,
+                vec![table_gas(
+                    2,
+                    DELAY_CHANGE_BODY_BYTES,
+                    definition_bytes(1, 1, true) * 64
+                )]
+            );
+        }
+        assert_eq!(
+            world.definition(custodial.address),
+            Some(changed(custodial.definition(), &new_delay))
+        );
+    }
+}
+
+#[test]
+fn an_owner_alone_change_drops_a_co_signed_transfer_that_an_alert_still_holds() {
+    // Accepted by decision: no delayed action outlives the definition it was requested under,
+    // whoever signed it.
+    let recipient = fresh(0x51);
+    let guardian = plain(8);
+    let custodian = plain(7);
+    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&custodial);
+    world.declare(&custodian);
+    world.set_alert_level(guardian.address, AlertLevel::Low);
+    let held = co_signed_transfer(&custodial, &custodian, 1, &[(recipient, 700)]);
+    let owner_change = change(&custodial, 2, delay_change(300));
+    world
+        .apply(START, &[held.clone(), owner_change.clone()])
+        .unwrap();
+    let balance_before = world.balance(custodial.address);
+    // Both are due at hour 24. The change goes first, and takes the transfer with it.
+    world
+        .apply(START + 24 * HOUR, &[release(owner_change.tx_hash())])
+        .unwrap();
+    assert_eq!(world.delayed_action(held.tx_hash()), None);
+    let release_gas = table_gas(0, 41, definition_bytes(1, 1, true) * 64);
+    assert_eq!(
+        world.balance(custodial.address),
+        balance_before + 700 - fee(release_gas)
+    );
+    assert_eq!(
+        world.failure(START + 24 * HOUR, &release(held.tx_hash())),
+        TxFailure::NoDelayedAction
+    );
+    assert_eq!(world.balance(recipient), 0);
+}
+
+#[test]
+fn a_change_is_paid_from_the_amounts_it_returns() {
+    let recipient = fresh(0x51);
+    let custodian = plain(7);
+    let custodial = account(1, 100, vec![], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&custodial);
+    world.declare(&custodian);
+    // The whole balance but the request's fee sits in a transfer.
+    let request_gas = table_gas(1, 136, 20_000);
+    let whole = FUNDS - fee(request_gas);
+    let held = transfer(&custodial, 1, &[(recipient, whole)]);
+    world.apply(START, core::slice::from_ref(&held)).unwrap();
+    assert_eq!(world.balance(custodial.address), 0);
+    // A co-signed change takes effect at once and pays its fee from the transfer it drops.
+    let tx = co_signed_change(&custodial, &custodian, 2, delay_change(300));
+    let gas = table_gas(
+        2,
+        DELAY_CHANGE_BODY_BYTES,
+        definition_bytes(1, 0, true) * 64,
+    );
+    assert_eq!(world.check(START + 1, &tx), Ok(gas));
+    world.apply(START + 1, &[tx]).unwrap();
+    assert_eq!(world.balance(custodial.address), whole - fee(gas));
+    assert_eq!(world.delayed_action(held.tx_hash()), None);
+}
+
+#[test]
+fn the_release_of_a_change_drops_every_other_action_and_pays_from_what_returns() {
+    let recipient = fresh(0x51);
+    let delayed = account(1, 100, vec![], None);
+    let mut world = World::new();
+    world.declare(&delayed);
+    let held = transfer(&delayed, 1, &[(recipient, 50_000)]);
+    let rotation = change(&delayed, 2, key_change(&[key_hash(9)]));
+    world.apply(START, core::slice::from_ref(&held)).unwrap();
+    world
+        .apply(START + 1, core::slice::from_ref(&rotation))
+        .unwrap();
+    // Nothing is left in the balance: the release pays from the transfer it drops.
+    world.seed(vec![StateRow::Account(delayed.address, record(0, 3))]);
+    assert_eq!(
+        world.failure(START + 100, &release(rotation.tx_hash())),
+        TxFailure::NotDue {
+            release_point: Some(START + 101)
+        }
+    );
+    let gas = table_gas(0, 41, definition_bytes(1, 0, false) * 64);
+    assert_eq!(gas, 4_356);
+    let applied = world
+        .apply(START + 101, &[release(rotation.tx_hash())])
+        .unwrap();
+    assert_eq!(applied.gas, vec![gas]);
+    assert_eq!(world.balance(delayed.address), 50_000 - fee(gas));
+    assert_eq!(world.delayed_action(held.tx_hash()), None);
+    assert_eq!(world.delayed_action(rotation.tx_hash()), None);
+    assert_eq!(world.slots(delayed.address), DelayedSlots::default());
+    assert_eq!(
+        world.definition(delayed.address),
+        Some(changed(delayed.definition(), &key_change(&[key_hash(9)])))
+    );
+    // The transfer it dropped is released by nobody, and canceled by nobody.
+    assert_eq!(
+        world.failure(START + 200, &release(held.tx_hash())),
+        TxFailure::NoDelayedAction
+    );
+
+    // Undone: both wait again, and the balance is the empty one it was.
+    world.revert(&applied);
+    assert_eq!(world.record(delayed.address), record(0, 3));
+    assert!(world.delayed_action(held.tx_hash()).is_some());
+    assert!(world.delayed_action(rotation.tx_hash()).is_some());
+}
+
+#[test]
+fn a_first_action_may_change_the_definition_it_declares() {
+    let newcomer = plain(3);
+    let mut world = World::new();
+    world.fund(newcomer.address);
+    let body = ActionBody {
+        nonce: Nonce(0),
+        declaration: Some(newcomer.declaration.clone()),
+        ..change_body(&newcomer, 0, delay_change(60))
+    };
+    assert_eq!(body.encoded_len(), 179);
+    let applied = world.apply(START, &[action(&newcomer, body)]).unwrap();
+    // The declared definition and the changed one are both written, and paid for.
+    let gas = table_gas(1, 179, 50 * 64 + 50 * 64);
+    assert_eq!(gas, 59_764);
+    assert_eq!(applied.gas, vec![gas]);
+    assert_eq!(
+        world.definition(newcomer.address),
+        Some(changed(newcomer.definition(), &delay_change(60)))
+    );
+    // Undone, the account has no definition at all.
+    world.revert(&applied);
+    assert_eq!(world.definition(newcomer.address), None);
+}
+
+#[test]
+fn a_cancel_of_what_holds_no_coins_is_paid_from_the_balance() {
+    let delayed = account(1, 100, vec![], None);
+    let alerting = plain(2);
+    let mut world = World::new();
+    world.declare(&delayed);
+    world.declare(&alerting);
+    let waiting_change = change(&delayed, 1, delay_change(300));
+    let lowering = alert(&alerting, 2, AlertLevel::Low);
+    world
+        .apply(
+            START,
+            &[
+                waiting_change.clone(),
+                alert(&alerting, 1, AlertLevel::Medium),
+                lowering.clone(),
+            ],
+        )
+        .unwrap();
+    for (owner, request_hash, nonce) in [
+        (&delayed, waiting_change.tx_hash(), 2),
+        (&alerting, lowering.tx_hash(), 3),
+    ] {
+        // Nothing returns, so a cancel on an account of no balance has nothing to pay with.
+        world.seed(vec![StateRow::Account(
+            owner.address,
+            AccountRecord {
+                balance: Amount(0),
+                ..world.record(owner.address)
+            },
+        )]);
+        assert_eq!(
+            world.failure(START + 1, &cancel(owner, request_hash)),
+            TxFailure::Balance
+        );
+        // With the fee and not a unit more, it is valid, and leaves nothing.
+        world.seed(vec![StateRow::Account(
+            owner.address,
+            AccountRecord {
+                balance: Amount(fee(CANCEL_GAS)),
+                ..world.record(owner.address)
+            },
+        )]);
+        world
+            .apply(START + 1, &[cancel(owner, request_hash)])
+            .unwrap();
+        assert_eq!(world.balance(owner.address), 0);
+        assert_eq!(world.nonce(owner.address), nonce);
+        assert_eq!(world.delayed_action(request_hash), None);
+    }
+}
+
+#[test]
+fn a_raise_takes_effect_in_its_block_and_an_alert_at_the_current_level_is_invalid() {
+    let guardian = plain(8);
+    let custodian = plain(7);
+    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&custodial);
+    world.declare(&custodian);
+    // Even an account with a delay and an alert of its own guardian raises at once.
+    world.set_alert_level(guardian.address, AlertLevel::High);
+    let applied = world
+        .apply(START, &[alert(&custodial, 1, AlertLevel::Medium)])
+        .unwrap();
+    assert_eq!(applied.gas, vec![table_gas(1, ALERT_BODY_BYTES, 0)]);
+    assert_eq!(table_gas(1, ALERT_BODY_BYTES, 0), 51_860);
+    assert_eq!(
+        world.record(custodial.address).alert_level,
+        AlertLevel::Medium
+    );
+    assert_eq!(world.slots(custodial.address), DelayedSlots::default());
+    assert_eq!(
+        world.failure(START, &alert(&custodial, 2, AlertLevel::Medium)),
+        TxFailure::AlertAtCurrentLevel {
+            level: AlertLevel::Medium
+        }
+    );
+    // The custodian has no part in an alert.
+    let body = ActionBody {
+        signed_with_custodian: true,
+        action: Action::Alert(AlertLevel::High),
+        ..transfer_body(&custodial, 2, &[])
+    };
+    assert_eq!(
+        world.failure(
+            START,
+            &action(&custodial, body).with_custodian_signers(&[custodian.key_hash])
+        ),
+        TxFailure::Body(ActionBodyError::AlertSignedWithCustodian)
+    );
+    // Undone, the level is the one before.
+    world.revert(&applied);
+    assert_eq!(
+        world.record(custodial.address).alert_level,
+        AlertLevel::None
+    );
+}
+
+#[test]
+fn a_lowering_waits_in_its_slot_for_the_delay_of_the_current_level_alone() {
+    let guardian = plain(8);
+    let custodian = plain(7);
+    // Its own delay, its custody guardian and its own guardian's alert play no part.
+    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let mut world = World::new();
+    world.declare(&custodial);
+    world.declare(&custodian);
+    world.set_alert_level(guardian.address, AlertLevel::High);
+    world
+        .apply(START, &[alert(&custodial, 1, AlertLevel::High)])
+        .unwrap();
+    let lowering = alert(&custodial, 2, AlertLevel::Low);
+    let applied = world
+        .apply(START, core::slice::from_ref(&lowering))
+        .unwrap();
+    assert_eq!(applied.gas, vec![table_gas(1, ALERT_BODY_BYTES, 20_000)]);
+    // The level is still 3, and the lowering waits in the lowering slot.
+    assert_eq!(
+        world.record(custodial.address).alert_level,
+        AlertLevel::High
+    );
+    assert_eq!(
+        world.slots(custodial.address).list(ActionTag::Alert),
+        &[DelayedSlot::Waiting {
+            requested_at: time(START),
+            request_hash: lowering.tx_hash()
+        }]
+    );
+    let expected = DelayedAction::new(
+        custodial.address,
+        false,
+        Amount(PRICE),
+        Amount(PRIORITY),
+        Action::Alert(AlertLevel::Low),
+    )
+    .unwrap();
+    assert_eq!(world.delayed_action(lowering.tx_hash()), Some(expected));
+    // A second lowering has no slot while it waits.
+    assert_eq!(
+        world.failure(START + 1, &alert(&custodial, 3, AlertLevel::None)),
+        TxFailure::Slot(TakeSlotError::NoFreeSlot)
+    );
+    // Level 3's 7 days, to the second.
+    assert_eq!(
+        world.failure(START + 168 * HOUR - 1, &release(lowering.tx_hash())),
+        TxFailure::NotDue {
+            release_point: Some(START + 168 * HOUR)
+        }
+    );
+    let released = world
+        .apply(START + 168 * HOUR, &[release(lowering.tx_hash())])
+        .unwrap();
+    assert_eq!(released.gas, vec![table_gas(0, 41, 0)]);
+    assert_eq!(world.record(custodial.address).alert_level, AlertLevel::Low);
+    assert_eq!(world.slots(custodial.address), DelayedSlots::default());
+    assert_eq!(world.delayed_action(lowering.tx_hash()), None);
+}
+
+#[test]
+fn a_raise_drops_the_lowering_that_waits_and_leaves_a_canceled_one() {
+    let alice = plain(1);
+    let mut world = World::new();
+    world.declare(&alice);
+    let lowering = alert(&alice, 2, AlertLevel::None);
+    world
+        .apply(
+            START,
+            &[alert(&alice, 1, AlertLevel::Medium), lowering.clone()],
+        )
+        .unwrap();
+    let balance_before = world.balance(alice.address);
+    let applied = world
+        .apply(START + 1, &[alert(&alice, 3, AlertLevel::High)])
+        .unwrap();
+    // A raise pays the same whatever it drops.
+    assert_eq!(applied.gas, vec![table_gas(1, ALERT_BODY_BYTES, 0)]);
+    assert_eq!(world.record(alice.address).alert_level, AlertLevel::High);
+    assert_eq!(world.delayed_action(lowering.tx_hash()), None);
+    assert_eq!(world.slots(alice.address), DelayedSlots::default());
+    assert_eq!(
+        world.balance(alice.address),
+        balance_before - fee(applied.gas[0])
+    );
+    assert_eq!(
+        world.failure(START + 48 * HOUR, &release(lowering.tx_hash())),
+        TxFailure::NoDelayedAction
+    );
+    // Undone, the lowering waits again.
+    world.revert(&applied);
+    assert!(world.delayed_action(lowering.tx_hash()).is_some());
+    assert_eq!(world.record(alice.address).alert_level, AlertLevel::Medium);
+
+    // A canceled lowering slot is no lowering: a raise leaves it as it is.
+    let bob = plain(2);
+    world.declare(&bob);
+    let canceled = alert(&bob, 2, AlertLevel::Low);
+    world
+        .apply(
+            START,
+            &[alert(&bob, 1, AlertLevel::Medium), canceled.clone()],
+        )
+        .unwrap();
+    world
+        .apply(START + 1, &[cancel(&bob, canceled.tx_hash())])
+        .unwrap();
+    world
+        .apply(START + 2, &[alert(&bob, 3, AlertLevel::High)])
+        .unwrap();
+    assert_eq!(
+        world.slots(bob.address).list(ActionTag::Alert),
+        &[DelayedSlot::Canceled {
+            requested_at: time(START)
+        }]
+    );
+}
+
+#[test]
+fn a_canceled_lowering_slot_is_taken_for_the_delay_of_the_current_level() {
+    let alice = plain(1);
+    let mut world = World::new();
+    world.declare(&alice);
+    let lowering = alert(&alice, 2, AlertLevel::Low);
+    world
+        .apply(
+            START,
+            &[alert(&alice, 1, AlertLevel::High), lowering.clone()],
+        )
+        .unwrap();
+    world
+        .apply(START + 1, &[cancel(&alice, lowering.tx_hash())])
+        .unwrap();
+    // At level 3 the slot is taken for 7 days from the request, and free at that second.
+    let again = alert(&alice, 3, AlertLevel::Low);
+    assert_eq!(
+        world.failure(START + 168 * HOUR - 1, &again),
+        TxFailure::Slot(TakeSlotError::NoFreeSlot)
+    );
+    world
+        .apply(START + 168 * HOUR, core::slice::from_ref(&again))
+        .unwrap();
+    assert_eq!(
+        world.slots(alice.address).list(ActionTag::Alert),
+        &[DelayedSlot::Waiting {
+            requested_at: time(START + 168 * HOUR),
+            request_hash: again.tx_hash()
+        }]
+    );
+}
+
+#[test]
+fn a_follower_waits_from_its_guardians_raise_on() {
+    let recipient = fresh(0x51);
+    let guardian = plain(8);
+    let follower = account(3, 0, vec![guardian.address], None);
+    let mut world = World::new();
+    world.declare(&guardian);
+    world.declare(&follower);
+    let before = transfer(&follower, 1, &[(recipient, 5)]);
+    let after = transfer(&follower, 2, &[(recipient, 7)]);
+    world
+        .apply(
+            START,
+            &[
+                before.clone(),
+                alert(&guardian, 1, AlertLevel::Low),
+                after.clone(),
+            ],
+        )
+        .unwrap();
+    // The one before the raise was paid, and the one after waits 24 hours.
+    assert_eq!(world.balance(recipient), 5);
+    assert!(world.delayed_action(after.tx_hash()).is_some());
+    assert_eq!(
+        world.failure(START + 24 * HOUR - 1, &release(after.tx_hash())),
+        TxFailure::NotDue {
+            release_point: Some(START + 24 * HOUR)
+        }
+    );
+}
+
+#[test]
+fn the_gas_of_an_alert_is_the_same_with_no_followers_and_with_many() {
+    let guardian = plain(8);
+    let followers: Vec<TestAccount> = (1..=3)
+        .map(|seed| account(seed, 100, vec![guardian.address], None))
+        .collect();
+    let mut gas = Vec::new();
+    for num_followers in [0, 3] {
+        let mut world = World::new();
+        world.declare(&guardian);
+        for follower in &followers[..num_followers] {
+            world.declare(follower);
+        }
+        let applied = world
+            .apply(START, &[alert(&guardian, 1, AlertLevel::High)])
+            .unwrap();
+        gas.push(applied.gas.clone());
+        // It writes the guardian's record and the producer's, and no follower's row.
+        let undo = world
+            .storage
+            .block_undo(applied.header.hash())
+            .expect("the block was applied");
+        let mut keys: Vec<_> = undo.rows_before.iter().map(StateRow::key).collect();
+        keys.sort();
+        let mut expected = vec![
+            StateRow::Account(guardian.address, AccountRecord::default()).key(),
+            StateRow::Account(PRODUCER, AccountRecord::default()).key(),
+        ];
+        expected.sort();
+        assert_eq!(keys, expected);
+    }
+    assert_eq!(gas[0], gas[1]);
+    assert_eq!(gas[0], vec![table_gas(1, ALERT_BODY_BYTES, 0)]);
+}
+
+#[test]
+fn the_release_of_a_lowering_frees_what_the_alert_held() {
+    let recipient = fresh(0x51);
+    let guardian = plain(8);
+    let follower = account(3, 0, vec![guardian.address], None);
+    let mut world = World::new();
+    world.declare(&guardian);
+    world.declare(&follower);
+    // The guardian is at level 3, and lowers to none: 7 days.
+    let lowering = alert(&guardian, 2, AlertLevel::None);
+    world
+        .apply(
+            START,
+            &[alert(&guardian, 1, AlertLevel::High), lowering.clone()],
+        )
+        .unwrap();
+    // Six days later the follower's transfer waits too, 7 days from then at level 3.
+    let held = transfer(&follower, 1, &[(recipient, 5)]);
+    world
+        .apply(START + 144 * HOUR, core::slice::from_ref(&held))
+        .unwrap();
+    // On the seventh day the transfer is not due, until the lowering is released before it
+    // in the same block: the follower has no delay of its own.
+    let day_seven = START + 168 * HOUR;
+    assert_eq!(
+        world.failure(day_seven, &release(held.tx_hash())),
+        TxFailure::NotDue {
+            release_point: Some(START + 312 * HOUR)
+        }
+    );
+    world
+        .apply(
+            day_seven,
+            &[release(lowering.tx_hash()), release(held.tx_hash())],
+        )
+        .unwrap();
+    assert_eq!(world.record(guardian.address).alert_level, AlertLevel::None);
+    assert_eq!(world.balance(recipient), 5);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Generated blocks, against a second implementation of the rules.
 //
 // `Model` is the rules built so far written a second time, from the tables of the design: plain
@@ -2142,8 +3072,10 @@ mod model {
 
     /// The alert delays of [`params`], by level number.
     const ALERT_DELAYS: [u128; 4] = [0, 86_400, 172_800, 604_800];
-    /// The transfer slots of an account under [`params`].
-    const MAX_SLOTS: usize = 2;
+    /// The slots of an account under [`params`]: two for transfers, four for definition
+    /// changes, one for an alert lowering.
+    const MAX_TRANSFER_SLOTS: usize = 2;
+    const MAX_CHANGE_SLOTS: usize = 4;
     /// The shortest delay under [`params`].
     const MIN_DELAY: u64 = 60;
     /// The gas costs, as the gas table has them.
@@ -2153,18 +3085,40 @@ mod model {
     const NEW_RECORD: u64 = 20_000;
     const DELAYED_ROW: u64 = 20_000;
     const DEFINITION_BYTE: u64 = 64;
+    /// The bytes of an execute's body, and of a cancel's.
+    const EXECUTE_BYTES: u64 = 41;
+    const CANCEL_BYTES: u64 = 74;
 
-    /// A transfer that waits.
+    /// What a delayed action does when it is released.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Effect {
+        Transfers(Vec<(Address, u128)>),
+        Change(DefinitionChange),
+        /// A lowering to this level number.
+        Lowering(u8),
+    }
+
+    /// An action that waits.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Waiting {
         pub account: Address,
         pub co_signed: bool,
         pub price: u128,
         pub priority: u128,
-        pub transfers: Vec<(Address, u128)>,
+        pub effect: Effect,
     }
 
-    /// One transfer slot of an account.
+    impl Waiting {
+        /// The coins the action holds.
+        pub fn held(&self) -> u128 {
+            match &self.effect {
+                Effect::Transfers(transfers) => transfers.iter().map(|(_, amount)| amount).sum(),
+                Effect::Change(_) | Effect::Lowering(_) => 0,
+            }
+        }
+    }
+
+    /// One slot of an account.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Slot {
         Empty,
@@ -2174,6 +3128,12 @@ mod model {
         Canceled(u64),
     }
 
+    /// The three lists of slots of an account: transfers, definition changes, and the lowering.
+    pub type Lists = [Vec<Slot>; 3];
+    pub const TRANSFERS: usize = 0;
+    pub const CHANGES: usize = 1;
+    pub const LOWERING: usize = 2;
+
     /// The whole state, as plain maps. An address that is in no map has nothing.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Model {
@@ -2181,7 +3141,7 @@ mod model {
         pub accounts: BTreeMap<Address, (u128, u64, u8)>,
         pub definitions: BTreeMap<Address, AccountDefinition>,
         pub waiting: BTreeMap<TxHash, Waiting>,
-        pub slots: BTreeMap<Address, Vec<Slot>>,
+        pub slots: BTreeMap<Address, Lists>,
         /// The most gas one transaction may have.
         pub gas_max: u64,
     }
@@ -2189,6 +3149,10 @@ mod model {
     impl Model {
         pub fn account(&self, address: Address) -> (u128, u64, u8) {
             self.accounts.get(&address).copied().unwrap_or((0, 0, 0))
+        }
+
+        fn set_account(&mut self, address: Address, account: (u128, u64, u8)) {
+            self.accounts.insert(address, account);
         }
 
         fn has_record(&self, address: Address) -> bool {
@@ -2271,10 +3235,95 @@ mod model {
         fn pay(&mut self, transfers: &[(Address, u128)]) -> Option<()> {
             for (recipient, amount) in transfers {
                 let (balance, nonce, level) = self.account(*recipient);
-                self.accounts
-                    .insert(*recipient, (balance.checked_add(*amount)?, nonce, level));
+                self.set_account(*recipient, (balance.checked_add(*amount)?, nonce, level));
             }
             Some(())
+        }
+
+        /// Takes the leftmost slot of the list `list` of `address`, of at most `limit` slots,
+        /// that is empty or whose canceled request is `canceled_wait` old at `now`.
+        fn take_slot(
+            &mut self,
+            address: Address,
+            list: usize,
+            limit: usize,
+            now: u64,
+            canceled_wait: u128,
+            request_hash: TxHash,
+        ) -> Option<()> {
+            if now == 0 {
+                return None;
+            }
+            let slots = &mut self.slots.entry(address).or_default()[list];
+            let free = slots.iter().take(limit).position(|slot| match slot {
+                Slot::Empty => true,
+                Slot::Canceled(at) => u128::from(now) >= u128::from(*at) + canceled_wait,
+                Slot::Waiting(..) => false,
+            });
+            let taken = Slot::Waiting(now, request_hash);
+            match free {
+                Some(position) => slots[position] = taken,
+                None if slots.len() < limit => slots.push(taken),
+                None => return None,
+            }
+            Some(())
+        }
+
+        /// Where the request `request_hash` waits: its account's list and the position in it.
+        fn slot_of(&self, address: Address, request_hash: TxHash) -> Option<(usize, usize)> {
+            let lists = self.slots.get(&address)?;
+            (0..3).find_map(|list| {
+                lists[list]
+                    .iter()
+                    .position(
+                        |slot| matches!(slot, Slot::Waiting(_, hash) if *hash == request_hash),
+                    )
+                    .map(|position| (list, position))
+            })
+        }
+
+        /// Empties a slot, and the list loses the empty slots it then ends in.
+        fn empty_slot(&mut self, address: Address, list: usize, position: usize) {
+            let lists = self.slots.get_mut(&address).expect("the slot is there");
+            lists[list][position] = Slot::Empty;
+            while lists[list].last() == Some(&Slot::Empty) {
+                lists[list].pop();
+            }
+            if lists.iter().all(Vec::is_empty) {
+                self.slots.remove(&address);
+            }
+        }
+
+        /// Every delayed action of `address` is dropped and every slot freed. Returns the coins
+        /// they held. Found by the account the actions name, not by its slots.
+        fn drop_all(&mut self, address: Address) -> u128 {
+            let dropped: Vec<TxHash> = self
+                .waiting
+                .iter()
+                .filter(|(_, waiting)| waiting.account == address)
+                .map(|(request_hash, _)| *request_hash)
+                .collect();
+            let mut held = 0;
+            for request_hash in dropped {
+                held += self.waiting.remove(&request_hash).expect("listed").held();
+            }
+            self.slots.remove(&address);
+            held
+        }
+
+        /// The definition `change` gives `address` with `definition`, if it is one this
+        /// network allows that changes something and does not name the account its own
+        /// custodian.
+        fn changed(
+            definition: &AccountDefinition,
+            change: &DefinitionChange,
+            address: Address,
+        ) -> Option<AccountDefinition> {
+            let changed = definition.with_change(change).ok()?;
+            let delay = changed.delay_seconds();
+            let allowed = delay == 0 || delay >= MIN_DELAY;
+            (allowed && changed != *definition && changed.custody_guardian() != Some(address))
+                .then_some(changed)
         }
 
         /// Applies `tx` in a block stamped `now` at `base_price`. `Some` with its gas and the
@@ -2308,6 +3357,7 @@ mod model {
             }
         }
 
+        #[expect(clippy::too_many_lines)]
         fn act(
             &mut self,
             now: u64,
@@ -2315,18 +3365,15 @@ mod model {
             body: &ActionBody,
             tx: &Tx,
         ) -> Option<(u64, u128)> {
-            let Action::Transfers(list) = &body.action else {
-                return None;
-            };
             if body.network != NETWORK || (body.nonce.0 == 0) != body.declaration.is_some() {
                 return None;
             }
-            let transfers: Vec<(Address, u128)> = list
-                .as_slice()
-                .iter()
-                .map(|transfer| (transfer.recipient, *transfer.amount))
-                .collect();
-            if transfers.iter().any(|(_, amount)| *amount == 0) {
+            if let Action::Transfers(list) = &body.action
+                && list.as_slice().iter().any(|transfer| *transfer.amount == 0)
+            {
+                return None;
+            }
+            if matches!(body.action, Action::Alert(_)) && body.signed_with_custodian {
                 return None;
             }
             let (balance, nonce, level) = self.account(body.sender);
@@ -2353,61 +3400,119 @@ mod model {
             } else {
                 account_delay
             };
-            let total = transfers
-                .iter()
-                .try_fold(0u128, |sum, (_, amount)| sum.checked_add(*amount))?;
+            let waits = own_delay.max(alert_delay) > 0;
             let every_transaction = num_signatures * SIGNATURE
                 + body.encode().len() as u64 * BODY_BYTE
                 + BALANCE_CHANGE
                 + num_declared_bytes * DEFINITION_BYTE;
             let next_nonce = nonce.checked_add(1)?;
             let (price, priority) = (*body.price, *body.priority);
-
-            if own_delay.max(alert_delay) == 0 {
-                let gas = every_transaction
-                    + transfers.len() as u64 * BALANCE_CHANGE
-                    + self.num_new_records(&transfers) * NEW_RECORD;
-                let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
-                let left = balance.checked_sub(total.checked_add(fee)?)?;
-                self.accounts.insert(body.sender, (left, next_nonce, level));
-                self.pay(&transfers)?;
-                return Some((gas, to_producer));
-            }
-
-            // It waits, in the leftmost slot that is empty or whose canceled request is old
-            // enough: as old as the wait of a request of the account's keys alone.
-            if now == 0 {
-                return None;
-            }
             let request_hash = body.action_hash();
-            let canceled_wait = account_delay.max(alert_delay);
-            let slots = self.slots.entry(body.sender).or_default();
-            let free = slots.iter().take(MAX_SLOTS).position(|slot| match slot {
-                Slot::Empty => true,
-                Slot::Canceled(at) => u128::from(now) >= u128::from(*at) + canceled_wait,
-                Slot::Waiting(..) => false,
-            });
-            let taken = Slot::Waiting(now, request_hash);
-            match free {
-                Some(position) => slots[position] = taken,
-                None if slots.len() < MAX_SLOTS => slots.push(taken),
-                None => return None,
+            let request = |effect| Waiting {
+                account: body.sender,
+                co_signed: body.signed_with_custodian,
+                price,
+                priority,
+                effect,
+            };
+
+            match &body.action {
+                Action::Transfers(list) => {
+                    let transfers: Vec<(Address, u128)> = list
+                        .as_slice()
+                        .iter()
+                        .map(|transfer| (transfer.recipient, *transfer.amount))
+                        .collect();
+                    let total = transfers
+                        .iter()
+                        .try_fold(0u128, |sum, (_, amount)| sum.checked_add(*amount))?;
+                    if !waits {
+                        let gas = every_transaction
+                            + transfers.len() as u64 * BALANCE_CHANGE
+                            + self.num_new_records(&transfers) * NEW_RECORD;
+                        let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                        let left = balance.checked_sub(total.checked_add(fee)?)?;
+                        self.set_account(body.sender, (left, next_nonce, level));
+                        self.pay(&transfers)?;
+                        return Some((gas, to_producer));
+                    }
+                    let canceled_wait = account_delay.max(alert_delay);
+                    self.take_slot(
+                        body.sender,
+                        TRANSFERS,
+                        MAX_TRANSFER_SLOTS,
+                        now,
+                        canceled_wait,
+                        request_hash,
+                    )?;
+                    let gas = every_transaction + DELAYED_ROW;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    let left = balance.checked_sub(total.checked_add(fee)?)?;
+                    self.set_account(body.sender, (left, next_nonce, level));
+                    self.waiting
+                        .insert(request_hash, request(Effect::Transfers(transfers)));
+                    Some((gas, to_producer))
+                }
+                Action::ChangeDefinition(change) => {
+                    let changed = Self::changed(&definition, change, body.sender)?;
+                    if !waits {
+                        let gas =
+                            every_transaction + changed.encode().len() as u64 * DEFINITION_BYTE;
+                        let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                        let returned = self.drop_all(body.sender);
+                        let left = balance.checked_add(returned)?.checked_sub(fee)?;
+                        self.set_account(body.sender, (left, next_nonce, level));
+                        self.definitions.insert(body.sender, changed);
+                        return Some((gas, to_producer));
+                    }
+                    let canceled_wait = account_delay.max(alert_delay);
+                    self.take_slot(
+                        body.sender,
+                        CHANGES,
+                        MAX_CHANGE_SLOTS,
+                        now,
+                        canceled_wait,
+                        request_hash,
+                    )?;
+                    let gas = every_transaction + DELAYED_ROW;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    let left = balance.checked_sub(fee)?;
+                    self.set_account(body.sender, (left, next_nonce, level));
+                    self.waiting
+                        .insert(request_hash, request(Effect::Change(change.clone())));
+                    Some((gas, to_producer))
+                }
+                Action::Alert(new_level) => {
+                    let new_level = new_level.number();
+                    if new_level == level {
+                        return None;
+                    }
+                    if new_level > level {
+                        let gas = every_transaction;
+                        let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                        let left = balance.checked_sub(fee)?;
+                        // A raise drops the lowering that waits, and not a canceled one.
+                        if let Some(lists) = self.slots.get(&body.sender)
+                            && let Some(Slot::Waiting(_, lowering)) = lists[LOWERING].first()
+                        {
+                            let lowering = *lowering;
+                            self.waiting.remove(&lowering)?;
+                            self.empty_slot(body.sender, LOWERING, 0);
+                        }
+                        self.set_account(body.sender, (left, next_nonce, new_level));
+                        return Some((gas, to_producer));
+                    }
+                    let lowering_wait = ALERT_DELAYS[usize::from(level)];
+                    self.take_slot(body.sender, LOWERING, 1, now, lowering_wait, request_hash)?;
+                    let gas = every_transaction + DELAYED_ROW;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    let left = balance.checked_sub(fee)?;
+                    self.set_account(body.sender, (left, next_nonce, level));
+                    self.waiting
+                        .insert(request_hash, request(Effect::Lowering(new_level)));
+                    Some((gas, to_producer))
+                }
             }
-            let gas = every_transaction + DELAYED_ROW;
-            let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
-            let left = balance.checked_sub(total.checked_add(fee)?)?;
-            self.accounts.insert(body.sender, (left, next_nonce, level));
-            self.waiting.insert(
-                request_hash,
-                Waiting {
-                    account: body.sender,
-                    co_signed: body.signed_with_custodian,
-                    price,
-                    priority,
-                    transfers,
-                },
-            );
-            Some((gas, to_producer))
         }
 
         fn cancel(
@@ -2426,21 +3531,17 @@ mod model {
             }
             let num_signatures =
                 self.num_signatures(&definition, body.signed_with_custodian, tx)?;
-            let gas = num_signatures * SIGNATURE + 74 * BODY_BYTE + BALANCE_CHANGE;
+            let gas = num_signatures * SIGNATURE + CANCEL_BYTES * BODY_BYTE + BALANCE_CHANGE;
             let (fee, to_producer) = self.fee(gas, *body.price, *body.priority, base_price)?;
-            let returned: u128 = waiting.transfers.iter().map(|(_, amount)| *amount).sum();
             let (balance, nonce, level) = self.account(waiting.account);
-            let left = balance.checked_add(returned)?.checked_sub(fee)?;
-            self.accounts.insert(waiting.account, (left, nonce, level));
-            let slot = self
-                .slots
-                .get_mut(&waiting.account)?
-                .iter_mut()
-                .find(|slot| matches!(slot, Slot::Waiting(_, hash) if *hash == body.pending))?;
-            let Slot::Waiting(requested_at, _) = *slot else {
+            let left = balance.checked_add(waiting.held())?.checked_sub(fee)?;
+            self.set_account(waiting.account, (left, nonce, level));
+            let (list, position) = self.slot_of(waiting.account, body.pending)?;
+            let Slot::Waiting(requested_at, _) = self.slots[&waiting.account][list][position]
+            else {
                 return None;
             };
-            *slot = Slot::Canceled(requested_at);
+            self.slots.get_mut(&waiting.account)?[list][position] = Slot::Canceled(requested_at);
             self.waiting.remove(&body.pending);
             Some((gas, to_producer))
         }
@@ -2457,46 +3558,66 @@ mod model {
             }
             let waiting = self.waiting.get(&pending)?.clone();
             let definition = self.definitions.get(&waiting.account)?.clone();
-            let own_delay = if waiting.co_signed {
-                0
-            } else {
-                u128::from(definition.delay_seconds())
+            let (balance, nonce, level) = self.account(waiting.account);
+            let wait = match waiting.effect {
+                Effect::Lowering(_) => ALERT_DELAYS[usize::from(level)],
+                Effect::Transfers(_) | Effect::Change(_) => {
+                    let own_delay = if waiting.co_signed {
+                        0
+                    } else {
+                        u128::from(definition.delay_seconds())
+                    };
+                    own_delay.max(self.alert_delay(&definition))
+                }
             };
-            let wait = own_delay.max(self.alert_delay(&definition));
-            let position = self
-                .slots
-                .get(&waiting.account)?
-                .iter()
-                .position(|slot| matches!(slot, Slot::Waiting(_, hash) if *hash == pending))?;
-            let Slot::Waiting(requested_at, _) = self.slots[&waiting.account][position] else {
+            let (list, position) = self.slot_of(waiting.account, pending)?;
+            let Slot::Waiting(requested_at, _) = self.slots[&waiting.account][list][position]
+            else {
                 return None;
             };
             if u128::from(now) < u128::from(requested_at) + wait {
                 return None;
             }
-            let gas = 41 * BODY_BYTE
-                + BALANCE_CHANGE
-                + waiting.transfers.len() as u64 * BALANCE_CHANGE
-                + self.num_new_records(&waiting.transfers) * NEW_RECORD;
-            let (fee, to_producer) = self.fee(gas, waiting.price, waiting.priority, base_price)?;
-            let (balance, nonce, level) = self.account(waiting.account);
-            self.accounts
-                .insert(waiting.account, (balance.checked_sub(fee)?, nonce, level));
-            self.pay(&waiting.transfers)?;
-            let slots = self.slots.get_mut(&waiting.account)?;
-            slots[position] = Slot::Empty;
-            while slots.last() == Some(&Slot::Empty) {
-                slots.pop();
+            let every_release = EXECUTE_BYTES * BODY_BYTE + BALANCE_CHANGE;
+            let (price, priority) = (waiting.price, waiting.priority);
+            match &waiting.effect {
+                Effect::Transfers(transfers) => {
+                    let gas = every_release
+                        + transfers.len() as u64 * BALANCE_CHANGE
+                        + self.num_new_records(transfers) * NEW_RECORD;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    self.set_account(waiting.account, (balance.checked_sub(fee)?, nonce, level));
+                    self.pay(transfers)?;
+                    self.empty_slot(waiting.account, list, position);
+                    self.waiting.remove(&pending);
+                    Some((gas, to_producer))
+                }
+                Effect::Change(change) => {
+                    let changed = definition.with_change(change).ok()?;
+                    let gas = every_release + changed.encode().len() as u64 * DEFINITION_BYTE;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    let returned = self.drop_all(waiting.account);
+                    let left = balance.checked_add(returned)?.checked_sub(fee)?;
+                    self.set_account(waiting.account, (left, nonce, level));
+                    self.definitions.insert(waiting.account, changed);
+                    Some((gas, to_producer))
+                }
+                Effect::Lowering(new_level) => {
+                    let gas = every_release;
+                    let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
+                    let left = balance.checked_sub(fee)?;
+                    self.set_account(waiting.account, (left, nonce, *new_level));
+                    self.empty_slot(waiting.account, list, position);
+                    self.waiting.remove(&pending);
+                    Some((gas, to_producer))
+                }
             }
-            self.waiting.remove(&pending);
-            Some((gas, to_producer))
         }
 
         /// What the block's producer gets after its transactions.
         pub fn pay_producer(&mut self, income: u128) {
             let (balance, nonce, level) = self.account(PRODUCER);
-            self.accounts
-                .insert(PRODUCER, (balance + income, nonce, level));
+            self.set_account(PRODUCER, (balance + income, nonce, level));
         }
     }
 }
@@ -2509,10 +3630,10 @@ mod generated {
     use proptest::strategy::ValueTree;
     use proptest::test_runner::{TestCaseError, TestRunner};
 
-    use super::model::{Model, Slot};
+    use super::model::{CHANGES, Effect, LOWERING, Model, Slot, TRANSFERS};
     use super::*;
 
-    /// The accounts of a generated run: one of each shape the rules built so far tell apart.
+    /// The accounts of a generated run: one of each shape the rules tell apart.
     struct Cast {
         accounts: Vec<TestAccount>,
         guardian: Address,
@@ -2521,9 +3642,14 @@ mod generated {
         recipients: Vec<Address>,
     }
 
+    /// The position of the guardian in [`Cast::accounts`].
+    const GUARDIAN: usize = 5;
+
     fn cast() -> Cast {
         let guardian = plain(20);
-        let custodian = plain(21);
+        // Two of its three keys sign for it: so that what the custodian co-signs is checked,
+        // and paid for, under its own threshold and not the account's.
+        let custodian = two_of_three_custodian();
         let accounts = vec![
             // No delay, no guardian.
             plain(1),
@@ -2537,6 +3663,18 @@ mod generated {
             account(5, 0, vec![], Some(custodian.address)),
             guardian.clone(),
             custodian.clone(),
+            // A delay and a custody guardian, and no AI guardian: what it co-signs takes effect
+            // at once, while what its keys alone send waits.
+            account(6, 100, vec![], Some(custodian.address)),
+            // A delay longer than level 1's alert, an AI guardian and a custody guardian: what
+            // it co-signs under the alert waits the alert's delay alone, and a slot its cancel
+            // left is still free only after the longer delay, the account's.
+            account(
+                7,
+                48 * HOUR,
+                vec![guardian.address],
+                Some(custodian.address),
+            ),
         ];
         let mut recipients: Vec<Address> = accounts.iter().map(|account| account.address).collect();
         recipients.extend([fresh(0x51), fresh(0x52), fresh(0x53)]);
@@ -2548,19 +3686,30 @@ mod generated {
         }
     }
 
-    /// The senders a transfer is drawn from, each as often as it appears: the accounts with a
+    /// The senders an action is drawn from, each as often as it appears: the accounts with a
     /// delay or a guardian more often, so that their slots fill.
-    const SENDERS: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 3, 4, 5];
+    const SENDERS: [usize; 18] = [0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 6, 7, 7, 7, 7, 8, 8, 8];
+    /// The senders of a definition change: the accounts with a custody guardian most often,
+    /// whose co-signed changes take effect at once and drop what waits.
+    const CHANGE_SENDERS: [usize; 9] = [0, 1, 3, 4, 6, 7, 7, 7, 8];
+    /// The senders of an alert: the guardian most often, since its level is what others wait
+    /// on.
+    const ALERT_SENDERS: [usize; 6] = [GUARDIAN, GUARDIAN, GUARDIAN, GUARDIAN, 0, 3];
 
     /// Who is said to have signed, where the body says who should.
     #[derive(Clone, Copy, Debug)]
     enum Signing {
-        /// The keys the body calls for.
-        AsTheBodySays,
+        /// The keys the state asks for: those of the sender's definition now, and of its
+        /// custodian's.
+        AsTheStateAsks,
+        /// The key the account was declared with, which a rotation may have replaced.
+        Original,
         /// A key that is nobody's in the owner's place.
         Stranger,
         /// The custodian's signers where the body names none, or none where it names them.
         CustodianMismatch,
+        /// One key fewer than the custodian's threshold, where the custodian signs.
+        CustodianShort,
     }
 
     /// Which request a cancel or a release names.
@@ -2568,10 +3717,32 @@ mod generated {
     enum Target {
         /// One that waits at its point in the run.
         Waiting(Index),
+        /// A definition change that waits, if one does; one that never waited otherwise.
+        WaitingChange(Index),
+        /// An alert lowering that waits, if one does; one that never waited otherwise.
+        WaitingLowering(Index),
         /// Any the run has seen wait, which may be gone.
         Seen(Index),
         /// One that never waited.
         Unknown,
+    }
+
+    /// What a generated definition change asks for.
+    #[derive(Clone, Copy, Debug)]
+    enum ChangeSpec {
+        /// New keys: one or two of a small pool, at a threshold of one.
+        Keys(Index, bool),
+        /// A threshold of two: valid only with two keys.
+        ThresholdTwo,
+        Delay(u64),
+        /// The AI guardians become none, or the run's guardian.
+        Guardians(bool),
+        /// The custody guardian is cleared, or set to the run's custodian.
+        Custodian(bool),
+        /// The account becomes its own custody guardian.
+        CustodianSelf,
+        /// The empty change.
+        Nothing,
     }
 
     /// A transaction to build against the state of its point in the run.
@@ -2583,10 +3754,21 @@ mod generated {
             nonce_offset: u64,
             recipients: Vec<(Index, u128)>,
             /// Whether the body says it is signed with the custodian, where the sender has one;
-            /// a sender with none is said to be so far more rarely.
+            /// a sender with none is said to be so only when its signers are mismatched too.
             co_signed: bool,
             price: u128,
             priority: u128,
+            signing: Signing,
+        },
+        Change {
+            sender: Index,
+            change: ChangeSpec,
+            co_signed: bool,
+            signing: Signing,
+        },
+        Alert {
+            sender: Index,
+            level: AlertLevel,
             signing: Signing,
         },
         Cancel {
@@ -2602,15 +3784,19 @@ mod generated {
 
     fn any_signing() -> impl Strategy<Value = Signing> {
         prop_oneof![
-            16 => Just(Signing::AsTheBodySays),
+            24 => Just(Signing::AsTheStateAsks),
+            2 => Just(Signing::Original),
             1 => Just(Signing::Stranger),
             1 => Just(Signing::CustodianMismatch),
+            1 => Just(Signing::CustodianShort),
         ]
     }
 
     fn any_target() -> impl Strategy<Value = Target> {
         prop_oneof![
-            16 => any::<Index>().prop_map(Target::Waiting),
+            12 => any::<Index>().prop_map(Target::Waiting),
+            3 => any::<Index>().prop_map(Target::WaitingChange),
+            3 => any::<Index>().prop_map(Target::WaitingLowering),
             2 => any::<Index>().prop_map(Target::Seen),
             1 => Just(Target::Unknown),
         ]
@@ -2622,6 +3808,19 @@ mod generated {
             1 => Just(0u128),
             1 => Just(FUNDS),
             1 => Just(u128::MAX),
+        ]
+    }
+
+    fn any_change_spec() -> impl Strategy<Value = ChangeSpec> {
+        prop_oneof![
+            4 => (any::<Index>(), any::<bool>()).prop_map(|(keys, two)| ChangeSpec::Keys(keys, two)),
+            1 => Just(ChangeSpec::ThresholdTwo),
+            4 => prop::sample::select(vec![0u64, 1, 60, 100, 200, MAX_DELAY_SECONDS + 1])
+                .prop_map(ChangeSpec::Delay),
+            2 => any::<bool>().prop_map(ChangeSpec::Guardians),
+            2 => any::<bool>().prop_map(ChangeSpec::Custodian),
+            1 => Just(ChangeSpec::CustodianSelf),
+            1 => Just(ChangeSpec::Nothing),
         ]
     }
 
@@ -2648,6 +3847,28 @@ mod generated {
                     }
                 },
             );
+        let change = (
+            any::<Index>(),
+            any_change_spec(),
+            prop::bool::weighted(0.7),
+            any_signing(),
+        )
+            .prop_map(|(sender, change, co_signed, signing)| TxSpec::Change {
+                sender,
+                change,
+                co_signed,
+                signing,
+            });
+        let alert = (
+            any::<Index>(),
+            prop::sample::select(AlertLevel::ALL.to_vec()),
+            any_signing(),
+        )
+            .prop_map(|(sender, level, signing)| TxSpec::Alert {
+                sender,
+                level,
+                signing,
+            });
         let cancel = (any_target(), prop::bool::weighted(0.1), any_signing()).prop_map(
             |(target, other_form, signing)| TxSpec::Cancel {
                 target,
@@ -2656,16 +3877,13 @@ mod generated {
             },
         );
         let release = any_target().prop_map(|target| TxSpec::Release { target });
-        prop_oneof![6 => transfer, 2 => cancel, 3 => release]
+        prop_oneof![6 => transfer, 2 => change, 2 => alert, 2 => cancel, 3 => release]
     }
 
-    /// One block of a run: the guardian's alert level from it on, how long after the block
-    /// before it, its base price, and its transactions.
+    /// One block of a run: how long after the block before it, its base price, and its
+    /// transactions.
     #[derive(Clone, Debug)]
     struct BlockSpec {
-        /// The level the guardian is set to before the block, as an alert would set it: none
-        /// is built yet. `None` leaves it as it is.
-        guardian_level: Option<AlertLevel>,
         seconds_after: u64,
         base_price: u64,
         txs: Vec<TxSpec>,
@@ -2673,10 +3891,6 @@ mod generated {
 
     fn any_block_spec() -> impl Strategy<Value = BlockSpec> {
         (
-            prop_oneof![
-                4 => Just(None),
-                1 => prop::sample::select(AlertLevel::ALL.to_vec()).prop_map(Some),
-            ],
             // Around the delays of the cast and of the alert levels.
             prop::sample::select(vec![
                 0u64,
@@ -2689,51 +3903,177 @@ mod generated {
                 200,
                 24 * HOUR - 1,
                 24 * HOUR,
+                24 * HOUR,
+                48 * HOUR,
                 48 * HOUR,
                 168 * HOUR,
+                168 * HOUR,
+                192 * HOUR,
+                192 * HOUR,
             ]),
             1u64..4,
             prop::collection::vec(any_tx_spec(), 1..7),
         )
-            .prop_map(
-                |(guardian_level, seconds_after, base_price, txs)| BlockSpec {
-                    guardian_level,
-                    seconds_after,
-                    base_price,
-                    txs,
-                },
-            )
+            .prop_map(|(seconds_after, base_price, txs)| BlockSpec {
+                seconds_after,
+                base_price,
+                txs,
+            })
     }
 
     /// The inputs of one run: the guardian's level at the start, which accounts have sent
     /// their first action already, and the blocks.
     type RunInputs = (AlertLevel, Vec<bool>, Vec<BlockSpec>);
 
+    /// The position of the custodian in [`Cast::accounts`].
+    const CUSTODIAN: usize = 6;
+
     fn any_run_inputs() -> impl Strategy<Value = RunInputs> {
         (
             prop::sample::select(AlertLevel::ALL.to_vec()),
-            prop::collection::vec(prop::bool::weighted(0.7), 7),
+            prop::collection::vec(prop::bool::weighted(0.7), 9),
+            // The custodian has a definition in most runs: without one nobody co-signs.
+            prop::bool::weighted(0.9),
             prop::collection::vec(any_block_spec(), 1..12),
         )
+            .prop_map(
+                |(guardian_level, mut declared, custodian_declared, blocks)| {
+                    declared[CUSTODIAN] = custodian_declared;
+                    (guardian_level, declared, blocks)
+                },
+            )
+    }
+
+    /// The keys a definition asks to sign: the first of them, as many as its threshold.
+    fn keys_of(definition: &AccountDefinition) -> Vec<KeyHash> {
+        definition.key_hashes()[..usize::from(definition.threshold())].to_vec()
+    }
+
+    /// The definition of `account` at the point of `model`: the one in the state, or the one
+    /// it declares in its first action.
+    fn definition_now(model: &Model, account: &TestAccount) -> AccountDefinition {
+        model
+            .definitions
+            .get(&account.address)
+            .cloned()
+            .unwrap_or_else(|| account.definition().clone())
+    }
+
+    /// `tx`, signed for `owner` and its custodian as `signing` says, where the body says it is
+    /// signed with the custodian exactly when `co_signed`.
+    fn sign(
+        cast: &Cast,
+        model: &Model,
+        owner: &TestAccount,
+        co_signed: bool,
+        signing: Signing,
+        tx: Tx,
+    ) -> Tx {
+        let definition = definition_now(model, owner);
+        let owner_keys = match signing {
+            Signing::AsTheStateAsks | Signing::CustodianMismatch | Signing::CustodianShort => {
+                keys_of(&definition)
+            }
+            Signing::Original => vec![owner.key_hash],
+            Signing::Stranger => vec![key_hash(0x99)],
+        };
+        let mut custodian_keys = keys_of(&definition_now(model, &cast.custodian));
+        if matches!(signing, Signing::CustodianShort) {
+            custodian_keys.remove(0);
+        }
+        let custodian_signs = co_signed != matches!(signing, Signing::CustodianMismatch);
+        let tx = tx.with_owner_signers(&owner_keys);
+        if custodian_signs {
+            tx.with_custodian_signers(&custodian_keys)
+        } else {
+            tx.with_custodian_signers(&[])
+        }
+    }
+
+    /// The definition change of `spec` for `sender`.
+    fn change_of(cast: &Cast, sender: &TestAccount, spec: ChangeSpec) -> DefinitionChange {
+        // A small pool of keys, so that rotations come back to keys used before.
+        const KEY_POOL: [u8; 4] = [30, 31, 32, 33];
+        match spec {
+            ChangeSpec::Keys(first, two) => {
+                let first = KEY_POOL[first.index(KEY_POOL.len())];
+                let mut keys = vec![key_hash(first)];
+                if two {
+                    keys.push(key_hash(if first == 33 { 30 } else { first + 1 }));
+                }
+                DefinitionChange {
+                    threshold: Some(1),
+                    ..key_change(&keys)
+                }
+            }
+            ChangeSpec::ThresholdTwo => DefinitionChange {
+                threshold: Some(2),
+                ..DefinitionChange::default()
+            },
+            ChangeSpec::Delay(delay_seconds) => delay_change(delay_seconds),
+            ChangeSpec::Guardians(some) => DefinitionChange {
+                ai_guardians: Some(
+                    ledger_core::BoundedVec::new(if some { vec![cast.guardian] } else { vec![] })
+                        .expect("at most one"),
+                ),
+                ..DefinitionChange::default()
+            },
+            ChangeSpec::Custodian(some) => DefinitionChange {
+                custody_guardian: Some(some.then_some(cast.custodian.address)),
+                ..DefinitionChange::default()
+            },
+            ChangeSpec::CustodianSelf => DefinitionChange {
+                custody_guardian: Some(Some(sender.address)),
+                ..DefinitionChange::default()
+            },
+            ChangeSpec::Nothing => DefinitionChange::default(),
+        }
     }
 
     /// The transaction of `spec` at the point where the state is `model`, where `seen` are the
     /// hashes of every request the run has seen wait.
+    #[expect(clippy::too_many_lines)]
     fn build(cast: &Cast, model: &Model, seen: &[TxHash], spec: &TxSpec) -> Tx {
-        let stranger = key_hash(0x99);
         let unknown = TxHash(Digest([7; 32]));
+        // A request that waits and whose effect `keep` keeps, if one does.
+        let waiting_where = |index: &Index, keep: fn(&Effect) -> bool| {
+            let waiting: Vec<TxHash> = model
+                .waiting
+                .iter()
+                .filter(|(_, waiting)| keep(&waiting.effect))
+                .map(|(request_hash, _)| *request_hash)
+                .collect();
+            if waiting.is_empty() {
+                unknown
+            } else {
+                waiting[index.index(waiting.len())]
+            }
+        };
         let pick = |target: &Target| match target {
-            Target::Waiting(index) => {
-                let waiting: Vec<TxHash> = model.waiting.keys().copied().collect();
-                if waiting.is_empty() {
-                    unknown
-                } else {
-                    waiting[index.index(waiting.len())]
-                }
+            Target::Waiting(index) => waiting_where(index, |_| true),
+            Target::WaitingChange(index) => {
+                waiting_where(index, |effect| matches!(effect, Effect::Change(_)))
+            }
+            Target::WaitingLowering(index) => {
+                waiting_where(index, |effect| matches!(effect, Effect::Lowering(_)))
             }
             Target::Seen(index) if !seen.is_empty() => seen[index.index(seen.len())],
             Target::Seen(_) | Target::Unknown => unknown,
         };
+        // A sender whose definition names no custody guardian is said to be co-signed only
+        // when its signers are mismatched as well, which is rare.
+        let co_signed_for = |sender: &TestAccount, co_signed: bool, signing: Signing| {
+            let has_custodian = definition_now(model, sender).custody_guardian().is_some();
+            co_signed && (has_custodian || matches!(signing, Signing::CustodianMismatch))
+        };
+        // The body of an action of `sender` at its nonce, with its declaration at nonce 0.
+        let action_body =
+            |sender: &TestAccount, nonce: u64, action: Action, co_signed: bool| ActionBody {
+                signed_with_custodian: co_signed,
+                declaration: (nonce == 0).then(|| sender.declaration.clone()),
+                action,
+                ..transfer_body(sender, nonce, &[])
+            };
         match spec {
             TxSpec::Transfer {
                 sender,
@@ -2758,32 +4098,64 @@ mod generated {
                         )
                     })
                     .collect();
-                // A sender with no custody guardian is said to be signed with one only when
-                // its signers are mismatched as well, which is rare.
-                let has_custodian = sender.definition().custody_guardian().is_some();
-                let co_signed =
-                    *co_signed && (has_custodian || matches!(signing, Signing::CustodianMismatch));
+                let co_signed = co_signed_for(sender, *co_signed, *signing);
                 let body = ActionBody {
                     price: Amount(*price),
                     priority: Amount(*priority),
-                    signed_with_custodian: co_signed,
-                    declaration: (nonce == 0).then(|| sender.declaration.clone()),
-                    ..transfer_body(sender, nonce, &list)
+                    ..action_body(
+                        sender,
+                        nonce,
+                        Action::Transfers(transfers(&list)),
+                        co_signed,
+                    )
                 };
-                let tx = action(sender, body);
-                let custodian_signs = match signing {
-                    Signing::CustodianMismatch => !co_signed,
-                    Signing::AsTheBodySays | Signing::Stranger => co_signed,
-                };
-                let tx = if custodian_signs {
-                    tx.with_custodian_signers(&[cast.custodian.key_hash])
-                } else {
-                    tx
-                };
-                match signing {
-                    Signing::Stranger => tx.with_owner_signers(&[stranger]),
-                    Signing::AsTheBodySays | Signing::CustodianMismatch => tx,
-                }
+                sign(
+                    cast,
+                    model,
+                    sender,
+                    co_signed,
+                    *signing,
+                    action(sender, body),
+                )
+            }
+            TxSpec::Change {
+                sender,
+                change,
+                co_signed,
+                signing,
+            } => {
+                let sender = &cast.accounts[CHANGE_SENDERS[sender.index(CHANGE_SENDERS.len())]];
+                let nonce = model.account(sender.address).1;
+                let co_signed = co_signed_for(sender, *co_signed, *signing);
+                let change = change_of(cast, sender, *change);
+                let body = action_body(sender, nonce, Action::ChangeDefinition(change), co_signed);
+                sign(
+                    cast,
+                    model,
+                    sender,
+                    co_signed,
+                    *signing,
+                    action(sender, body),
+                )
+            }
+            TxSpec::Alert {
+                sender,
+                level,
+                signing,
+            } => {
+                let sender = &cast.accounts[ALERT_SENDERS[sender.index(ALERT_SENDERS.len())]];
+                let nonce = model.account(sender.address).1;
+                let co_signed = matches!(signing, Signing::CustodianMismatch)
+                    && definition_now(model, sender).custody_guardian().is_some();
+                let body = action_body(sender, nonce, Action::Alert(*level), co_signed);
+                sign(
+                    cast,
+                    model,
+                    sender,
+                    co_signed,
+                    *signing,
+                    action(sender, body),
+                )
             }
             TxSpec::Cancel {
                 target,
@@ -2792,7 +4164,7 @@ mod generated {
             } => {
                 let pending = pick(target);
                 let waiting = model.waiting.get(&pending);
-                // Signed by the account of the action it names, where it waits, in that
+                // Signed for the account of the action it names, where it waits, in that
                 // action's form unless the spec says otherwise.
                 let owner = waiting
                     .and_then(|waiting| {
@@ -2808,14 +4180,7 @@ mod generated {
                 } else {
                     cancel(owner, pending)
                 };
-                match signing {
-                    Signing::AsTheBodySays => tx,
-                    Signing::Stranger => tx.with_owner_signers(&[stranger]),
-                    Signing::CustodianMismatch if co_signed => tx.with_custodian_signers(&[]),
-                    Signing::CustodianMismatch => {
-                        tx.with_custodian_signers(&[cast.custodian.key_hash])
-                    }
-                }
+                sign(cast, model, owner, co_signed, *signing, tx)
             }
             TxSpec::Release { target } => release(pick(target)),
         }
@@ -2848,26 +4213,33 @@ mod generated {
         for (address, definition) in &model.definitions {
             rows.push(StateRow::AccountConfig(*address, Some(definition.clone())));
         }
-        for (address, slots) in &model.slots {
+        for (address, lists) in &model.slots {
             rows.push(StateRow::DelayedByAccount(
                 *address,
                 DelayedSlots::new(
-                    slots.iter().map(slot).collect(),
-                    Vec::new(),
-                    DelayedSlot::Empty,
+                    lists[TRANSFERS].iter().map(slot).collect(),
+                    lists[CHANGES].iter().map(slot).collect(),
+                    lists[LOWERING].first().map_or(DelayedSlot::Empty, slot),
                 )
                 .expect("the model keeps the rules of an account's slots"),
             ));
         }
         for (request_hash, waiting) in &model.waiting {
+            let action = match &waiting.effect {
+                Effect::Transfers(list) => Action::Transfers(transfers(list)),
+                Effect::Change(change) => Action::ChangeDefinition(change.clone()),
+                Effect::Lowering(level) => {
+                    Action::Alert(AlertLevel::from_number(*level).expect("a level of the table"))
+                }
+            };
             let delayed_action = DelayedAction::new(
                 waiting.account,
                 waiting.co_signed,
                 Amount(waiting.price),
                 Amount(waiting.priority),
-                Action::Transfers(transfers(&waiting.transfers)),
+                action,
             )
-            .expect("a transfer");
+            .expect("the model never co-signs an alert");
             rows.push(StateRow::DelayedAction(*request_hash, Some(delayed_action)));
         }
         rows.retain(|row| !row.is_absent());
@@ -2911,11 +4283,15 @@ mod generated {
             TxFailure::UnexpectedCustodianSigners => "UnexpectedCustodianSigners",
             TxFailure::NoCustodyGuardian => "NoCustodyGuardian",
             TxFailure::CustodianHasNoDefinition => "CustodianHasNoDefinition",
-            TxFailure::KindNotBuilt => "KindNotBuilt",
+            TxFailure::ChangeInvalid(_) => "ChangeInvalid",
+            TxFailure::ChangesNothing => "ChangesNothing",
+            TxFailure::CustodianIsSelf => "CustodianIsSelf",
+            TxFailure::AlertAtCurrentLevel { .. } => "AlertAtCurrentLevel",
             TxFailure::Slot(_) => "Slot",
             TxFailure::WaitsAtTimeZero => "WaitsAtTimeZero",
             TxFailure::CancelFormMismatch { .. } => "CancelFormMismatch",
             TxFailure::NoSlotOfAction => "NoSlotOfAction",
+            TxFailure::NoActionOfSlot => "NoActionOfSlot",
             TxFailure::NotDue { .. } => "NotDue",
             TxFailure::PriceBelowBase => "PriceBelowBase",
             TxFailure::GasAboveMax { .. } => "GasAboveMax",
@@ -2928,27 +4304,66 @@ mod generated {
     /// the rule they broke.
     #[derive(Debug, Default)]
     struct Coverage {
-        paid_at_once: usize,
-        waited: usize,
-        canceled: usize,
-        released: usize,
+        outcomes: BTreeMap<&'static str, usize>,
         refused: BTreeMap<&'static str, usize>,
     }
 
     impl Coverage {
         fn add(&mut self, other: Self) {
-            self.paid_at_once += other.paid_at_once;
-            self.waited += other.waited;
-            self.canceled += other.canceled;
-            self.released += other.released;
+            for (name, count) in other.outcomes {
+                *self.outcomes.entry(name).or_default() += count;
+            }
             for (name, count) in other.refused {
                 *self.refused.entry(name).or_default() += count;
             }
         }
     }
 
+    /// What `tx` did, judged from the model before and after it, which found it valid.
+    fn outcome(before: &Model, after: &Model, tx: &Tx) -> &'static str {
+        let kind_of = |waiting: &model::Waiting| match waiting.effect {
+            Effect::Transfers(_) => "transfer",
+            Effect::Change(_) => "change",
+            Effect::Lowering(_) => "lowering",
+        };
+        match &tx.body {
+            TransactionBody::Action(body) => {
+                let waits = after.waiting.contains_key(&tx.tx_hash());
+                match (&body.action, waits) {
+                    (Action::Transfers(_), false) => "transfer paid at once",
+                    (Action::Transfers(_), true) => "transfer waits",
+                    (Action::ChangeDefinition(_), false)
+                        if before
+                            .waiting
+                            .values()
+                            .any(|waiting| waiting.account == body.sender) =>
+                    {
+                        "change at once drops actions"
+                    }
+                    (Action::ChangeDefinition(_), false) => "change at once",
+                    (Action::ChangeDefinition(_), true) => "change waits",
+                    (Action::Alert(_), false) => "raise",
+                    (Action::Alert(_), true) => "lowering waits",
+                }
+            }
+            TransactionBody::Cancel(body) => match before.waiting.get(&body.pending).map(kind_of) {
+                Some("transfer") => "cancel of a transfer",
+                Some("change") => "cancel of a change",
+                _ => "cancel of a lowering",
+            },
+            TransactionBody::Execute(body) => {
+                match before.waiting.get(&body.pending).map(kind_of) {
+                    Some("transfer") => "release of a transfer",
+                    Some("change") => "release of a change",
+                    _ => "release of a lowering",
+                }
+            }
+        }
+    }
+
     /// One run: the blocks of `inputs` applied by the executor and by the model, which must
     /// agree at every step. Returns what the run reached.
+    #[expect(clippy::too_many_lines)]
     fn run(inputs: &RunInputs) -> Result<Coverage, TestCaseError> {
         let (guardian_level, declared, blocks) = inputs;
         let cast = cast();
@@ -2999,13 +4414,6 @@ mod generated {
 
         for block in blocks {
             now += block.seconds_after;
-            if let Some(level) = block.guardian_level {
-                world.set_alert_level(cast.guardian, level);
-                let (balance, nonce, _) = model.account(cast.guardian);
-                model
-                    .accounts
-                    .insert(cast.guardian, (balance, nonce, level.number()));
-            }
             let base_price = u128::from(block.base_price);
             // The block is the transactions the model finds valid, each at its point. One it
             // finds invalid is kept aside, with the number of valid ones before it.
@@ -3024,17 +4432,23 @@ mod generated {
                     "admission of {:?}",
                     tx
                 );
-                let waiting_before = after.waiting.len();
+                let before = after.clone();
                 match after.apply(now, base_price, &tx) {
                     Some((tx_gas, tx_to_producer)) => {
-                        match &tx.body {
-                            TransactionBody::Action(_) if after.waiting.len() > waiting_before => {
-                                requests.push(tx.tx_hash());
-                                coverage.waited += 1;
-                            }
-                            TransactionBody::Action(_) => coverage.paid_at_once += 1,
-                            TransactionBody::Cancel(_) => coverage.canceled += 1,
-                            TransactionBody::Execute(_) => coverage.released += 1,
+                        *coverage
+                            .outcomes
+                            .entry(outcome(&before, &after, &tx))
+                            .or_default() += 1;
+                        // Counted apart as well: its definition is written by an action that
+                        // waits under it.
+                        if let TransactionBody::Action(body) = &tx.body
+                            && body.nonce == Nonce(0)
+                            && after.waiting.contains_key(&tx.tx_hash())
+                        {
+                            *coverage.outcomes.entry("first action waits").or_default() += 1;
+                        }
+                        if after.waiting.contains_key(&tx.tx_hash()) {
+                            requests.push(tx.tx_hash());
                         }
                         gas.push(tx_gas);
                         to_producer += tx_to_producer;
@@ -3104,16 +4518,19 @@ mod generated {
             // waiting slot names a delayed action of the account of its row.
             let mut in_slots: BTreeSet<TxHash> = BTreeSet::new();
             for address in &addresses {
-                for (request_hash, _) in world.slots(*address).waiting() {
+                let slots = world.slots(*address);
+                for (request_hash, slot) in slots.waiting() {
                     let delayed_action = world.delayed_action(request_hash);
                     prop_assert_eq!(
-                        delayed_action.map(|delayed_action| delayed_action.account()),
-                        Some(*address)
+                        delayed_action
+                            .as_ref()
+                            .map(|delayed_action| (delayed_action.account(), delayed_action.tag())),
+                        Some((*address, slot.tag))
                     );
                     prop_assert!(in_slots.insert(request_hash));
                 }
                 prop_assert!(
-                    world.slots(*address).list(ActionTag::Transfers).len()
+                    slots.list(ActionTag::Transfers).len()
                         <= world.params.delay_params.max_pending_transfers()
                 );
             }
@@ -3138,45 +4555,43 @@ mod generated {
 
     /// The generated runs reach every outcome and every rule a run of the cast can reach, on
     /// a fixed seed: so that a change to the generator cannot leave the property above
-    /// checking only refusals, or only one kind of transaction.
+    /// checking only refusals, or only some kinds of transaction.
     #[test]
     fn the_generated_runs_reach_every_outcome_and_rule() {
         let mut runner = TestRunner::deterministic();
         let strategy = any_run_inputs();
         let mut coverage = Coverage::default();
-        for _ in 0..64 {
+        for _ in 0..128 {
             let inputs = strategy
                 .new_tree(&mut runner)
                 .expect("the strategies never reject")
                 .current();
             coverage.add(run(&inputs).expect("the executor and the model agree"));
         }
-        // About two fifths of what the seed gives today (173, 226, 99 and 49), so that a
-        // change to the generator that loses most of an outcome fails here.
-        for (outcome, count, at_least) in [
-            ("paid at once", coverage.paid_at_once, 70),
-            ("waited", coverage.waited, 90),
-            ("canceled", coverage.canceled, 40),
-            ("released", coverage.released, 20),
-        ] {
+        for (outcome, at_least) in OUTCOMES_AT_LEAST {
+            let count = coverage.outcomes.get(outcome).copied().unwrap_or(0);
             assert!(
                 count >= at_least,
                 "{outcome}: {count}, under {at_least}, in {coverage:?}"
             );
         }
         // The rules the cast can break. The rest need what the cast does not have: another
-        // network, a declared delay the network does not allow, an account past nonce 0 with
-        // no definition, a key twice, a kind that is not built, a request at time zero, a
-        // delayed action with no slot, a gas above `gas_max`.
+        // network, an account past nonce 0 with no definition, a key twice, a request at time
+        // zero, a state that breaks its own rules, a gas above `gas_max`.
         for rule in [
             "Body",
             "NoDelayedAction",
             "Nonce",
+            "DelayNotAllowed",
             "NotAKey",
             "ThresholdNotMet",
             "UnexpectedCustodianSigners",
             "NoCustodyGuardian",
             "CustodianHasNoDefinition",
+            "ChangeInvalid",
+            "ChangesNothing",
+            "CustodianIsSelf",
+            "AlertAtCurrentLevel",
             "Slot",
             "CancelFormMismatch",
             "NotDue",
@@ -3190,4 +4605,24 @@ mod generated {
             );
         }
     }
+
+    /// The outcomes the fixed seed must reach, and how often at least: about two fifths of
+    /// what it reaches today or more, so that a change to the generator that loses most of an
+    /// outcome fails the test above.
+    const OUTCOMES_AT_LEAST: [(&str, usize); 14] = [
+        ("transfer paid at once", 130),
+        ("transfer waits", 197),
+        ("first action waits", 37),
+        ("change at once", 30),
+        ("change at once drops actions", 4),
+        ("change waits", 30),
+        ("raise", 56),
+        ("lowering waits", 35),
+        ("cancel of a transfer", 41),
+        ("cancel of a change", 8),
+        ("cancel of a lowering", 14),
+        ("release of a transfer", 38),
+        ("release of a change", 8),
+        ("release of a lowering", 6),
+    ];
 }

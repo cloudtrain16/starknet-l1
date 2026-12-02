@@ -22,23 +22,26 @@
 //! 6. the gas, then the price;
 //! 7. the balance.
 //!
-//! Built so far: a transfer, which pays at once or waits; the execute that releases a transfer;
-//! and a cancel. A definition change and an alert are refused as
-//! [`TxFailure::KindNotBuilt`].
+//! Every kind is built: a transfer, which pays at once or waits; a definition change, which
+//! takes effect at once or waits, and drops every other delayed action of its account when it
+//! takes effect; an alert, which raises the account's level at once or waits as a lowering; the
+//! execute that releases any of them; and a cancel of any of them.
 
 use core::num::NonZeroU64;
 
 use ledger_core::{
-    Action, ActionBody, ActionBodyError, ActionTag, CancelBody, DelayParams, ExecuteBody,
-    GasEffect, KeyHash, NetworkId, TakeSlotError, TransactionBody, action_gas, action_wait_seconds,
-    balance_after, cancel_gas, canceled_slot_wait_seconds, fee_in_block, is_due, max_fee,
+    AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel, CancelBody,
+    DefinitionChange, DelayParams, DelayedSlot, DelayedSlots, ExecuteBody, GasEffect, KeyHash,
+    NetworkId, TakeSlotError, TransactionBody, action_gas, action_wait_seconds, balance_after,
+    cancel_gas, canceled_slot_wait_seconds, fee_in_block, is_due, lowering_wait_seconds, max_fee,
     num_required_signatures, priority_fee_per_gas, release_gas, release_point,
 };
 
 use ledger_core::transaction::total_amount;
 
 use crate::block_state::BlockState;
-use crate::storage::{AccountDefinition, DelayedAction, StateStorage};
+use crate::hash::{Address, TxHash};
+use crate::storage::{AccountDefinition, AccountRecord, DelayedAction, StateStorage};
 use crate::transaction::{Amount, Nonce, Transfers};
 
 /// The hashes of the keys whose signatures on a transaction were verified, or proven: what
@@ -94,8 +97,9 @@ pub enum TxFailure {
     NoDelayedAction,
     /// An action's nonce is not its sender's.
     Nonce { expected: u64, found: u64 },
-    /// The definition an action declares has a delay of `delay_seconds`, which is neither
-    /// none nor at least the network's shortest.
+    /// A definition has a delay of `delay_seconds`, which is neither none nor at least the
+    /// network's shortest: the one an account's first action declares, or the one a definition
+    /// change gives, at its request.
     DelayNotAllowed { delay_seconds: u64 },
     /// The payer set no definition: for an action, an account past its first action that
     /// never declared one; for a cancel or an execute, the state breaks its own rule, since an
@@ -118,9 +122,19 @@ pub enum TxFailure {
     NoCustodyGuardian,
     /// The custody guardian set no definition, so nothing says which keys sign for it.
     CustodianHasNoDefinition,
-    /// The kind of transaction is not built yet: a definition change, an alert, or the
-    /// execute or cancel of one.
-    KindNotBuilt,
+    /// A definition change gives no definition: its result breaks this rule of the field
+    /// table. Checked when the request executes, so only a change that applies ever waits.
+    ChangeInvalid(AccountDefinitionError),
+    /// A definition change gives the definition it changes (open question 7 of the
+    /// transactions design, decided provisionally as recommended: invalid, like an alert at the
+    /// current level).
+    ChangesNothing,
+    /// A definition change makes the account its own custody guardian, which would let its
+    /// keys alone co-sign and so skip its delay (open question 13, decided provisionally as
+    /// recommended: invalid).
+    CustodianIsSelf,
+    /// An alert to `level`, the level the account is at.
+    AlertAtCurrentLevel { level: AlertLevel },
     /// A request must wait and its list has no free slot, or the slots refuse it otherwise.
     Slot(TakeSlotError),
     /// A request must wait, in a block whose timestamp is 0: a slot's time is above 0.
@@ -130,6 +144,9 @@ pub enum TxFailure {
     CancelFormMismatch { action_signed_with_custodian: bool },
     /// A delayed action has no slot of its account: the state breaks its own rule.
     NoSlotOfAction,
+    /// A slot of an account names a request under which no action waits: the state breaks
+    /// its own rule.
+    NoActionOfSlot,
     /// An execute before the action's release point: `release_point`, the first block
     /// timestamp at which the action is due, in seconds since the Unix epoch; `None` for one
     /// that never comes.
@@ -165,6 +182,16 @@ pub struct TxOutcome {
 struct Fee {
     total: Amount,
     priority_fee: u128,
+}
+
+impl Fee {
+    /// What a transaction of `gas` units that pays this fee took.
+    const fn outcome(&self, gas: u64) -> TxOutcome {
+        TxOutcome {
+            gas,
+            priority_fee: self.priority_fee,
+        }
+    }
 }
 
 /// Checks 6 of the module's list: the gas against `gas_max`, the price against the base price,
@@ -330,6 +357,29 @@ pub(crate) fn execute_tx(
     outcome
 }
 
+/// An action that passed the checks every kind of action shares (1 to 4 of the module's list),
+/// with what the rest of its checks read.
+struct CheckedAction<'a> {
+    body: &'a ActionBody,
+    /// The sender's record, with its nonce raised already.
+    sender: AccountRecord,
+    /// The sender's definition: the one in the state, or the one its first action declares.
+    definition: AccountDefinition,
+    /// `S` of the gas table: the signatures the state asks of it.
+    num_signatures: usize,
+}
+
+impl CheckedAction<'_> {
+    const fn address(&self) -> Address {
+        self.body.sender
+    }
+
+    /// The fee of the action at `gas` units, at the prices of its body.
+    fn fee(&self, params: &ExecutionParams, pricing: Pricing, gas: u64) -> Result<Fee, TxFailure> {
+        fee_of(params, pricing, gas, self.body.price, self.body.priority)
+    }
+}
+
 fn execute_action(
     state: &mut BlockState<'_, impl StateStorage>,
     params: &ExecutionParams,
@@ -366,46 +416,217 @@ fn execute_action(
     let custodian_definition =
         check_signers(state, &definition, body.signed_with_custodian, signers)?;
     let num_signatures = num_required_signatures(&definition, custodian_definition.as_ref());
-    let Action::Transfers(transfers) = &body.action else {
-        return Err(TxFailure::KindNotBuilt);
-    };
-    let alert_delay_seconds = alert_delay_seconds(state, params, &definition);
-    let wait_seconds =
-        action_wait_seconds(&definition, body.signed_with_custodian, alert_delay_seconds);
-    let total = total_of(transfers)?;
     sender.nonce = Nonce(sender.nonce.checked_add(1).ok_or(TxFailure::Overflow)?);
+    let action = CheckedAction {
+        body,
+        sender,
+        definition,
+        num_signatures,
+    };
+    match &body.action {
+        Action::Transfers(transfers) => {
+            request_transfers(state, params, pricing, now, action, transfers)
+        }
+        Action::ChangeDefinition(change) => {
+            request_change(state, params, pricing, now, action, change)
+        }
+        Action::Alert(level) => request_alert(state, params, pricing, now, action, *level),
+    }
+}
+
+/// A transfer pays its recipients at once when its wait is 0. Otherwise its amounts leave the
+/// balance now and stay in the delayed action until its release pays them, or its cancel or a
+/// drop returns them.
+fn request_transfers(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    now: u64,
+    mut action: CheckedAction<'_>,
+    transfers: &Transfers,
+) -> Result<TxOutcome, TxFailure> {
+    let alert_delay_seconds = alert_delay_seconds(state, params, &action.definition);
+    let wait_seconds = action_wait_seconds(
+        &action.definition,
+        action.body.signed_with_custodian,
+        alert_delay_seconds,
+    );
+    let total = total_of(transfers)?;
     if wait_seconds == 0 {
         // Its gas is in the state it executes against: before it changes anything.
         let effect = GasEffect::pays(transfers, |address| state.account_exists(*address));
-        let gas = action_gas(body, num_signatures, effect);
-        let fee = fee_of(params, pricing, gas, body.price, body.priority)?;
-        sender.balance =
-            balance_after(sender.balance, Amount(0), total, fee.total).ok_or(TxFailure::Balance)?;
-        state.set_account(body.sender, sender);
+        let gas = action_gas(action.body, action.num_signatures, effect);
+        let fee = action.fee(params, pricing, gas)?;
+        action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)
+            .ok_or(TxFailure::Balance)?;
+        state.set_account(action.address(), action.sender);
         pay(state, transfers)?;
-        return Ok(TxOutcome {
-            gas,
-            priority_fee: fee.priority_fee,
+        return Ok(fee.outcome(gas));
+    }
+    let slots = take_request_slot(
+        state,
+        params,
+        now,
+        &action,
+        ActionTag::Transfers,
+        canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
+    )?;
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let fee = action.fee(params, pricing, gas)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)
+        .ok_or(TxFailure::Balance)?;
+    write_request(state, action, slots);
+    Ok(fee.outcome(gas))
+}
+
+/// A definition change takes effect at once when its wait is 0: it replaces the definition
+/// and drops every other delayed action of the account. Otherwise it waits in a slot of its
+/// own list. Either way it must apply to the definition now, which nothing can alter while it
+/// waits: a change that takes effect drops it.
+fn request_change(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    now: u64,
+    mut action: CheckedAction<'_>,
+    change: &DefinitionChange,
+) -> Result<TxOutcome, TxFailure> {
+    let changed = changed_definition(params, &action.definition, change, action.address())?;
+    let alert_delay_seconds = alert_delay_seconds(state, params, &action.definition);
+    let wait_seconds = action_wait_seconds(
+        &action.definition,
+        action.body.signed_with_custodian,
+        alert_delay_seconds,
+    );
+    if wait_seconds == 0 {
+        let gas = action_gas(
+            action.body,
+            action.num_signatures,
+            GasEffect::writes(&changed),
+        );
+        let fee = action.fee(params, pricing, gas)?;
+        let returned = drop_delayed_actions(state, action.address())?;
+        action.sender.balance =
+            balance_after(action.sender.balance, returned, Amount(0), fee.total)
+                .ok_or(TxFailure::Balance)?;
+        let address = action.address();
+        state.set_account(address, action.sender);
+        state.set_account_config(address, Some(changed));
+        return Ok(fee.outcome(gas));
+    }
+    let slots = take_request_slot(
+        state,
+        params,
+        now,
+        &action,
+        ActionTag::ChangeDefinition,
+        canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
+    )?;
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let fee = action.fee(params, pricing, gas)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
+        .ok_or(TxFailure::Balance)?;
+    write_request(state, action, slots);
+    Ok(fee.outcome(gas))
+}
+
+/// An alert that raises the account's level takes effect at once, and drops a lowering that
+/// waits. One that lowers it waits in the account's lowering slot for the delay of the level
+/// it is at, and for nothing else: neither the account's own delay, nor its custody guardian,
+/// nor its own AI guardians count. One at the account's level is invalid.
+fn request_alert(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    now: u64,
+    mut action: CheckedAction<'_>,
+    level: AlertLevel,
+) -> Result<TxOutcome, TxFailure> {
+    let current_level = action.sender.alert_level;
+    if level == current_level {
+        return Err(TxFailure::AlertAtCurrentLevel { level });
+    }
+    if level > current_level {
+        let gas = action_gas(action.body, action.num_signatures, GasEffect::Nothing);
+        let fee = action.fee(params, pricing, gas)?;
+        action.sender.balance =
+            balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
+                .ok_or(TxFailure::Balance)?;
+        action.sender.alert_level = level;
+        drop_waiting_lowering(state, action.address())?;
+        state.set_account(action.address(), action.sender);
+        return Ok(fee.outcome(gas));
+    }
+    let wait_seconds = lowering_wait_seconds(params.delay_params.alert_delays(), current_level);
+    let slots = take_request_slot(state, params, now, &action, ActionTag::Alert, wait_seconds)?;
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let fee = action.fee(params, pricing, gas)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
+        .ok_or(TxFailure::Balance)?;
+    write_request(state, action, slots);
+    Ok(fee.outcome(gas))
+}
+
+/// The definition `change` gives the account at `address`, whose definition is `definition`:
+/// a definition, one the network allows, other than `definition`, and one that does not make
+/// the account its own custody guardian.
+fn changed_definition(
+    params: &ExecutionParams,
+    definition: &AccountDefinition,
+    change: &DefinitionChange,
+    address: Address,
+) -> Result<AccountDefinition, TxFailure> {
+    let changed = definition
+        .with_change(change)
+        .map_err(TxFailure::ChangeInvalid)?;
+    if !params.delay_params.allows(&changed) {
+        return Err(TxFailure::DelayNotAllowed {
+            delay_seconds: changed.delay_seconds(),
         });
     }
-    // The transfer waits: its amounts leave the balance now and stay in the delayed action
-    // until its release pays them or its cancel returns them.
+    if changed == *definition {
+        return Err(TxFailure::ChangesNothing);
+    }
+    if changed.custody_guardian() == Some(address) {
+        return Err(TxFailure::CustodianIsSelf);
+    }
+    Ok(changed)
+}
+
+/// Gives the request `action`, included in a block of timestamp `now`, the leftmost free slot
+/// of the list of `tag` among its sender's slots, where a canceled slot is free once
+/// `canceled_wait_seconds` have passed since its request. Returns the slots to write.
+fn take_request_slot(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    now: u64,
+    action: &CheckedAction<'_>,
+    tag: ActionTag,
+    canceled_wait_seconds: u64,
+) -> Result<DelayedSlots, TxFailure> {
     let requested_at = NonZeroU64::new(now).ok_or(TxFailure::WaitsAtTimeZero)?;
-    let request_hash = body.action_hash();
-    let mut slots = state.delayed_by_account(body.sender);
+    let mut slots = state.delayed_by_account(action.address());
     slots
         .take_slot(
-            ActionTag::Transfers,
-            request_hash,
+            tag,
+            action.body.action_hash(),
             requested_at,
             params.delay_params.max_pending_transfers(),
-            canceled_slot_wait_seconds(&definition, alert_delay_seconds),
+            canceled_wait_seconds,
         )
         .map_err(TxFailure::Slot)?;
-    let gas = action_gas(body, num_signatures, GasEffect::Waits);
-    let fee = fee_of(params, pricing, gas, body.price, body.priority)?;
-    sender.balance =
-        balance_after(sender.balance, Amount(0), total, fee.total).ok_or(TxFailure::Balance)?;
+    Ok(slots)
+}
+
+/// Writes a request that waits: the sender's record, the delayed action under the request's
+/// hash, and the sender's `slots`, which hold the slot it took.
+fn write_request(
+    state: &mut BlockState<'_, impl StateStorage>,
+    action: CheckedAction<'_>,
+    slots: DelayedSlots,
+) {
+    let body = action.body;
+    let request_hash = body.action_hash();
     let delayed_action = DelayedAction::new(
         body.sender,
         body.signed_with_custodian,
@@ -413,14 +634,65 @@ fn execute_action(
         body.priority,
         body.action.clone(),
     )
-    .expect("a transfer is a delayed action whoever signed it");
-    state.set_account(body.sender, sender);
+    .expect("an alert is never signed with the custodian: the body's own check refused it");
+    state.set_account(body.sender, action.sender);
     state.set_delayed_action(request_hash, Some(delayed_action));
     state.set_delayed_by_account(body.sender, slots);
-    Ok(TxOutcome {
-        gas,
-        priority_fee: fee.priority_fee,
-    })
+}
+
+/// Drops every delayed action of the account at `address`, as a definition change that takes
+/// effect does: deletes each action that waits and frees every slot, canceled ones too.
+/// Returns the amounts of the dropped transfers, which go back to the account's balance; the
+/// caller writes that balance.
+fn drop_delayed_actions(
+    state: &mut BlockState<'_, impl StateStorage>,
+    address: Address,
+) -> Result<Amount, TxFailure> {
+    let slots = state.delayed_by_account(address);
+    if slots.is_empty() {
+        return Ok(Amount(0));
+    }
+    let mut returned = 0u128;
+    let waiting: Vec<TxHash> = slots
+        .waiting()
+        .map(|(request_hash, _)| request_hash)
+        .collect();
+    for request_hash in waiting {
+        let dropped = state
+            .delayed_action(request_hash)
+            .ok_or(TxFailure::NoActionOfSlot)?;
+        if let Action::Transfers(transfers) = dropped.action() {
+            returned = returned
+                .checked_add(*total_of(transfers)?)
+                .ok_or(TxFailure::Overflow)?;
+        }
+        state.set_delayed_action(request_hash, None);
+    }
+    state.set_delayed_by_account(address, DelayedSlots::default());
+    Ok(Amount(returned))
+}
+
+/// Drops the alert lowering that waits of the account at `address`, if one does: deletes the
+/// action and empties its slot, as a raise does. A canceled lowering slot stays as it is.
+fn drop_waiting_lowering(
+    state: &mut BlockState<'_, impl StateStorage>,
+    address: Address,
+) -> Result<(), TxFailure> {
+    let mut slots = state.delayed_by_account(address);
+    let Some(DelayedSlot::Waiting { request_hash, .. }) =
+        slots.list(ActionTag::Alert).first().copied()
+    else {
+        return Ok(());
+    };
+    state
+        .delayed_action(request_hash)
+        .ok_or(TxFailure::NoActionOfSlot)?;
+    slots
+        .empty_slot(request_hash)
+        .expect("the lowering's slot was read from these slots just above");
+    state.set_delayed_action(request_hash, None);
+    state.set_delayed_by_account(address, slots);
+    Ok(())
 }
 
 fn execute_cancel(
@@ -447,18 +719,20 @@ fn execute_cancel(
     let custodian_definition =
         check_signers(state, &definition, body.signed_with_custodian, signers)?;
     let num_signatures = num_required_signatures(&definition, custodian_definition.as_ref());
-    let Action::Transfers(transfers) = delayed_action.action() else {
-        return Err(TxFailure::KindNotBuilt);
-    };
     let mut slots = state.delayed_by_account(account_address);
     slots
         .cancel_slot(body.pending)
         .ok_or(TxFailure::NoSlotOfAction)?;
     let gas = cancel_gas(num_signatures);
     let fee = fee_of(params, pricing, gas, body.price, body.priority)?;
-    // The transfer's amounts return to the account, and count before the fee is taken.
-    account.balance = balance_after(account.balance, total_of(transfers)?, Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    // A transfer's amounts return to the account, and count before the fee is taken. A
+    // definition change and a lowering hold no coins.
+    let returned = match delayed_action.action() {
+        Action::Transfers(transfers) => total_of(transfers)?,
+        Action::ChangeDefinition(_) | Action::Alert(_) => Amount(0),
+    };
+    account.balance =
+        balance_after(account.balance, returned, Amount(0), fee.total).ok_or(TxFailure::Balance)?;
     state.set_account(account_address, account);
     state.set_delayed_action(body.pending, None);
     state.set_delayed_by_account(account_address, slots);
@@ -466,6 +740,34 @@ fn execute_cancel(
         gas,
         priority_fee: fee.priority_fee,
     })
+}
+
+/// A delayed action whose execute passed its checks up to its kind's own: what the release of
+/// each kind reads and writes.
+struct DueAction {
+    request_hash: TxHash,
+    delayed_action: DelayedAction,
+    /// The account's record.
+    account: AccountRecord,
+    /// The account's slots, with the action's slot in them.
+    slots: DelayedSlots,
+}
+
+impl DueAction {
+    const fn address(&self) -> Address {
+        self.delayed_action.account()
+    }
+
+    /// The fee of the release at `gas` units, at the prices its request left.
+    fn fee(&self, params: &ExecutionParams, pricing: Pricing, gas: u64) -> Result<Fee, TxFailure> {
+        fee_of(
+            params,
+            pricing,
+            gas,
+            self.delayed_action.price(),
+            self.delayed_action.priority(),
+        )
+    }
 }
 
 fn execute_release(
@@ -478,52 +780,123 @@ fn execute_release(
     let delayed_action = state
         .delayed_action(body.pending)
         .ok_or(TxFailure::NoDelayedAction)?;
-    let account_address = delayed_action.account();
-    let mut account = state.account(account_address);
+    let address = delayed_action.account();
+    let account = state.account(address);
     let definition = state
-        .account_config(account_address)
+        .account_config(address)
         .ok_or(TxFailure::NoDefinition)?;
-    let Action::Transfers(transfers) = delayed_action.action() else {
-        return Err(TxFailure::KindNotBuilt);
-    };
-    let mut slots = state.delayed_by_account(account_address);
+    let slots = state.delayed_by_account(address);
     let slot = slots
-        .empty_slot(body.pending)
+        .slot_of(body.pending)
         .ok_or(TxFailure::NoSlotOfAction)?;
-    // The wait is the one of now: the levels of the account's AI guardians as they are in
-    // this block, not as they were at the request.
-    let alert_delay_seconds = alert_delay_seconds(state, params, &definition);
-    let wait_seconds = action_wait_seconds(
-        &definition,
-        delayed_action.signed_with_custodian(),
-        alert_delay_seconds,
-    );
+    // The wait is the one of now: the account's alert level, or its AI guardians' levels, as
+    // they are at this point of this block, not as they were at the request.
+    let wait_seconds = match delayed_action.action() {
+        Action::Alert(_) => {
+            lowering_wait_seconds(params.delay_params.alert_delays(), account.alert_level)
+        }
+        Action::Transfers(_) | Action::ChangeDefinition(_) => {
+            let alert_delay_seconds = alert_delay_seconds(state, params, &definition);
+            action_wait_seconds(
+                &definition,
+                delayed_action.signed_with_custodian(),
+                alert_delay_seconds,
+            )
+        }
+    };
     if !is_due(slot.requested_at, wait_seconds, now) {
         return Err(TxFailure::NotDue {
             release_point: release_point(slot.requested_at, wait_seconds),
         });
     }
-    // The release pays at the prices its request left, from the account's balance. The
-    // amounts it pays out left that balance at the request.
+    let action = delayed_action.action().clone();
+    let due = DueAction {
+        request_hash: body.pending,
+        delayed_action,
+        account,
+        slots,
+    };
+    match &action {
+        Action::Transfers(transfers) => release_transfers(state, params, pricing, due, transfers),
+        Action::ChangeDefinition(change) => {
+            release_change(state, params, pricing, due, &definition, change)
+        }
+        Action::Alert(level) => release_lowering(state, params, pricing, due, *level),
+    }
+}
+
+/// The release of a transfer pays its recipients the amounts that left the account at the
+/// request, creating the record of one that has none, and empties its slot.
+fn release_transfers(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    mut due: DueAction,
+    transfers: &Transfers,
+) -> Result<TxOutcome, TxFailure> {
+    let address = due.address();
     let effect = GasEffect::pays(transfers, |address| state.account_exists(*address));
     let gas = release_gas(effect);
-    let fee = fee_of(
-        params,
-        pricing,
-        gas,
-        delayed_action.price(),
-        delayed_action.priority(),
-    )?;
-    account.balance = balance_after(account.balance, Amount(0), Amount(0), fee.total)
+    let fee = due.fee(params, pricing, gas)?;
+    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)
         .ok_or(TxFailure::Balance)?;
-    state.set_account(account_address, account);
+    state.set_account(address, due.account);
     pay(state, transfers)?;
-    state.set_delayed_action(body.pending, None);
-    state.set_delayed_by_account(account_address, slots);
-    Ok(TxOutcome {
-        gas,
-        priority_fee: fee.priority_fee,
-    })
+    due.slots
+        .empty_slot(due.request_hash)
+        .expect("execute_release found the request's slot in these slots");
+    state.set_delayed_action(due.request_hash, None);
+    state.set_delayed_by_account(address, due.slots);
+    Ok(fee.outcome(gas))
+}
+
+/// The release of a definition change replaces the definition, and drops every delayed action
+/// of the account, itself included. The change applied at its request, and the definition has
+/// not changed since: any change that took effect would have dropped it.
+fn release_change(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    mut due: DueAction,
+    definition: &AccountDefinition,
+    change: &DefinitionChange,
+) -> Result<TxOutcome, TxFailure> {
+    let address = due.address();
+    let changed = definition
+        .with_change(change)
+        .map_err(TxFailure::ChangeInvalid)?;
+    let gas = release_gas(GasEffect::writes(&changed));
+    let fee = due.fee(params, pricing, gas)?;
+    let returned = drop_delayed_actions(state, address)?;
+    due.account.balance = balance_after(due.account.balance, returned, Amount(0), fee.total)
+        .ok_or(TxFailure::Balance)?;
+    state.set_account(address, due.account);
+    state.set_account_config(address, Some(changed));
+    Ok(fee.outcome(gas))
+}
+
+/// The release of an alert lowering sets the account's level to the one it names, and empties
+/// its slot.
+fn release_lowering(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    mut due: DueAction,
+    level: AlertLevel,
+) -> Result<TxOutcome, TxFailure> {
+    let address = due.address();
+    let gas = release_gas(GasEffect::Nothing);
+    let fee = due.fee(params, pricing, gas)?;
+    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)
+        .ok_or(TxFailure::Balance)?;
+    due.account.alert_level = level;
+    state.set_account(address, due.account);
+    due.slots
+        .empty_slot(due.request_hash)
+        .expect("execute_release found the request's slot in these slots");
+    state.set_delayed_action(due.request_hash, None);
+    state.set_delayed_by_account(address, due.slots);
+    Ok(fee.outcome(gas))
 }
 
 #[cfg(test)]
