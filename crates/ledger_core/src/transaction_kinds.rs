@@ -307,8 +307,8 @@ pub struct ActionBody {
     /// first transaction declares the account (section 4), and may act in the same transaction.
     /// A decoder rejects a body with a declaration at another nonce, or none at nonce 0. The
     /// declaration must hash to `sender`, which [`Transaction::verify`] checks; the node writes
-    /// the definition to the account's record, and from then on reads the keys, the delay and
-    /// the guardians there. The nonce is the body's, not part of the declaration.
+    /// the definition to the state, and from then on reads the key hashes, the delay and the
+    /// guardians there. The nonce is the body's, not part of the declaration.
     pub declaration: Option<AccountDeclaration>,
     pub action: Action,
 }
@@ -538,7 +538,8 @@ pub enum VerifyError {
     /// An action carries a custody authorization, but the sender's definition names no
     /// custody guardian.
     NoCustodyGuardian,
-    /// The owner's key, the key of `key_address`, is not one of the definition's keys.
+    /// The hash of the owner's key, the key of `key_address`, is not one of the definition's
+    /// key hashes.
     NotAnAccountKey { key_address: Address },
     /// The definition asks for `threshold` of its keys, and an authorization carries one
     /// signature.
@@ -661,8 +662,9 @@ impl Transaction {
     /// action the caller answers for `definition` being the sender's, since a definition does
     /// not name its account.
     ///
-    /// The owner's authorization, and a cancel's, is a signature on [`Self::tx_hash`] by one of
-    /// the definition's keys. An action's custody authorization is checked against the
+    /// The owner's authorization, and a cancel's, is a signature on [`Self::tx_hash`] by a key
+    /// whose hash is one of the definition's key hashes: the definition holds no key, and the
+    /// authorization carries the one that signs. An action's custody authorization is checked against the
     /// definition's custody guardian, whose address is its key's. An execute always verifies.
     ///
     /// TODO: a definition whose threshold is above 1 is refused, since an [`Authorization`]
@@ -713,7 +715,8 @@ impl Transaction {
 }
 
 /// Whether `authorization` is the account's own on `tx_hash` under `definition`: a signature by
-/// one of its keys, where one signature meets its threshold.
+/// a key whose hash is one of the definition's key hashes, where one signature meets its
+/// threshold.
 fn verify_owner(
     authorization: &Authorization,
     definition: &AccountDefinition,
@@ -724,7 +727,7 @@ fn verify_owner(
         return Err(VerifyError::ThresholdNotMet { threshold });
     }
     let public_key = authorization.public_key();
-    if !definition.keys().contains(public_key) {
+    if !definition.key_hashes().contains(&public_key.key_hash()) {
         return Err(VerifyError::NotAnAccountKey {
             key_address: public_key.address(),
         });

@@ -23,7 +23,9 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
-use ledger_core::{AccountRecord, DelayedAction, DelayedSlots, Transaction, TxBody};
+use ledger_core::{
+    AccountDefinition, AccountRecord, DelayedAction, DelayedSlots, Transaction, TxBody,
+};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
@@ -54,6 +56,10 @@ const TX_BLOCKS: MultimapTableDefinition<HashKey, HashKey> =
     MultimapTableDefinition::new("tx_blocks");
 const MAIN_CHAIN: TableDefinition<u64, HashKey> = TableDefinition::new("main_chain");
 const ACCOUNTS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("accounts");
+/// Address → the encoded definition of an account that set one, with each of its keys as the
+/// hash of the key (design §4.2); no row for an account that set none. A file written before
+/// it gains it empty.
+const ACCOUNT_CONFIGS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("account_configs");
 /// Request hash → the encoded action that waits out a delay (design §4.2). A file written
 /// before it gains it empty.
 const DELAYED_ACTIONS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("delayed_actions");
@@ -183,6 +189,7 @@ impl RedbStorage {
             transaction.open_multimap_table(TX_BLOCKS)?;
             transaction.open_table(MAIN_CHAIN)?;
             transaction.open_table(ACCOUNTS)?;
+            transaction.open_table(ACCOUNT_CONFIGS)?;
             transaction.open_table(DELAYED_ACTIONS)?;
             transaction.open_table(DELAYED_BY_ACCOUNT)?;
             transaction.open_table(BLOCK_UNDO)?;
@@ -239,6 +246,7 @@ impl RedbStorage {
             let mut tx_blocks = transaction.open_multimap_table(TX_BLOCKS)?;
             let mut main_chain = transaction.open_table(MAIN_CHAIN)?;
             let mut accounts = transaction.open_table(ACCOUNTS)?;
+            let mut account_configs = transaction.open_table(ACCOUNT_CONFIGS)?;
             let mut delayed_actions = transaction.open_table(DELAYED_ACTIONS)?;
             let mut delayed_by_account = transaction.open_table(DELAYED_BY_ACCOUNT)?;
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
@@ -322,6 +330,13 @@ impl RedbStorage {
                                     address.as_bytes(),
                                     encode_account(&record).as_slice(),
                                 )?;
+                            }
+                            StateRow::AccountConfig(address, None) => {
+                                account_configs.remove(address.as_bytes())?;
+                            }
+                            StateRow::AccountConfig(address, Some(definition)) => {
+                                account_configs
+                                    .insert(address.as_bytes(), definition.encode().as_slice())?;
                             }
                             StateRow::DelayedAction(request_hash, None) => {
                                 delayed_actions.remove(request_hash.as_bytes())?;
@@ -574,6 +589,15 @@ impl StateStorage for RedbStorage {
     fn account(&self, address: Address) -> AccountRecord {
         self.row(ACCOUNTS, "accounts", address.as_bytes(), decode_account)
             .unwrap_or_default()
+    }
+
+    fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+        self.row(
+            ACCOUNT_CONFIGS,
+            "account_configs",
+            address.as_bytes(),
+            AccountDefinition::decode_from,
+        )
     }
 
     fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {

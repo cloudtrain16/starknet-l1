@@ -14,7 +14,8 @@ use crate::authorization::{
     SchemeMismatch, Signature, SignatureScheme, SigningKey,
 };
 use crate::{
-    Address, DecodeError, Digest, DomainTag, Encode, LedgerHash, LedgerHasher, TxHash, decode_exact,
+    Address, DecodeError, Digest, DomainTag, Encode, KeyHash, LedgerHash, LedgerHasher, TxHash,
+    decode_exact,
 };
 
 const ML_DSA: SignatureScheme = SignatureScheme::MlDsa44;
@@ -74,6 +75,13 @@ fn test_address_is_the_tagged_hash_of_the_scheme_tag_then_the_key() {
         preimage.extend(signing_key.public_key().as_bytes());
         let expected = LedgerHasher::hash(DomainTag::new("SNPQ/ADDRESS/v0"), &preimage);
         assert_eq!(signing_key.address(), Address(expected), "{scheme}");
+        // The key hash the state keeps of a key is the same hash: a default account's address
+        // is the hash of its one key.
+        assert_eq!(
+            signing_key.public_key().key_hash(),
+            KeyHash(expected),
+            "{scheme}"
+        );
     }
 }
 

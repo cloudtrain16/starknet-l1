@@ -3,8 +3,9 @@ use starknet_pq_p2p::hash::Address;
 use starknet_pq_p2p::units::Target;
 
 use super::*;
-use crate::generated_delayed_rows::{
-    delayed_transfer, generated_delayed_action, generated_slots, slots_of,
+use crate::generated_state_rows::{
+    account_definition, delayed_transfer, generated_account_definition, generated_delayed_action,
+    generated_slots, slots_of,
 };
 
 fn stored_header(status: BlockStatus) -> StoredHeader {
@@ -137,6 +138,8 @@ fn sample_block_undo() -> BlockUndo {
             ),
             StateRow::Account(Address(Digest([3; 32])), AccountRecord::default()),
             StateRow::Account(Address(Digest([4; 32])), AccountRecord::default()),
+            StateRow::AccountConfig(Address(Digest([1; 32])), Some(account_definition(1))),
+            StateRow::AccountConfig(Address(Digest([5; 32])), None),
             StateRow::DelayedAction(TxHash::from([1; 32]), Some(delayed_transfer(1))),
             StateRow::DelayedAction(TxHash::from([6; 32]), None),
             StateRow::DelayedByAccount(Address(Digest([1; 32])), slots_of(&[1, 5])),
@@ -165,6 +168,7 @@ fn block_undo_bytes(entries: &[Vec<u8>]) -> Vec<u8> {
 
 /// The tags of the state tables in an undo entry.
 const ACCOUNTS: u8 = 0;
+const ACCOUNT_CONFIGS: u8 = 1;
 const DELAYED_ACTIONS: u8 = 2;
 const DELAYED_BY_ACCOUNT: u8 = 3;
 
@@ -267,8 +271,8 @@ fn a_truncated_block_undo_is_refused() {
 
 #[test]
 fn a_block_undo_entry_of_an_unknown_table_is_refused() {
-    // 1 is kept for the table of the definitions accounts wrote; 4 follows the last table.
-    for tag in [1, 4, u8::MAX] {
+    // 4 follows the last table.
+    for tag in [4, 5, u8::MAX] {
         assert_eq!(
             decode_whole_block_undo(&block_undo_bytes(&[
                 absent_entry(4),
@@ -456,6 +460,11 @@ fn generated_block_undo() -> impl proptest::strategy::Strategy<Value = BlockUndo
         ),
         proptest::collection::btree_map(
             any::<[u8; 32]>(),
+            proptest::option::of(generated_account_definition()),
+            0..4,
+        ),
+        proptest::collection::btree_map(
+            any::<[u8; 32]>(),
             proptest::option::of(generated_delayed_action()),
             0..4,
         ),
@@ -468,20 +477,28 @@ fn generated_block_undo() -> impl proptest::strategy::Strategy<Value = BlockUndo
             0..4,
         ),
     )
-        .prop_map(|(accounts, delayed_actions, slots_by_account)| BlockUndo {
-            rows_before: accounts
-                .into_iter()
-                .map(|(address, record)| {
-                    StateRow::Account(Address(Digest(address)), record.unwrap_or_default())
-                })
-                .chain(delayed_actions.into_iter().map(|(hash, delayed_action)| {
-                    StateRow::DelayedAction(TxHash::from(hash), delayed_action)
-                }))
-                .chain(slots_by_account.into_iter().map(|(address, slots)| {
-                    StateRow::DelayedByAccount(Address(Digest(address)), slots.unwrap_or_default())
-                }))
-                .collect(),
-        })
+        .prop_map(
+            |(accounts, account_configs, delayed_actions, slots_by_account)| BlockUndo {
+                rows_before: accounts
+                    .into_iter()
+                    .map(|(address, record)| {
+                        StateRow::Account(Address(Digest(address)), record.unwrap_or_default())
+                    })
+                    .chain(account_configs.into_iter().map(|(address, definition)| {
+                        StateRow::AccountConfig(Address(Digest(address)), definition)
+                    }))
+                    .chain(delayed_actions.into_iter().map(|(hash, delayed_action)| {
+                        StateRow::DelayedAction(TxHash::from(hash), delayed_action)
+                    }))
+                    .chain(slots_by_account.into_iter().map(|(address, slots)| {
+                        StateRow::DelayedByAccount(
+                            Address(Digest(address)),
+                            slots.unwrap_or_default(),
+                        )
+                    }))
+                    .collect(),
+            },
+        )
 }
 
 proptest::proptest! {
@@ -546,10 +563,87 @@ fn a_block_undo_holds_rows_of_the_delayed_tables_under_their_own_tags() {
 }
 
 #[test]
+fn a_block_undo_holds_rows_of_the_account_configs_table_under_its_own_tag() {
+    let definition = account_definition(1);
+    let undo = BlockUndo {
+        rows_before: vec![
+            StateRow::AccountConfig(Address(Digest([0xd1; 32])), Some(definition.clone())),
+            StateRow::AccountConfig(Address(Digest([0xd2; 32])), None),
+        ],
+    };
+    // The row is the definition's own encoding: two key hashes, the threshold, the delay,
+    // one AI guardian and the custody guardian, 18 bytes and 32 for each hash or address.
+    assert_eq!(definition.encode().len(), 18 + 4 * 32);
+    let expected = block_undo_bytes(&[
+        present_entry_of(ACCOUNT_CONFIGS, 0xd1, &definition.encode()),
+        absent_entry_of(ACCOUNT_CONFIGS, 0xd2),
+    ]);
+    assert_eq!(encode_block_undo(&undo), expected);
+    assert_eq!(expected[4], 1);
+    assert_eq!(decode_whole_block_undo(&expected), Ok(undo));
+}
+
+#[test]
+fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
+    let entry_error = |row: &[u8]| {
+        decode_whole_block_undo(&block_undo_bytes(&[present_entry_of(
+            ACCOUNT_CONFIGS,
+            1,
+            row,
+        )]))
+    };
+    let invalid = |reason: &'static str| {
+        Err(BlockUndoDecodeError::Encoding(DecodeError::Invalid {
+            type_name: "AccountDefinition",
+            reason,
+        }))
+    };
+    let row = account_definition(1).encode();
+    // The count of key hashes, then the two hashes: the second set below the first.
+    let mut hashes_out_of_order = row.clone();
+    hashes_out_of_order[36..68].copy_from_slice(&[0; 32]);
+    assert_eq!(
+        entry_error(&hashes_out_of_order),
+        invalid("the keys are not sorted without repeats")
+    );
+    // The threshold follows the hashes: 3 of two keys.
+    let mut threshold_above_the_keys = row.clone();
+    assert_eq!(threshold_above_the_keys[68], 1);
+    threshold_above_the_keys[68] = 3;
+    assert_eq!(
+        entry_error(&threshold_above_the_keys),
+        invalid("the threshold is out of range")
+    );
+    // The delay follows: one second is under the least a delay can be.
+    let mut short_delay = row.clone();
+    short_delay[69..77].copy_from_slice(&1_u64.to_le_bytes());
+    assert_eq!(
+        entry_error(&short_delay),
+        invalid("the delay is out of range")
+    );
+    let mut long_row = row.clone();
+    long_row.push(0);
+    assert_eq!(
+        entry_error(&long_row),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::TrailingBytes {
+            num_bytes: 1
+        }))
+    );
+    assert_eq!(
+        entry_error(&row[..row.len() - 1]),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::UnexpectedEnd {
+            needed: 32,
+            remaining: 31
+        }))
+    );
+}
+
+#[test]
 fn block_undo_entries_order_by_table_before_key() {
-    // The same 32 bytes are three keys, one per table, in the order of the tables.
+    // The same 32 bytes are four keys, one per table, in the order of the tables.
     let in_order = [
         absent_entry_of(ACCOUNTS, 9),
+        absent_entry_of(ACCOUNT_CONFIGS, 9),
         absent_entry_of(DELAYED_ACTIONS, 9),
         absent_entry_of(DELAYED_BY_ACCOUNT, 9),
     ];
@@ -558,6 +652,7 @@ fn block_undo_entries_order_by_table_before_key() {
         Ok(BlockUndo {
             rows_before: vec![
                 StateRow::Account(Address(Digest([9; 32])), AccountRecord::default()),
+                StateRow::AccountConfig(Address(Digest([9; 32])), None),
                 StateRow::DelayedAction(TxHash::from([9; 32]), None),
                 StateRow::DelayedByAccount(Address(Digest([9; 32])), DelayedSlots::default()),
             ],
@@ -567,9 +662,17 @@ fn block_undo_entries_order_by_table_before_key() {
     assert!(
         decode_whole_block_undo(&block_undo_bytes(&[
             absent_entry_of(ACCOUNTS, 9),
+            absent_entry_of(ACCOUNT_CONFIGS, 1),
             absent_entry_of(DELAYED_ACTIONS, 1),
         ]))
         .is_ok()
+    );
+    assert_eq!(
+        decode_whole_block_undo(&block_undo_bytes(&[
+            absent_entry_of(ACCOUNT_CONFIGS, 1),
+            absent_entry_of(ACCOUNTS, 9),
+        ])),
+        Err(BlockUndoDecodeError::OutOfKeyOrder { index: 1 })
     );
     assert_eq!(
         decode_whole_block_undo(&block_undo_bytes(&[

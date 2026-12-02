@@ -107,6 +107,11 @@ digest_newtype!(
     /// A transaction hash. In type names here, `Tx` abbreviates "transaction".
     TxHash
 );
+digest_newtype!(
+    /// The hash of a public key with its scheme: what the state keeps of a key that signs for
+    /// an account, in place of the key (see `PublicKey::key_hash`).
+    KeyHash
+);
 
 /// An amount of STRK in base units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]

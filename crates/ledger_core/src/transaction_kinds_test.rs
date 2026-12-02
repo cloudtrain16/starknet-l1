@@ -4,7 +4,7 @@ use super::*;
 use crate::account_definition::{
     AccountDeclaration, AccountDefinition, DefinitionChange, SALT_BYTES, Salt,
 };
-use crate::authorization::{PublicKey, SignatureScheme, SigningKey};
+use crate::authorization::{SignatureScheme, SigningKey};
 use crate::encoding::decode_exact;
 use crate::hash::{Digest, DomainTag};
 use crate::transaction::Transfer;
@@ -25,13 +25,13 @@ fn key(seed_byte: u8) -> SigningKey {
 
 /// The definition of a single-key account of `signer`, with no delay and no guardians.
 fn definition_of(signer: &SigningKey) -> AccountDefinition {
-    AccountDefinition::new(vec![signer.public_key().clone()], 1, 0, vec![], None).expect("valid")
+    AccountDefinition::new(vec![signer.public_key().key_hash()], 1, 0, vec![], None).expect("valid")
 }
 
 /// The definition of a single-key account of `signer` whose custody guardian is `guardian`.
 fn definition_with_custodian(signer: &SigningKey, guardian: Address) -> AccountDefinition {
     AccountDefinition::new(
-        vec![signer.public_key().clone()],
+        vec![signer.public_key().key_hash()],
         1,
         0,
         vec![],
@@ -685,9 +685,12 @@ fn a_declared_account_verifies_under_its_definition() {
 #[test]
 fn a_definition_that_asks_for_two_signatures_is_refused() {
     let signer = key(1);
-    let mut keys = vec![signer.public_key().clone(), key(2).public_key().clone()];
-    keys.sort_by_key(PublicKey::encode);
-    let two_of_two = AccountDefinition::new(keys, 2, 0, vec![], None).expect("valid");
+    let mut key_hashes = vec![
+        signer.public_key().key_hash(),
+        key(2).public_key().key_hash(),
+    ];
+    key_hashes.sort();
+    let two_of_two = AccountDefinition::new(key_hashes, 2, 0, vec![], None).expect("valid");
     let [action, cancel, execute]: [Transaction; 3] =
         one_of_each().try_into().expect("one of each kind");
     assert_eq!(
@@ -1008,7 +1011,7 @@ fn arb_declaration() -> impl Strategy<Value = AccountDeclaration> {
     )
         .prop_map(|(seed, salt, custody_guardian)| AccountDeclaration {
             definition: AccountDefinition::new(
-                vec![key(seed).public_key().clone()],
+                vec![key(seed).public_key().key_hash()],
                 1,
                 0,
                 vec![],

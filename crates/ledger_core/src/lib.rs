@@ -45,8 +45,8 @@ pub use hash::{
     Blake2s256, DIGEST_LEN, Digest, DomainTag, LedgerHash, LedgerHasher, MAX_DOMAIN_TAG_LEN,
 };
 pub use transaction::{
-    Address, Amount, Definition, DefinitionError, MAX_TRANSACTION_BYTES, MAX_TX_BODY_BYTES, Nonce,
-    Transaction, Transfer, Transfers, TxBody, TxHash,
+    Address, Amount, Definition, DefinitionError, KeyHash, MAX_TRANSACTION_BYTES,
+    MAX_TX_BODY_BYTES, Nonce, Transaction, Transfer, Transfers, TxBody, TxHash,
 };
 pub use transaction_kinds::{
     Action, ActionAuthorization, ActionBody, AlertLevel, CancelBody, ExecuteBody, MAX_ALERT_LEVEL,

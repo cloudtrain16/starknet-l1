@@ -2,7 +2,9 @@ use super::*;
 use crate::block::test_support::header;
 use crate::hash::{BlockHash, TxHash};
 use crate::rules::test_support::rules;
-use crate::storage::{AlertLevel, DelayedAction, DelayedSlots, MemoryStorage, Storage};
+use crate::storage::{
+    AccountDefinition, AlertLevel, DelayedAction, DelayedSlots, MemoryStorage, Storage,
+};
 use crate::transaction::test_support::{
     MAX_BASE_PRICE, address, body, one_transfer_gas, one_transfer_gas_creating, signed_by,
     transaction,
@@ -674,6 +676,7 @@ fn rows_the_cache_does_not_hold_take_no_room_in_it() {
         BlockUndo {
             rows_before: vec![
                 StateRow::Account(address(2), record(500, 1)),
+                StateRow::AccountConfig(address(2), None),
                 StateRow::DelayedAction(TxHash::from([4; 32]), None),
                 StateRow::DelayedByAccount(address(2), DelayedSlots::default()),
             ],
@@ -701,6 +704,9 @@ struct AccountsOnly(HashMap<Address, AccountRecord>);
 impl StateStorage for AccountsOnly {
     fn account(&self, address: Address) -> AccountRecord {
         self.0.get(&address).cloned().unwrap_or_default()
+    }
+    fn account_config(&self, _address: Address) -> Option<AccountDefinition> {
+        None
     }
     fn delayed_action(&self, _request_hash: TxHash) -> Option<DelayedAction> {
         None
@@ -906,8 +912,11 @@ fn total_balance(storage: &MemoryStorage) -> u128 {
         .map(|row| match row {
             StateRow::Account(_, record) => *record.balance,
             // No generated block writes these: the rules that do come with the
-            // transactions that request, release and cancel a delayed action.
-            StateRow::DelayedAction(..) | StateRow::DelayedByAccount(..) => 0,
+            // transactions that declare or change a definition and those that request,
+            // release and cancel a delayed action.
+            StateRow::AccountConfig(..)
+            | StateRow::DelayedAction(..)
+            | StateRow::DelayedByAccount(..) => 0,
         })
         .sum()
 }
@@ -1012,7 +1021,7 @@ proptest::proptest! {
 fn revert_writes_back_the_rows_of_every_state_table() {
     use std::num::NonZeroU64;
 
-    use ledger_core::{Action, DelayedSlot};
+    use ledger_core::{Action, DelayedSlot, Digest, KeyHash};
 
     let mut executor = Executor::new(16);
     let header = block(9, 0);
@@ -1034,11 +1043,17 @@ fn revert_writes_back_the_rows_of_every_state_table() {
         },
     )
     .unwrap();
+    // One key, a delay of an hour, no guardian.
+    let definition =
+        AccountDefinition::new(vec![KeyHash(Digest([8; 32]))], 1, 3_600, vec![], None).unwrap();
     // What a block that released one action and requested another would leave behind: the
-    // account as it was, the action it removed, the one it created (absent before), and the
-    // account's slots as they were.
+    // account as it was, its definition as it was, the definition of an account that set its
+    // first (absent before), the action it removed, the one it created (absent before), and
+    // the account's slots as they were.
     let mut rows_before = vec![
         StateRow::Account(address(1), record(FUNDS, 2)),
+        StateRow::AccountConfig(address(1), Some(definition.clone())),
+        StateRow::AccountConfig(address(2), None),
         StateRow::DelayedAction(waiting_hash, Some(lowering.clone())),
         StateRow::DelayedAction(created_hash, None),
         StateRow::DelayedByAccount(address(1), slots.clone()),
@@ -1061,6 +1076,11 @@ fn revert_writes_back_the_rows_of_every_state_table() {
     let mut storage = MemoryStorage::new();
     storage.write(vec![
         WriteOp::PutStateRow(StateRow::Account(address(1), record(1, 3))),
+        WriteOp::PutStateRow(StateRow::AccountConfig(address(1), None)),
+        WriteOp::PutStateRow(StateRow::AccountConfig(
+            address(2),
+            Some(definition.clone()),
+        )),
         WriteOp::PutStateRow(StateRow::DelayedAction(
             created_hash,
             Some(lowering.clone()),
@@ -1069,6 +1089,8 @@ fn revert_writes_back_the_rows_of_every_state_table() {
     storage.write(ops);
     assert_eq!(executor.view(&storage, address(1)), record(FUNDS, 2));
     assert_eq!(storage.account(address(1)), record(FUNDS, 2));
+    assert_eq!(storage.account_config(address(1)), Some(definition));
+    assert_eq!(storage.account_config(address(2)), None);
     assert_eq!(storage.delayed_action(waiting_hash), Some(lowering));
     assert_eq!(storage.delayed_action(created_hash), None);
     assert_eq!(storage.delayed_by_account(address(1)), slots);

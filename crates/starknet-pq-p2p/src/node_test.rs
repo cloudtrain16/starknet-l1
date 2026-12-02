@@ -10,7 +10,9 @@ use crate::config::test_support::config;
 use crate::config::{MinerConfig, ProducerConfig};
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
-use crate::storage::{BlockUndo, DelayedAction, DelayedSlots, MemoryStorage, StateStorage};
+use crate::storage::{
+    AccountDefinition, BlockUndo, DelayedAction, DelayedSlots, MemoryStorage, StateStorage,
+};
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
     address, body, forged, one_transfer_gas, one_transfer_gas_creating, signed_by, transaction,
@@ -1455,6 +1457,9 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn account(&self, address: Address) -> AccountRecord {
             self.0.account(address)
         }
+        fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+            self.0.account_config(address)
+        }
         fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
             self.0.delayed_action(request_hash)
         }
@@ -1564,6 +1569,9 @@ impl StateStorage for CountingStorage {
     fn account(&self, address: Address) -> AccountRecord {
         self.num_account_reads.set(self.num_account_reads.get() + 1);
         self.inner.account(address)
+    }
+    fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+        self.inner.account_config(address)
     }
     fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
         self.inner.delayed_action(request_hash)
@@ -4071,6 +4079,9 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
     impl StateStorage for CrashingStorage {
         fn account(&self, address: Address) -> AccountRecord {
             self.inner.account(address)
+        }
+        fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+            self.inner.account_config(address)
         }
         fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
             self.inner.delayed_action(request_hash)

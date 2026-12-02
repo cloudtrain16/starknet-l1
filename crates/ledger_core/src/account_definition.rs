@@ -7,9 +7,14 @@
 //! [`DefinitionChange`] is what a later transaction carries to change some of the definition's
 //! fields ([`AccountDefinition::with_change`]).
 //!
+//! A definition holds each of its keys as the key's hash
+//! ([`PublicKey::key_hash`](crate::PublicKey::key_hash)), and so does a declaration and a
+//! change: a public key is up to 1,312 bytes, its hash is 32. The keys themselves are carried
+//! by the authorizations they sign, and are checked against the hashes here.
+//!
 //! A definition keeps the rules of the field table by construction: [`AccountDefinition::new`]
 //! and decoding refuse anything else, so a value of the type is a valid definition. Its list of
-//! keys and its list of AI guardians are sorted with no repeats, so every definition has one
+//! key hashes and its list of AI guardians are sorted with no repeats, so every definition has one
 //! encoding.
 //!
 //! The bounds `MAX_KEYS`, `MAX_GUARDIANS`, `MIN_DELAY_SECONDS` and `MAX_DELAY_SECONDS` are the
@@ -18,10 +23,9 @@
 use core::fmt;
 
 use crate::LedgerHasher;
-use crate::authorization::{PublicKey, SignatureScheme};
 use crate::encoding::{BoundedVec, Decode, DecodeError, Encode, Reader, decode_list, encode_list};
 use crate::hash::{DIGEST_LEN, DomainTag, LedgerHash};
-use crate::transaction::Address;
+use crate::transaction::{Address, KeyHash};
 
 /// Most keys in a definition (AS-N-01). Placeholder.
 pub const MAX_KEYS: usize = 8;
@@ -38,36 +42,16 @@ pub const SALT_BYTES: usize = 32;
 /// declaration). Distinct from the default definition's `ADDRESS_TAG` over a key.
 pub const DEFINITION_ADDRESS_TAG: DomainTag = DomainTag::new("SNPQ/ACCOUNT/v0");
 
-/// Longest encoded public key of any scheme: the scheme's tag and its key bytes.
-const MAX_ENCODED_PUBLIC_KEY_BYTES: usize = {
-    let mut longest = 0;
-    let mut index = 0;
-    while index < SignatureScheme::ALL.len() {
-        let len = 1 + SignatureScheme::ALL[index].public_key_bytes();
-        if len > longest {
-            longest = len;
-        }
-        index += 1;
-    }
-    longest
-};
-/// Longest encoded [`AccountDefinition`], in bytes: every list full, every key of the largest
-/// scheme, and a custody guardian. Every field is capped, so no definition encodes longer.
-pub const MAX_ACCOUNT_DEFINITION_BYTES: usize = 4
-    + MAX_KEYS * MAX_ENCODED_PUBLIC_KEY_BYTES
-    + 1
-    + 8
-    + 4
-    + MAX_GUARDIANS * DIGEST_LEN
-    + 1
-    + DIGEST_LEN;
+/// Longest encoded [`AccountDefinition`], in bytes: every list full and a custody guardian. Every field is capped, so no definition encodes longer.
+pub const MAX_ACCOUNT_DEFINITION_BYTES: usize =
+    4 + MAX_KEYS * DIGEST_LEN + 1 + 8 + 4 + MAX_GUARDIANS * DIGEST_LEN + 1 + DIGEST_LEN;
 /// Longest encoded [`AccountDeclaration`], in bytes: the longest definition and the salt.
 pub const MAX_ACCOUNT_DECLARATION_BYTES: usize = MAX_ACCOUNT_DEFINITION_BYTES + SALT_BYTES;
-/// Longest encoded [`DefinitionChange`], in bytes: every field present, every list full, every
-/// key of the largest scheme, and a custody guardian set.
+/// Longest encoded [`DefinitionChange`], in bytes: every field present, every list full, and a
+/// custody guardian set.
 pub const MAX_DEFINITION_CHANGE_BYTES: usize = 1
     + 4
-    + MAX_KEYS * MAX_ENCODED_PUBLIC_KEY_BYTES
+    + MAX_KEYS * DIGEST_LEN
     + 1
     + 1
     + 1
@@ -118,7 +102,7 @@ fn hex(bytes: &[u8]) -> String {
 pub enum AccountDefinitionError {
     /// A definition has 1 to [`MAX_KEYS`] keys.
     NumKeysOutOfRange { num_keys: usize },
-    /// Keys are sorted by their encoding, with no key twice.
+    /// Key hashes are in increasing order, with none twice.
     KeysNotSorted,
     /// The threshold is 1 to the number of keys.
     ThresholdOutOfRange { threshold: u8, num_keys: usize },
@@ -179,12 +163,15 @@ impl std::error::Error for AccountDefinitionError {}
 /// values, with at most one custody guardian. What the state holds for a declared account.
 /// Built only through [`Self::new`] or decoding, which check the fields.
 ///
-/// Encoded as its fields in declaration order: a `u32` count then the keys, the threshold as
+/// Each key that may sign is held as its hash, so the encoding is 18 bytes and 32 for each key
+/// hash, AI guardian and custody guardian.
+///
+/// Encoded as its fields in declaration order: a `u32` count then the key hashes, the threshold as
 /// one byte, the delay as a `u64`, a `u32` count then the AI guardians, and the custody
 /// guardian as one byte (0 absent, 1 present) then the address when present.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AccountDefinition {
-    keys: Vec<PublicKey>,
+    key_hashes: Vec<KeyHash>,
     threshold: u8,
     delay_seconds: u64,
     ai_guardians: Vec<Address>,
@@ -192,23 +179,26 @@ pub struct AccountDefinition {
 }
 
 impl AccountDefinition {
-    /// A definition from its fields, if they keep the rules of the field table.
+    /// A definition from its fields, if they keep the rules of the field table: 1 to
+    /// [`MAX_KEYS`] key hashes in increasing order, a threshold of 1 to their number, a delay
+    /// of 0 or of [`MIN_DELAY_SECONDS`] to [`MAX_DELAY_SECONDS`], and at most [`MAX_GUARDIANS`]
+    /// AI guardians in increasing order.
     ///
     /// # Errors
     ///
     /// The first rule broken, in the fields' order.
     pub fn new(
-        keys: Vec<PublicKey>,
+        key_hashes: Vec<KeyHash>,
         threshold: u8,
         delay_seconds: u64,
         ai_guardians: Vec<Address>,
         custody_guardian: Option<Address>,
     ) -> Result<Self, AccountDefinitionError> {
-        let num_keys = keys.len();
+        let num_keys = key_hashes.len();
         if num_keys == 0 || num_keys > MAX_KEYS {
             return Err(AccountDefinitionError::NumKeysOutOfRange { num_keys });
         }
-        if !is_strictly_sorted(&keys.iter().map(PublicKey::encode).collect::<Vec<_>>()) {
+        if !is_strictly_sorted(&key_hashes) {
             return Err(AccountDefinitionError::KeysNotSorted);
         }
         if threshold == 0 || usize::from(threshold) > num_keys {
@@ -229,7 +219,7 @@ impl AccountDefinition {
             return Err(AccountDefinitionError::AiGuardiansNotSorted);
         }
         Ok(Self {
-            keys,
+            key_hashes,
             threshold,
             delay_seconds,
             ai_guardians,
@@ -237,9 +227,9 @@ impl AccountDefinition {
         })
     }
 
-    /// The keys that may sign for the account, sorted by their encoding (AS-N-01).
-    pub fn keys(&self) -> &[PublicKey] {
-        &self.keys
+    /// The hashes of the keys that may sign for the account, in increasing order (AS-N-01).
+    pub fn key_hashes(&self) -> &[KeyHash] {
+        &self.key_hashes
     }
 
     /// Keys needed to authorize any action of the account, or a cancel: 1 to the number of
@@ -256,10 +246,10 @@ impl AccountDefinition {
     /// The first rule the changed fields break, in the fields' order.
     pub fn with_change(&self, change: &DefinitionChange) -> Result<Self, AccountDefinitionError> {
         Self::new(
-            change
-                .keys
-                .as_ref()
-                .map_or_else(|| self.keys.clone(), |keys| keys.as_slice().to_vec()),
+            change.key_hashes.as_ref().map_or_else(
+                || self.key_hashes.clone(),
+                |key_hashes| key_hashes.as_slice().to_vec(),
+            ),
             change.threshold.unwrap_or(self.threshold),
             change.delay_seconds.unwrap_or(self.delay_seconds),
             change.ai_guardians.as_ref().map_or_else(
@@ -289,11 +279,7 @@ impl AccountDefinition {
 
     /// The length of the encoding, in bytes, computed without encoding it.
     pub fn encoded_len(&self) -> usize {
-        4 + self
-            .keys
-            .iter()
-            .map(|key| 1 + key.as_bytes().len())
-            .sum::<usize>()
+        4 + self.key_hashes.len() * DIGEST_LEN
             + 1
             + 8
             + 4
@@ -352,7 +338,7 @@ fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
 
 impl Encode for AccountDefinition {
     fn encode_to(&self, out: &mut Vec<u8>) {
-        encode_list(&self.keys, out);
+        encode_list(&self.key_hashes, out);
         out.push(self.threshold);
         self.delay_seconds.encode_to(out);
         encode_list(&self.ai_guardians, out);
@@ -368,7 +354,7 @@ impl Encode for AccountDefinition {
 
 impl Decode for AccountDefinition {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let keys = decode_list(reader, "AccountDefinition.keys", MAX_KEYS)?;
+        let key_hashes = decode_list(reader, "AccountDefinition.key_hashes", MAX_KEYS)?;
         let threshold = reader.read_u8()?;
         let delay_seconds = reader.read_u64()?;
         let ai_guardians = decode_list(reader, "AccountDefinition.ai_guardians", MAX_GUARDIANS)?;
@@ -383,7 +369,7 @@ impl Decode for AccountDefinition {
             }
         };
         Self::new(
-            keys,
+            key_hashes,
             threshold,
             delay_seconds,
             ai_guardians,
@@ -409,7 +395,8 @@ impl Decode for AccountDefinition {
 /// is applied.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct DefinitionChange {
-    pub keys: Option<BoundedVec<PublicKey, MAX_KEYS>>,
+    /// The hashes of the keys that sign from the change on.
+    pub key_hashes: Option<BoundedVec<KeyHash, MAX_KEYS>>,
     pub threshold: Option<u8>,
     pub delay_seconds: Option<u64>,
     pub ai_guardians: Option<BoundedVec<Address, MAX_GUARDIANS>>,
@@ -420,13 +407,11 @@ pub struct DefinitionChange {
 impl DefinitionChange {
     /// The length of the encoding, in bytes, computed without encoding it.
     pub fn encoded_len(&self) -> usize {
-        1 + self.keys.as_ref().map_or(0, |keys| {
-            4 + keys
-                .as_slice()
-                .iter()
-                .map(|key| 1 + key.as_bytes().len())
-                .sum::<usize>()
-        }) + 1
+        1 + self
+            .key_hashes
+            .as_ref()
+            .map_or(0, |key_hashes| 4 + key_hashes.len() * DIGEST_LEN)
+            + 1
             + self.threshold.map_or(0, |_| 1)
             + 1
             + self.delay_seconds.map_or(0, |_| 8)
@@ -475,8 +460,8 @@ fn decode_field<T>(
 
 impl Encode for DefinitionChange {
     fn encode_to(&self, out: &mut Vec<u8>) {
-        encode_field(self.keys.as_ref(), out, |keys, out| {
-            encode_list(keys.as_slice(), out)
+        encode_field(self.key_hashes.as_ref(), out, |key_hashes, out| {
+            encode_list(key_hashes.as_slice(), out)
         });
         encode_field(self.threshold.as_ref(), out, |threshold, out| {
             out.push(*threshold)
@@ -500,9 +485,10 @@ impl Encode for DefinitionChange {
 
 impl Decode for DefinitionChange {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let keys = decode_field(reader, "DefinitionChange.keys", |reader| {
-            decode_list(reader, "DefinitionChange.keys", MAX_KEYS)
-                .map(|keys| BoundedVec::new(keys).expect("decode_list read at most MAX_KEYS keys"))
+        let key_hashes = decode_field(reader, "DefinitionChange.key_hashes", |reader| {
+            decode_list(reader, "DefinitionChange.key_hashes", MAX_KEYS).map(|key_hashes| {
+                BoundedVec::new(key_hashes).expect("decode_list read at most MAX_KEYS key hashes")
+            })
         })?;
         let threshold = decode_field(reader, "DefinitionChange.threshold", |reader| {
             reader.read_u8()
@@ -528,7 +514,7 @@ impl Decode for DefinitionChange {
             }
         };
         Ok(Self {
-            keys,
+            key_hashes,
             threshold,
             delay_seconds,
             ai_guardians,

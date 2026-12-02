@@ -15,7 +15,10 @@ use starknet_pq_p2p::units::{Target, Work};
 use tempfile::TempDir;
 
 use super::*;
-use crate::generated_delayed_rows::{generated_delayed_action, generated_slots, slots_of};
+use crate::generated_state_rows::{
+    account_definition, generated_account_definition, generated_delayed_action, generated_slots,
+    slots_of,
+};
 
 fn transaction(sender: u8, nonce: u64) -> Transaction {
     let key = SigningKey::ml_dsa_44(&[sender; 32]);
@@ -134,6 +137,15 @@ fn writes() -> Vec<Vec<WriteOp>> {
             },
             WriteOp::PutStateRow(StateRow::Account(address_a, account(1_000, 0))),
             WriteOp::PutStateRow(StateRow::Account(address_b, account(2_000, 0))),
+            // Both accounts set a definition.
+            WriteOp::PutStateRow(StateRow::AccountConfig(
+                address_a,
+                Some(account_definition(1)),
+            )),
+            WriteOp::PutStateRow(StateRow::AccountConfig(
+                address_b,
+                Some(account_definition(5)),
+            )),
             // Two actions of the first account wait, and one of the second.
             WriteOp::PutStateRow(StateRow::DelayedAction(
                 request_hash(1),
@@ -196,6 +208,13 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutStateRow(StateRow::Account(address_a, account(900, 1))),
             // The empty record deletes the row.
             WriteOp::PutStateRow(StateRow::Account(address_b, AccountRecord::default())),
+            // The first account's definition changed; the second's is gone, as when the
+            // block that set it is undone.
+            WriteOp::PutStateRow(StateRow::AccountConfig(
+                address_a,
+                Some(account_definition(3)),
+            )),
+            WriteOp::PutStateRow(StateRow::AccountConfig(address_b, None)),
             // One action of the first account is gone and it has a slot fewer; the second
             // account's only action is gone, and with it its row of slots.
             WriteOp::PutStateRow(StateRow::DelayedAction(request_hash(1), None)),
@@ -213,6 +232,9 @@ fn writes() -> Vec<Vec<WriteOp>> {
                         StateRow::Account(address_a, account(1_000, 0)),
                         StateRow::Account(address_b, account(2_000, 0)),
                         StateRow::Account(Address::from([0xcc; 32]), AccountRecord::default()),
+                        StateRow::AccountConfig(address_a, Some(account_definition(1))),
+                        StateRow::AccountConfig(address_b, Some(account_definition(5))),
+                        StateRow::AccountConfig(Address::from([0xcc; 32]), None),
                         StateRow::DelayedAction(
                             request_hash(1),
                             Some(delayed_lowering(address_a, AlertLevel::Low)),
@@ -335,6 +357,8 @@ struct Contents {
     main_chain: Vec<Option<BlockHash>>,
     tip: Option<ChainTip>,
     accounts: Vec<AccountRecord>,
+    /// The definition of each account the script uses, `None` for one that set none.
+    account_configs: Vec<Option<AccountDefinition>>,
     /// The delayed action under each of the request hashes the script uses.
     delayed_actions: Vec<Option<DelayedAction>>,
     /// The slots of each account the script uses.
@@ -415,6 +439,10 @@ fn contents(storage: &impl Storage) -> Contents {
         accounts: known_txs
             .iter()
             .map(|transaction| storage.account(transaction.body.sender))
+            .collect(),
+        account_configs: known_txs
+            .iter()
+            .map(|transaction| storage.account_config(transaction.body.sender))
             .collect(),
         delayed_actions: (1..=3)
             .map(|byte| storage.delayed_action(request_hash(byte)))
@@ -771,6 +799,53 @@ fn a_file_written_before_the_delayed_tables_opens_with_them_empty_and_its_state_
     assert_eq!(reopened.account(address_a), account(1_000, 3));
 }
 
+#[test]
+fn a_file_written_before_the_account_configs_table_opens_with_it_empty_and_its_state_kept() {
+    let directory = TempDir::new().unwrap();
+    let (address_a, address_b) = (Address::from([0xa1; 32]), Address::from([0xa2; 32]));
+    let lowering = delayed_lowering(address_a, AlertLevel::None);
+    {
+        let mut on_disk = open(&directory);
+        on_disk.write(vec![
+            WriteOp::PutStateRow(StateRow::Account(address_a, account(1_000, 3))),
+            WriteOp::PutStateRow(StateRow::Account(address_b, account(2_000, 0))),
+            WriteOp::PutStateRow(StateRow::DelayedAction(
+                request_hash(1),
+                Some(lowering.clone()),
+            )),
+            WriteOp::PutStateRow(StateRow::DelayedByAccount(address_a, slots_of(&[1]))),
+        ]);
+        // A file of this format version from before the table does not have it.
+        let transaction = on_disk.database.begin_write().unwrap();
+        assert!(transaction.delete_table(ACCOUNT_CONFIGS).unwrap());
+        transaction.commit().unwrap();
+    }
+    let mut reopened = open(&directory);
+    assert_eq!(reopened.account(address_a), account(1_000, 3));
+    assert_eq!(reopened.account(address_b), account(2_000, 0));
+    assert_eq!(
+        reopened.delayed_action(request_hash(1)),
+        Some(lowering.clone())
+    );
+    assert_eq!(reopened.delayed_by_account(address_a), slots_of(&[1]));
+    assert_eq!(reopened.account_config(address_a), None);
+    assert_eq!(reopened.account_config(address_b), None);
+    // The table it gained takes writes.
+    reopened.write(vec![WriteOp::PutStateRow(StateRow::AccountConfig(
+        address_a,
+        Some(account_definition(1)),
+    ))]);
+    drop(reopened);
+    let reopened = open(&directory);
+    assert_eq!(
+        reopened.account_config(address_a),
+        Some(account_definition(1))
+    );
+    assert_eq!(reopened.account_config(address_b), None);
+    assert_eq!(reopened.account(address_a), account(1_000, 3));
+    assert_eq!(reopened.delayed_action(request_hash(1)), Some(lowering));
+}
+
 /// The address of generated account `index`.
 fn generated_address(index: u8) -> Address {
     Address::from([index; 32])
@@ -810,6 +885,14 @@ fn generated_state_row() -> impl proptest::strategy::Strategy<Value = StateRow> 
     prop_oneof![
         (0..NUM_GENERATED_ACCOUNTS, generated_record())
             .prop_map(|(index, record)| StateRow::Account(generated_address(index), record)),
+        (
+            0..NUM_GENERATED_ACCOUNTS,
+            proptest::option::weighted(0.75, generated_account_definition())
+        )
+            .prop_map(|(index, definition)| StateRow::AccountConfig(
+                generated_address(index),
+                definition
+            )),
         (
             0..NUM_GENERATED_REQUESTS,
             proptest::option::weighted(0.75, generated_delayed_action())
@@ -876,21 +959,25 @@ fn accounts_table_bytes(storage: &RedbStorage) -> TableBytes {
     table_bytes(storage, ACCOUNTS)
 }
 
-/// The rows of the three state tables that hold `in_memory`'s state: one per row, none for
+/// The rows of the four state tables that hold `in_memory`'s state: one per row, none for
 /// an absent one, each table in key order, which is the table's.
-fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> [TableBytes; 3] {
-    let mut tables: [TableBytes; 3] = Default::default();
+fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> [TableBytes; 4] {
+    let mut tables: [TableBytes; 4] = Default::default();
     for row in in_memory.state_rows() {
         match row {
             StateRow::Account(address, record) => {
                 tables[0].push((*address.as_bytes(), encode_account(&record)));
             }
+            StateRow::AccountConfig(address, definition) => {
+                let definition = definition.expect("a row that is there is not absent");
+                tables[1].push((*address.as_bytes(), definition.encode()));
+            }
             StateRow::DelayedAction(request_hash, delayed_action) => {
                 let delayed_action = delayed_action.expect("a row that is there is not absent");
-                tables[1].push((*request_hash.as_bytes(), delayed_action.encode()));
+                tables[2].push((*request_hash.as_bytes(), delayed_action.encode()));
             }
             StateRow::DelayedByAccount(address, slots) => {
-                tables[2].push((*address.as_bytes(), slots.encode()));
+                tables[3].push((*address.as_bytes(), slots.encode()));
             }
         }
     }
@@ -898,7 +985,7 @@ fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> [TableBytes; 3] {
 }
 
 /// Checks that the two storages read the same state and the same undo records, and that the
-/// file's three state tables are the memory storage's state, row for row and byte for byte.
+/// file's four state tables are the memory storage's state, row for row and byte for byte.
 fn assert_same_state_and_undo_records(
     on_disk: &RedbStorage,
     in_memory: &MemoryStorage,
@@ -910,6 +997,11 @@ fn assert_same_state_and_undo_records(
             on_disk.account(address),
             in_memory.account(address),
             "account {index}"
+        );
+        assert_eq!(
+            on_disk.account_config(address),
+            in_memory.account_config(address),
+            "the definition of account {index}"
         );
         assert_eq!(
             on_disk.delayed_by_account(address),
@@ -934,6 +1026,7 @@ fn assert_same_state_and_undo_records(
     assert_eq!(
         [
             table_bytes(on_disk, ACCOUNTS),
+            table_bytes(on_disk, ACCOUNT_CONFIGS),
             table_bytes(on_disk, DELAYED_ACTIONS),
             table_bytes(on_disk, DELAYED_BY_ACCOUNT),
         ],

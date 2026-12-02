@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use std::num::NonZeroU64;
 
-use ledger_core::{Action, DelayedSlot};
+use ledger_core::{Action, DelayedSlot, Digest, KeyHash};
 
 use super::*;
 use crate::authorization_proof::AuthorizationProof;
@@ -19,6 +19,18 @@ fn median_address(mut addresses: [Address; 3]) -> Address {
 fn delayed_action(account: Address, action: Action) -> DelayedAction {
     DelayedAction::new(account, false, Amount(9), Amount(2), action)
         .expect("an action signed by the account's keys alone is one of any kind")
+}
+
+/// A definition of one key, whose hash is `key_byte`s, and a delay of `delay_seconds`.
+fn account_definition(key_byte: u8, delay_seconds: u64) -> AccountDefinition {
+    AccountDefinition::new(
+        vec![KeyHash(Digest([key_byte; 32]))],
+        1,
+        delay_seconds,
+        vec![],
+        None,
+    )
+    .expect("one key with a threshold of one is a definition")
 }
 
 /// A slot whose action waits under the request hash of `byte`s, requested at second 1,000.
@@ -409,11 +421,80 @@ fn delayed_actions_and_their_slots_are_rows_of_their_own_tables() {
 }
 
 #[test]
+fn account_configs_are_rows_of_their_own_table() {
+    let mut storage = MemoryStorage::new();
+    let (first, second) = (address(1), address(2));
+    assert_eq!(storage.account_config(first), None);
+    let record = |balance: u128, nonce: u64| AccountRecord {
+        balance: Amount(balance),
+        nonce: Nonce(nonce),
+        alert_level: AlertLevel::None,
+    };
+
+    let (first_definition, second_definition) =
+        (account_definition(7, 0), account_definition(8, 3_600));
+    let rows = [
+        StateRow::AccountConfig(second, Some(second_definition.clone())),
+        StateRow::AccountConfig(first, Some(first_definition.clone())),
+        StateRow::Account(first, record(500, 1)),
+    ];
+    assert!(rows.iter().all(|row| !row.is_absent()));
+    storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
+    assert_eq!(
+        storage.account_config(first),
+        Some(first_definition.clone())
+    );
+    assert_eq!(
+        storage.account_config(second),
+        Some(second_definition.clone())
+    );
+    // The tables are apart: a definition is no account record, and the account's record does
+    // not stand in for a definition it never set.
+    assert_eq!(storage.account(first), record(500, 1));
+    assert_eq!(storage.account(second), AccountRecord::default());
+    assert_eq!(storage.num_accounts(), 1);
+    assert_eq!(storage.account_config(address(3)), None);
+    // Rows read by table, then by key: the accounts before the definitions.
+    assert_eq!(
+        storage.state_rows(),
+        vec![
+            StateRow::Account(first, record(500, 1)),
+            StateRow::AccountConfig(first, Some(first_definition)),
+            StateRow::AccountConfig(second, Some(second_definition.clone())),
+        ]
+    );
+
+    // A write replaces a row, and the absent value deletes it and nothing else.
+    let replaced = account_definition(9, 60);
+    let absent = StateRow::AccountConfig(second, None);
+    assert!(absent.is_absent());
+    storage.write(vec![WriteOp::PutStateRow(StateRow::AccountConfig(
+        first,
+        Some(replaced.clone()),
+    ))]);
+    assert_eq!(storage.account_config(first), Some(replaced.clone()));
+    assert_eq!(storage.account_config(second), Some(second_definition));
+    for _ in 0..2 {
+        storage.write(vec![WriteOp::PutStateRow(absent.clone())]);
+        assert_eq!(storage.account_config(second), None);
+        assert_eq!(
+            storage.state_rows(),
+            vec![
+                StateRow::Account(first, record(500, 1)),
+                StateRow::AccountConfig(first, Some(replaced.clone())),
+            ]
+        );
+    }
+}
+
+#[test]
 fn state_row_keys_order_by_table_then_by_key() {
     let (low, high) = ([0; 32], [0xff; 32]);
     let keys = [
         StateRowKey::Account(Address::from(low)),
         StateRowKey::Account(Address::from(high)),
+        StateRowKey::AccountConfig(Address::from(low)),
+        StateRowKey::AccountConfig(Address::from(high)),
         StateRowKey::DelayedAction(TxHash::from(low)),
         StateRowKey::DelayedAction(TxHash::from(high)),
         StateRowKey::DelayedByAccount(Address::from(low)),
@@ -421,11 +502,15 @@ fn state_row_keys_order_by_table_then_by_key() {
     ];
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
     assert_eq!(
-        StateRow::DelayedAction(TxHash::from(low), None).key(),
+        StateRow::AccountConfig(Address::from(low), None).key(),
         keys[2]
     );
     assert_eq!(
+        StateRow::DelayedAction(TxHash::from(low), None).key(),
+        keys[4]
+    );
+    assert_eq!(
         StateRow::DelayedByAccount(Address::from(high), DelayedSlots::default()).key(),
-        keys[5]
+        keys[7]
     );
 }

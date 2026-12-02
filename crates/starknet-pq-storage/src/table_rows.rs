@@ -8,7 +8,9 @@ use std::net::IpAddr;
 use ledger_core::encoding::{
     Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
 };
-use ledger_core::{AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce};
+use ledger_core::{
+    AccountDefinition, AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce,
+};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StateRow, StoredHeader};
@@ -19,7 +21,8 @@ const STATUS_STATE_INVALID: u8 = 1;
 /// The tag of the `accounts` table in a `block_undo` entry. Tags follow the order of
 /// `StateRowKey`'s variants, so that the order of the encoded entries is the key order.
 const STATE_TABLE_ACCOUNTS: u8 = 0;
-// Tag 1 is kept for the table of the definitions accounts wrote, which sorts here.
+/// The tag of the `account_configs` table in a `block_undo` entry.
+const STATE_TABLE_ACCOUNT_CONFIGS: u8 = 1;
 /// The tag of the `delayed_actions` table in a `block_undo` entry.
 const STATE_TABLE_DELAYED_ACTIONS: u8 = 2;
 /// The tag of the `delayed_by_account` table in a `block_undo` entry.
@@ -146,9 +149,9 @@ impl From<DecodeError> for BlockUndoDecodeError {
 }
 
 /// A `block_undo` row: a `u32` count of entries, then each entry of
-/// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`, 2 for
-/// `delayed_actions`, 3 for `delayed_by_account`), its key in that table (an address or a
-/// request hash), and its earlier value: the byte 0 for a row that was absent, or the byte 1
+/// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`, 1 for
+/// `account_configs`, 2 for `delayed_actions`, 3 for `delayed_by_account`), its key in that
+/// table (an address or a request hash), and its earlier value: the byte 0 for a row that was absent, or the byte 1
 /// and the length-prefixed row of the table.
 pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
     let mut out = Vec::new();
@@ -160,6 +163,11 @@ pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
                 STATE_TABLE_ACCOUNTS,
                 address.0,
                 Some(encode_account(record)),
+            ),
+            StateRow::AccountConfig(address, definition) => (
+                STATE_TABLE_ACCOUNT_CONFIGS,
+                address.0,
+                definition.as_ref().map(AccountDefinition::encode),
             ),
             StateRow::DelayedAction(request_hash, delayed_action) => (
                 STATE_TABLE_DELAYED_ACTIONS,
@@ -236,6 +244,16 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
                     StateRow::Account(address, record.unwrap_or_default()),
                     was_present,
                 )
+            }
+            STATE_TABLE_ACCOUNT_CONFIGS => {
+                let address = Address::decode_from(reader)?;
+                let definition = decode_row_before(
+                    reader,
+                    "AccountDefinition row",
+                    AccountDefinition::decode_from,
+                )?;
+                let was_present = definition.is_some();
+                (StateRow::AccountConfig(address, definition), was_present)
             }
             STATE_TABLE_DELAYED_ACTIONS => {
                 let request_hash = TxHash::decode_from(reader)?;

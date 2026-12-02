@@ -39,7 +39,7 @@ use crate::encoding::{Decode, DecodeError, Encode, Reader};
 use crate::hash::{DomainTag, LedgerHash};
 use crate::slh_blake2s::Blake2sSlh;
 use crate::slh_dsa as slh;
-use crate::transaction::{Address, TxHash};
+use crate::transaction::{Address, KeyHash, TxHash};
 
 /// Domain tag of an address: addr = H(`ADDRESS_TAG`, scheme tag || public key bytes).
 pub const ADDRESS_TAG: DomainTag = DomainTag::new("SNPQ/ADDRESS/v0");
@@ -227,10 +227,16 @@ impl PublicKey {
         &self.bytes
     }
 
-    /// The address of the account this key controls under the default definition:
-    /// H(`ADDRESS_TAG`, scheme tag || the encoded key).
+    /// The key's hash: H(`ADDRESS_TAG`, scheme tag || the encoded key). What the state keeps
+    /// of a key in an account's stored definition.
+    pub fn key_hash(&self) -> KeyHash {
+        KeyHash(LedgerHasher::hash(ADDRESS_TAG, &self.encode()))
+    }
+
+    /// The address of the account this key controls under the default definition: the key's
+    /// hash ([`Self::key_hash`]).
     pub fn address(&self) -> Address {
-        Address(LedgerHasher::hash(ADDRESS_TAG, &self.encode()))
+        Address(self.key_hash().0)
     }
 }
 

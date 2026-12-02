@@ -1,14 +1,64 @@
-//! Rows of the two delayed tables for the tests of this crate: fixed ones, and generators that
-//! cover every shape a row takes.
+//! Rows of the state tables `account_configs`, `delayed_actions` and `delayed_by_account` for
+//! the tests of this crate: fixed ones, and generators that cover every shape a row takes.
 
 use std::num::NonZeroU64;
 
 use ledger_core::transaction::{Transfer, Transfers};
 use ledger_core::{
-    Action, AlertLevel, Amount, DefinitionChange, DelayedAction, DelayedSlot, DelayedSlots, Digest,
+    AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction, DelayedSlot,
+    DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, MIN_DELAY_SECONDS,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
+
+/// A definition of two keys, whose hashes are 32 bytes `key_byte` and the byte after it, of
+/// which one signs; a delay of an hour, one AI guardian and a custody guardian.
+pub fn account_definition(key_byte: u8) -> AccountDefinition {
+    AccountDefinition::new(
+        vec![
+            KeyHash(Digest([key_byte; 32])),
+            KeyHash(Digest([key_byte + 1; 32])),
+        ],
+        1,
+        3_600,
+        vec![Address(Digest([0xa1; 32]))],
+        Some(Address(Digest([0xc5; 32]))),
+    )
+    .expect("two sorted keys with a threshold of one are a definition")
+}
+
+/// A definition in every shape a row takes: from one key to the most, any threshold they
+/// allow, no delay or one in range, from no AI guardian to the most, with or without a
+/// custody guardian.
+pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition> {
+    (
+        proptest::collection::btree_set(any::<[u8; 32]>(), 1..=MAX_KEYS),
+        any::<proptest::sample::Index>(),
+        prop_oneof![Just(0), MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS],
+        proptest::collection::btree_set(any::<[u8; 32]>(), 0..=MAX_GUARDIANS),
+        proptest::option::of(any::<[u8; 32]>()),
+    )
+        .prop_map(
+            |(key_hashes, threshold, delay_seconds, ai_guardians, custody_guardian)| {
+                let threshold = u8::try_from(threshold.index(key_hashes.len()) + 1)
+                    .expect("at most MAX_KEYS, which fits a byte");
+                AccountDefinition::new(
+                    key_hashes
+                        .into_iter()
+                        .map(|hash| KeyHash(Digest(hash)))
+                        .collect(),
+                    threshold,
+                    delay_seconds,
+                    ai_guardians
+                        .into_iter()
+                        .map(|address| Address(Digest(address)))
+                        .collect(),
+                    custody_guardian.map(|address| Address(Digest(address))),
+                )
+                .expect("sorted sets within the bounds, a threshold within the keys")
+            },
+        )
+}
 
 /// A transfer of account `account_byte` that waits, signed with its custody guardian.
 pub fn delayed_transfer(account_byte: u8) -> DelayedAction {

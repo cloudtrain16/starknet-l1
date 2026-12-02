@@ -5,16 +5,18 @@ use crate::authorization::SigningKey;
 use crate::encoding::{OverCapError, decode_exact};
 use crate::hash::{Digest, DomainTag};
 
-/// The ML-DSA-44 public key derived from `seed_byte`.
-fn key(seed_byte: u8) -> PublicKey {
-    SigningKey::ml_dsa_44(&[seed_byte; 32]).public_key().clone()
+/// The hash of the ML-DSA-44 public key derived from `seed_byte`.
+fn key_hash(seed_byte: u8) -> KeyHash {
+    SigningKey::ml_dsa_44(&[seed_byte; 32])
+        .public_key()
+        .key_hash()
 }
 
-/// The keys of `seed_bytes`, in the order a definition needs.
-fn sorted_keys(seed_bytes: &[u8]) -> Vec<PublicKey> {
-    let mut keys: Vec<PublicKey> = seed_bytes.iter().map(|seed| key(*seed)).collect();
-    keys.sort_by_key(PublicKey::encode);
-    keys
+/// The key hashes of `seed_bytes`, in the order a definition needs.
+fn sorted_key_hashes(seed_bytes: &[u8]) -> Vec<KeyHash> {
+    let mut key_hashes: Vec<KeyHash> = seed_bytes.iter().map(|seed| key_hash(*seed)).collect();
+    key_hashes.sort();
+    key_hashes
 }
 
 /// `items` as a list of a change, which holds at most `MAX` of them.
@@ -39,13 +41,13 @@ fn salt(byte: u8) -> Salt {
 
 /// One key, threshold 1, no delay, no guardians: a single-key account.
 fn single_key() -> AccountDefinition {
-    AccountDefinition::new(vec![key(1)], 1, 0, vec![], None).expect("valid")
+    AccountDefinition::new(vec![key_hash(1)], 1, 0, vec![], None).expect("valid")
 }
 
 /// Two keys at threshold 2, a delay, two AI guardians and a custody guardian.
 fn guarded() -> AccountDefinition {
     AccountDefinition::new(
-        sorted_keys(&[1, 2]),
+        sorted_key_hashes(&[1, 2]),
         2,
         MIN_DELAY_SECONDS,
         sorted_addresses(&[0xa1, 0xa2]),
@@ -65,7 +67,10 @@ fn declared(definition: AccountDefinition, salt_byte: u8) -> AccountDeclaration 
 #[test]
 fn the_fields_are_read_back() {
     let definition = guarded();
-    assert_eq!(definition.keys(), sorted_keys(&[1, 2]).as_slice());
+    assert_eq!(
+        definition.key_hashes(),
+        sorted_key_hashes(&[1, 2]).as_slice()
+    );
     assert_eq!(definition.threshold(), 2);
     assert_eq!(definition.delay_seconds(), MIN_DELAY_SECONDS);
     assert_eq!(definition.ai_guardians(), sorted_addresses(&[0xa1, 0xa2]));
@@ -75,10 +80,10 @@ fn the_fields_are_read_back() {
 
 #[test]
 fn every_rule_of_the_field_table_is_checked() {
-    let valid = |keys: Vec<PublicKey>, threshold: u8, delay: u64, ai: Vec<Address>| {
+    let valid = |keys: Vec<KeyHash>, threshold: u8, delay: u64, ai: Vec<Address>| {
         AccountDefinition::new(keys, threshold, delay, ai, None)
     };
-    let one_key = || vec![key(1)];
+    let one_key = || vec![key_hash(1)];
 
     assert_eq!(
         valid(vec![], 1, 0, vec![]),
@@ -86,19 +91,19 @@ fn every_rule_of_the_field_table_is_checked() {
     );
     let too_many: Vec<u8> = (1..=u8::try_from(MAX_KEYS + 1).expect("small")).collect();
     assert_eq!(
-        valid(sorted_keys(&too_many), 1, 0, vec![]),
+        valid(sorted_key_hashes(&too_many), 1, 0, vec![]),
         Err(AccountDefinitionError::NumKeysOutOfRange {
             num_keys: MAX_KEYS + 1
         })
     );
-    let mut unsorted = sorted_keys(&[1, 2]);
+    let mut unsorted = sorted_key_hashes(&[1, 2]);
     unsorted.reverse();
     assert_eq!(
         valid(unsorted, 1, 0, vec![]),
         Err(AccountDefinitionError::KeysNotSorted)
     );
     assert_eq!(
-        valid(vec![key(1), key(1)], 1, 0, vec![]),
+        valid(vec![key_hash(1), key_hash(1)], 1, 0, vec![]),
         Err(AccountDefinitionError::KeysNotSorted)
     );
     for threshold in [0, 2] {
@@ -145,7 +150,7 @@ fn the_encoding_is_the_fields_in_order() {
     let definition = guarded();
     let mut expected = Vec::new();
     expected.extend(2u32.to_le_bytes());
-    for key in sorted_keys(&[1, 2]) {
+    for key in sorted_key_hashes(&[1, 2]) {
         expected.extend(key.encode());
     }
     expected.push(2);
@@ -188,7 +193,7 @@ fn the_fullest_definition_fits_the_cap() {
     let keys: Vec<u8> = (1..=u8::try_from(MAX_KEYS).expect("small")).collect();
     let guardians: Vec<u8> = (1..=u8::try_from(MAX_GUARDIANS).expect("small")).collect();
     let fullest = AccountDefinition::new(
-        sorted_keys(&keys),
+        sorted_key_hashes(&keys),
         u8::try_from(MAX_KEYS).expect("small"),
         MAX_DELAY_SECONDS,
         sorted_addresses(&guardians),
@@ -203,15 +208,34 @@ fn the_fullest_definition_fits_the_cap() {
 }
 
 #[test]
+fn a_definition_is_18_bytes_and_32_per_key_hash_or_address() {
+    // A key is held as its hash, so the size does not depend on the keys' scheme: the sizes
+    // the storage layout gives for the row of `account_configs`.
+    let two_of_three = AccountDefinition::new(
+        sorted_key_hashes(&[1, 2, 3]),
+        2,
+        0,
+        vec![address(0xa1)],
+        None,
+    )
+    .expect("valid");
+    assert_eq!(two_of_three.encode().len(), 146);
+    assert_eq!(single_key().encode().len(), 50);
+    assert_eq!(MAX_ACCOUNT_DEFINITION_BYTES, 562);
+    // A change that sets every field: five presence bytes more than the definition, less the
+    // custody guardian's byte, which is its presence byte.
+    assert_eq!(MAX_DEFINITION_CHANGE_BYTES, 566);
+}
+
+#[test]
 fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     // The tag and the preimage spelled out, independently of the constants and encoders under
     // test: the keys, the threshold, the delay, the AI guardians, the custody guardian, the salt.
     let declaration = declared(guarded(), 7);
     let mut preimage = Vec::new();
     preimage.extend(2u32.to_le_bytes());
-    for key in sorted_keys(&[1, 2]) {
-        preimage.push(0); // ML-DSA-44's scheme tag.
-        preimage.extend(key.as_bytes());
+    for key_hash in sorted_key_hashes(&[1, 2]) {
+        preimage.extend(key_hash.as_bytes());
     }
     preimage.push(2);
     preimage.extend(MIN_DELAY_SECONDS.to_le_bytes());
@@ -231,15 +255,15 @@ fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     );
     // The same definition under another salt is another account.
     assert_ne!(declaration.address(), declared(guarded(), 8).address());
-    // Not the default definition's address of any one key.
-    assert_ne!(declared(single_key(), 0).address(), key(1).address());
+    // Not the default definition's address of its one key, which is the key's hash.
+    assert_ne!(declared(single_key(), 0).address(), Address(key_hash(1).0));
 }
 
 #[test]
 fn decoding_refuses_fields_that_are_not_a_definition() {
     // The bytes of a valid definition, with the keys swapped: not canonical.
     let mut unsorted = guarded().encode();
-    let key_bytes = key(1).encode().len();
+    let key_bytes = DIGEST_LEN;
     let (first, second) = (4..4 + key_bytes, 4 + key_bytes..4 + 2 * key_bytes);
     let swapped = [&unsorted[second.clone()], &unsorted[first.clone()]].concat();
     unsorted[first.start..second.end].copy_from_slice(&swapped);
@@ -268,7 +292,7 @@ fn decoding_refuses_fields_that_are_not_a_definition() {
     assert_eq!(
         decode_exact::<AccountDefinition>(&too_many_keys),
         Err(DecodeError::LengthOverCap {
-            type_name: "AccountDefinition.keys",
+            type_name: "AccountDefinition.key_hashes",
             len: MAX_KEYS as u64 + 1,
             cap: MAX_KEYS,
         })
@@ -286,12 +310,12 @@ fn decoding_refuses_fields_that_are_not_a_definition() {
         })
     );
 
-    // Cut short, the read that does not fit says so: the key count, the first key's scheme, and
+    // Cut short, the read that does not fit says so: the key count, the first key hash, and
     // the custody guardian's address with none and with all but one of its bytes.
     let encoded = guarded().encode();
     for (cut, needed, remaining) in [
         (0, 4, 0),
-        (4, 1, 0),
+        (4, DIGEST_LEN, 0),
         (encoded.len() - DIGEST_LEN, DIGEST_LEN, 0),
         (encoded.len() - 1, DIGEST_LEN, DIGEST_LEN - 1),
     ] {
@@ -343,7 +367,7 @@ fn arb_definition() -> impl Strategy<Value = AccountDefinition> {
     )
         .prop_map(
             |(key_seeds, ai_seeds, custody_seed, delay_seconds, threshold_pick)| {
-                let keys = sorted_keys(&key_seeds.into_iter().collect::<Vec<_>>());
+                let keys = sorted_key_hashes(&key_seeds.into_iter().collect::<Vec<_>>());
                 let num_keys = u8::try_from(keys.len()).expect("small");
                 AccountDefinition::new(
                     keys,
@@ -376,14 +400,17 @@ fn a_change_replaces_only_the_fields_it_names() {
 
     let changed = before
         .with_change(&DefinitionChange {
-            keys: Some(bounded(sorted_keys(&[1, 2, 3]))),
+            key_hashes: Some(bounded(sorted_key_hashes(&[1, 2, 3]))),
             threshold: Some(3),
             delay_seconds: Some(MAX_DELAY_SECONDS),
             ai_guardians: Some(bounded(vec![])),
             custody_guardian: Some(None),
         })
         .expect("valid");
-    assert_eq!(changed.keys(), sorted_keys(&[1, 2, 3]).as_slice());
+    assert_eq!(
+        changed.key_hashes(),
+        sorted_key_hashes(&[1, 2, 3]).as_slice()
+    );
     assert_eq!(changed.threshold(), 3);
     assert_eq!(changed.delay_seconds(), MAX_DELAY_SECONDS);
     assert!(changed.ai_guardians().is_empty());
@@ -396,12 +423,12 @@ fn a_change_replaces_only_the_fields_it_names() {
         })
         .expect("valid");
     assert_eq!(custodian_set.custody_guardian(), Some(address(0xc2)));
-    assert_eq!(custodian_set.keys(), before.keys());
+    assert_eq!(custodian_set.key_hashes(), before.key_hashes());
 
     // A change whose result breaks a rule is refused: AS-N-05.
     assert_eq!(
         before.with_change(&DefinitionChange {
-            keys: Some(bounded(vec![key(1)])),
+            key_hashes: Some(bounded(vec![key_hash(1)])),
             ..DefinitionChange::default()
         }),
         Err(AccountDefinitionError::ThresholdOutOfRange {
@@ -421,9 +448,9 @@ fn a_change_replaces_only_the_fields_it_names() {
 #[test]
 fn a_change_holds_no_more_keys_or_guardians_than_a_definition() {
     let too_many_keys =
-        sorted_keys(&(1..=u8::try_from(MAX_KEYS + 1).expect("small")).collect::<Vec<_>>());
+        sorted_key_hashes(&(1..=u8::try_from(MAX_KEYS + 1).expect("small")).collect::<Vec<_>>());
     assert_eq!(
-        BoundedVec::<PublicKey, MAX_KEYS>::new(too_many_keys),
+        BoundedVec::<KeyHash, MAX_KEYS>::new(too_many_keys),
         Err(OverCapError {
             len: MAX_KEYS + 1,
             cap: MAX_KEYS
@@ -444,7 +471,7 @@ fn a_change_holds_no_more_keys_or_guardians_than_a_definition() {
 #[test]
 fn a_change_encodes_each_field_behind_a_presence_byte() {
     let change = DefinitionChange {
-        keys: None,
+        key_hashes: None,
         threshold: Some(2),
         delay_seconds: None,
         ai_guardians: Some(bounded(sorted_addresses(&[0xa1]))),
@@ -471,7 +498,7 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
     );
 
     let fullest = DefinitionChange {
-        keys: Some(bounded(sorted_keys(
+        key_hashes: Some(bounded(sorted_key_hashes(
             &(1..=u8::try_from(MAX_KEYS).expect("small")).collect::<Vec<_>>(),
         ))),
         threshold: Some(1),
@@ -484,7 +511,7 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
     assert_eq!(fullest.encode().len(), MAX_DEFINITION_CHANGE_BYTES);
 
     for (bytes, type_name) in [
-        (vec![2u8], "DefinitionChange.keys"),
+        (vec![2u8], "DefinitionChange.key_hashes"),
         (vec![0, 2], "DefinitionChange.threshold"),
         (vec![0, 0, 2], "DefinitionChange.delay_seconds"),
         (vec![0, 0, 0, 2], "DefinitionChange.ai_guardians"),
@@ -514,8 +541,9 @@ fn arb_change() -> impl Strategy<Value = DefinitionChange> {
     )
         .prop_map(
             |(keys, threshold, delay_seconds, ai_guardians, custody)| DefinitionChange {
-                keys: keys
-                    .map(|seeds| bounded(sorted_keys(&seeds.into_iter().collect::<Vec<_>>()))),
+                key_hashes: keys.map(|seeds| {
+                    bounded(sorted_key_hashes(&seeds.into_iter().collect::<Vec<_>>()))
+                }),
                 threshold,
                 delay_seconds,
                 ai_guardians: ai_guardians
@@ -560,7 +588,7 @@ proptest! {
             return Ok(());
         };
         let back = DefinitionChange {
-            keys: Some(bounded(definition.keys().to_vec())),
+            key_hashes: Some(bounded(definition.key_hashes().to_vec())),
             threshold: Some(definition.threshold()),
             delay_seconds: Some(definition.delay_seconds()),
             ai_guardians: Some(bounded(definition.ai_guardians().to_vec())),
