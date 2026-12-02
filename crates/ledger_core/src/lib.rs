@@ -1,16 +1,20 @@
 //! StarknetPQ ledger core: what wallets, block producers and nodes share. That is transactions
 //! (a body and the sender's authorization of it), their canonical encoding and hashes, account
-//! records, the actions that wait out a delay, authorization under the default definition with
-//! a configurable signature scheme, and gas.
+//! records, the actions that wait out a delay and how long each waits, authorization under the
+//! default definition with a configurable signature scheme, gas, and the fee a transaction pays
+//! for it.
 //!
 //! Section numbers in the docs refer to the StarknetPQ design (November 2026 draft).
 
 pub mod account;
 pub mod account_definition;
+pub mod action_wait;
+pub mod alert_delays;
 pub mod authorization;
 pub mod delayed_action;
 pub mod delayed_slots;
 pub mod encoding;
+pub mod fee;
 pub mod gas;
 pub mod hash;
 pub mod slh_blake2s;
@@ -24,6 +28,11 @@ pub use account_definition::{
     MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
     MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, MIN_DELAY_SECONDS, Salt,
 };
+pub use action_wait::{
+    action_wait_seconds, canceled_slot_wait_seconds, is_due, lowering_wait_seconds,
+    own_delay_seconds, release_point,
+};
+pub use alert_delays::{AlertDelays, AlertDelaysError, NUM_ALERT_LEVELS};
 pub use authorization::{
     Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
     SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
@@ -37,6 +46,7 @@ pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,
     decode_list, encode_len, encode_list,
 };
+pub use fee::{balance_after, fee_in_block, max_fee, priority_fee_per_gas};
 pub use gas::{
     BLOCK_GAS_LIMIT, GAS_MAX, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas,
     tx_min_gas,

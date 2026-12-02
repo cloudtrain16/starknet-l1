@@ -13,6 +13,7 @@ use core::ops::{Deref, DerefMut};
 use crate::LedgerHasher;
 use crate::authorization::{Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES};
 use crate::encoding::{BoundedBytes, BoundedVec, Decode, DecodeError, Encode, Reader, encode_len};
+use crate::fee::priority_fee_per_gas;
 use crate::hash::{DIGEST_LEN, Digest, DomainTag, LedgerHash};
 
 /// Most transfers in one transaction: a body holds 0 to 16, and longer lists are rejected when
@@ -340,8 +341,7 @@ impl TxBody {
     /// leaves above the base price, up to `priority`. `None` if `price` is below `base_price`:
     /// such a block cannot include the transaction.
     pub fn priority_fee(&self, base_price: u128) -> Option<Amount> {
-        let above_base = self.price.checked_sub(base_price)?;
-        Some(Amount(above_base.min(*self.priority)))
+        priority_fee_per_gas(self.price, self.priority, base_price)
     }
 }
 

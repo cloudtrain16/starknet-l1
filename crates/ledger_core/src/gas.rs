@@ -9,6 +9,7 @@
 //! The design fixes what gas measures, not its values: every cost and limit here is a
 //! placeholder (original design §8).
 
+use crate::fee::{fee_in_block, max_fee};
 use crate::transaction::{
     Address, Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, TxBody,
 };
@@ -100,17 +101,16 @@ pub fn tx_max_gas(body: &TxBody) -> u64 {
 /// transfers, plus the gas at `price` (original design §2.4). A producer admits it only if the sender's
 /// balance covers this. `None` if that overflows a `u128`, which no balance covers.
 pub fn tx_max_cost(body: &TxBody, gas: u64) -> Option<Amount> {
-    let fees = body.price.checked_mul(u128::from(gas))?;
-    body.total_transferred()?.checked_add(fees).map(Amount)
+    let fees = max_fee(gas, body.price)?;
+    body.total_transferred()?.checked_add(*fees).map(Amount)
 }
 
 /// What the transaction with `body` takes from its sender in a block at `base_price`, where
 /// its gas is `gas`: the transfers, plus the gas at the base price and at its priority fee
 /// (original design §5.2). `None` if `price` is below `base_price`, or on overflow.
 pub fn tx_debit(body: &TxBody, gas: u64, base_price: u128) -> Option<Amount> {
-    let price_per_gas = base_price.checked_add(*body.priority_fee(base_price)?)?;
-    let fees = price_per_gas.checked_mul(u128::from(gas))?;
-    body.total_transferred()?.checked_add(fees).map(Amount)
+    let fees = fee_in_block(gas, body.price, body.priority, base_price)?;
+    body.total_transferred()?.checked_add(*fees).map(Amount)
 }
 
 #[cfg(test)]
