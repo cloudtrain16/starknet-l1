@@ -2,7 +2,8 @@
 //! adjustment periods: every block carries the target the rule gives it from the headers
 //! before it, and the difficulty rises. Stopped and started again on its data directory, it
 //! continues the same chain under the same rule, through adjustments that follow the time its
-//! blocks really took. A node that joins later validates the whole chain under the rule and
+//! blocks' timestamps span. The blocks come faster than one a second, so each is stamped a
+//! second after its parent (P2P design §6.3) and a period spans a second per block. A node that joins later validates the whole chain under the rule and
 //! follows it, and a node that takes the difficulty for fixed refuses the chain and drops the
 //! peer that offers it.
 
@@ -27,13 +28,15 @@ const TARGET_HEIGHT: Height = Height(4 * PERIOD_BLOCKS + 1);
 
 const PARAMS: ChainParams = ChainParams {
     network: NetworkId(48),
-    // A few milliseconds a block where a second is asked for. Tests run unoptimized, where a
-    // thread hashes a few hundred thousand headers per second.
+    // A few milliseconds a block where two seconds are asked for. Tests run unoptimized, where
+    // a thread hashes a few hundred thousand headers per second.
     difficulty: 500,
     // The fastest scheme to derive the funded accounts' keys with.
     scheme: SignatureScheme::MlDsa44,
     num_funded_accounts: 2,
-    block_interval_secs: 1,
+    // Above a second: timestamps a second apart are the fastest a chain can show, and the
+    // difficulty rises only if that is faster than asked for.
+    block_interval_secs: 2,
     difficulty_period_blocks: Some(PERIOD_BLOCKS),
 };
 
@@ -104,9 +107,10 @@ async fn chain(
 }
 
 /// The adjustments in the chain `by_height` whose period took a time inside the limits, so
-/// that the new target follows the blocks' real times and not a limit: at 4 blocks of a
-/// second, more than 1 second and less than 16.
+/// that the new target follows the blocks' timestamps and not a limit: at 4 blocks of two
+/// seconds, more than 2 seconds and less than 32.
 fn num_measured_adjustments(by_height: &[StoredHeader]) -> usize {
+    let expected_secs = PERIOD_BLOCKS * PARAMS.block_interval_secs;
     let timestamp = |height: u64| by_height[height as usize].header.timestamp;
     let tip_height = by_height.len() as u64 - 1;
     (2 * PERIOD_BLOCKS..=tip_height)
@@ -114,7 +118,7 @@ fn num_measured_adjustments(by_height: &[StoredHeader]) -> usize {
         .filter(|period_end| {
             let took_secs =
                 timestamp(*period_end).saturating_sub(timestamp(period_end - PERIOD_BLOCKS));
-            took_secs > 1 && took_secs < 16
+            took_secs > expected_secs / 4 && took_secs < expected_secs * 4
         })
         .count()
 }
@@ -159,7 +163,7 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     let tip = producer.handle().tip().await.unwrap();
     let (by_hash, by_height) = chain(&producer, tip.hash).await;
     let adjustment = DifficultyAdjustment {
-        block_interval_secs: 1,
+        block_interval_secs: PARAMS.block_interval_secs,
         period_blocks: PERIOD_BLOCKS,
     };
     let genesis_target = by_height[0].header.difficulty_target;
@@ -179,17 +183,19 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     assert_eq!(target_at(1), genesis_target);
     // The first period is measured over the three intervals from its first block to its last.
     // Its target is the genesis target scaled by the seconds those timestamps span over the
-    // three asked for, and by no less than a third, since a span cannot count as less than a
-    // whole second. The blocks come milliseconds apart, so the span is a second or less on a
-    // fast machine, but it is two when the blocks straddle two changes of the second, as on a
-    // loaded one: the test reads the span instead of assuming it. No adjustment moves the
-    // target by more than four times.
+    // six asked for, within the factor of four. The blocks come milliseconds apart and are
+    // stamped a second apart, so the span is three seconds, or more on a machine so loaded
+    // that a block takes over a second: the test reads the span instead of assuming it.
     let timestamp_at = |height: u64| by_height[height as usize].header.timestamp;
     let first_period_span_secs = timestamp_at(PERIOD_BLOCKS).saturating_sub(timestamp_at(1));
-    let first_period_secs = first_period_span_secs.clamp(1, 3 * 4);
+    let first_period_expected_secs = (PERIOD_BLOCKS - 1) * PARAMS.block_interval_secs;
+    let first_period_secs = first_period_span_secs.clamp(
+        first_period_expected_secs.div_ceil(4),
+        first_period_expected_secs * 4,
+    );
     assert_eq!(
         target_at(5).0,
-        genesis_target.0 * u128::from(first_period_secs) / 3,
+        genesis_target.0 * u128::from(first_period_secs) / u128::from(first_period_expected_secs),
         "the first period's timestamps span {first_period_span_secs} s, counted as \
          {first_period_secs} s"
     );
@@ -204,8 +210,8 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     assert!(target_at(17) < target_at(5), "{:?}", target_at(17));
 
     // Stopped and started again, the producer continues its chain from its data directory:
-    // the headers the rule reads are the stored ones. It mines on until the difficulty has
-    // caught up with it and an adjustment follows the time a period really took.
+    // the headers the rule reads are the stored ones. It mines on through an adjustment that
+    // follows the time a period's timestamps span, and not a limit.
     miner.shutdown().await;
     producer.shutdown().await;
     let producer = launch(&producer_config).await.unwrap();
@@ -225,7 +231,7 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     {
         assert!(
             started.elapsed() < WAIT,
-            "no adjustment followed a period's real time: {} blocks",
+            "no adjustment followed a period's timestamps: {} blocks",
             continued.1.len()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;

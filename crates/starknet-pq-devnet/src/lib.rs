@@ -9,8 +9,7 @@
 //!   scheme and number of funded accounts. Shortcuts: a constant base price; a genesis state
 //!   that funds a set of accounts whose keys anyone can derive.
 //! - [`difficulty_adjustment`]: the target set again once per period of blocks from the time
-//!   the period took, as in Bitcoin, so that the network holds its block interval. A
-//!   shortcut too: it trusts header timestamps, which no rule checks yet.
+//!   the period took, as in Bitcoin, so that the network holds its block interval.
 //! - [`devnet_rules`]: the consensus rules made of the above.
 //! - [`fake_payments`]: fabricated payments between the funded accounts, which the devnet's
 //!   wallet signs and sends in place of real users.

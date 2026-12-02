@@ -175,8 +175,6 @@ impl ChainWatch {
             // gap to the first block says nothing about the block interval.
             if self.height() > Height::GENESIS {
                 let parent_timestamp = self.tip().timestamp;
-                // A header's timestamp may be before its parent's: that interval counts as
-                // zero.
                 let interval_secs = block.timestamp.saturating_sub(parent_timestamp);
                 self.block_intervals
                     .observe_ms(interval_secs.saturating_mul(1_000));

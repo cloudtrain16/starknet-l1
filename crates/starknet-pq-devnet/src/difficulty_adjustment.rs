@@ -3,10 +3,9 @@
 //! "The difficulty adjustment sets the difficulty target from the timestamps of the preceding
 //! headers").
 //!
-//! It trusts header timestamps: the design's timestamp rules are open (P2P design §6.3), so a
-//! producer that lies about the time moves the difficulty, by at most
-//! [`MAX_ADJUSTMENT_FACTOR`] per period. That is acceptable on a development network whose
-//! producers are its operator's, and nowhere else.
+//! It reads header timestamps, which a producer sets within the timestamp rules (P2P design
+//! §6.3): the last block of a period is stamped after its parent and at most the rules' bound
+//! ahead of the clock, and the next period is timed from the same block.
 //!
 //! The interval it holds is a little above the one asked for: a period that happened to run
 //! fast tightens the target by more than an equally slow one eases it, so the mean interval

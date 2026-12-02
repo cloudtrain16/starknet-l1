@@ -2640,6 +2640,16 @@ fn header_violations_disconnect_the_relayer() {
             }),
             DisconnectReason::WrongTarget,
         ),
+        (
+            resealed(RelayedBlock {
+                header: BlockHeader {
+                    timestamp: config().genesis.timestamp,
+                    ..good.header
+                },
+                ..good.clone()
+            }),
+            DisconnectReason::TimestampNotAfterParent,
+        ),
     ];
     for (block, reason) in cases {
         let mut node = new_node();
@@ -3728,6 +3738,111 @@ fn synced_headers_are_checked_for_their_base_price_before_anything_is_fetched() 
     );
     // The ID list of a block whose header fails is never asked for.
     assert_eq!(messages_to(&actions, PeerId(1)), vec![]);
+}
+
+#[test]
+fn synced_headers_are_checked_for_a_timestamp_after_their_parents() {
+    // One second after the parent passes; the parent's own second does not.
+    for (salt, expected) in [
+        (6, vec![]),
+        (
+            5,
+            vec![(PeerId(1), DisconnectReason::TimestampNotAfterParent)],
+        ),
+    ] {
+        let mut node = new_node();
+        connect_with_work(&mut node, 1, true, Work(3));
+        let first = block_on(node.tip().hash, &[], 5);
+        let second = block_on(first.hash(), &[], salt);
+        let headers = vec![sealed(first.header), sealed(second.header)];
+        node.handle_message(PeerId(1), Message::Headers(headers), NOW);
+        assert_eq!(disconnects(&node.drain_actions()), expected);
+    }
+}
+
+#[test]
+fn a_block_stamped_too_far_ahead_is_dropped_unpenalized_and_accepted_later() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    let max_future = node.config().max_future_timestamp_secs;
+
+    // One second past the bound: nothing is kept of the block and nobody pays for it.
+    let block = block_on(genesis, &[], max_future + 1);
+    let actions = announce(&mut node, peer, &block);
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(bans(&actions), vec![]);
+    assert!(node.pending().is_empty());
+    assert_eq!(node.tip().hash, genesis);
+
+    // The same block a second later is at the bound, and is taken.
+    node.handle_message(peer, Message::BlockAnnounce(block.clone()), NOW + 1);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert_eq!(node.tip().hash, block.hash());
+}
+
+#[test]
+fn a_block_stamped_too_far_ahead_is_still_held_to_the_commitment_rule() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let max_future = node.config().max_future_timestamp_secs;
+    let mut block = block_on(node.tip().hash, &[], max_future + 1);
+    block.tx_ids = vec![TxHash::from([7; 32])];
+    let actions = announce(&mut node, peer, &block);
+    assert_eq!(
+        disconnects(&actions),
+        vec![(peer, DisconnectReason::CommitmentMismatch)]
+    );
+}
+
+#[test]
+fn a_sync_stops_unpenalized_at_a_header_stamped_too_far_ahead() {
+    let mut node = new_node();
+    // The peer claims the work of both blocks; the node takes one of them for now.
+    connect_with_work(&mut node, 1, true, Work(3));
+    let max_future = node.config().max_future_timestamp_secs;
+    let first = block_on(node.tip().hash, &[], 1);
+    let too_new = block_on(first.hash(), &[], max_future + 1);
+    let headers = vec![sealed(first.header), sealed(too_new.header)];
+    node.handle_message(PeerId(1), Message::Headers(headers), NOW);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    let sent = messages_to(&actions, PeerId(1));
+    assert!(sent.contains(&Message::GetBlockTxIds(vec![first.hash()])));
+    assert!(!sent.iter().any(|message| matches!(
+        message,
+        Message::GetBlockTxIds(hashes) if hashes.contains(&too_new.hash())
+    )));
+}
+
+#[test]
+fn a_template_on_a_tip_stamped_ahead_of_the_clock_is_stamped_after_the_tip() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS)])));
+    let peer = pool_peer(&mut node, 1);
+    let max_future = node.config().max_future_timestamp_secs;
+    // A tip as far ahead of this node's clock as the bound allows.
+    let tip = block_on(node.tip().hash, &[], max_future);
+    let actions = announce(&mut node, peer, &tip);
+    assert_eq!(node.tip().hash, tip.hash());
+    // A block on it would be stamped past the bound: none is built yet.
+    assert_eq!(templates(&actions).last(), Some(&None));
+
+    let stamped = |node: &mut TestNode, now: u64| {
+        node.tick(now);
+        let template = templates(&node.drain_actions()).pop().flatten();
+        template.map(|template| template.header.timestamp)
+    };
+    // Until the clock passes the tip the block is stamped a second after the tip; from then on
+    // it carries the clock.
+    assert_eq!(stamped(&mut node, NOW + 1), Some(NOW + max_future + 1));
+    assert_eq!(
+        stamped(&mut node, NOW + max_future),
+        Some(NOW + max_future + 1)
+    );
+    assert_eq!(
+        stamped(&mut node, NOW + max_future + 5),
+        Some(NOW + max_future + 5)
+    );
 }
 
 #[test]
@@ -5324,20 +5439,24 @@ fn a_candidate_that_breaks_a_header_rule_disconnects_its_sender() {
     for reason in [
         DisconnectReason::WrongTarget,
         DisconnectReason::WrongBasePrice,
+        DisconnectReason::TimestampNotAfterParent,
     ] {
         let mut node = node_with(with_miner(config()));
         let peer = pool_peer(&mut node, 1);
         let valid = block_on(node.tip().hash, &[], 1).header;
-        let candidate = if reason == DisconnectReason::WrongTarget {
-            BlockHeader {
+        let candidate = match reason {
+            DisconnectReason::WrongTarget => BlockHeader {
                 difficulty_target: Target(5),
                 ..valid
-            }
-        } else {
-            BlockHeader {
+            },
+            DisconnectReason::WrongBasePrice => BlockHeader {
                 base_price: valid.base_price + 1,
                 ..valid
-            }
+            },
+            _ => BlockHeader {
+                timestamp: config().genesis.timestamp,
+                ..valid
+            },
         };
         node.handle_message(peer, Message::Candidate(candidate), NOW);
         let actions = node.drain_actions();
@@ -5646,6 +5765,8 @@ fn a_long_chain_of_pending_blocks_is_stored_when_its_first_block_completes() {
     const STACK_BYTES: usize = 256 * 1024;
     let mut config = funded(&[(1, FUNDS), (2, FUNDS)]);
     config.max_pending_blocks_per_peer = NUM_BLOCKS_BEHIND + 1;
+    // The blocks are stamped a second apart, all at one time of the node's clock.
+    config.max_future_timestamp_secs = NUM_BLOCKS_BEHIND as u64 + 1;
     let mut node = node_with(config);
     let peer = pool_peer(&mut node, 1);
     let withheld = transaction(1, 0, 2, 2, 100);

@@ -2787,7 +2787,10 @@ fn a_reply_of_ranges_holds_at_most_64_of_them() {
     // Seventy blocks without transactions, each a range of its own, under a chain proof that
     // ends at the block numbered `chain_proof_end`.
     let serving = |chain_proof_end: usize| {
-        let (mut node, _) = verifying_node(Ok(()));
+        let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]);
+        // The blocks are stamped a second apart, all at one time of the node's clock.
+        config.max_future_timestamp_secs = 70;
+        let (mut node, _) = with_verifier(node_with(config), Ok(()));
         let genesis = node.tip().hash;
         let announcer = pool_peer(&mut node, 3);
         let mut blocks: Vec<RelayedBlock> = Vec::new();

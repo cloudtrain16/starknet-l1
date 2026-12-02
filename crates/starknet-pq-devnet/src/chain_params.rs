@@ -41,6 +41,11 @@ pub const MAX_BLOCK_INTERVAL_SECS: u64 = 86_400;
 /// weeks of its blocks; a devnet is watched for hours.
 pub const DIFFICULTY_PERIOD_BLOCKS: u64 = 60;
 pub const GENESIS_TIMESTAMP: u64 = 1_762_000_000;
+
+/// How far ahead of a node's clock a block's timestamp may be, in seconds. A placeholder: it
+/// must cover the clock disagreement between honest producers, which is not measured yet, and
+/// every delay measured in block timestamps must be well above it.
+pub const MAX_FUTURE_TIMESTAMP_SECS: u64 = 60;
 /// Accounts the genesis state funds when a network names no number, so that transactions can
 /// be sent from the first block.
 pub const DEFAULT_NUM_FUNDED_ACCOUNTS: u64 = 256;
@@ -275,6 +280,7 @@ impl ChainParams {
             max_pending_blocks_per_peer: 64,
             max_held_bytes: HELD_MAX_BYTES,
             block_interval_secs: self.block_interval_secs,
+            max_future_timestamp_secs: MAX_FUTURE_TIMESTAMP_SECS,
             pending_forget_intervals: 6,
             pool_limits: PoolLimits {
                 max_txs: POOL_MAX_TXS,

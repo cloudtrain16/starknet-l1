@@ -79,6 +79,10 @@ pub struct NodeConfig {
     pub max_held_bytes: usize,
     /// The expected block interval, for the pending-block timeout.
     pub block_interval_secs: u64,
+    /// `F` of design §6.3: a block stamped more than this many seconds ahead of the local
+    /// clock is not accepted yet. It bounds how far the chain's time runs ahead of real time,
+    /// and so by how much a producer can shorten a delay measured in block timestamps.
+    pub max_future_timestamp_secs: u64,
     /// `N` of design §4.5 step 8: a pending block is forgotten after this many intervals.
     pub pending_forget_intervals: u64,
     pub pool_limits: PoolLimits,
@@ -222,7 +226,11 @@ pub(crate) mod test_support {
             relay_txs: true,
             min_version: ProtocolVersion::V3,
             max_version: ProtocolVersion::V6,
-            genesis: header(Default::default(), 0),
+            // Stamped before the clock of the tests, so that a block stamped at it is valid.
+            genesis: BlockHeader {
+                timestamp: 1_600_000_000,
+                ..header(Default::default(), 0)
+            },
             genesis_accounts: Vec::new(),
             signature_scheme: crate::transaction::test_support::TEST_SCHEME,
             block_gas_limit: 8 * one_transfer_gas_creating(),
@@ -235,6 +243,7 @@ pub(crate) mod test_support {
             max_pending_blocks_per_peer: 8,
             max_held_bytes: 1 << 20,
             block_interval_secs: 10,
+            max_future_timestamp_secs: 60,
             pending_forget_intervals: 3,
             pool_limits: PoolLimits {
                 max_txs: 8,

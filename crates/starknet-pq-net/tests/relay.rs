@@ -69,6 +69,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
         max_pending_blocks_per_peer: 64,
         max_held_bytes: 1 << 24,
         block_interval_secs: 10,
+        max_future_timestamp_secs: 60,
         pending_forget_intervals: 6,
         pool_limits: PoolLimits {
             max_txs: 100,

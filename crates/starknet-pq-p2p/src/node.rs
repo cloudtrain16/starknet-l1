@@ -72,6 +72,8 @@ pub enum DisconnectReason {
     WrongTarget,
     /// A header carrying a base price other than the one computed from its parent.
     WrongBasePrice,
+    /// A header whose timestamp is not after its parent's.
+    TimestampNotAfterParent,
     /// The announced transaction list does not match the header's commitment.
     CommitmentMismatch,
     /// A transaction ID twice in a block's list.
@@ -277,6 +279,9 @@ enum BlockOutcome {
     UnknownParent,
     /// Failed a check; the peer was disconnected if the check was a protocol violation.
     Rejected,
+    /// Stamped too far ahead of the local clock. Not a fault of the block or of the peer: the
+    /// block is dropped unmarked, and is accepted when it comes again after its time.
+    TooNew,
     /// A synced block that the peer's pending cap has no room for.
     PendingCapReached,
     /// Pending or stored.
@@ -1979,6 +1984,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.disconnect(peer, DisconnectReason::DuplicateTxId, now);
             return BlockOutcome::Rejected;
         }
+        // After every check a failure of which is the peer's fault: a block ahead of the clock
+        // is not excused from them.
+        if self.is_too_new(&header, now) {
+            return BlockOutcome::TooNew;
+        }
         let (pending_cap, cap_outcome) = match origin {
             BlockOrigin::Announce => (
                 self.config.max_pending_blocks_per_peer,
@@ -2793,10 +2803,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// [`HeaderRefusal`]. One function for a relayed block and for a header of a sync, so that
     /// the two cannot come to disagree.
     ///
+    /// Last of them, the timestamp must be after the parent's (design §6.3). Whether it is too
+    /// far ahead of the clock is not checked here: that is no refusal of the header
+    /// ([`Self::is_too_new`]).
+    ///
     /// A target the rule cannot give ([`HeaderRefusal::UnknownAncestor`]) is reported last: the
-    /// seal is checked against the target the header carries and the base price against the
-    /// parent's, neither of which needs the missing ancestor, so a header that fails either is
-    /// a violation all the same.
+    /// seal is checked against the target the header carries, and the base price and the
+    /// timestamp against the parent's, none of which needs the missing ancestor, so a header
+    /// that fails any of them is a violation all the same.
     fn check_header(
         &self,
         header: &BlockHeader,
@@ -2821,6 +2835,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             ));
         }
         self.check_base_price(header, parent)?;
+        check_timestamp(header, parent)?;
         target_check
     }
 
@@ -2837,7 +2852,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return target_check;
         }
         self.check_base_price(header, parent)?;
+        check_timestamp(header, parent)?;
         target_check
+    }
+
+    /// Whether `header` is stamped further ahead of the local clock than the node accepts.
+    /// Unlike the other header checks this one depends on when it is made, so it marks nothing
+    /// invalid and penalizes nobody: clocks disagree, and the same header passes later.
+    const fn is_too_new(&self, header: &BlockHeader, now: u64) -> bool {
+        header.timestamp > now.saturating_add(self.config.max_future_timestamp_secs)
     }
 
     fn check_target(
@@ -2875,9 +2898,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Design §3.5 steps 1–3: the headers must chain from a block we know, and each must
-    /// pass [`Self::check_header`]: the prescribed target, the proof of work against it and
-    /// the base price its parent prescribes. They are queued until their transaction-ID lists
-    /// are fetched (step 4).
+    /// pass [`Self::check_header`]: the prescribed target, the proof of work against it, the
+    /// base price its parent prescribes and a timestamp after its parent's. They are queued
+    /// until their transaction-ID lists are fetched (step 4). A header stamped too far ahead of
+    /// the clock ends the listing there, with no penalty (design §6.3).
     fn on_headers(&mut self, peer: PeerId, headers: Vec<SealedHeader>, now: u64) {
         // The peer's headers not yet turned into blocks, for the first link and for the
         // ancestor lookups of the difficulty rule; and whether the page was asked for before
@@ -2902,6 +2926,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut previous: Option<StoredHeader> = None;
         let mut last_received: Option<StoredHeader> = None;
         let mut cap_reached = false;
+        let mut too_new = false;
         // Pending blocks of this listing that went back to the head of the peer's sync queue.
         let mut num_asked_again = 0;
         for SealedHeader { header, seal } in headers {
@@ -2944,6 +2969,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     return;
                 }
             }
+            if self.is_too_new(&header, now) {
+                // Its descendants are stamped later still.
+                too_new = true;
+                break;
+            }
             let block_hash = header.hash();
             let view = StoredHeader {
                 header,
@@ -2980,6 +3010,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // The rest is asked for again from the last accepted header once the backlog
             // drains (`schedule_sync`); the peer is not synced yet.
             state.headers_paused = true;
+        } else if too_new {
+            // No further page is asked for, and the work the peer claimed is not held against
+            // it: the claim counts headers this node does not accept yet. They are listed
+            // again when the peer next announces a block this node cannot link. The peer is
+            // not `headers_synced`: it holds headers past the ones taken here, so a proof it
+            // sends may be of a range this node does not know (`on_authorization_proofs`).
         } else if full && let Some(last) = last_received {
             if self.sync_backlog(peer) < cap {
                 let locator = self.chain.locator_from(last.header.hash());
@@ -3071,8 +3107,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             match outcome {
                 BlockOutcome::Known | BlockOutcome::Accepted => {}
-                BlockOutcome::Rejected => {
-                    // Its descendants cannot be valid either.
+                BlockOutcome::Rejected | BlockOutcome::TooNew => {
+                    // Its descendants cannot be accepted either.
                     self.abandon_header_queue(peer);
                     break;
                 }
@@ -3270,7 +3306,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Builds the next template and emits it if it changed, or if `force` (a new tip or
     /// timestamp). Emits `Template(None)` when block production must stop: while the node is
-    /// not synced, or when the difficulty rule cannot say the target of the tip's child.
+    /// not synced, when the difficulty rule cannot say the target of the tip's child, or while
+    /// a block on the tip would be stamped further ahead of the clock than nodes accept.
     ///
     /// The selection is made again every time; the block's gas and the root of its ID list
     /// are read and computed only when the tip or the selection changed, since they are
@@ -3284,86 +3321,96 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         };
         let tip = self.chain.tip();
-        let template = self.is_synced().then_some(()).and_then(|()| {
-            let tip_header = self.chain.get(tip.hash).expect("tip is stored");
-            let base_price = self.rules.next_base_price(&tip_header.header);
-            // Every ancestor of the tip is in the chain, so only a rule that reads further
-            // than genesis gives no target here. There is then no block to build.
-            let target = self
-                .rules
-                .next_target(tip_header, &|hash| self.chain.get(hash).copied())?;
-            // Design §6.2: pool transactions that are mature and eligible, their `price` at
-            // or above the base price. Each is valid on the tip's state and the pool has one
-            // per sender, so any selection passes the Nonce and Balance rules.
-            let mature_before = now.saturating_sub(producer_config.maturity_secs);
-            let candidates: Vec<TemplateCandidate> = self
-                .pool
-                .iter()
-                .filter(|(_, entry)| entry.first_seen <= mature_before)
-                .filter_map(|(tx_id, entry)| {
-                    let priority_fee =
-                        priority_fee(entry.price, entry.priority, u128::from(base_price))?;
-                    Some(TemplateCandidate {
-                        tx_id: *tx_id,
-                        gas: entry.gas,
-                        priority_fee,
-                        first_seen: entry.first_seen,
-                    })
-                })
-                .collect();
-            let (tx_ids, _) = select_transactions(
-                candidates,
-                self.config.block_gas_limit,
-                self.config.max_txs_per_block,
-            );
-            let built_before = producer
-                .template
-                .as_ref()
-                .or(producer.stopped_template.as_ref())
-                .and_then(|built| built.content_for(tip.hash, &tx_ids));
-            let content = built_before.unwrap_or_else(|| {
-                // The header's gas is exact: the selection executed in order, each
-                // transaction against the state after the previous one (two that pay one
-                // new address do not both create it). It is at most the sum the selection
-                // was bounded by.
-                let selected: Vec<Transaction> = tx_ids
+        let tip_header = self.chain.get(tip.hash).expect("tip is stored");
+        // After the parent's, as every header must be. A tip stamped ahead of this node's
+        // clock moves the block ahead with it; past the bound no node would take the block
+        // yet, this one included, so none is built until the clock catches up.
+        let timestamp = now.max(tip_header.header.timestamp.saturating_add(1));
+        let stamped_in_bound =
+            timestamp <= now.saturating_add(self.config.max_future_timestamp_secs);
+        let template = (self.is_synced() && stamped_in_bound)
+            .then_some(())
+            .and_then(|()| {
+                let base_price = self.rules.next_base_price(&tip_header.header);
+                // Every ancestor of the tip is in the chain, so only a rule that reads further
+                // than genesis gives no target here. There is then no block to build.
+                let target = self
+                    .rules
+                    .next_target(tip_header, &|hash| self.chain.get(hash).copied())?;
+                // Design §6.2: pool transactions that are mature and eligible, their `price` at
+                // or above the base price. Each is valid on the tip's state and the pool has one
+                // per sender, so any selection passes the Nonce and Balance rules.
+                let mature_before = now.saturating_sub(producer_config.maturity_secs);
+                let candidates: Vec<TemplateCandidate> = self
+                    .pool
                     .iter()
-                    .map(|tx_id| {
-                        self.storage
-                            .tx(*tx_id)
-                            .expect("a pool transaction is stored")
+                    .filter(|(_, entry)| entry.first_seen <= mature_before)
+                    .filter_map(|(tx_id, entry)| {
+                        let priority_fee =
+                            priority_fee(entry.price, entry.priority, u128::from(base_price))?;
+                        Some(TemplateCandidate {
+                            tx_id: *tx_id,
+                            gas: entry.gas,
+                            priority_fee,
+                            first_seen: entry.first_seen,
+                        })
                     })
                     .collect();
-                let bodies: Vec<&TxBody> = selected
-                    .iter()
-                    .map(|transaction| &transaction.body)
-                    .collect();
-                BlockContent {
-                    gas: self.executor.gas_in_order(&self.storage, &bodies),
-                    tx_list_commitment: tx_list_root(&tx_ids),
-                }
+                let (tx_ids, _) = select_transactions(
+                    candidates,
+                    self.config.block_gas_limit,
+                    self.config.max_txs_per_block,
+                );
+                let built_before = producer
+                    .template
+                    .as_ref()
+                    .or(producer.stopped_template.as_ref())
+                    .and_then(|built| built.content_for(tip.hash, &tx_ids));
+                let content = built_before.unwrap_or_else(|| {
+                    // The header's gas is exact: the selection executed in order, each
+                    // transaction against the state after the previous one (two that pay one
+                    // new address do not both create it). It is at most the sum the selection
+                    // was bounded by.
+                    let selected: Vec<Transaction> = tx_ids
+                        .iter()
+                        .map(|tx_id| {
+                            self.storage
+                                .tx(*tx_id)
+                                .expect("a pool transaction is stored")
+                        })
+                        .collect();
+                    let bodies: Vec<&TxBody> = selected
+                        .iter()
+                        .map(|transaction| &transaction.body)
+                        .collect();
+                    BlockContent {
+                        gas: self.executor.gas_in_order(&self.storage, &bodies),
+                        tx_list_commitment: tx_list_root(&tx_ids),
+                    }
+                });
+                Some(build_template_with(
+                    TemplateInputs {
+                        parent: tip,
+                        base_price,
+                        target,
+                        timestamp,
+                        block_gas_limit: self.config.block_gas_limit,
+                        max_txs: self.config.max_txs_per_block,
+                        reward_address: producer_config.reward_address,
+                    },
+                    tx_ids,
+                    content,
+                ))
             });
-            Some(build_template_with(
-                TemplateInputs {
-                    parent: tip,
-                    base_price,
-                    target,
-                    timestamp: now,
-                    block_gas_limit: self.config.block_gas_limit,
-                    max_txs: self.config.max_txs_per_block,
-                    reward_address: producer_config.reward_address,
-                },
-                tx_ids,
-                content,
-            ))
-        });
         let changed = match (&producer.template, &template) {
             (None, None) => false,
             (Some(old), Some(new)) => !old.same_block(new),
             _ => true,
         };
         let producer = self.producer.as_mut().expect("checked above");
-        producer.dirty = false;
+        // A block held back for the clock is tried again at the next tick: nothing else
+        // would rebuild a template that is not there.
+        producer.dirty = !stamped_in_bound;
         if changed || force {
             producer
                 .announced
@@ -3573,6 +3620,17 @@ fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
     }
     queued_ids.extend_from_slice(tx_ids);
     true
+}
+
+/// Timestamps strictly increase along a chain, so the chain's time never goes back and a
+/// difficulty period never measures a negative time.
+fn check_timestamp(header: &BlockHeader, parent: &StoredHeader) -> Result<(), HeaderRefusal> {
+    if header.timestamp <= parent.header.timestamp {
+        return Err(HeaderRefusal::Violation(
+            DisconnectReason::TimestampNotAfterParent,
+        ));
+    }
+    Ok(())
 }
 
 /// The stateless rules one transaction of a block must meet (design §4.1): the second half of
