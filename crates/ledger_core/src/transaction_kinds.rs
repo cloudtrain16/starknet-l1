@@ -705,6 +705,88 @@ const KIND_ACTION: u8 = 0;
 const KIND_CANCEL: u8 = 1;
 const KIND_EXECUTE: u8 = 2;
 
+/// The body of a transaction of any kind, without its authorization: what the transaction's
+/// hash covers, what a block commits to and what executing the transaction reads. A node holds
+/// a transaction as its body alone where a proof stands for its authorization.
+///
+/// Encoded as the kind byte of a [`Transaction`] (0 action, 1 cancel, 2 execute), then the
+/// body: the transaction's encoding up to its authorization.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TransactionBody {
+    /// The body of an action. Boxed: with a declaration it is far larger than the other kinds.
+    Action(Box<ActionBody>),
+    Cancel(CancelBody),
+    Execute(ExecuteBody),
+}
+
+impl TransactionBody {
+    /// Longest encoding of a body of any kind, in bytes: the kind byte and the longest action
+    /// body.
+    pub const MAX_ENCODED_BYTES: usize = 1 + MAX_ACTION_BODY_BYTES;
+
+    /// The hash of the transaction with this body: the body's hash under its kind's tag.
+    pub fn tx_hash(&self) -> TxHash {
+        match self {
+            Self::Action(body) => body.action_hash(),
+            Self::Cancel(body) => body.cancel_hash(),
+            Self::Execute(body) => body.execute_hash(),
+        }
+    }
+
+    /// The network the transaction is for, which a body of every kind names.
+    pub const fn network(&self) -> NetworkId {
+        match self {
+            Self::Action(body) => body.network,
+            Self::Cancel(body) => body.network,
+            Self::Execute(body) => body.network,
+        }
+    }
+
+    /// The length of the encoding, in bytes, computed without encoding it.
+    pub fn encoded_len(&self) -> usize {
+        1 + match self {
+            Self::Action(body) => body.encoded_len(),
+            Self::Cancel(_) => CANCEL_BODY_BYTES,
+            Self::Execute(_) => EXECUTE_BODY_BYTES,
+        }
+    }
+
+    const fn kind_byte(&self) -> u8 {
+        match self {
+            Self::Action(_) => KIND_ACTION,
+            Self::Cancel(_) => KIND_CANCEL,
+            Self::Execute(_) => KIND_EXECUTE,
+        }
+    }
+}
+
+impl Encode for TransactionBody {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.push(self.kind_byte());
+        match self {
+            Self::Action(body) => body.encode_to(out),
+            Self::Cancel(body) => body.encode_to(out),
+            Self::Execute(body) => body.encode_to(out),
+        }
+    }
+}
+
+impl Decode for TransactionBody {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match reader.read_u8()? {
+            KIND_ACTION => Self::Action(Box::new(ActionBody::decode_from(reader)?)),
+            KIND_CANCEL => Self::Cancel(CancelBody::decode_from(reader)?),
+            KIND_EXECUTE => Self::Execute(ExecuteBody::decode_from(reader)?),
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "TransactionBody",
+                    tag,
+                });
+            }
+        })
+    }
+}
+
 /// A transaction of the account design: one of three kinds (section 5.1).
 ///
 /// Identified by [`Self::tx_hash`], the hash of its body under its kind's tag, never by the
@@ -744,6 +826,24 @@ impl Transaction {
             Self::Action { body, .. } => body.action_hash(),
             Self::Cancel { body, .. } => body.cancel_hash(),
             Self::Execute { body } => body.execute_hash(),
+        }
+    }
+
+    /// The transaction's body, without its authorization. Its hash is [`Self::tx_hash`].
+    pub fn body(&self) -> TransactionBody {
+        match self {
+            Self::Action { body, .. } => TransactionBody::Action(body.clone()),
+            Self::Cancel { body, .. } => TransactionBody::Cancel(*body),
+            Self::Execute { body } => TransactionBody::Execute(*body),
+        }
+    }
+
+    /// The transaction's body, with its authorization dropped.
+    pub fn into_body(self) -> TransactionBody {
+        match self {
+            Self::Action { body, .. } => TransactionBody::Action(body),
+            Self::Cancel { body, .. } => TransactionBody::Cancel(body),
+            Self::Execute { body } => TransactionBody::Execute(body),
         }
     }
 

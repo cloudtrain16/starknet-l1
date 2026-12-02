@@ -468,6 +468,99 @@ fn a_transaction_encodes_as_its_kind_byte_then_its_parts() {
 }
 
 #[test]
+fn a_body_of_any_kind_is_its_transaction_without_the_authorization() {
+    // The sample action's body is 136 bytes, a cancel's 74 and an execute's 41.
+    let body_lengths = [1 + 136, 1 + 74, 1 + 41];
+    for (kind_byte, (transaction, body_length)) in
+        one_of_each().into_iter().zip(body_lengths).enumerate()
+    {
+        let body = transaction.body();
+        // The transaction's hash covers its body alone.
+        assert_eq!(body.tx_hash(), transaction.tx_hash());
+        assert_eq!(body.network(), TEST_NETWORK);
+        // The kind byte and the body: the transaction's encoding up to its authorization.
+        let encoded = body.encode();
+        assert_eq!(encoded[0], u8::try_from(kind_byte).expect("three kinds"));
+        assert_eq!(encoded.len(), body_length);
+        assert_eq!(body.encoded_len(), body_length);
+        assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
+        let transaction_bytes = transaction.encode();
+        assert_eq!(&transaction_bytes[..encoded.len()], &encoded[..]);
+        assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body.clone()));
+        assert_eq!(transaction.into_body(), body);
+    }
+    // The kind byte and the longest action body, of 1,450 bytes.
+    assert_eq!(TransactionBody::MAX_ENCODED_BYTES, 1_451);
+    // A body of one kind is no body of another, with the same bytes after the kind byte.
+    let cancel = TransactionBody::Cancel(sample_cancel_body());
+    let mut as_execute = cancel.encode();
+    as_execute[0] = 2;
+    assert_eq!(
+        decode_exact::<TransactionBody>(&as_execute),
+        Err(DecodeError::TrailingBytes { num_bytes: 33 })
+    );
+}
+
+#[test]
+fn a_body_of_an_unknown_kind_or_of_another_length_is_rejected() {
+    let execute = TransactionBody::Execute(ExecuteBody {
+        version: TransactionVersion::V0,
+        network: TEST_NETWORK,
+        pending: pending_hash(),
+    });
+    let encoded = execute.encode();
+    let mut unknown_kind = encoded.clone();
+    unknown_kind[0] = 3;
+    assert_eq!(
+        decode_exact::<TransactionBody>(&unknown_kind),
+        Err(DecodeError::UnknownTag {
+            type_name: "TransactionBody",
+            tag: 3
+        })
+    );
+    assert_eq!(
+        decode_exact::<TransactionBody>(&[]),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 1,
+            remaining: 0
+        })
+    );
+    assert_eq!(
+        decode_exact::<TransactionBody>(&encoded[..encoded.len() - 1]),
+        Err(DecodeError::UnexpectedEnd {
+            needed: DIGEST_LEN,
+            remaining: DIGEST_LEN - 1
+        })
+    );
+    let mut padded = encoded.clone();
+    padded.push(0);
+    assert_eq!(
+        decode_exact::<TransactionBody>(&padded),
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
+    );
+    // What the body of the kind refuses, the body of any kind refuses: an unknown version,
+    // and a whole transaction, whose authorization is no part of a body.
+    let mut unknown_version = encoded;
+    unknown_version[1] = 1;
+    assert_eq!(
+        decode_exact::<TransactionBody>(&unknown_version),
+        Err(DecodeError::UnknownTag {
+            type_name: "TransactionVersion",
+            tag: 1
+        })
+    );
+    let [action, _, _]: [Transaction; 3] = one_of_each().try_into().expect("one of each kind");
+    let with_authorization = action.encode();
+    let num_authorization_bytes = with_authorization.len() - action.body().encoded_len();
+    assert_eq!(
+        decode_exact::<TransactionBody>(&with_authorization),
+        Err(DecodeError::TrailingBytes {
+            num_bytes: num_authorization_bytes
+        })
+    );
+}
+
+#[test]
 fn an_action_authorization_is_the_owners_then_the_custodians() {
     let signer = key(1);
     let guardian = key(2);
@@ -1430,6 +1523,45 @@ fn arb_execute_body() -> impl Strategy<Value = ExecuteBody> {
     })
 }
 
+/// The encoding of a body of any kind.
+fn arb_body_encoding() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        arb_action_body().prop_map(|body| TransactionBody::Action(Box::new(body)).encode()),
+        arb_cancel_body().prop_map(|body| TransactionBody::Cancel(body).encode()),
+        arb_execute_body().prop_map(|body| TransactionBody::Execute(body).encode()),
+    ]
+}
+
+/// Byte strings that are mostly not a body's encoding: any bytes at all, and a body's encoding
+/// with one byte replaced, cut short, or followed by more bytes.
+fn arb_body_like_bytes() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        prop::collection::vec(any::<u8>(), 0..=TransactionBody::MAX_ENCODED_BYTES + 2),
+        (
+            arb_body_encoding(),
+            any::<prop::sample::Index>(),
+            any::<u8>()
+        )
+            .prop_map(|(mut bytes, position, byte)| {
+                let position = position.index(bytes.len());
+                bytes[position] = byte;
+                bytes
+            }),
+        (arb_body_encoding(), any::<prop::sample::Index>()).prop_map(|(bytes, length)| {
+            // Shorter than the encoding: an index is below the length it is taken of.
+            bytes[..length.index(bytes.len())].to_vec()
+        }),
+        (
+            arb_body_encoding(),
+            prop::collection::vec(any::<u8>(), 1..4)
+        )
+            .prop_map(|(mut bytes, trailing)| {
+                bytes.extend(trailing);
+                bytes
+            }),
+    ]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -1445,6 +1577,27 @@ proptest! {
         prop_assert_eq!(decode_exact::<ActionBody>(&encoded), Ok(action));
         prop_assert_eq!(decode_exact::<CancelBody>(&cancel.encode()), Ok(cancel));
         prop_assert_eq!(decode_exact::<ExecuteBody>(&execute.encode()), Ok(execute));
+    }
+
+    #[test]
+    fn bodies_of_any_kind_round_trip(
+        action in arb_action_body(),
+        cancel in arb_cancel_body(),
+        execute in arb_execute_body(),
+    ) {
+        let hashes = [action.action_hash(), cancel.cancel_hash(), execute.execute_hash()];
+        let bodies = [
+            TransactionBody::Action(Box::new(action)),
+            TransactionBody::Cancel(cancel),
+            TransactionBody::Execute(execute),
+        ];
+        for (body, hash) in bodies.into_iter().zip(hashes) {
+            let encoded = body.encode();
+            prop_assert_eq!(encoded.len(), body.encoded_len());
+            prop_assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
+            prop_assert_eq!(body.tx_hash(), hash);
+            prop_assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body));
+        }
     }
 
     /// `check` against the rules written out a second time, on bodies of every shape: with
@@ -1521,6 +1674,22 @@ proptest! {
             let encoded = transaction.encode();
             prop_assert!(encoded.len() <= Transaction::MAX_ENCODED_BYTES);
             prop_assert_eq!(decode_exact::<Transaction>(&encoded), Ok(transaction));
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1_024))]
+
+    /// The other half of the round trip: a byte string that decodes as a body is that body's
+    /// encoding. So every body has exactly one encoding, and any other byte string is
+    /// rejected rather than read as a body.
+    #[test]
+    fn a_byte_string_is_rejected_or_is_the_encoding_of_the_body_it_decodes_to(
+        bytes in arb_body_like_bytes(),
+    ) {
+        if let Ok(body) = decode_exact::<TransactionBody>(&bytes) {
+            prop_assert_eq!(body.encode(), bytes);
         }
     }
 }

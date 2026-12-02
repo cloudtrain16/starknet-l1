@@ -63,5 +63,5 @@ pub use transaction::{
 };
 pub use transaction_kinds::{
     AccountAuthorization, Action, ActionBody, ActionBodyError, AlertLevel, CancelBody, ExecuteBody,
-    MAX_ALERT_LEVEL, NetworkId, TransactionVersion, VerifyError,
+    MAX_ALERT_LEVEL, NetworkId, TransactionBody, TransactionVersion, VerifyError,
 };
