@@ -19,6 +19,7 @@
 //! What a transaction pays (design §4.2, §6.4): its gas at the block's base price, which is
 //! burned, and its gas at its priority fee, which goes to the block's producer.
 
+use core::hash::Hash;
 use std::collections::{HashMap, HashSet};
 
 use crate::block::BlockHeader;
@@ -77,6 +78,109 @@ pub enum TxStateCheck {
     GasAboveMax,
     /// The right nonce, but the balance does not cover it.
     BalanceNotCovered,
+}
+
+/// One state table as a block sees it while it executes: the tip's rows, with the rows the
+/// block has written so far on top.
+#[derive(Debug)]
+struct TableInBlock<K, V> {
+    /// Every row the block read, as it was at the tip: read from the tip's state once, and
+    /// kept for the undo record.
+    at_tip: HashMap<K, V>,
+    /// Every row the block wrote, as it is now.
+    written: HashMap<K, V>,
+}
+
+impl<K: Copy + Eq + Hash, V: Clone> TableInBlock<K, V> {
+    fn new() -> Self {
+        Self {
+            at_tip: HashMap::new(),
+            written: HashMap::new(),
+        }
+    }
+
+    /// The row under `key` as the block sees it now. A row the block has not written is the
+    /// tip's, which `read_at_tip` gives the first time the block asks for it.
+    fn read(&mut self, key: K, read_at_tip: impl FnOnce() -> V) -> V {
+        if let Some(written) = self.written.get(&key) {
+            return written.clone();
+        }
+        self.at_tip.entry(key).or_insert_with(read_at_tip).clone()
+    }
+
+    /// Writes `value` under `key`, a row the block has read: its value at the tip is what
+    /// the undo record keeps.
+    fn write(&mut self, key: K, value: V) {
+        self.written.insert(key, value);
+    }
+
+    /// Every row the block wrote, once however many times it wrote it: its key, its value
+    /// now, and its value at the tip.
+    fn into_written(mut self) -> impl Iterator<Item = (K, V, V)> {
+        self.written.into_iter().map(move |(key, value)| {
+            let value_at_tip = self
+                .at_tip
+                .remove(&key)
+                .expect("a row is read before it is written");
+            (key, value, value_at_tip)
+        })
+    }
+}
+
+/// The state a block executes against (design §4.2): the tip's state, with the rows the block
+/// has written so far on top, one [`TableInBlock`] per state table the rules read.
+struct BlockState<'a, S> {
+    executor: &'a Executor,
+    storage: &'a S,
+    accounts: TableInBlock<Address, AccountRecord>,
+}
+
+impl<'a, S: StateStorage> BlockState<'a, S> {
+    fn new(executor: &'a Executor, storage: &'a S) -> Self {
+        Self {
+            executor,
+            storage,
+            accounts: TableInBlock::new(),
+        }
+    }
+
+    /// The record of `address` as the block sees it now.
+    fn account(&mut self, address: Address) -> AccountRecord {
+        let (executor, storage) = (self.executor, self.storage);
+        self.accounts
+            .read(address, || executor.view(storage, address))
+    }
+
+    /// Writes the record of `address`, which the block has read.
+    fn set_account(&mut self, address: Address, record: AccountRecord) {
+        self.accounts.write(address, record);
+    }
+
+    /// The gas of `body` in the state as the block sees it now.
+    fn gas(&mut self, body: &TxBody) -> u64 {
+        let num_created = num_created_records(body, |address| {
+            self.account(*address) != AccountRecord::default()
+        });
+        tx_gas(body, num_created)
+    }
+
+    /// The rows the block wrote, in no order, and the same rows as they were at the tip, in
+    /// key order, as the undo record holds them: one entry per row, however many times the
+    /// block wrote it. The writes are put in key order when they are committed.
+    fn into_rows(self) -> (Vec<StateRow>, Vec<StateRow>) {
+        let (rows, mut rows_at_tip): (Vec<StateRow>, Vec<StateRow>) = self
+            .accounts
+            .into_written()
+            .map(|(address, record, record_at_tip)| {
+                (
+                    StateRow::Account(address, record),
+                    StateRow::Account(address, record_at_tip),
+                )
+            })
+            .unzip();
+        rows_at_tip.sort_by_key(StateRow::key);
+        (rows, rows_at_tip)
+    }
 }
 
 /// The account state after the tip, as a cache over the `accounts` table.
@@ -178,14 +282,11 @@ impl Executor {
         bodies: &[TxBody],
     ) -> Result<Vec<WriteOp>, StateFailure> {
         let base_price = u128::from(header.base_price);
-        // Every record the block reads, as it was at the tip: read from the cache or from
-        // storage once, and kept for the undo record.
-        let mut before: HashMap<Address, AccountRecord> = HashMap::new();
-        let mut changes: HashMap<Address, AccountRecord> = HashMap::new();
+        let mut state = BlockState::new(self, storage);
         let mut gas_sum = 0u128;
         let mut priority_fees = 0u128;
         for (index, body) in bodies.iter().enumerate() {
-            let mut sender = self.read(storage, &mut before, &changes, body.sender);
+            let mut sender = state.account(body.sender);
             if body.nonce != sender.nonce {
                 return Err(StateFailure::Nonce {
                     index,
@@ -194,7 +295,7 @@ impl Executor {
                 });
             }
             // Before the transaction changes anything: the state it executes against.
-            let gas = self.gas_in(storage, &mut before, &changes, body);
+            let gas = state.gas(body);
             if gas > limits.gas_max {
                 return Err(StateFailure::GasAboveMax { index });
             }
@@ -216,17 +317,17 @@ impl Executor {
                     .checked_add(1)
                     .ok_or(StateFailure::Overflow { index })?,
             );
-            changes.insert(body.sender, sender);
+            state.set_account(body.sender, sender);
             // The base fee is burned: nobody is credited. The priority fee is credited below.
             for transfer in body.transfers.as_slice() {
-                let mut recipient = self.read(storage, &mut before, &changes, transfer.recipient);
+                let mut recipient = state.account(transfer.recipient);
                 recipient.balance = Amount(
                     recipient
                         .balance
                         .checked_add(*transfer.amount)
                         .ok_or(StateFailure::Overflow { index })?,
                 );
-                changes.insert(transfer.recipient, recipient);
+                state.set_account(transfer.recipient, recipient);
             }
         }
         // The Gas rule on the block: the header's gas is the sum, within the limit.
@@ -247,26 +348,11 @@ impl Executor {
         let income = priority_fees
             .checked_add(rules.block_reward(header))
             .ok_or(overflow)?;
-        let mut producer = self.read(storage, &mut before, &changes, header.reward_address);
+        let mut producer = state.account(header.reward_address);
         producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
-        changes.insert(header.reward_address, producer);
+        state.set_account(header.reward_address, producer);
 
-        // One entry per row the block wrote, however many times it wrote it: `changes` holds
-        // a row once, and `before` its value at the tip.
-        let mut rows_before: Vec<StateRow> = changes
-            .keys()
-            .map(|address| {
-                let record_before = before
-                    .remove(address)
-                    .expect("a record is read before it is changed");
-                StateRow::Account(*address, record_before)
-            })
-            .collect();
-        rows_before.sort_by_key(StateRow::key);
-        let rows = changes
-            .into_iter()
-            .map(|(address, record)| StateRow::Account(address, record))
-            .collect();
+        let (rows, rows_before) = state.into_rows();
         let mut ops = self.commit(rows);
         ops.push(WriteOp::PutBlockUndo {
             block_hash: header.hash(),
@@ -286,39 +372,6 @@ impl Executor {
             block_hash: header.hash(),
         });
         ops
-    }
-
-    /// The record of `address` in the state with `changes` on top of the tip's. A record the
-    /// block has not changed is taken from `before`, which gets it from the tip's state the
-    /// first time it is asked for.
-    fn read(
-        &self,
-        storage: &impl StateStorage,
-        before: &mut HashMap<Address, AccountRecord>,
-        changes: &HashMap<Address, AccountRecord>,
-        address: Address,
-    ) -> AccountRecord {
-        if let Some(changed) = changes.get(&address) {
-            return changed.clone();
-        }
-        before
-            .entry(address)
-            .or_insert_with(|| self.view(storage, address))
-            .clone()
-    }
-
-    /// The gas of `body` in the state with `changes` on top of the tip's.
-    fn gas_in(
-        &self,
-        storage: &impl StateStorage,
-        before: &mut HashMap<Address, AccountRecord>,
-        changes: &HashMap<Address, AccountRecord>,
-        body: &TxBody,
-    ) -> u64 {
-        let num_created = num_created_records(body, |address| {
-            self.read(storage, before, changes, *address) != AccountRecord::default()
-        });
-        tx_gas(body, num_created)
     }
 
     /// Returns `rows` as writes, in key order, and moves the account rows among them into the
