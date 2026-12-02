@@ -2,12 +2,14 @@
 //! that move it with the tip.
 //!
 //! The state lives in the `accounts` table; the executor keeps a cache of records in front of
-//! it. [`Executor::apply`] is a block's state validation: it checks the Nonce, Balance and Gas
-//! rules transaction by transaction and either changes the state or reports the block invalid
-//! and leaves the state untouched. It also returns the block's undo record: the records the
-//! block overwrote and the addresses of the records it created. [`Executor::revert`] undoes the
-//! tip block from that record. Both return the writes, which the node puts in the same storage
-//! write as the tip move.
+//! it. It reads the execution state alone, through [`StateStorage`]: executing a block needs
+//! the state and the block, and nothing of node storage. [`Executor::apply`] is a block's
+//! state validation: it checks the Nonce, Balance and Gas rules transaction by transaction and
+//! either changes the state or reports the block invalid and leaves the state untouched. It
+//! also returns the block's undo record: every state row the block wrote, as it was before the
+//! block. [`Executor::revert`] undoes the tip block from that record, which the caller reads
+//! from node storage. Both return the writes, which the node puts in the same storage write as
+//! the tip move.
 //!
 //! Gas is a function of a transaction's body and of the state it executes against (design
 //! §4.1): a transfer to an address with no record creates the record and pays for it. A record
@@ -21,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use crate::block::BlockHeader;
 use crate::hash::Address;
 use crate::rules::ConsensusRules;
-use crate::storage::{AccountRecord, BlockUndo, Storage, WriteOp};
+use crate::storage::{AccountRecord, BlockUndo, StateRow, StateStorage, WriteOp};
 use crate::transaction::{
     Amount, Nonce, Transaction, TxBody, num_created_records, tx_debit, tx_gas, tx_max_cost,
 };
@@ -93,7 +95,7 @@ impl Executor {
     }
 
     /// The account's record at the tip.
-    pub fn view(&self, storage: &impl Storage, address: Address) -> AccountRecord {
+    pub fn view(&self, storage: &impl StateStorage, address: Address) -> AccountRecord {
         self.cache
             .get(&address)
             .cloned()
@@ -101,14 +103,14 @@ impl Executor {
     }
 
     /// The gas of the transaction with `body` at the tip's state.
-    pub fn gas_at_tip(&self, storage: &impl Storage, body: &TxBody) -> u64 {
+    pub fn gas_at_tip(&self, storage: &impl StateStorage, body: &TxBody) -> u64 {
         let num_created =
             num_created_records(body, |address| self.exists_at_tip(storage, *address));
         tx_gas(body, num_created)
     }
 
     /// Whether `address` has a record at the tip.
-    fn exists_at_tip(&self, storage: &impl Storage, address: Address) -> bool {
+    fn exists_at_tip(&self, storage: &impl StateStorage, address: Address) -> bool {
         self.view(storage, address) != AccountRecord::default()
     }
 
@@ -116,7 +118,7 @@ impl Executor {
     /// §4.4 step 4): the nonce, the gas, the balance. The authorization is not looked at.
     pub fn check_transaction(
         &self,
-        storage: &impl Storage,
+        storage: &impl StateStorage,
         transaction: &Transaction,
         gas_max: u64,
     ) -> TxStateCheck {
@@ -143,7 +145,7 @@ impl Executor {
     /// The total gas of `bodies` executed in this order from the tip's state (design §6.2): a
     /// record one of them creates exists for the ones after it. For a selection of pool
     /// transactions, which pass Nonce and Balance in any order.
-    pub fn gas_in_order(&self, storage: &impl Storage, bodies: &[&TxBody]) -> u64 {
+    pub fn gas_in_order(&self, storage: &impl StateStorage, bodies: &[&TxBody]) -> u64 {
         let mut created: HashSet<Address> = HashSet::new();
         let mut total = 0u64;
         for body in bodies {
@@ -164,10 +166,11 @@ impl Executor {
     /// Applies the block after the tip: the `bodies` of its transactions in order, then the
     /// producer's income. Executing reads bodies only: an authorization is checked before.
     /// On success the state is the one after the block, and the returned writes hold every
-    /// account row it changed and the block's undo record. On failure the state is unchanged.
+    /// state row the block wrote and then its undo record: the same rows as they were before
+    /// the block, in key order. On failure the state is unchanged.
     pub fn apply(
         &mut self,
-        storage: &impl Storage,
+        storage: &impl StateStorage,
         rules: &impl ConsensusRules,
         limits: GasLimits,
         header: &BlockHeader,
@@ -247,50 +250,40 @@ impl Executor {
         producer.balance = Amount(producer.balance.checked_add(income).ok_or(overflow)?);
         changes.insert(header.reward_address, producer);
 
-        let mut undo = BlockUndo::default();
-        for (address, record) in &changes {
-            let before = before
-                .remove(address)
-                .expect("a record is read before it is changed");
-            if before == *record {
-                continue;
-            }
-            if before == AccountRecord::default() {
-                undo.created.push(*address);
-            } else {
-                undo.overwritten.push((*address, before));
-            }
-        }
-        undo.created.sort();
-        undo.overwritten.sort_by_key(|(address, _)| *address);
-        let mut ops = self.commit(changes);
+        // One entry per row the block wrote, however many times it wrote it: `changes` holds
+        // a row once, and `before` its value at the tip.
+        let mut rows_before: Vec<StateRow> = changes
+            .keys()
+            .map(|address| {
+                let record_before = before
+                    .remove(address)
+                    .expect("a record is read before it is changed");
+                StateRow::Account(*address, record_before)
+            })
+            .collect();
+        rows_before.sort_by_key(StateRow::key);
+        let rows = changes
+            .into_iter()
+            .map(|(address, record)| StateRow::Account(address, record))
+            .collect();
+        let mut ops = self.commit(rows);
         ops.push(WriteOp::PutBlockUndo {
             block_hash: header.hash(),
-            undo,
+            undo: BlockUndo { rows_before },
         });
         Ok(ops)
     }
 
-    /// Reverts the tip block from its undo record: every record the block overwrote is put
-    /// back, and every record it created is deleted. The state is then the one after the
-    /// parent. The returned writes hold the account rows and delete the undo record.
-    ///
-    /// # Panics
-    ///
-    /// If the block has no undo record: it is not a block of the current chain.
-    pub fn revert(&mut self, storage: &impl Storage, header: &BlockHeader) -> Vec<WriteOp> {
-        let block_hash = header.hash();
-        let undo = storage
-            .block_undo(block_hash)
-            .expect("revert: a block of the current chain has an undo record");
-        let mut changes: HashMap<Address, AccountRecord> = undo.overwritten.into_iter().collect();
-        changes.extend(
-            undo.created
-                .into_iter()
-                .map(|address| (address, AccountRecord::default())),
-        );
-        let mut ops = self.commit(changes);
-        ops.push(WriteOp::DeleteBlockUndo { block_hash });
+    /// Reverts the tip block, whose header is `header`, from `undo`, its undo record: every
+    /// row the block wrote is written back as it was before the block, which deletes a row
+    /// that was absent. The state is then the one after the parent. The returned writes hold
+    /// the state rows and then delete the undo record. No transaction is read, and neither is
+    /// the state.
+    pub fn revert(&mut self, header: &BlockHeader, undo: BlockUndo) -> Vec<WriteOp> {
+        let mut ops = self.commit(undo.rows_before);
+        ops.push(WriteOp::DeleteBlockUndo {
+            block_hash: header.hash(),
+        });
         ops
     }
 
@@ -299,7 +292,7 @@ impl Executor {
     /// first time it is asked for.
     fn read(
         &self,
-        storage: &impl Storage,
+        storage: &impl StateStorage,
         before: &mut HashMap<Address, AccountRecord>,
         changes: &HashMap<Address, AccountRecord>,
         address: Address,
@@ -316,7 +309,7 @@ impl Executor {
     /// The gas of `body` in the state with `changes` on top of the tip's.
     fn gas_in(
         &self,
-        storage: &impl Storage,
+        storage: &impl StateStorage,
         before: &mut HashMap<Address, AccountRecord>,
         changes: &HashMap<Address, AccountRecord>,
         body: &TxBody,
@@ -327,20 +320,22 @@ impl Executor {
         tx_gas(body, num_created)
     }
 
-    /// Moves `changes` into the cache and returns them as writes, in address order.
-    fn commit(&mut self, changes: HashMap<Address, AccountRecord>) -> Vec<WriteOp> {
-        if self.cache.len().saturating_add(changes.len()) > self.cache_capacity {
+    /// Moves `rows` into the cache and returns them as writes, in key order.
+    fn commit(&mut self, mut rows: Vec<StateRow>) -> Vec<WriteOp> {
+        if self.cache.len().saturating_add(rows.len()) > self.cache_capacity {
             self.cache.clear();
         }
-        let mut changed: Vec<(Address, AccountRecord)> = changes.into_iter().collect();
-        changed.sort_by_key(|(address, _)| *address);
-        changed
-            .into_iter()
-            .map(|(address, record)| {
+        rows.sort_by_key(StateRow::key);
+        rows.into_iter()
+            .map(|row| {
                 if self.cache_capacity > 0 {
-                    self.cache.insert(address, record.clone());
+                    match &row {
+                        StateRow::Account(address, record) => {
+                            self.cache.insert(*address, record.clone());
+                        }
+                    }
                 }
-                WriteOp::PutAccount { address, record }
+                WriteOp::PutStateRow(row)
             })
             .collect()
     }

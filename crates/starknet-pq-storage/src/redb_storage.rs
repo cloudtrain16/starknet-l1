@@ -30,7 +30,9 @@ use redb::{
 use starknet_pq_p2p::authorization_proof::{AuthorizationProof, ChainProof};
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::seal::Seal;
-use starknet_pq_p2p::storage::{BlockUndo, ChainTip, Storage, StoredHeader, WriteOp};
+use starknet_pq_p2p::storage::{
+    BlockUndo, ChainTip, StateRow, StateStorage, Storage, StoredHeader, WriteOp,
+};
 use starknet_pq_p2p::units::Height;
 use tracing::error;
 
@@ -72,7 +74,7 @@ const NETWORK_PARAMS_KEY: &str = "network_params";
 const CHAIN_PROOF_KEY: &str = "chain_proof";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-pub const FORMAT_VERSION: u64 = 3;
+pub const FORMAT_VERSION: u64 = 4;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]
@@ -298,12 +300,18 @@ impl RedbStorage {
                         main_chain.remove(new_tip.height.0 + 1)?;
                         chain_meta.insert(TIP_KEY, encode_chain_tip(&new_tip).as_slice())?;
                     }
-                    WriteOp::PutAccount { address, record } => {
-                        if record == AccountRecord::default() {
-                            accounts.remove(address.as_bytes())?;
-                        } else {
-                            accounts
-                                .insert(address.as_bytes(), encode_account(&record).as_slice())?;
+                    WriteOp::PutStateRow(row) => {
+                        let absent = row.is_absent();
+                        match row {
+                            StateRow::Account(address, _) if absent => {
+                                accounts.remove(address.as_bytes())?;
+                            }
+                            StateRow::Account(address, record) => {
+                                accounts.insert(
+                                    address.as_bytes(),
+                                    encode_account(&record).as_slice(),
+                                )?;
+                            }
                         }
                     }
                     WriteOp::PutBlockUndo { block_hash, undo } => {
@@ -337,12 +345,12 @@ impl RedbStorage {
     }
 
     /// The row of `key` in a table of encoded rows, decoded.
-    fn row<T>(
+    fn row<T, E: From<DecodeError> + fmt::Display>(
         &self,
         table: TableDefinition<HashKey, &[u8]>,
         name: &'static str,
         key: &[u8; 32],
-        decode: impl FnOnce(&mut Reader<'_>) -> Result<T, DecodeError>,
+        decode: impl FnOnce(&mut Reader<'_>) -> Result<T, E>,
     ) -> Option<T> {
         or_abort(name, self.try_row(table, key)).map(|bytes| decoded(name, &bytes, decode))
     }
@@ -503,7 +511,7 @@ const fn must_survive_a_crash(op: &WriteOp) -> bool {
         | WriteOp::SetBlockStatus { .. }
         | WriteOp::ConnectTip { .. }
         | WriteOp::DisconnectTip { .. }
-        | WriteOp::PutAccount { .. }
+        | WriteOp::PutStateRow(_)
         | WriteOp::PutBlockUndo { .. }
         | WriteOp::DeleteBlockUndo { .. }
         | WriteOp::DeleteAuthorizationProof { .. }
@@ -522,17 +530,24 @@ fn or_abort<T, E: fmt::Display>(doing: &str, result: Result<T, E>) -> T {
 }
 
 /// A whole row, decoded.
-fn decoded<T>(
+fn decoded<T, E: From<DecodeError> + fmt::Display>(
     table: &str,
     bytes: &[u8],
-    decode: impl FnOnce(&mut Reader<'_>) -> Result<T, DecodeError>,
+    decode: impl FnOnce(&mut Reader<'_>) -> Result<T, E>,
 ) -> T {
     let mut reader = Reader::new(bytes);
     let row = decode(&mut reader).and_then(|row| match reader.remaining_len() {
         0 => Ok(row),
-        num_bytes => Err(DecodeError::TrailingBytes { num_bytes }),
+        num_bytes => Err(DecodeError::TrailingBytes { num_bytes }.into()),
     });
     or_abort(table, row)
+}
+
+impl StateStorage for RedbStorage {
+    fn account(&self, address: Address) -> AccountRecord {
+        self.row(ACCOUNTS, "accounts", address.as_bytes(), decode_account)
+            .unwrap_or_default()
+    }
 }
 
 impl Storage for RedbStorage {
@@ -621,11 +636,6 @@ impl Storage for RedbStorage {
     fn tip(&self) -> Option<ChainTip> {
         or_abort("chain_meta", self.try_tip())
             .map(|bytes| decoded("chain_meta", &bytes, decode_chain_tip))
-    }
-
-    fn account(&self, address: Address) -> AccountRecord {
-        self.row(ACCOUNTS, "accounts", address.as_bytes(), decode_account)
-            .unwrap_or_default()
     }
 
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {

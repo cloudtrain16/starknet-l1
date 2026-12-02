@@ -1,6 +1,8 @@
 //! The byte encoding of the table rows that are not already a protocol object. A transaction
 //! row is the transaction's protocol encoding.
 
+use core::cmp::Ordering;
+use core::fmt;
 use std::net::IpAddr;
 
 use ledger_core::encoding::{
@@ -10,13 +12,20 @@ use ledger_core::transaction::{Definition, DefinitionError, MAX_DEFINITION_BYTES
 use ledger_core::{AccountRecord, Amount, Nonce};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
-use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StoredHeader};
+use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StateRow, StoredHeader};
 use starknet_pq_p2p::units::{Height, Work};
 
 const STATUS_STORED: u8 = 0;
 const STATUS_STATE_INVALID: u8 = 1;
 const DEFINITION_DEFAULT: u8 = 0;
 const DEFINITION_WRITTEN: u8 = 1;
+/// The tag of the `accounts` table in a `block_undo` entry. Tags follow the order of
+/// `StateRowKey`'s variants, so that the order of the encoded entries is the key order.
+const STATE_TABLE_ACCOUNTS: u8 = 0;
+/// The mark of a `block_undo` entry whose row did not exist before the block.
+const ROW_ABSENT: u8 = 0;
+/// The mark of a `block_undo` entry whose row existed before the block; the row follows.
+const ROW_PRESENT: u8 = 1;
 
 pub fn encode_stored_header(stored: &StoredHeader) -> Vec<u8> {
     let mut out = stored.header.encode();
@@ -123,36 +132,135 @@ pub fn decode_account(reader: &mut Reader<'_>) -> Result<AccountRecord, DecodeEr
     })
 }
 
-/// A `block_undo` row: a `u32` count of overwritten records, each as its address and its
-/// length-prefixed `accounts` row, then the list of created addresses.
+/// Why the bytes of a `block_undo` row are not the encoding of an undo record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockUndoDecodeError {
+    /// The bytes are not the canonical encoding of the row's fields: they end early, a tag
+    /// names no state table or no presence mark, or a value does not decode.
+    Encoding(DecodeError),
+    /// The key of entry `index`, counted from zero, is below the key of the entry before it.
+    OutOfKeyOrder { index: usize },
+    /// The key of entry `index`, counted from zero, is the key of the entry before it.
+    RepeatedEntry { index: usize },
+    /// Entry `index`, counted from zero, is marked as a row that existed, with the value an
+    /// absent row reads as.
+    AbsentValueMarkedPresent { index: usize },
+}
+
+impl fmt::Display for BlockUndoDecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encoding(error) => write!(formatter, "{error}"),
+            Self::OutOfKeyOrder { index } => {
+                write!(formatter, "undo entry {index} is out of key order")
+            }
+            Self::RepeatedEntry { index } => {
+                write!(formatter, "undo entry {index} repeats the key before it")
+            }
+            Self::AbsentValueMarkedPresent { index } => write!(
+                formatter,
+                "undo entry {index} is marked present with the value of an absent row"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BlockUndoDecodeError {}
+
+impl From<DecodeError> for BlockUndoDecodeError {
+    fn from(error: DecodeError) -> Self {
+        Self::Encoding(error)
+    }
+}
+
+/// A `block_undo` row: a `u32` count of entries, then each entry of
+/// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`), its key in
+/// that table (the address), and its earlier value: the byte 0 for a row that was absent, or
+/// the byte 1 and the length-prefixed row of the table.
 pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_len(undo.overwritten.len(), &mut out);
-    for (address, record) in &undo.overwritten {
-        address.encode_to(&mut out);
-        let row = encode_account(record);
-        encode_len(row.len(), &mut out);
-        out.extend_from_slice(&row);
+    encode_len(undo.rows_before.len(), &mut out);
+    for row_before in &undo.rows_before {
+        match row_before {
+            StateRow::Account(address, record) => {
+                out.push(STATE_TABLE_ACCOUNTS);
+                address.encode_to(&mut out);
+                if row_before.is_absent() {
+                    out.push(ROW_ABSENT);
+                } else {
+                    out.push(ROW_PRESENT);
+                    let row = encode_account(record);
+                    encode_len(row.len(), &mut out);
+                    out.extend_from_slice(&row);
+                }
+            }
+        }
     }
-    encode_list(&undo.created, &mut out);
     out
 }
 
-pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, DecodeError> {
-    // The row was written by this process from an applied block: the input bounds the counts.
-    let num_overwritten = reader.read_len("overwritten records", usize::MAX)?;
-    let mut overwritten = Vec::new();
-    for _ in 0..num_overwritten {
-        let address = Address::decode_from(reader)?;
-        let row_len = reader.read_len("AccountRecord row", usize::MAX)?;
-        let mut row = Reader::new(reader.take(row_len)?);
-        overwritten.push((address, decode_account(&mut row)?));
+/// Reads a `block_undo` row. The entries must be in key order with no key twice, and an
+/// absent row has one encoding, the absent mark.
+///
+/// # Errors
+///
+/// See [`BlockUndoDecodeError`].
+pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndoDecodeError> {
+    // The row was written by this process from an applied block: the input bounds the count.
+    let num_entries = reader.read_len("undo entries", usize::MAX)?;
+    // Every entry takes at least one byte, so the remaining input also bounds the count.
+    let mut rows_before: Vec<StateRow> =
+        Vec::with_capacity(num_entries.min(reader.remaining_len()));
+    for index in 0..num_entries {
+        let row_before = match reader.read_u8()? {
+            STATE_TABLE_ACCOUNTS => {
+                let address = Address::decode_from(reader)?;
+                let record = match reader.read_u8()? {
+                    ROW_ABSENT => AccountRecord::default(),
+                    ROW_PRESENT => {
+                        let row_len = reader.read_len("AccountRecord row", usize::MAX)?;
+                        let mut row = Reader::new(reader.take(row_len)?);
+                        let record = decode_account(&mut row)?;
+                        if row.remaining_len() != 0 {
+                            return Err(DecodeError::TrailingBytes {
+                                num_bytes: row.remaining_len(),
+                            }
+                            .into());
+                        }
+                        // The absent mark is the one encoding of a row that was absent.
+                        if record == AccountRecord::default() {
+                            return Err(BlockUndoDecodeError::AbsentValueMarkedPresent { index });
+                        }
+                        record
+                    }
+                    tag => {
+                        return Err(DecodeError::UnknownTag {
+                            type_name: "undo entry presence",
+                            tag,
+                        }
+                        .into());
+                    }
+                };
+                StateRow::Account(address, record)
+            }
+            tag => {
+                return Err(DecodeError::UnknownTag {
+                    type_name: "state table",
+                    tag,
+                }
+                .into());
+            }
+        };
+        if let Some(previous) = rows_before.last() {
+            match row_before.key().cmp(&previous.key()) {
+                Ordering::Greater => {}
+                Ordering::Equal => return Err(BlockUndoDecodeError::RepeatedEntry { index }),
+                Ordering::Less => return Err(BlockUndoDecodeError::OutOfKeyOrder { index }),
+            }
+        }
+        rows_before.push(row_before);
     }
-    let created = decode_list(reader, "created addresses", usize::MAX)?;
-    Ok(BlockUndo {
-        overwritten,
-        created,
-    })
+    Ok(BlockUndo { rows_before })
 }
 
 /// The key of a `bans` row: the address as text, which keeps IPv4 and IPv6 apart.

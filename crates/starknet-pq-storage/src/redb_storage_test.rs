@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{Amount, Digest, Nonce, SigningKey};
 use starknet_pq_p2p::authorization_proof::{
@@ -5,6 +7,9 @@ use starknet_pq_p2p::authorization_proof::{
 };
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::executor::{Executor, GasLimits, StateFailure};
+use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
+use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::{BlockStatus, MemoryStorage};
 use starknet_pq_p2p::units::{Target, Work};
 use tempfile::TempDir;
@@ -116,14 +121,8 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::ConnectTip {
                 tip: tip_of(genesis_hash, &genesis),
             },
-            WriteOp::PutAccount {
-                address: address_a,
-                record: account(1_000, 0),
-            },
-            WriteOp::PutAccount {
-                address: address_b,
-                record: account(2_000, 0),
-            },
+            WriteOp::PutStateRow(StateRow::Account(address_a, account(1_000, 0))),
+            WriteOp::PutStateRow(StateRow::Account(address_b, account(2_000, 0))),
         ],
         vec![
             WriteOp::PutTx { transaction: tx_a },
@@ -168,23 +167,20 @@ fn writes() -> Vec<Vec<WriteOp>> {
             },
             WriteOp::DeletePoolMember { tx_id: id_a },
             WriteOp::DeletePoolMember { tx_id: id_b },
-            WriteOp::PutAccount {
-                address: address_a,
-                record: account(900, 1),
-            },
+            WriteOp::PutStateRow(StateRow::Account(address_a, account(900, 1))),
             // The empty record deletes the row.
-            WriteOp::PutAccount {
-                address: address_b,
-                record: AccountRecord::default(),
-            },
+            WriteOp::PutStateRow(StateRow::Account(address_b, AccountRecord::default())),
             WriteOp::PutBlockUndo {
                 block_hash: first_hash,
-                undo: BlockUndo {
-                    overwritten: vec![
-                        (address_a, account(1_000, 0)),
-                        (address_b, account(2_000, 0)),
-                    ],
-                    created: vec![Address::from([0xcc; 32])],
+                undo: {
+                    // Two rows that existed and one the block created.
+                    let mut rows_before = vec![
+                        StateRow::Account(address_a, account(1_000, 0)),
+                        StateRow::Account(address_b, account(2_000, 0)),
+                        StateRow::Account(Address::from([0xcc; 32]), AccountRecord::default()),
+                    ];
+                    rows_before.sort_by_key(StateRow::key);
+                    BlockUndo { rows_before }
                 },
             },
         ],
@@ -554,9 +550,11 @@ fn a_file_another_process_holds_open_is_refused() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    assert_eq!(FORMAT_VERSION, 3);
-    // Version 2 had the proof of work in the header row and no `seals` table.
-    for other_version in [1_u64, 2, 4] {
+    assert_eq!(FORMAT_VERSION, 4);
+    // Version 2 had the proof of work in the header row and no `seals` table. Version 3 had
+    // undo records of overwritten records and created addresses, which do not decode as the
+    // rows of version 4.
+    for other_version in [1_u64, 2, 3, 5] {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("chain.redb");
         {
@@ -677,4 +675,292 @@ fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_ke
     }
     assert_eq!(contents(&reopened), contents(&in_memory));
     assert_eq!(reopened.authorization_proofs().len(), 1);
+}
+
+/// The address of generated account `index`.
+fn generated_address(index: u8) -> Address {
+    Address::from([index; 32])
+}
+
+/// The hash of generated block `index`.
+fn generated_block_hash(index: u8) -> BlockHash {
+    BlockHash::from([index; 32])
+}
+
+const NUM_GENERATED_ACCOUNTS: u8 = 5;
+const NUM_GENERATED_BLOCKS: u8 = 3;
+
+/// A record of a generated account: the empty one, which is no row, or any other.
+fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord> {
+    use proptest::prelude::*;
+    prop_oneof![
+        1 => Just(AccountRecord::default()),
+        3 => (
+            any::<u128>(),
+            any::<u64>(),
+            proptest::option::weighted(0.3, proptest::collection::vec(any::<u8>(), 1..20)),
+        )
+            .prop_map(|(balance, nonce, definition)| AccountRecord {
+                balance: Amount(balance),
+                nonce: Nonce(nonce),
+                definition: definition.map(|bytes| {
+                    ledger_core::transaction::Definition::new(bytes)
+                        .expect("a short definition, not empty")
+                }),
+            }),
+    ]
+}
+
+/// A write of the state or of an undo record, over a few accounts and blocks so that writes
+/// meet on the same rows.
+fn generated_state_op() -> impl proptest::strategy::Strategy<Value = WriteOp> {
+    use proptest::prelude::*;
+    let state_row = (0..NUM_GENERATED_ACCOUNTS, generated_record())
+        .prop_map(|(index, record)| StateRow::Account(generated_address(index), record));
+    // An undo record as the executor makes one: distinct keys, in key order.
+    let block_undo = proptest::collection::btree_map(
+        0..NUM_GENERATED_ACCOUNTS,
+        generated_record(),
+        0..=usize::from(NUM_GENERATED_ACCOUNTS),
+    )
+    .prop_map(|rows| BlockUndo {
+        rows_before: rows
+            .into_iter()
+            .map(|(index, record)| StateRow::Account(generated_address(index), record))
+            .collect(),
+    });
+    prop_oneof![
+        4 => state_row.prop_map(WriteOp::PutStateRow),
+        2 => (0..NUM_GENERATED_BLOCKS, block_undo).prop_map(|(index, undo)| {
+            WriteOp::PutBlockUndo {
+                block_hash: generated_block_hash(index),
+                undo,
+            }
+        }),
+        1 => (0..NUM_GENERATED_BLOCKS).prop_map(|index| WriteOp::DeleteBlockUndo {
+            block_hash: generated_block_hash(index),
+        }),
+    ]
+}
+
+/// The rows of a table keyed by 32 bytes, as key and value bytes, in the table's order.
+type TableBytes = Vec<([u8; 32], Vec<u8>)>;
+
+/// The rows of the `accounts` table as the file holds them, key and value bytes, in the
+/// table's order.
+fn accounts_table_bytes(storage: &RedbStorage) -> TableBytes {
+    let table = storage
+        .database
+        .begin_read()
+        .unwrap()
+        .open_table(ACCOUNTS)
+        .unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|row| {
+            let (address, record) = row.unwrap();
+            (*address.value(), record.value().to_vec())
+        })
+        .collect()
+}
+
+/// The rows of the `accounts` table that hold `in_memory`'s state: one per row, none for an
+/// absent one, in address order, which is the table's.
+fn expected_accounts_table_bytes(in_memory: &MemoryStorage) -> TableBytes {
+    in_memory
+        .state_rows()
+        .iter()
+        .map(|row| match row {
+            StateRow::Account(address, record) => (*address.as_bytes(), encode_account(record)),
+        })
+        .collect()
+}
+
+/// Checks that the two storages read the same state and the same undo records, and that the
+/// file's `accounts` table is the memory storage's state, row for row and byte for byte.
+fn assert_same_state_and_undo_records(
+    on_disk: &RedbStorage,
+    in_memory: &MemoryStorage,
+    block_hashes: &[BlockHash],
+) {
+    for index in 0..NUM_GENERATED_ACCOUNTS {
+        let address = generated_address(index);
+        assert_eq!(
+            on_disk.account(address),
+            in_memory.account(address),
+            "account {index}"
+        );
+    }
+    for block_hash in block_hashes {
+        assert_eq!(
+            on_disk.block_undo(*block_hash),
+            in_memory.block_undo(*block_hash),
+            "the undo record of {block_hash:?}"
+        );
+    }
+    assert_eq!(
+        accounts_table_bytes(on_disk),
+        expected_accounts_table_bytes(in_memory)
+    );
+}
+
+/// A generated block: the index of the account it rewards, and its transactions, each one
+/// transfer as (sender, recipient, amount) with the accounts by index.
+type GeneratedBlock = (u8, Vec<(u8, u8, u128)>);
+
+/// The bodies of `block` against the state `on_disk` holds: each nonce is the sender's at
+/// that point of the block.
+fn generated_bodies(
+    executor: &Executor,
+    on_disk: &RedbStorage,
+    block: &GeneratedBlock,
+) -> Vec<TxBody> {
+    let mut num_sent = [0u64; NUM_GENERATED_ACCOUNTS as usize];
+    block
+        .1
+        .iter()
+        .map(|(sender, recipient, amount)| {
+            let sent = &mut num_sent[usize::from(*sender)];
+            let nonce = *executor.view(on_disk, generated_address(*sender)).nonce + *sent;
+            *sent += 1;
+            TxBody {
+                sender: generated_address(*sender),
+                nonce: Nonce(nonce),
+                price: Amount(4),
+                priority: Amount(1),
+                transfers: Transfers::new(vec![Transfer {
+                    recipient: generated_address(*recipient),
+                    amount: Amount(*amount),
+                }])
+                .unwrap(),
+                definition: None,
+            }
+        })
+        .collect()
+}
+
+proptest::proptest! {
+    // Every write of the state is synced to the disk, so the cases are few.
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+    /// Differential: after any writes of state rows and undo records, the file reads as the
+    /// memory storage does, its `accounts` table holds that state byte for byte, with no row
+    /// for an absent value, and it reads the same once reopened.
+    #[test]
+    fn any_writes_of_state_rows_and_undo_records_read_back_as_from_the_memory_storage(
+        writes in proptest::collection::vec(
+            proptest::collection::vec(generated_state_op(), 1..6),
+            1..6,
+        ),
+    ) {
+        let directory = TempDir::new().unwrap();
+        let mut on_disk = open(&directory);
+        let mut in_memory = MemoryStorage::new();
+        let block_hashes: Vec<BlockHash> =
+            (0..NUM_GENERATED_BLOCKS).map(generated_block_hash).collect();
+        for ops in writes {
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+            assert_same_state_and_undo_records(&on_disk, &in_memory, &block_hashes);
+        }
+        drop(on_disk);
+        assert_same_state_and_undo_records(&open(&directory), &in_memory, &block_hashes);
+    }
+
+    /// Undo, on disk: generated blocks are applied to the state the file holds and reverted
+    /// newest first from the undo records it holds. After each revert the `accounts` table is
+    /// byte for byte what it was before the block, and at every step the file reads as the
+    /// memory storage given the same writes.
+    #[test]
+    fn blocks_applied_then_reverted_leave_the_accounts_table_byte_for_byte_as_it_was(
+        funded in proptest::collection::vec(
+            proptest::prelude::any::<bool>(),
+            usize::from(NUM_GENERATED_ACCOUNTS),
+        ),
+        blocks in proptest::collection::vec(
+            (
+                0..NUM_GENERATED_ACCOUNTS,
+                proptest::collection::vec(
+                    (0..NUM_GENERATED_ACCOUNTS, 0..NUM_GENERATED_ACCOUNTS, 1u128..1_000),
+                    0..4,
+                ),
+            ),
+            1..5,
+        ),
+    ) {
+        let rules = FixedTargetRules {
+            chain_id: ChainId(1),
+            target: Target::EASIEST,
+            base_price: BasePriceRule::constant(NonZeroU64::MIN),
+            reward: 1_000,
+        };
+        let limits = GasLimits {
+            gas_max: ledger_core::GAS_MAX,
+            block_gas_limit: ledger_core::BLOCK_GAS_LIMIT,
+        };
+        let directory = TempDir::new().unwrap();
+        let mut on_disk = open(&directory);
+        let mut in_memory = MemoryStorage::new();
+        let genesis_rows: Vec<WriteOp> = (0..NUM_GENERATED_ACCOUNTS)
+            .zip(funded)
+            .filter(|(_, funded)| *funded)
+            .map(|(index, _)| {
+                WriteOp::PutStateRow(StateRow::Account(
+                    generated_address(index),
+                    account(1_000_000_000_000, u64::from(index)),
+                ))
+            })
+            .collect();
+        on_disk.write(genesis_rows.clone());
+        in_memory.write(genesis_rows);
+
+        let mut executor = Executor::new(2);
+        // Each applied block's header, with the table's bytes before the block.
+        let mut applied: Vec<(BlockHeader, TableBytes)> = Vec::new();
+        let mut block_hashes: Vec<BlockHash> = Vec::new();
+        let mut parent_hash = BlockHash::default();
+        for block in &blocks {
+            let bytes_at_tip = accounts_table_bytes(&on_disk);
+            let bodies = generated_bodies(&executor, &on_disk, block);
+            let mut header = BlockHeader {
+                parent_hash,
+                tx_list_commitment: Digest::default(),
+                gas: 0,
+                base_price: 1,
+                reward_address: generated_address(block.0),
+                timestamp: 1_700_000_000,
+                difficulty_target: Target::EASIEST,
+            };
+            // The header's gas is a function of the state: a first attempt without it names
+            // the sum, unless a transaction fails or the block is empty.
+            let mut outcome = executor.apply(&on_disk, &rules, limits, &header, &bodies);
+            if let Err(StateFailure::GasMismatch { found, .. }) = outcome {
+                header.gas = u64::try_from(found).expect("the gas of a few transactions");
+                outcome = executor.apply(&on_disk, &rules, limits, &header, &bodies);
+            }
+            let Ok(ops) = outcome else {
+                // A sender with no funds: the block is invalid and nothing is written.
+                continue;
+            };
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+            block_hashes.push(header.hash());
+            assert_same_state_and_undo_records(&on_disk, &in_memory, &block_hashes);
+            proptest::prop_assert!(on_disk.block_undo(header.hash()).is_some());
+            applied.push((header, bytes_at_tip));
+            parent_hash = header.hash();
+        }
+        while let Some((header, bytes_before_block)) = applied.pop() {
+            let undo = on_disk
+                .block_undo(header.hash())
+                .expect("an applied block has an undo record");
+            let ops = executor.revert(&header, undo);
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+            proptest::prop_assert_eq!(accounts_table_bytes(&on_disk), bytes_before_block);
+            proptest::prop_assert_eq!(on_disk.block_undo(header.hash()), None);
+            assert_same_state_and_undo_records(&on_disk, &in_memory, &block_hashes);
+        }
+    }
 }

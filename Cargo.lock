@@ -1464,6 +1464,7 @@ name = "starknet-pq-storage"
 version = "0.1.0"
 dependencies = [
  "ledger_core",
+ "proptest",
  "redb",
  "starknet-pq-p2p",
  "tempfile",

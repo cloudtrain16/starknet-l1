@@ -10,7 +10,7 @@ use crate::config::test_support::config;
 use crate::config::{MinerConfig, ProducerConfig};
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
-use crate::storage::{BlockUndo, MemoryStorage};
+use crate::storage::{BlockUndo, MemoryStorage, StateStorage};
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
     address, body, forged, one_transfer_gas, one_transfer_gas_creating, signed_by, transaction,
@@ -1446,6 +1446,98 @@ fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_was_give
     assert!(node.pending().is_empty());
 }
 
+#[test]
+#[should_panic(expected = "disconnect: a block of the current chain has an undo record")]
+fn leaving_a_block_whose_undo_record_is_gone_panics() {
+    /// [`MemoryStorage`] that keeps no undo record: it drops each one it is given.
+    struct NoUndoStorage(MemoryStorage);
+    impl StateStorage for NoUndoStorage {
+        fn account(&self, address: Address) -> AccountRecord {
+            self.0.account(address)
+        }
+    }
+    impl Storage for NoUndoStorage {
+        fn write(&mut self, ops: Vec<WriteOp>) {
+            self.0.write(
+                ops.into_iter()
+                    .filter(|op| !matches!(op, WriteOp::PutBlockUndo { .. }))
+                    .collect(),
+            );
+        }
+        fn tx(&self, tx_id: TxHash) -> Option<Transaction> {
+            self.0.tx(tx_id)
+        }
+        fn tx_body(&self, tx_id: TxHash) -> Option<TxBody> {
+            self.0.tx_body(tx_id)
+        }
+        fn has_tx(&self, tx_id: TxHash) -> bool {
+            self.0.has_tx(tx_id)
+        }
+        fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
+            self.0.proven_by(tx_id)
+        }
+        fn pool_members(&self) -> Vec<(TxHash, u64)> {
+            self.0.pool_members()
+        }
+        fn tx_ids(&self) -> Vec<TxHash> {
+            self.0.tx_ids()
+        }
+        fn header(&self, block_hash: BlockHash) -> Option<StoredHeader> {
+            self.0.header(block_hash)
+        }
+        fn seal(&self, block_hash: BlockHash) -> Option<Seal> {
+            self.0.seal(block_hash)
+        }
+        fn headers(&self) -> Vec<(BlockHash, StoredHeader)> {
+            self.0.headers()
+        }
+        fn block_txs(&self, block_hash: BlockHash) -> Option<Vec<TxHash>> {
+            self.0.block_txs(block_hash)
+        }
+        fn blocks_including(&self, tx_id: TxHash) -> Vec<BlockHash> {
+            self.0.blocks_including(tx_id)
+        }
+        fn main_chain_at(&self, height: Height) -> Option<BlockHash> {
+            self.0.main_chain_at(height)
+        }
+        fn tip(&self) -> Option<ChainTip> {
+            self.0.tip()
+        }
+        fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
+            self.0.block_undo(block_hash)
+        }
+        fn bans(&self) -> Vec<(IpAddr, u64)> {
+            self.0.bans()
+        }
+        fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
+            self.0.authorization_proof(after)
+        }
+        fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
+            self.0.authorization_proofs()
+        }
+        fn chain_proof(&self) -> Option<ChainProof> {
+            self.0.chain_proof()
+        }
+    }
+
+    let mut node = Node::new(
+        funded(&[(1, FUNDS)]),
+        NoUndoStorage(MemoryStorage::new()),
+        rules(),
+        NOW,
+    );
+    node.drain_actions();
+    let peer = pool_peer(&mut node, 1);
+    let genesis = node.tip().hash;
+    announce(&mut node, peer, &block_on(genesis, &[], 1));
+    // A heavier branch off genesis: the node must revert its tip, which it cannot do from
+    // the transactions alone.
+    let side_a = block_on(genesis, &[], 11);
+    let side_b = block_on(side_a.hash(), &[], 12);
+    announce(&mut node, peer, &side_a);
+    announce(&mut node, peer, &side_b);
+}
+
 /// [`MemoryStorage`] that counts two kinds of reads: those keyed by a transaction (its data,
 /// whether it is stored, and the blocks that include it) in `num_tx_reads`, and those of an
 /// account's record in `num_account_reads`.
@@ -1459,6 +1551,13 @@ struct CountingStorage {
 impl CountingStorage {
     fn count_tx_read(&self) {
         self.num_tx_reads.set(self.num_tx_reads.get() + 1);
+    }
+}
+
+impl StateStorage for CountingStorage {
+    fn account(&self, address: Address) -> AccountRecord {
+        self.num_account_reads.set(self.num_account_reads.get() + 1);
+        self.inner.account(address)
     }
 }
 
@@ -1509,10 +1608,6 @@ impl Storage for CountingStorage {
     }
     fn tip(&self) -> Option<ChainTip> {
         self.inner.tip()
-    }
-    fn account(&self, address: Address) -> AccountRecord {
-        self.num_account_reads.set(self.num_account_reads.get() + 1);
-        self.inner.account(address)
     }
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
         self.inner.block_undo(block_hash)
@@ -3961,6 +4056,11 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         writes_left: usize,
         num_writes: usize,
     }
+    impl StateStorage for CrashingStorage {
+        fn account(&self, address: Address) -> AccountRecord {
+            self.inner.account(address)
+        }
+    }
     impl Storage for CrashingStorage {
         fn write(&mut self, ops: Vec<WriteOp>) {
             self.num_writes += 1;
@@ -4001,9 +4101,6 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn tip(&self) -> Option<ChainTip> {
             self.inner.tip()
-        }
-        fn account(&self, address: Address) -> AccountRecord {
-            self.inner.account(address)
         }
         fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
             self.inner.block_undo(block_hash)

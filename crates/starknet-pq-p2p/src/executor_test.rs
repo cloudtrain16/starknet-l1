@@ -2,7 +2,7 @@ use super::*;
 use crate::block::test_support::header;
 use crate::hash::BlockHash;
 use crate::rules::test_support::rules;
-use crate::storage::MemoryStorage;
+use crate::storage::{MemoryStorage, Storage};
 use crate::transaction::test_support::{
     MAX_BASE_PRICE, address, body, one_transfer_gas, one_transfer_gas_creating, signed_by,
     transaction,
@@ -40,9 +40,8 @@ fn funded(accounts: &[(u8, u128)]) -> MemoryStorage {
     storage.write(
         accounts
             .iter()
-            .map(|(seed, balance)| WriteOp::PutAccount {
-                address: address(*seed),
-                record: record(*balance, 0),
+            .map(|(seed, balance)| {
+                WriteOp::PutStateRow(StateRow::Account(address(*seed), record(*balance, 0)))
             })
             .collect(),
     );
@@ -76,6 +75,16 @@ fn apply(
     executor.apply(storage, &rules(), LIMITS, header, &bodies)
 }
 
+/// The writes that revert the block of `header`, the tip, from the undo record `storage`
+/// holds for it: the executor reads no node storage, so the record is read here, as the node
+/// does.
+fn revert(executor: &mut Executor, storage: &MemoryStorage, header: &BlockHeader) -> Vec<WriteOp> {
+    let undo = storage
+        .block_undo(header.hash())
+        .expect("the block was applied: it has an undo record");
+    executor.revert(header, undo)
+}
+
 #[test]
 fn apply_moves_amounts_burns_the_base_fee_and_pays_the_producer_the_priority_fee_and_the_reward() {
     let mut storage = funded(&[(1, FUNDS)]);
@@ -92,12 +101,14 @@ fn apply_moves_amounts_burns_the_base_fee_and_pays_the_producer_the_priority_fee
         WriteOp::PutBlockUndo {
             block_hash: header.hash(),
             undo: {
-                let mut created = vec![address(2), address(9)];
-                created.sort();
-                BlockUndo {
-                    overwritten: vec![(address(1), record(FUNDS, 0))],
-                    created,
-                }
+                // The sender as it was, and the two rows the block created as absent ones.
+                let mut rows_before = vec![
+                    StateRow::Account(address(1), record(FUNDS, 0)),
+                    StateRow::Account(address(2), AccountRecord::default()),
+                    StateRow::Account(address(9), AccountRecord::default()),
+                ];
+                rows_before.sort_by_key(StateRow::key);
+                BlockUndo { rows_before }
             },
         }
     );
@@ -223,7 +234,7 @@ fn gas_charges_for_a_record_only_where_the_transfer_creates_it() {
         gas_updating()
     );
     // Reverting the block removes the record, and the gas is back up.
-    storage.write(executor.revert(&storage, &header));
+    storage.write(revert(&mut executor, &storage, &header));
     assert_eq!(
         u128::from(executor.gas_at_tip(&storage, &body(3, 0, 0, 7, 5))),
         gas_creating()
@@ -264,7 +275,7 @@ fn revert_restores_the_state_and_deletes_the_created_records() {
     storage.write(apply(&mut executor, &storage, &header, &txs).unwrap());
     assert_eq!(storage.num_accounts(), 3);
     assert_eq!(storage.num_block_undos(), 1);
-    storage.write(executor.revert(&storage, &header));
+    storage.write(revert(&mut executor, &storage, &header));
     assert_eq!(executor.view(&storage, address(1)), record(FUNDS, 0));
     assert_eq!(
         executor.view(&storage, address(2)),
@@ -276,13 +287,6 @@ fn revert_restores_the_state_and_deletes_the_created_records() {
     );
     assert_eq!(storage.num_accounts(), 1);
     assert_eq!(storage.num_block_undos(), 0);
-}
-
-#[test]
-#[should_panic(expected = "has an undo record")]
-fn revert_of_a_block_that_was_not_applied_panics() {
-    let storage = funded(&[(1, FUNDS)]);
-    Executor::new(16).revert(&storage, &block(9, 0));
 }
 
 #[test]
@@ -312,13 +316,13 @@ fn apply_then_revert_is_the_identity_over_several_blocks() {
         .collect();
     storage.write(apply(&mut executor, &storage, &second.0, &second.1).unwrap());
     assert_eq!(storage.num_block_undos(), 2);
-    storage.write(executor.revert(&storage, &second.0));
+    storage.write(revert(&mut executor, &storage, &second.0));
     let back: Vec<AccountRecord> = [1, 2, 3, 9]
         .iter()
         .map(|seed| executor.view(&storage, address(*seed)))
         .collect();
     assert_eq!(back, after_first);
-    storage.write(executor.revert(&storage, &first.0));
+    storage.write(revert(&mut executor, &storage, &first.0));
     assert_eq!(executor.view(&storage, address(1)), record(FUNDS, 0));
     assert_eq!(executor.view(&storage, address(2)), record(FUNDS, 0));
     assert_eq!(storage.num_accounts(), 2);
@@ -530,7 +534,7 @@ fn a_transfer_to_oneself_costs_only_the_fees() {
     let header = block(9, gas_updating());
     storage.write(apply(&mut executor, &storage, &header, &txs).unwrap());
     assert_eq!(balance(&executor, &storage, 1), FUNDS - 2 * gas_updating());
-    storage.write(executor.revert(&storage, &header));
+    storage.write(revert(&mut executor, &storage, &header));
     assert_eq!(balance(&executor, &storage, 1), FUNDS);
 }
 
@@ -582,10 +586,10 @@ fn check_transaction_names_each_outcome() {
             gas: one_transfer_gas_creating()
         }
     );
-    storage.write(vec![WriteOp::PutAccount {
-        address: address(1),
-        record: record(FUNDS, 4),
-    }]);
+    storage.write(vec![WriteOp::PutStateRow(StateRow::Account(
+        address(1),
+        record(FUNDS, 4),
+    ))]);
     assert_eq!(
         check(&storage, &transaction(1, 3, 1, 2, 100)),
         TxStateCheck::Expired
@@ -647,4 +651,309 @@ fn a_full_cache_is_dropped_and_the_table_still_answers() {
         balance(&executor, &storage, 9),
         2 * REWARD + 2 * gas_creating()
     );
+}
+
+/// The execution state alone, with no table of node storage behind it.
+struct AccountsOnly(HashMap<Address, AccountRecord>);
+
+impl StateStorage for AccountsOnly {
+    fn account(&self, address: Address) -> AccountRecord {
+        self.0.get(&address).cloned().unwrap_or_default()
+    }
+}
+
+#[test]
+fn apply_and_revert_need_the_execution_state_and_no_node_storage() {
+    // A state that is no `Storage`: this compiles only while the executor asks for nothing
+    // but the state reads.
+    let state = AccountsOnly(HashMap::from([(address(1), record(FUNDS, 0))]));
+    let mut executor = Executor::new(16);
+    let header = block(9, gas_creating());
+    let mut ops = executor
+        .apply(&state, &rules(), LIMITS, &header, &[body(1, 0, 2, 2, 100)])
+        .unwrap();
+    assert_eq!(
+        executor.gas_at_tip(&state, &body(3, 0, 0, 2, 5)),
+        one_transfer_gas()
+    );
+    let Some(WriteOp::PutBlockUndo { block_hash, undo }) = ops.pop() else {
+        panic!("the last write of an applied block is its undo record");
+    };
+    assert_eq!(block_hash, header.hash());
+    // Reverting takes the record and reads nothing: its writes are the record's rows, then
+    // the deletion of the record.
+    let mut expected: Vec<WriteOp> = undo
+        .rows_before
+        .iter()
+        .cloned()
+        .map(WriteOp::PutStateRow)
+        .collect();
+    expected.push(WriteOp::DeleteBlockUndo { block_hash });
+    assert_eq!(executor.revert(&header, undo), expected);
+    assert_eq!(executor.view(&state, address(1)), record(FUNDS, 0));
+    assert_eq!(executor.view(&state, address(2)), AccountRecord::default());
+}
+
+#[test]
+fn the_undo_record_holds_a_row_once_however_many_times_the_block_wrote_it() {
+    let storage = funded(&[(1, FUNDS), (2, FUNDS)]);
+    let mut executor = Executor::new(16);
+    // Account 1 is debited twice and credited once; account 2 is credited once and debited
+    // once; account 9 is the producer.
+    let txs = [
+        transaction(1, 0, 1, 2, 100),
+        transaction(2, 0, 1, 1, 30),
+        transaction(1, 1, 1, 2, 7),
+    ];
+    let header = block(9, 3 * gas_updating());
+    let ops = apply(&mut executor, &storage, &header, &txs).unwrap();
+    let mut rows_before = vec![
+        StateRow::Account(address(1), record(FUNDS, 0)),
+        StateRow::Account(address(2), record(FUNDS, 0)),
+        StateRow::Account(address(9), AccountRecord::default()),
+    ];
+    rows_before.sort_by_key(StateRow::key);
+    assert_eq!(ops.len(), 4);
+    assert_eq!(
+        ops[3],
+        WriteOp::PutBlockUndo {
+            block_hash: header.hash(),
+            undo: BlockUndo { rows_before },
+        }
+    );
+}
+
+/// The address of generated account `index`. Executing reads no key, so it need not be the
+/// hash of one.
+fn generated_address(index: u8) -> Address {
+    Address::from([index; 32])
+}
+
+const NUM_GENERATED_ACCOUNTS: u8 = 6;
+
+/// A generated transaction: accounts by index, and `nonce_offset` above the sender's nonce at
+/// the transaction's point in the block, so zero is the valid nonce.
+#[derive(Clone, Debug)]
+struct GeneratedTx {
+    sender: u8,
+    nonce_offset: u64,
+    priority: u128,
+    /// (recipient, amount) of each transfer.
+    transfers: Vec<(u8, u128)>,
+}
+
+#[derive(Clone, Debug)]
+struct GeneratedBlock {
+    reward_to: u8,
+    base_price: u64,
+    txs: Vec<GeneratedTx>,
+}
+
+fn generated_tx() -> impl proptest::strategy::Strategy<Value = GeneratedTx> {
+    use proptest::prelude::*;
+    (
+        0..NUM_GENERATED_ACCOUNTS,
+        // Mostly the valid nonce; sometimes one that fails the block.
+        prop_oneof![9 => Just(0u64), 1 => Just(1u64)],
+        0u128..4,
+        proptest::collection::vec((0..NUM_GENERATED_ACCOUNTS, 1u128..10_000), 0..4),
+    )
+        .prop_map(|(sender, nonce_offset, priority, transfers)| GeneratedTx {
+            sender,
+            nonce_offset,
+            priority,
+            transfers,
+        })
+}
+
+fn generated_block() -> impl proptest::strategy::Strategy<Value = GeneratedBlock> {
+    use proptest::prelude::*;
+    (
+        0..NUM_GENERATED_ACCOUNTS,
+        1u64..=3,
+        proptest::collection::vec(generated_tx(), 0..5),
+    )
+        .prop_map(|(reward_to, base_price, txs)| GeneratedBlock {
+            reward_to,
+            base_price,
+            txs,
+        })
+}
+
+/// A record of a generated account before the first block: none, or one that can pay for
+/// many transactions, with any nonce and sometimes a written definition.
+fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord> {
+    use proptest::prelude::*;
+    prop_oneof![
+        1 => Just(AccountRecord::default()),
+        4 => (
+            1_000_000_000u128..1_000_000_000_000,
+            0u64..5,
+            proptest::option::weighted(0.2, proptest::collection::vec(any::<u8>(), 1..8)),
+        )
+            .prop_map(|(balance, nonce, definition)| AccountRecord {
+                balance: Amount(balance),
+                nonce: Nonce(nonce),
+                definition: definition.map(|bytes| {
+                    ledger_core::transaction::Definition::new(bytes)
+                        .expect("a short definition, not empty")
+                }),
+            }),
+    ]
+}
+
+/// The bodies of `block` against the state at the tip: each nonce is the sender's at that
+/// point of the block, plus the generated offset.
+fn generated_bodies(
+    executor: &Executor,
+    storage: &MemoryStorage,
+    block: &GeneratedBlock,
+) -> Vec<TxBody> {
+    let mut num_sent: HashMap<u8, u64> = HashMap::new();
+    block
+        .txs
+        .iter()
+        .map(|tx| {
+            let sent = num_sent.entry(tx.sender).or_default();
+            let nonce = *executor.view(storage, generated_address(tx.sender)).nonce
+                + *sent
+                + tx.nonce_offset;
+            *sent += 1;
+            TxBody {
+                sender: generated_address(tx.sender),
+                nonce: Nonce(nonce),
+                price: Amount(MAX_BASE_PRICE + tx.priority),
+                priority: Amount(tx.priority),
+                transfers: Transfers::new(
+                    tx.transfers
+                        .iter()
+                        .map(|(recipient, amount)| Transfer {
+                            recipient: generated_address(*recipient),
+                            amount: Amount(*amount),
+                        })
+                        .collect(),
+                )
+                .expect("fewer transfers than the cap"),
+                definition: None,
+            }
+        })
+        .collect()
+}
+
+/// Every generated account as the executor sees it at the tip.
+fn generated_views(executor: &Executor, storage: &MemoryStorage) -> Vec<AccountRecord> {
+    (0..NUM_GENERATED_ACCOUNTS)
+        .map(|index| executor.view(storage, generated_address(index)))
+        .collect()
+}
+
+/// Every generated account as the `accounts` table holds it.
+fn generated_rows(storage: &MemoryStorage) -> Vec<AccountRecord> {
+    (0..NUM_GENERATED_ACCOUNTS)
+        .map(|index| storage.account(generated_address(index)))
+        .collect()
+}
+
+fn total_balance(storage: &MemoryStorage) -> u128 {
+    storage
+        .state_rows()
+        .iter()
+        .map(|row| match row {
+            StateRow::Account(_, record) => *record.balance,
+        })
+        .sum()
+}
+
+proptest::proptest! {
+    /// Undo: after any generated blocks are applied, reverting them newest first leaves the
+    /// whole `accounts` table, row for row, as it was before each of them, and no undo record.
+    /// On the way: a block that fails changes nothing; the undo record of one that passes
+    /// holds exactly the rows it wrote, once each and in key order, as the table held them
+    /// before; the supply moves by the reward less the burned base fee; and the executor's
+    /// cache, of any size, agrees with the table.
+    #[test]
+    fn apply_then_revert_leaves_the_accounts_table_as_it_was(
+        records in proptest::collection::vec(
+            generated_record(),
+            usize::from(NUM_GENERATED_ACCOUNTS),
+        ),
+        blocks in proptest::collection::vec(generated_block(), 1..6),
+        cache_capacity in proptest::sample::select(vec![0usize, 1, 3, 64]),
+    ) {
+        use proptest::{prop_assert, prop_assert_eq};
+
+        let mut storage = MemoryStorage::new();
+        storage.write(
+            (0..NUM_GENERATED_ACCOUNTS)
+                .zip(records)
+                .map(|(index, record)| {
+                    WriteOp::PutStateRow(StateRow::Account(generated_address(index), record))
+                })
+                .collect(),
+        );
+        let mut executor = Executor::new(cache_capacity);
+        // Each applied block's header, with the table as it was before the block.
+        let mut applied: Vec<(BlockHeader, Vec<StateRow>)> = Vec::new();
+        let mut parent_hash = BlockHash::default();
+        for block in &blocks {
+            let rows_at_tip = storage.state_rows();
+            let bodies = generated_bodies(&executor, &storage, block);
+            let mut header = BlockHeader {
+                parent_hash,
+                reward_address: generated_address(block.reward_to),
+                base_price: block.base_price,
+                ..header(parent_hash, 0)
+            };
+            // The header's gas is a function of the state: a first attempt without it names
+            // the sum, unless a transaction fails or the block is empty.
+            let mut outcome = executor.apply(&storage, &rules(), LIMITS, &header, &bodies);
+            if let Err(StateFailure::GasMismatch { found, .. }) = outcome {
+                prop_assert_eq!(&generated_views(&executor, &storage), &generated_rows(&storage));
+                header.gas = u64::try_from(found).expect("the gas of a few transactions");
+                outcome = executor.apply(&storage, &rules(), LIMITS, &header, &bodies);
+            }
+            let Ok(mut ops) = outcome else {
+                // A failed block changed neither the table, which got no write, nor the cache.
+                prop_assert_eq!(&generated_views(&executor, &storage), &generated_rows(&storage));
+                continue;
+            };
+            let Some(WriteOp::PutBlockUndo { block_hash, undo }) = ops.last().cloned() else {
+                panic!("the last write of an applied block is its undo record");
+            };
+            prop_assert_eq!(block_hash, header.hash());
+            let written: Vec<StateRow> = ops[..ops.len() - 1]
+                .iter()
+                .map(|op| match op {
+                    WriteOp::PutStateRow(row) => row.clone(),
+                    other => panic!("a write of an applied block that is no state row: {other:?}"),
+                })
+                .collect();
+            // One entry per written row, in strictly rising key order.
+            let written_keys: Vec<_> = written.iter().map(StateRow::key).collect();
+            let undo_keys: Vec<_> = undo.rows_before.iter().map(StateRow::key).collect();
+            prop_assert_eq!(&undo_keys, &written_keys);
+            prop_assert!(undo_keys.windows(2).all(|pair| pair[0] < pair[1]), "{undo_keys:?}");
+            // Each entry is the row as the table held it before the block.
+            for row_before in &undo.rows_before {
+                let StateRow::Account(address, record_before) = row_before;
+                prop_assert_eq!(record_before, &storage.account(*address));
+            }
+            let total_before = total_balance(&storage);
+            storage.write(std::mem::take(&mut ops));
+            prop_assert_eq!(
+                total_balance(&storage),
+                total_before + REWARD - u128::from(header.gas) * u128::from(header.base_price)
+            );
+            prop_assert_eq!(&generated_views(&executor, &storage), &generated_rows(&storage));
+            applied.push((header, rows_at_tip));
+            parent_hash = header.hash();
+        }
+        prop_assert_eq!(storage.num_block_undos(), applied.len());
+        while let Some((header, rows_before_block)) = applied.pop() {
+            storage.write(revert(&mut executor, &storage, &header));
+            prop_assert_eq!(&storage.state_rows(), &rows_before_block);
+            prop_assert_eq!(&generated_views(&executor, &storage), &generated_rows(&storage));
+            prop_assert_eq!(storage.num_block_undos(), applied.len());
+        }
+    }
 }

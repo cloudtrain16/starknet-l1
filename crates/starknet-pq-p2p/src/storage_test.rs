@@ -110,17 +110,20 @@ fn block_undo_records_are_kept_per_block() {
     let mut storage = MemoryStorage::new();
     let (first, second) = (BlockHash::from([1; 32]), BlockHash::from([2; 32]));
     assert_eq!(storage.block_undo(first), None);
-    let undo = BlockUndo {
-        overwritten: vec![(
+    let mut rows_before = vec![
+        StateRow::Account(
             address(1),
             AccountRecord {
                 balance: Amount(700),
                 nonce: Nonce(3),
                 definition: None,
             },
-        )],
-        created: vec![address(2), address(9)],
-    };
+        ),
+        StateRow::Account(address(2), AccountRecord::default()),
+        StateRow::Account(address(9), AccountRecord::default()),
+    ];
+    rows_before.sort_by_key(StateRow::key);
+    let undo = BlockUndo { rows_before };
     storage.write(vec![
         WriteOp::PutBlockUndo {
             block_hash: first,
@@ -167,21 +170,74 @@ fn main_chain_tip_accounts_and_bans() {
         nonce: Nonce(2),
         definition: None,
     };
-    storage.write(vec![WriteOp::PutAccount {
-        address: address(1),
-        record: record.clone(),
-    }]);
+    storage.write(vec![WriteOp::PutStateRow(StateRow::Account(
+        address(1),
+        record.clone(),
+    ))]);
     assert_eq!(storage.account(address(1)), record);
     assert_eq!(storage.num_accounts(), 1);
-    storage.write(vec![WriteOp::PutAccount {
-        address: address(1),
-        record: AccountRecord::default(),
-    }]);
+    storage.write(vec![WriteOp::PutStateRow(StateRow::Account(
+        address(1),
+        AccountRecord::default(),
+    ))]);
     assert_eq!(storage.num_accounts(), 0);
 
     let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     storage.write(vec![WriteOp::PutBan { ip, banned_at: 99 }]);
     assert_eq!(storage.bans(), vec![(ip, 99)]);
+}
+
+#[test]
+fn a_state_row_with_the_absent_value_is_no_row_and_the_rows_read_in_key_order() {
+    let record = |balance: u128, nonce: u64| AccountRecord {
+        balance: Amount(balance),
+        nonce: Nonce(nonce),
+        definition: None,
+    };
+    // A record with a nonce and no balance is a record: only the empty one is absent.
+    let rows = [
+        StateRow::Account(address(3), record(0, 1)),
+        StateRow::Account(address(1), record(5, 0)),
+        StateRow::Account(address(2), record(7, 2)),
+    ];
+    assert!(rows.iter().all(|row| !row.is_absent()));
+    let absent = StateRow::Account(address(2), AccountRecord::default());
+    assert!(absent.is_absent());
+    assert_eq!(absent.key(), StateRowKey::Account(address(2)));
+    assert_eq!(absent.key(), rows[2].key());
+
+    let mut storage = MemoryStorage::new();
+    assert_eq!(storage.state_rows(), vec![]);
+    storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
+    let mut in_key_order = rows.to_vec();
+    in_key_order.sort_by_key(StateRow::key);
+    assert_eq!(storage.state_rows(), in_key_order);
+    // Key order is address order.
+    let addresses: Vec<Address> = storage
+        .state_rows()
+        .iter()
+        .map(|row| match row {
+            StateRow::Account(address, _) => *address,
+        })
+        .collect();
+    let mut sorted_addresses = addresses.clone();
+    sorted_addresses.sort();
+    assert_eq!(addresses, sorted_addresses);
+
+    // The absent value deletes the row, and deleting it again changes nothing.
+    for _ in 0..2 {
+        storage.write(vec![WriteOp::PutStateRow(absent.clone())]);
+        assert_eq!(storage.account(address(2)), AccountRecord::default());
+        assert_eq!(storage.num_accounts(), 2);
+        assert_eq!(
+            storage.state_rows(),
+            in_key_order
+                .iter()
+                .filter(|row| row.key() != absent.key())
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 fn sample_proof(after: u8, last: u8) -> AuthorizationProof {

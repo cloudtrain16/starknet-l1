@@ -30,7 +30,9 @@ use crate::producer::{
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
-use crate::storage::{AccountRecord, BlockStatus, ChainTip, Storage, StoredHeader, WriteOp};
+use crate::storage::{
+    AccountRecord, BlockStatus, ChainTip, StateRow, Storage, StoredHeader, WriteOp,
+};
 use crate::transaction::{
     Amount, Nonce, Transaction, TxBody, authorization_digest, size_bytes, tx_min_gas,
 };
@@ -404,14 +406,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     WriteOp::ConnectTip { tip },
                 ];
                 ops.extend(config.genesis_accounts.iter().map(|(address, balance)| {
-                    WriteOp::PutAccount {
-                        address: *address,
-                        record: AccountRecord {
+                    WriteOp::PutStateRow(StateRow::Account(
+                        *address,
+                        AccountRecord {
                             balance: Amount(*balance),
                             nonce: Nonce(0),
                             definition: None,
                         },
-                    }
+                    ))
                 }));
                 storage.write(ops);
                 chain
@@ -2430,7 +2432,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .expect("the tip is stored")
             .header;
         let bodies = self.block_bodies(block_hash);
-        let mut ops = self.executor.revert(&self.storage, &header);
+        // The executor reads no node storage: the undo record is read here and handed to it.
+        let undo = self
+            .storage
+            .block_undo(block_hash)
+            .expect("disconnect: a block of the current chain has an undo record");
+        let mut ops = self.executor.revert(&header, undo);
         self.undone_since_tip_change = true;
         self.chain.disconnect_tip();
         // The proofs the revert drops go in the same write as the tip move (E5, E12).

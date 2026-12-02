@@ -1,9 +1,13 @@
 //! The node's tables (design §5.1) behind a general trait, with an in-memory implementation.
 //!
+//! The tables are two groups. The execution state is what the rules read when a block is
+//! applied: the `accounts` table, read through [`StateStorage`], which is all the executor is
+//! given. Node storage is every other table, read through [`Storage`], which extends it.
+//!
 //! The tables are authoritative and every in-memory map of the node is a cache of them: the
 //! node rebuilds its maps from a [`Storage`] at start (design §5.3 E9). The writes of one event
 //! go in a single [`Storage::write`] call, which an implementation applies atomically; the
-//! account rows a block changes are written in the same call as the tip move, so the account
+//! state rows a block changes are written in the same call as the tip move, so the execution
 //! state always matches the tip. Reads are infallible: an implementation whose medium fails has
 //! no recovery path and must abort the process, as Bitcoin Core does.
 //!
@@ -49,15 +53,49 @@ pub struct ChainTip {
     pub total_work: Work,
 }
 
-/// What a block of the current chain did to `accounts`, kept so that the block can be undone:
-/// table `block_undo` (design §4.2, §5.1). Reverting the block puts back every overwritten
-/// record and deletes every created one.
+/// One row of the execution state, key and value together, so that a write can never pair
+/// the key of one table with a value of another (design §4.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateRow {
+    /// `accounts[address] = record`. The empty record (no balance, nonce zero, the default
+    /// definition) is the absent row.
+    Account(Address, AccountRecord),
+}
+
+impl StateRow {
+    /// The row's table and its key in it.
+    pub const fn key(&self) -> StateRowKey {
+        match self {
+            Self::Account(address, _) => StateRowKey::Account(*address),
+        }
+    }
+
+    /// Whether the value is the one an absent row reads as: writing this row deletes it.
+    pub fn is_absent(&self) -> bool {
+        match self {
+            Self::Account(_, record) => *record == AccountRecord::default(),
+        }
+    }
+}
+
+/// The table of a state row and the row's key in it. Key order, which the entries of a
+/// [`BlockUndo`] are in, is the order of this type: by table in the order of the variants,
+/// then by the key within the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateRowKey {
+    /// The row of `accounts` at this address.
+    Account(Address),
+}
+
+/// What a block of the current chain did to the execution state, kept so that the block can
+/// be undone: table `block_undo` (design §4.2, §5.1). Reverting the block writes every row
+/// back as it was, which deletes the rows the block created.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BlockUndo {
-    /// The records the block overwrote, as they were before it, in address order.
-    pub overwritten: Vec<(Address, AccountRecord)>,
-    /// The addresses of the records the block created, in address order.
-    pub created: Vec<Address>,
+    /// The state rows the block wrote, each as it was before the block, in key order
+    /// ([`StateRowKey`]): one entry per row, however many times the block wrote it. A row
+    /// that was absent before the block has the absent value ([`StateRow::is_absent`]).
+    pub rows_before: Vec<StateRow>,
 }
 
 /// One write to the tables. A [`Storage::write`] applies its operations in order, atomically.
@@ -110,12 +148,9 @@ pub enum WriteOp {
     DisconnectTip {
         new_tip: ChainTip,
     },
-    /// `accounts[address] = record`; the record of an address with no row (no balance, nonce
-    /// zero, the default definition) deletes the row.
-    PutAccount {
-        address: Address,
-        record: AccountRecord,
-    },
+    /// Writes the state row, or deletes it when its value is the absent one
+    /// ([`StateRow::is_absent`]).
+    PutStateRow(StateRow),
     /// `block_undo[block_hash] = undo`, in the write that connects the block (design §5.3 E4).
     PutBlockUndo {
         block_hash: BlockHash,
@@ -147,8 +182,16 @@ pub enum WriteOp {
     },
 }
 
-/// The node's tables (design §5.1).
-pub trait Storage {
+/// The reads of the execution state: what the rules read when a block is applied. The
+/// executor is given this trait and no other, so it cannot read node storage.
+pub trait StateStorage {
+    /// The account's record after the tip; the empty record for an address with no row.
+    fn account(&self, address: Address) -> AccountRecord;
+}
+
+/// The node's tables (design §5.1): the execution state, and node storage, which holds what
+/// arrived from the network and what the node decided about it.
+pub trait Storage: StateStorage {
     /// Applies `ops` in order as one atomic write.
     fn write(&mut self, ops: Vec<WriteOp>);
 
@@ -209,9 +252,6 @@ pub trait Storage {
     /// `None` before the first start wrote genesis.
     fn tip(&self) -> Option<ChainTip>;
 
-    /// The account's record after the tip; the empty record for an address with no row.
-    fn account(&self, address: Address) -> AccountRecord;
-
     /// The undo record of a block of the current chain; `None` for any other block.
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo>;
 
@@ -266,9 +306,26 @@ impl MemoryStorage {
         self.accounts.len()
     }
 
+    /// Every row of the execution state, in key order.
+    pub fn state_rows(&self) -> Vec<StateRow> {
+        let mut rows: Vec<StateRow> = self
+            .accounts
+            .iter()
+            .map(|(address, record)| StateRow::Account(*address, record.clone()))
+            .collect();
+        rows.sort_by_key(StateRow::key);
+        rows
+    }
+
     /// Number of rows in `block_undo`.
     pub fn num_block_undos(&self) -> usize {
         self.block_undo.len()
+    }
+}
+
+impl StateStorage for MemoryStorage {
+    fn account(&self, address: Address) -> AccountRecord {
+        self.accounts.get(&address).cloned().unwrap_or_default()
     }
 }
 
@@ -327,11 +384,15 @@ impl Storage for MemoryStorage {
                     self.main_chain.remove(&(new_tip.height + 1));
                     self.tip = Some(new_tip);
                 }
-                WriteOp::PutAccount { address, record } => {
-                    if record == AccountRecord::default() {
-                        self.accounts.remove(&address);
-                    } else {
-                        self.accounts.insert(address, record);
+                WriteOp::PutStateRow(row) => {
+                    let absent = row.is_absent();
+                    match row {
+                        StateRow::Account(address, _) if absent => {
+                            self.accounts.remove(&address);
+                        }
+                        StateRow::Account(address, record) => {
+                            self.accounts.insert(address, record);
+                        }
                     }
                 }
                 WriteOp::PutBlockUndo { block_hash, undo } => {
@@ -425,10 +486,6 @@ impl Storage for MemoryStorage {
 
     fn tip(&self) -> Option<ChainTip> {
         self.tip
-    }
-
-    fn account(&self, address: Address) -> AccountRecord {
-        self.accounts.get(&address).cloned().unwrap_or_default()
     }
 
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo> {
