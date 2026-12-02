@@ -5,7 +5,9 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use ledger_core::{BLOCK_GAS_LIMIT, Encode, GAS_MAX, SigningKey};
+use ledger_core::{
+    AlertDelays, BLOCK_GAS_LIMIT, DelayParams, Encode, GAS_MAX, NUM_ALERT_LEVELS, SigningKey,
+};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, DomainTag, ledger_hash};
@@ -46,6 +48,18 @@ pub const GENESIS_TIMESTAMP: u64 = 1_762_000_000;
 /// must cover the clock disagreement between honest producers, which is not measured yet, and
 /// every delay measured in block timestamps must be well above it.
 pub const MAX_FUTURE_TIMESTAMP_SECS: u64 = 60;
+/// Slots an account has for delayed transfers (`MAX_PENDING_TRANSFERS`). A placeholder.
+pub const MAX_PENDING_TRANSFERS: usize = 16;
+/// The shortest delay an account may set, in seconds, other than none: seconds, where a real
+/// network has minutes at least, so that a flow on a devnet can wait a delay out. It is below
+/// [`MAX_FUTURE_TIMESTAMP_SECS`], so a producer of a devnet can skip a delay by stamping its
+/// block ahead; a network with something to protect sets it well above.
+pub const MIN_DELAY_SECS: u64 = 2;
+/// The delay of each alert level, in seconds, by level number: seconds, where the
+/// requirements have 24 hours, 48 hours and 7 days, for the same reason. Each level above none
+/// delays longer than [`MIN_DELAY_SECS`], so that an alert lengthens the wait of an account
+/// with the shortest delay.
+pub const ALERT_DELAYS_SECS: [u64; NUM_ALERT_LEVELS] = [0, 4, 6, 8];
 /// Accounts the genesis state funds when a network names no number, so that transactions can
 /// be sent from the first block.
 pub const DEFAULT_NUM_FUNDED_ACCOUNTS: u64 = 256;
@@ -270,6 +284,7 @@ impl ChainParams {
             signature_scheme: self.scheme,
             block_gas_limit: BLOCK_GAS_LIMIT,
             gas_max: GAS_MAX,
+            delay_params: delay_params(),
             max_txs_per_block: MAX_TXS_PER_BLOCK,
             max_headers_per_reply: 500,
             max_pending_headers_per_peer: 1_000,
@@ -314,6 +329,15 @@ impl ChainParams {
     }
 }
 
+/// What every devnet sets for delayed actions: [`MAX_PENDING_TRANSFERS`], [`MIN_DELAY_SECS`]
+/// and [`ALERT_DELAYS_SECS`].
+pub fn delay_params() -> DelayParams {
+    let alert_delays = AlertDelays::new(ALERT_DELAYS_SECS)
+        .expect("no alert delays nothing and no level delays less than the one below it");
+    DelayParams::new(MAX_PENDING_TRANSFERS, MIN_DELAY_SECS, alert_delays)
+        .expect("the devnet's slots and shortest delay are within the bounds")
+}
+
 /// The reward address of the producer numbered `producer_id`: the id in the last eight bytes,
 /// big-endian, so that it reads off the hex.
 pub fn reward_address(producer_id: u64) -> Address {
@@ -336,6 +360,10 @@ pub fn miner_address(miner_id: u64) -> Address {
 /// accounts the genesis state funds, and `difficulty_adjustment`, the rule the targets of its
 /// blocks follow, if it has one. A data directory is bound to it, so a later run with other
 /// parameters is refused instead of continuing a chain it cannot extend.
+///
+/// `config.delay_params` are not in the line yet: no rule reads them, so no stored chain depends
+/// on them. They join it when the node moves to the transaction kinds, where the stored format
+/// changes and every data directory starts over anyway.
 pub fn network_params(
     config: &NodeConfig,
     difficulty_adjustment: Option<DifficultyAdjustment>,

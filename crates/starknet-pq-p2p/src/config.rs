@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+use ledger_core::DelayParams;
+
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE};
 use crate::hash::Address;
 use crate::message::{MAX_HEADERS_PER_MESSAGE, MAX_LOCATOR_HASHES};
@@ -54,6 +56,11 @@ pub struct NodeConfig {
     pub block_gas_limit: u64,
     /// The most gas one transaction may have (the Gas rule); at most `block_gas_limit`.
     pub gas_max: u64,
+    /// What the network sets for delayed actions (item 30 of the list of differences from
+    /// the original design): the slots an account has for delayed transfers, the shortest delay an
+    /// account may set, and the delay of each alert level. Rules of the network, the same on
+    /// every node. No rule reads them yet.
+    pub delay_params: DelayParams,
     /// At most this many transactions per block (design §4.5 step 3, size); at most
     /// [`MAX_TXS_PER_BLOCK_WIRE`].
     pub max_txs_per_block: usize,
@@ -214,9 +221,20 @@ impl NodeConfig {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use ledger_core::AlertDelays;
+
     use super::*;
     use crate::block::test_support::header;
     use crate::transaction::test_support::one_transfer_gas_creating;
+
+    /// Delay parameters for tests: four slots for delayed transfers, a shortest delay of a
+    /// minute, and the alert delays of the requirements (24 hours, 48 hours and 7 days).
+    pub fn delay_params() -> DelayParams {
+        let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
+            .expect("no alert delays nothing and each level delays longer than the one below");
+        DelayParams::new(4, 60, alert_delays)
+            .expect("four slots and a minute are within the bounds")
+    }
 
     /// A config for tests: a pool peer, no producer, the easiest target, an empty genesis
     /// state.
@@ -235,6 +253,7 @@ pub(crate) mod test_support {
             signature_scheme: crate::transaction::test_support::TEST_SCHEME,
             block_gas_limit: 8 * one_transfer_gas_creating(),
             gas_max: one_transfer_gas_creating(),
+            delay_params: delay_params(),
             max_txs_per_block: 8,
             max_headers_per_reply: 3,
             max_pending_headers_per_peer: 6,

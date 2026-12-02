@@ -263,3 +263,38 @@ fn a_miner_address_holds_the_id_and_is_no_producers_reward_address() {
     let config = params(7, 10).node_config(accounts.genesis_accounts(), false, None);
     assert_eq!(config.miner, None);
 }
+
+#[test]
+fn every_node_of_a_devnet_has_the_devnet_s_delay_parameters() {
+    let delay_params = delay_params();
+    assert_eq!(delay_params.max_pending_transfers(), 16);
+    assert_eq!(delay_params.min_delay_seconds(), 2);
+    assert_eq!(
+        delay_params.alert_delays().delay_seconds_by_level(),
+        [0, 4, 6, 8]
+    );
+    let accounts = FundedAccounts::new(&params(7, 10));
+    for relay_txs in [true, false] {
+        let config = params(7, 10).node_config(accounts.genesis_accounts(), relay_txs, None);
+        assert_eq!(config.delay_params, delay_params);
+    }
+}
+
+#[test]
+fn a_stored_chain_is_not_bound_to_the_delay_parameters_yet() {
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let config = params(7, 10).node_config(accounts.genesis_accounts(), true, None);
+    let other_delay_params = DelayParams::new(
+        1,
+        60,
+        AlertDelays::new([0, 1, 2, 3]).expect("no alert delays nothing, in increasing order"),
+    )
+    .expect("one slot and a minute are within the bounds");
+    assert_ne!(other_delay_params, config.delay_params);
+    let other = NodeConfig {
+        delay_params: other_delay_params,
+        ..config.clone()
+    };
+    // No rule reads them yet, so a data directory written before they existed still opens.
+    assert_eq!(network_params(&other, None), network_params(&config, None));
+}

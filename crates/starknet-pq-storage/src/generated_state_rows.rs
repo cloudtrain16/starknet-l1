@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use ledger_core::transaction::{Transfer, Transfers};
 use ledger_core::{
     AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction, DelayedSlot,
-    DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, MIN_DELAY_SECONDS,
+    DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
@@ -28,13 +28,13 @@ pub fn account_definition(key_byte: u8) -> AccountDefinition {
 }
 
 /// A definition in every shape a row takes: from one key to the most, any threshold they
-/// allow, no delay or one in range, from no AI guardian to the most, with or without a
+/// allow, no delay or one up to the longest, from no AI guardian to the most, with or without a
 /// custody guardian.
 pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition> {
     (
         proptest::collection::btree_set(any::<[u8; 32]>(), 1..=MAX_KEYS),
         any::<proptest::sample::Index>(),
-        prop_oneof![Just(0), MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS],
+        prop_oneof![Just(0), 1..=MAX_DELAY_SECONDS],
         proptest::collection::btree_set(any::<[u8; 32]>(), 0..=MAX_GUARDIANS),
         proptest::option::of(any::<[u8; 32]>()),
     )

@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ledger_core::{AlertDelays, DelayParams};
 use starknet_pq_net::service::{NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::block::BlockHeader;
@@ -28,6 +29,13 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// How often the service looks for addresses to dial.
 const TICK_INTERVAL: Duration = Duration::from_millis(20);
 
+/// The delay parameters of the test network; no rule reads them yet.
+fn delay_params() -> DelayParams {
+    let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
+        .expect("no alert delays nothing and each level delays longer than the one below");
+    DelayParams::new(16, 60, alert_delays).expect("16 slots and a minute are within the bounds")
+}
+
 fn node_config() -> NodeConfig {
     NodeConfig {
         network: NETWORK,
@@ -47,6 +55,7 @@ fn node_config() -> NodeConfig {
         signature_scheme: SignatureScheme::MlDsa44,
         block_gas_limit: 10_000_000,
         gas_max: 1_000_000,
+        delay_params: delay_params(),
         max_txs_per_block: 64,
         max_headers_per_reply: 100,
         max_pending_headers_per_peer: 200,

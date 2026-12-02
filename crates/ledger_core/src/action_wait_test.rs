@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::account_definition::{MAX_DELAY_SECONDS, MIN_DELAY_SECONDS};
+use crate::account_definition::MAX_DELAY_SECONDS;
 use crate::alert_delays::NUM_ALERT_LEVELS;
 use crate::delayed_slots::DelayedSlot;
 use crate::hash::{DIGEST_LEN, Digest};
@@ -37,9 +37,9 @@ fn any_level() -> impl Strategy<Value = AlertLevel> {
     prop::sample::select(AlertLevel::ALL.to_vec())
 }
 
-/// A delay a definition may hold: none, or one within the bounds.
+/// A delay a definition may hold: none, or one up to the longest.
 fn any_delay_seconds() -> impl Strategy<Value = u64> {
-    prop_oneof![Just(0), MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS]
+    prop_oneof![Just(0), 1..=MAX_DELAY_SECONDS]
 }
 
 /// The release point, in hours after the request, of a transfer of an account with a delay of

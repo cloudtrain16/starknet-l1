@@ -11,6 +11,7 @@ pub mod account_definition;
 pub mod action_wait;
 pub mod alert_delays;
 pub mod authorization;
+pub mod delay_params;
 pub mod delayed_action;
 pub mod delayed_slots;
 pub mod encoding;
@@ -26,7 +27,7 @@ pub use account::AccountRecord;
 pub use account_definition::{
     AccountDeclaration, AccountDefinition, AccountDefinitionError, DefinitionChange,
     MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
-    MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, MIN_DELAY_SECONDS, Salt,
+    MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, Salt,
 };
 pub use action_wait::{
     action_wait_seconds, canceled_slot_wait_seconds, is_due, lowering_wait_seconds,
@@ -37,6 +38,7 @@ pub use authorization::{
     Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
     SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
 };
+pub use delay_params::{DelayParams, DelayParamsError};
 pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
 pub use delayed_slots::{
     DELAYED_SLOT_BYTES, DelayedSlot, DelayedSlots, DelayedSlotsError, MAX_DELAYED_TRANSFER_SLOTS,

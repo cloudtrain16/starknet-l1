@@ -44,12 +44,15 @@ fn single_key() -> AccountDefinition {
     AccountDefinition::new(vec![key_hash(1)], 1, 0, vec![], None).expect("valid")
 }
 
+/// The delay of [`guarded`], in seconds.
+const GUARDED_DELAY_SECONDS: u64 = 60;
+
 /// Two keys at threshold 2, a delay, two AI guardians and a custody guardian.
 fn guarded() -> AccountDefinition {
     AccountDefinition::new(
         sorted_key_hashes(&[1, 2]),
         2,
-        MIN_DELAY_SECONDS,
+        GUARDED_DELAY_SECONDS,
         sorted_addresses(&[0xa1, 0xa2]),
         Some(address(0xc1)),
     )
@@ -72,7 +75,7 @@ fn the_fields_are_read_back() {
         sorted_key_hashes(&[1, 2]).as_slice()
     );
     assert_eq!(definition.threshold(), 2);
-    assert_eq!(definition.delay_seconds(), MIN_DELAY_SECONDS);
+    assert_eq!(definition.delay_seconds(), 60);
     assert_eq!(definition.ai_guardians(), sorted_addresses(&[0xa1, 0xa2]));
     assert_eq!(definition.custody_guardian(), Some(address(0xc1)));
     assert_eq!(single_key().custody_guardian(), None);
@@ -115,15 +118,22 @@ fn every_rule_of_the_field_table_is_checked() {
             })
         );
     }
-    for delay_seconds in [1, MIN_DELAY_SECONDS - 1, MAX_DELAY_SECONDS + 1] {
+    for delay_seconds in [MAX_DELAY_SECONDS + 1, u64::MAX] {
         assert_eq!(
             valid(one_key(), 1, delay_seconds, vec![]),
-            Err(AccountDefinitionError::DelayOutOfRange { delay_seconds })
+            Err(AccountDefinitionError::DelayTooLong { delay_seconds })
         );
     }
-    for delay_seconds in [0, MIN_DELAY_SECONDS, MAX_DELAY_SECONDS] {
-        assert!(valid(one_key(), 1, delay_seconds, vec![]).is_ok());
+    // The shortest delay is the network's to set, so the type allows any up to the longest.
+    for delay_seconds in [0, 1, 59, 60, MAX_DELAY_SECONDS] {
+        assert_eq!(
+            valid(one_key(), 1, delay_seconds, vec![])
+                .unwrap()
+                .delay_seconds(),
+            delay_seconds
+        );
     }
+    assert_eq!(MAX_DELAY_SECONDS, 2_592_000);
     let many: Vec<u8> = (1..=u8::try_from(MAX_GUARDIANS + 1).expect("small")).collect();
     assert_eq!(
         valid(one_key(), 1, 0, sorted_addresses(&many)),
@@ -154,7 +164,7 @@ fn the_encoding_is_the_fields_in_order() {
         expected.extend(key.encode());
     }
     expected.push(2);
-    expected.extend(MIN_DELAY_SECONDS.to_le_bytes());
+    expected.extend(60u64.to_le_bytes());
     expected.extend(2u32.to_le_bytes());
     for guardian in sorted_addresses(&[0xa1, 0xa2]) {
         expected.extend(guardian.encode());
@@ -238,7 +248,7 @@ fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
         preimage.extend(key_hash.as_bytes());
     }
     preimage.push(2);
-    preimage.extend(MIN_DELAY_SECONDS.to_le_bytes());
+    preimage.extend(60u64.to_le_bytes());
     preimage.extend(2u32.to_le_bytes());
     for guardian in sorted_addresses(&[0xa1, 0xa2]) {
         preimage.extend(guardian.as_bytes());
@@ -350,10 +360,10 @@ fn errors_display_their_rule() {
     assert_eq!(
         DecodeError::Invalid {
             type_name: "AccountDefinition",
-            reason: "the delay is out of range"
+            reason: "the delay is too long"
         }
         .to_string(),
-        "invalid AccountDefinition: the delay is out of range"
+        "invalid AccountDefinition: the delay is too long"
     );
 }
 
@@ -362,7 +372,7 @@ fn arb_definition() -> impl Strategy<Value = AccountDefinition> {
         prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS),
         prop::collection::btree_set(any::<u8>(), 0..=MAX_GUARDIANS),
         prop::option::of(any::<u8>()),
-        prop_oneof![Just(0u64), MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS],
+        prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS],
         any::<u8>(),
     )
         .prop_map(
@@ -532,10 +542,7 @@ fn arb_change() -> impl Strategy<Value = DefinitionChange> {
     (
         prop::option::of(prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS)),
         prop::option::of(1..=u8::try_from(MAX_KEYS).expect("small")),
-        prop::option::of(prop_oneof![
-            Just(0u64),
-            MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS
-        ]),
+        prop::option::of(prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS]),
         prop::option::of(prop::collection::btree_set(any::<u8>(), 0..=MAX_GUARDIANS)),
         prop::option::of(prop::option::of(any::<u8>())),
     )

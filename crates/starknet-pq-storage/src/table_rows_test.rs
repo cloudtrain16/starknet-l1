@@ -1,4 +1,4 @@
-use ledger_core::{Digest, MAX_ALERT_LEVEL};
+use ledger_core::{Digest, MAX_ALERT_LEVEL, MAX_DELAY_SECONDS};
 use starknet_pq_p2p::hash::Address;
 use starknet_pq_p2p::units::Target;
 
@@ -614,13 +614,10 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
         entry_error(&threshold_above_the_keys),
         invalid("the threshold is out of range")
     );
-    // The delay follows: one second is under the least a delay can be.
-    let mut short_delay = row.clone();
-    short_delay[69..77].copy_from_slice(&1_u64.to_le_bytes());
-    assert_eq!(
-        entry_error(&short_delay),
-        invalid("the delay is out of range")
-    );
+    // The delay follows: a second past the longest a delay can be.
+    let mut long_delay = row.clone();
+    long_delay[69..77].copy_from_slice(&(MAX_DELAY_SECONDS + 1).to_le_bytes());
+    assert_eq!(entry_error(&long_delay), invalid("the delay is too long"));
     let mut long_row = row.clone();
     long_row.push(0);
     assert_eq!(

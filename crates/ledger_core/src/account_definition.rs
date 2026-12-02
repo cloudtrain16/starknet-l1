@@ -15,10 +15,13 @@
 //! A definition keeps the rules of the field table by construction: [`AccountDefinition::new`]
 //! and decoding refuse anything else, so a value of the type is a valid definition. Its list of
 //! key hashes and its list of AI guardians are sorted with no repeats, so every definition has one
-//! encoding.
+//! encoding. One rule of the table is not the type's: the shortest delay an account may set is
+//! a parameter of the network, so a definition is to be held to it where it enters a
+//! network's state ([`DelayParams::allows`](crate::DelayParams::allows)). No rule does yet:
+//! none writes a definition to the state.
 //!
-//! The bounds `MAX_KEYS`, `MAX_GUARDIANS`, `MIN_DELAY_SECONDS` and `MAX_DELAY_SECONDS` are the
-//! requirements' parameters; their values here are placeholders.
+//! The bounds `MAX_KEYS`, `MAX_GUARDIANS` and `MAX_DELAY_SECONDS` are the requirements'
+//! parameters; their values here are placeholders.
 
 use core::fmt;
 
@@ -31,9 +34,6 @@ use crate::transaction::{Address, KeyHash};
 pub const MAX_KEYS: usize = 8;
 /// Most AI guardians in a definition (AS-N-08). Placeholder.
 pub const MAX_GUARDIANS: usize = 8;
-/// Shortest delay an account may set, in seconds of block time, other than none (AS-N-07).
-/// Placeholder.
-pub const MIN_DELAY_SECONDS: u64 = 60;
 /// Longest delay an account may set, in seconds of block time (AS-N-07). Placeholder.
 pub const MAX_DELAY_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// Bytes of a [`Salt`].
@@ -106,8 +106,8 @@ pub enum AccountDefinitionError {
     KeysNotSorted,
     /// The threshold is 1 to the number of keys.
     ThresholdOutOfRange { threshold: u8, num_keys: usize },
-    /// The delay is 0, or [`MIN_DELAY_SECONDS`] to [`MAX_DELAY_SECONDS`].
-    DelayOutOfRange { delay_seconds: u64 },
+    /// The delay is at most [`MAX_DELAY_SECONDS`].
+    DelayTooLong { delay_seconds: u64 },
     /// At most [`MAX_GUARDIANS`] AI guardians.
     TooManyAiGuardians { num_guardians: usize },
     /// AI guardians are sorted, with no address twice.
@@ -121,7 +121,7 @@ impl AccountDefinitionError {
             Self::NumKeysOutOfRange { .. } => "the number of keys is out of range",
             Self::KeysNotSorted => "the keys are not sorted without repeats",
             Self::ThresholdOutOfRange { .. } => "the threshold is out of range",
-            Self::DelayOutOfRange { .. } => "the delay is out of range",
+            Self::DelayTooLong { .. } => "the delay is too long",
             Self::TooManyAiGuardians { .. } => "too many AI guardians",
             Self::AiGuardiansNotSorted => "the AI guardians are not sorted without repeats",
         }
@@ -144,9 +144,9 @@ impl fmt::Display for AccountDefinitionError {
                 formatter,
                 "threshold {threshold} is not 1 to the {num_keys} keys"
             ),
-            Self::DelayOutOfRange { delay_seconds } => write!(
+            Self::DelayTooLong { delay_seconds } => write!(
                 formatter,
-                "delay {delay_seconds} s is not 0 or {MIN_DELAY_SECONDS} to {MAX_DELAY_SECONDS}"
+                "delay {delay_seconds} s is above {MAX_DELAY_SECONDS}"
             ),
             Self::TooManyAiGuardians { num_guardians } => write!(
                 formatter,
@@ -181,8 +181,9 @@ pub struct AccountDefinition {
 impl AccountDefinition {
     /// A definition from its fields, if they keep the rules of the field table: 1 to
     /// [`MAX_KEYS`] key hashes in increasing order, a threshold of 1 to their number, a delay
-    /// of 0 or of [`MIN_DELAY_SECONDS`] to [`MAX_DELAY_SECONDS`], and at most [`MAX_GUARDIANS`]
-    /// AI guardians in increasing order.
+    /// of at most [`MAX_DELAY_SECONDS`], and at most [`MAX_GUARDIANS`] AI guardians in
+    /// increasing order. The shortest delay a network allows is not checked here
+    /// ([`DelayParams::allows`](crate::DelayParams::allows)).
     ///
     /// # Errors
     ///
@@ -207,8 +208,8 @@ impl AccountDefinition {
                 num_keys,
             });
         }
-        if delay_seconds != 0 && !(MIN_DELAY_SECONDS..=MAX_DELAY_SECONDS).contains(&delay_seconds) {
-            return Err(AccountDefinitionError::DelayOutOfRange { delay_seconds });
+        if delay_seconds > MAX_DELAY_SECONDS {
+            return Err(AccountDefinitionError::DelayTooLong { delay_seconds });
         }
         if ai_guardians.len() > MAX_GUARDIANS {
             return Err(AccountDefinitionError::TooManyAiGuardians {
