@@ -20,6 +20,7 @@ fn block(parent: BlockHash, missing: &[TxHash], received: u64, peer: u64) -> Pen
         missing: missing.iter().copied().collect(),
         announcers: vec![PeerId(peer)],
         first_received: received,
+        txs_asked_at: received,
         origin: BlockOrigin::Announce,
         forwarded: false,
     }

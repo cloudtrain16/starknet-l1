@@ -1449,6 +1449,330 @@ fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_was_give
 }
 
 #[test]
+fn the_only_announcer_of_a_pending_block_is_asked_again_every_request_timeout() {
+    let mut node = new_node();
+    let only = pool_peer(&mut node, 1);
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let request = Message::GetTxs(vec![tx.tx_hash()]);
+    let actions = announce(&mut node, only, &block);
+    assert_eq!(messages_to(&actions, only), vec![request.clone()]);
+    // The peer forwarded the block before it held the transaction, and no other peer will
+    // announce the block: the request is given up.
+    node.handle_message(only, not_found(&tx), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    // The announcer may have fetched the transaction since. It is asked again once a
+    // request's time has passed since the block's transactions were last asked for, and not
+    // before.
+    let timeout = node.config().request_timeout_secs;
+    node.tick(NOW + timeout - 1);
+    assert_eq!(node.drain_actions(), vec![]);
+    node.tick(NOW + timeout);
+    assert_eq!(
+        messages_to(&node.drain_actions(), only),
+        vec![request.clone()]
+    );
+
+    // Still not held there: the same wait again, counted from the last request.
+    node.handle_message(only, not_found(&tx), NOW + timeout);
+    node.tick(NOW + 2 * timeout - 1);
+    assert_eq!(node.drain_actions(), vec![]);
+    node.tick(NOW + 2 * timeout);
+    assert_eq!(messages_to(&node.drain_actions(), only), vec![request]);
+
+    node.handle_message(only, txs_reply(&[&tx]), NOW + 2 * timeout);
+    assert_eq!(node.tip().hash, block.hash());
+    assert!(node.pending().is_empty());
+    // Nothing is left to ask for.
+    node.drain_actions();
+    node.tick(NOW + 3 * timeout);
+    assert_eq!(node.drain_actions(), vec![]);
+}
+
+#[test]
+fn every_connected_announcer_of_a_pending_block_is_asked_again_in_turn() {
+    let mut node = new_node();
+    let (first, second, third) = (
+        pool_peer(&mut node, 1),
+        pool_peer(&mut node, 2),
+        pool_peer(&mut node, 3),
+    );
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let request = Message::GetTxs(vec![tx.tx_hash()]);
+    for peer in [first, second, third] {
+        announce(&mut node, peer, &block);
+    }
+    // None of the three holds the transaction yet, and the first one leaves.
+    node.handle_message(first, not_found(&tx), NOW);
+    node.handle_message(second, not_found(&tx), NOW);
+    node.handle_message(third, not_found(&tx), NOW);
+    node.peer_disconnected(first, NOW);
+    assert!(node.pending().contains(block.hash()));
+    node.drain_actions();
+
+    // One request, to the earliest announcer still connected; the next is its fallback.
+    let timeout = node.config().request_timeout_secs;
+    node.tick(NOW + timeout);
+    let actions = node.drain_actions();
+    assert_eq!(messages_to(&actions, first), vec![]);
+    assert_eq!(messages_to(&actions, second), vec![request.clone()]);
+    assert_eq!(messages_to(&actions, third), vec![]);
+    node.handle_message(second, not_found(&tx), NOW + timeout);
+    assert_eq!(messages_to(&node.drain_actions(), third), vec![request]);
+    node.handle_message(third, txs_reply(&[&tx]), NOW + timeout);
+    assert_eq!(node.tip().hash, block.hash());
+}
+
+#[test]
+fn a_pending_block_with_a_request_in_flight_is_not_asked_for_twice() {
+    let mut node = new_node();
+    let (announcer, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let (held_back, announced_alone) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 3, 100));
+    let block = block_on(node.tip().hash, &[&held_back, &announced_alone], 1);
+    announce(&mut node, announcer, &block);
+    node.handle_message(
+        announcer,
+        Message::Txs(TxsReply {
+            txs: vec![],
+            not_found: vec![held_back.tx_hash(), announced_alone.tx_hash()],
+        }),
+        NOW,
+    );
+    node.drain_actions();
+    // Another peer announces one of the two transactions shortly before the announcer is due
+    // to be asked again: that request is still in flight then.
+    let timeout = node.config().request_timeout_secs;
+    node.handle_message(
+        other,
+        Message::TxAnnounce(vec![announced_alone.tx_hash()]),
+        NOW + timeout - 1,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), other),
+        vec![Message::GetTxs(vec![announced_alone.tx_hash()])]
+    );
+
+    // The announcer is asked for the other one alone.
+    node.tick(NOW + timeout);
+    let actions = node.drain_actions();
+    assert_eq!(
+        messages_to(&actions, announcer),
+        vec![Message::GetTxs(vec![held_back.tx_hash()])]
+    );
+    assert_eq!(messages_to(&actions, other), vec![]);
+}
+
+#[test]
+fn a_peer_that_repeats_its_announcement_does_not_put_off_asking_the_others_again() {
+    let mut node = new_node();
+    let (honest, repeating) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    let request = Message::GetTxs(vec![tx.tx_hash()]);
+    announce(&mut node, honest, &block);
+    announce(&mut node, repeating, &block);
+    // The honest peer forwarded the block before it held the transaction; the other never
+    // holds it.
+    node.handle_message(honest, not_found(&tx), NOW);
+    node.handle_message(repeating, not_found(&tx), NOW);
+    node.drain_actions();
+
+    // The second peer announces the block again just before the node is due to ask again,
+    // and is asked at once.
+    let timeout = node.config().request_timeout_secs;
+    node.handle_message(
+        repeating,
+        Message::BlockAnnounce(block.clone()),
+        NOW + timeout - 1,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), repeating),
+        vec![request.clone()]
+    );
+    // The node is still due then: the honest peer is next in line for that request.
+    node.tick(NOW + timeout);
+    assert_eq!(node.drain_actions(), vec![]);
+    node.handle_message(repeating, not_found(&tx), NOW + timeout);
+    assert_eq!(messages_to(&node.drain_actions(), honest), vec![request]);
+    node.handle_message(honest, txs_reply(&[&tx]), NOW + timeout);
+    assert_eq!(node.tip().hash, block.hash());
+}
+
+#[test]
+fn one_tick_asks_again_for_at_most_a_sync_pass_of_transactions_lowest_block_first() {
+    let mut config = funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]);
+    config.max_sync_txs_per_pass = 2;
+    let mut node = node_with(config);
+    let only = pool_peer(&mut node, 1);
+    let txs = [
+        transaction(1, 0, 2, 2, 100),
+        transaction(2, 0, 2, 3, 100),
+        transaction(3, 0, 2, 1, 100),
+    ];
+    // Three pending blocks in a chain, each lacking one transaction.
+    let first = block_on(node.tip().hash, &[&txs[0]], 1);
+    let second = block_on(first.hash(), &[&txs[1]], 2);
+    let third = block_on(second.hash(), &[&txs[2]], 3);
+    for (block, tx) in [&first, &second, &third].into_iter().zip(&txs) {
+        announce(&mut node, only, block);
+        node.handle_message(only, not_found(tx), NOW);
+    }
+    assert_eq!(node.pending().len(), 3);
+    node.drain_actions();
+
+    // Two transactions at the first tick, of the two lowest blocks, joined in one request;
+    // the third block's at the next tick, though no more time has passed.
+    let due = NOW + node.config().request_timeout_secs;
+    node.tick(due);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: only,
+            message: Message::GetTxs(vec![txs[0].tx_hash(), txs[1].tx_hash()])
+        }]
+    );
+    node.tick(due);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: only,
+            message: Message::GetTxs(vec![txs[2].tx_hash()])
+        }]
+    );
+    node.tick(due);
+    assert_eq!(node.drain_actions(), vec![]);
+}
+
+#[test]
+fn a_block_that_came_by_a_header_sync_is_left_to_its_sync() {
+    let mut node = new_node();
+    let tx = transaction(1, 0, 2, 2, 100);
+    let block = block_on(node.tip().hash, &[&tx], 1);
+    connect_with_work(&mut node, 1, true, Work(2));
+    let source = PeerId(1);
+    node.handle_message(source, Message::Headers(vec![sealed(block.header)]), NOW);
+    node.handle_message(source, Message::Headers(vec![]), NOW);
+    node.handle_message(source, tx_ids_reply(std::slice::from_ref(&block)), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), source).last(),
+        Some(&Message::GetTxs(vec![tx.tx_hash()]))
+    );
+    // The peer listed the header and does not hold the transaction: the request is given up.
+    node.handle_message(source, not_found(&tx), NOW);
+    node.drain_actions();
+    let pending = node.pending().get(block.hash()).unwrap();
+    assert_eq!(pending.origin, BlockOrigin::Sync);
+    assert_eq!(pending.announcers, vec![source]);
+
+    // The block lacks a transaction and its announcer is connected, as an announced block's
+    // would be, yet the peer is not asked again here: the sync asks, within its window, when
+    // the peer lists the block again.
+    node.tick(NOW + node.config().request_timeout_secs);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert!(node.pending().contains(block.hash()));
+}
+
+/// Three nodes in a line, as on the devnet: a producer, a node without a pool that follows it
+/// (the prover), and a node with a pool whose only peer is that one (a node that syncs from
+/// the prover). `route` passes the messages they send each other until none is left.
+struct Line {
+    producer: TestNode,
+    relay: TestNode,
+    follower: TestNode,
+}
+
+impl Line {
+    const PRODUCER_ID: u64 = 1;
+    const RELAY_ID: u64 = 2;
+    const FOLLOWER_ID: u64 = 3;
+
+    fn new() -> Self {
+        let accounts = [(1, FUNDS), (2, FUNDS), (3, FUNDS)];
+        let mut relay_config = funded(&accounts);
+        relay_config.relay_txs = false;
+        let mut line = Self {
+            producer: node_with(funded(&accounts)),
+            relay: node_with(relay_config),
+            follower: node_with(funded(&accounts)),
+        };
+        connect_with_work(&mut line.producer, Self::RELAY_ID, false, Work(1));
+        connect_with_work(&mut line.relay, Self::PRODUCER_ID, true, Work(1));
+        connect_with_work(&mut line.relay, Self::FOLLOWER_ID, true, Work(1));
+        connect_with_work(&mut line.follower, Self::RELAY_ID, false, Work(1));
+        line
+    }
+
+    fn node(&mut self, id: u64) -> &mut TestNode {
+        match id {
+            Self::PRODUCER_ID => &mut self.producer,
+            Self::RELAY_ID => &mut self.relay,
+            Self::FOLLOWER_ID => &mut self.follower,
+            other => panic!("no node {other} in the line"),
+        }
+    }
+
+    /// Delivers what the three nodes have to send, and what they send in answer, in the order
+    /// sent, at time `now`.
+    fn route(&mut self, now: u64) {
+        let mut in_transit: VecDeque<(u64, PeerId, Message)> = VecDeque::new();
+        loop {
+            for from in [Self::PRODUCER_ID, Self::RELAY_ID, Self::FOLLOWER_ID] {
+                for action in self.node(from).drain_actions() {
+                    if let Action::Send { peer, message } = action {
+                        in_transit.push_back((from, peer, message));
+                    }
+                }
+            }
+            let Some((from, to, message)) = in_transit.pop_front() else {
+                return;
+            };
+            self.node(to.0).handle_message(PeerId(from), message, now);
+        }
+    }
+}
+
+#[test]
+fn a_node_behind_a_peer_without_a_pool_follows_the_blocks_that_peer_forwards() {
+    let mut line = Line::new();
+    let (first, last) = (transaction(1, 0, 2, 2, 100), transaction(2, 0, 2, 3, 100));
+    let block = block_on(line.producer.tip().hash, &[&first, &last], 1);
+    // The producer holds the block's transactions and the block: it announces the block to the
+    // node without a pool once it has validated it.
+    for tx in [&first, &last] {
+        assert_eq!(
+            line.producer.submit_transaction(tx.clone(), NOW),
+            SubmitOutcome::Placed(Placement::Pool)
+        );
+    }
+    let miner = pool_peer(&mut line.producer, 9);
+    line.producer
+        .handle_message(miner, Message::BlockAnnounce(block.clone()), NOW);
+    assert_eq!(line.producer.tip().hash, block.hash());
+    line.route(NOW);
+
+    // The node without a pool forwarded the block before it held a transaction of it, so it
+    // could serve none to the follower's first request. It then fetched them and joined the
+    // block, announcing the first as it pooled it, and never the last: that one completed the
+    // block, and a transaction that joins the chain is not announced on its own.
+    assert_eq!(line.relay.tip().hash, block.hash());
+    let pending = line.follower.pending().get(block.hash()).unwrap();
+    assert_eq!(
+        pending.missing.iter().copied().collect::<Vec<_>>(),
+        vec![last.tx_hash()]
+    );
+    assert_eq!(line.follower.tip().height, Height::GENESIS);
+
+    // Its only peer never announces the block again. The follower asks it again by itself.
+    let asked_again_at = NOW + line.follower.config().request_timeout_secs;
+    line.follower.tick(asked_again_at);
+    line.route(asked_again_at);
+    assert_eq!(line.follower.tip().hash, block.hash());
+    assert!(line.follower.pending().is_empty());
+}
+
+#[test]
 #[should_panic(expected = "disconnect: a block of the current chain has an undo record")]
 fn leaving_a_block_whose_undo_record_is_gone_panics() {
     /// [`MemoryStorage`] that keeps no undo record: it drops each one it is given.
@@ -1892,24 +2216,35 @@ fn a_repeated_announcement_of_a_pending_block_reads_no_storage() {
     assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
 
     // With the requests given up, an announcement asks again, still without a lookup.
-    node.tick(NOW + node.config().request_timeout_secs);
-    node.tick(NOW + 2 * node.config().request_timeout_secs);
+    let neither_found = Message::Txs(TxsReply {
+        txs: vec![],
+        not_found: vec![tx.tx_hash(), other_tx.tx_hash()],
+    });
+    node.handle_message(first, neither_found.clone(), NOW);
+    node.handle_message(second, neither_found.clone(), NOW);
     node.drain_actions();
     let num_tx_reads = node.storage().num_tx_reads.get();
-    node.handle_message(
-        first,
-        Message::BlockAnnounce(block.clone()),
-        NOW + 2 * node.config().request_timeout_secs,
-    );
-    let mut asked = messages_to(&node.drain_actions(), first);
-    assert_eq!(asked.len(), 1);
-    let Some(Message::GetTxs(mut asked_tx_ids)) = asked.pop() else {
-        panic!("the node asks the announcer for the missing transactions");
-    };
-    asked_tx_ids.sort();
     let mut missing_tx_ids = vec![tx.tx_hash(), other_tx.tx_hash()];
     missing_tx_ids.sort();
-    assert_eq!(asked_tx_ids, missing_tx_ids);
+    let asked_of_first = |node: &mut Node<CountingStorage, FixedTargetRules>| {
+        let mut asked = messages_to(&node.drain_actions(), first);
+        assert_eq!(asked.len(), 1);
+        let Some(Message::GetTxs(mut asked_tx_ids)) = asked.pop() else {
+            panic!("the node asks the announcer for the missing transactions");
+        };
+        asked_tx_ids.sort();
+        asked_tx_ids
+    };
+    node.handle_message(first, Message::BlockAnnounce(block.clone()), NOW);
+    assert_eq!(asked_of_first(&mut node), missing_tx_ids);
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+
+    // So does the node when it asks the announcers again by itself.
+    node.handle_message(first, neither_found.clone(), NOW);
+    node.handle_message(second, neither_found, NOW);
+    node.drain_actions();
+    node.tick(NOW + node.config().request_timeout_secs);
+    assert_eq!(asked_of_first(&mut node), missing_tx_ids);
     assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
 }
 
@@ -1921,16 +2256,23 @@ fn a_later_announcer_of_a_pending_block_is_asked_once_the_first_request_timed_ou
     let tx = transaction(1, 0, 2, 2, 100);
     let block = block_on(node.tip().hash, &[&tx], 1);
     announce(&mut node, first, &block);
-    // The first peer never answers, and the request is dropped: nobody else to ask.
+    let request = Message::GetTxs(vec![tx.tx_hash()]);
+    // The first peer never answers. The request is given up with nobody else to ask, and the
+    // block's only announcer is asked again.
     node.tick(NOW + timeout);
-    assert_eq!(node.drain_actions(), vec![]);
+    let actions = node.drain_actions();
+    assert_eq!(messages_to(&actions, first), vec![request.clone()]);
+    assert_eq!(actions.len(), 1);
 
+    // The second peer announces the block while that request is in flight: it is the
+    // fallback, asked when the first peer has not answered this time either.
     node.handle_message(second, Message::BlockAnnounce(block.clone()), NOW + timeout);
-    assert_eq!(
-        messages_to(&node.drain_actions(), second),
-        vec![Message::GetTxs(vec![tx.tx_hash()])]
-    );
-    node.handle_message(second, txs_reply(&[&tx]), NOW + timeout);
+    assert_eq!(node.drain_actions(), vec![]);
+    node.tick(NOW + 2 * timeout);
+    let actions = node.drain_actions();
+    assert_eq!(messages_to(&actions, second), vec![request]);
+    assert_eq!(actions.len(), 1);
+    node.handle_message(second, txs_reply(&[&tx]), NOW + 2 * timeout);
     assert_eq!(node.tip().hash, block.hash());
 }
 

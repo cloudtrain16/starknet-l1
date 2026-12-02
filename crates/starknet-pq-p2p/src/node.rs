@@ -715,6 +715,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.drop_pending_subtree(block_hash, false, now);
             }
         }
+        // After the timeouts above, which may just have given a request up, and after the
+        // blocks too old to ask for are gone.
+        self.ask_announcers_again(now);
 
         // A sync can wait with no request in flight: for the peer's backlog to drain, which
         // counts the pending blocks it announced. Those end without an event that names the
@@ -1759,9 +1762,60 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if !pending.announcers.contains(&peer) {
             pending.announcers.push(peer);
         }
+        // `txs_asked_at` stays: a peer that repeats its announcement would otherwise put off,
+        // for as long as it likes, the time the other announcers are asked again.
         // A missing transaction is not held: it leaves the set when it arrives.
         let missing_tx_ids: Vec<TxHash> = pending.missing.iter().copied().collect();
         self.request_txs_not_held(peer, missing_tx_ids, now);
+    }
+
+    /// Asks the announcers of the announced blocks that still lack transactions for them
+    /// again, each block once `request_timeout_secs` have passed since it arrived or since
+    /// this last asked for it (design §4.5 step 5). A peer forwards a block before it holds the
+    /// block's transactions (§2.5 step 6) and answers `NotFound` until it has fetched them,
+    /// and nothing tells the node when that is: the transaction that completes the block
+    /// there joins the chain with it and is not announced on its own. With no other announcer
+    /// the request was given up, and the block stayed pending until it was forgotten.
+    ///
+    /// The earliest announcer still connected is asked and the later ones are its fallbacks;
+    /// a transaction with a request in flight only gets them as fallbacks. A block that came
+    /// by a header sync is left to its sync, which asks within its window.
+    ///
+    /// One call asks for at most `max_sync_txs_per_pass` transactions, in the order of the
+    /// blocks' heights, so that a chain of pending blocks does not fill a peer's send queue;
+    /// the first block is asked for whatever it lacks, and the rest wait for the next tick.
+    fn ask_announcers_again(&mut self, now: u64) {
+        let mut due: Vec<(Height, BlockHash)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending.origin == BlockOrigin::Announce
+                    && !pending.missing.is_empty()
+                    && now.saturating_sub(pending.txs_asked_at) >= self.config.request_timeout_secs
+            })
+            .map(|(block_hash, pending)| (pending.height, *block_hash))
+            .collect();
+        due.sort_unstable();
+        let mut num_requested = 0;
+        for (_, block_hash) in due {
+            let Some(pending) = self.pending.get_mut(block_hash) else {
+                continue;
+            };
+            if num_requested > 0
+                && num_requested + pending.missing.len() > self.config.max_sync_txs_per_pass
+            {
+                break;
+            }
+            num_requested += pending.missing.len();
+            pending.txs_asked_at = now;
+            let missing_tx_ids: Vec<TxHash> = pending.missing.iter().copied().collect();
+            let announcers = pending.announcers.clone();
+            for announcer in announcers {
+                if self.peers.contains_key(&announcer) {
+                    self.request_txs_not_held(announcer, missing_tx_ids.clone(), now);
+                }
+            }
+        }
     }
 
     /// `peer` listed, in a header sync, a block that is pending here: it is another source of
@@ -1995,6 +2049,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 missing: missing.iter().copied().collect(),
                 announcers: vec![peer],
                 first_received: now,
+                txs_asked_at: now,
                 origin,
                 forwarded,
             },

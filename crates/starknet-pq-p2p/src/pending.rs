@@ -41,6 +41,10 @@ pub struct PendingBlock {
     pub announcers: Vec<PeerId>,
     /// Seconds since the Unix epoch.
     pub first_received: u64,
+    /// When the node last asked its announcers, of its own accord, for the transactions it
+    /// lacks, in seconds since the Unix epoch: when it was first received, then each time the
+    /// node asked again (design §4.5 step 5). A peer's later announcement does not move it.
+    pub txs_asked_at: u64,
     pub origin: BlockOrigin,
     /// Whether it was forwarded to pool peers as the first block at its height (design §2.5
     /// step 6).
