@@ -50,8 +50,9 @@ pub use encoding::{
 };
 pub use fee::{balance_after, fee_in_block, max_fee, priority_fee_per_gas};
 pub use gas::{
-    BLOCK_GAS_LIMIT, GAS_MAX, num_created_records, tx_debit, tx_gas, tx_max_cost, tx_max_gas,
-    tx_min_gas,
+    BLOCK_GAS_LIMIT, DELAYED_ROW_GAS, GAS_MAX, GasEffect, KIND_GAS_MAX, action_gas, cancel_gas,
+    num_created_records, num_new_recipients, num_required_signatures, release_gas, tx_debit,
+    tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
 };
 pub use hash::{
     Blake2s256, DIGEST_LEN, Digest, DomainTag, LedgerHash, LedgerHasher, MAX_DOMAIN_TAG_LEN,
