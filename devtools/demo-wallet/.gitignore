@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.env*.local
+.vercel
+# Built by scripts/build-signer.sh from signer/, never committed.
+signer/target/
+signer-pkg/
+public/signer/
+# Written by `next dev` on every start: Next.js notes for coding agents.
+AGENTS.md

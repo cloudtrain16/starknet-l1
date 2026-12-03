@@ -1,0 +1,63 @@
+name: Demo wallet
+
+# The demo wallet (devtools/demo-wallet), a dev and testing tool outside the Rust workspace. It
+# runs only when the wallet changes, so it never holds up the node's pull requests. Its signer
+# builds against crates/ledger_core by path, so a ledger change can break it without this job
+# noticing until the wallet next changes.
+on:
+  push:
+    branches: [main]
+    paths: ["devtools/demo-wallet/**", ".github/workflows/demo-wallet.yml"]
+  pull_request:
+    paths: ["devtools/demo-wallet/**", ".github/workflows/demo-wallet.yml"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'PR' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  demo-wallet:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: devtools/demo-wallet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml, with the WebAssembly target
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: devtools/demo-wallet/signer
+          cache-on-failure: true
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: wasm-pack,cargo-deny
+      - name: Signer (Rust)
+        working-directory: devtools/demo-wallet/signer
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo deny --config ../../../deny.toml --locked check
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: devtools/demo-wallet/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build:signer
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: pnpm exec next build --webpack

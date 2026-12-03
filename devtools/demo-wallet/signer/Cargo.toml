@@ -1,0 +1,42 @@
+[package]
+name = "demo-wallet-signer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The demo wallet's signer: ledger_core compiled to WebAssembly. For development and testing on devnets only."
+
+# A workspace of its own, as `prover/` is: wasm-bindgen stays out of the node's lockfile, and the
+# root CI never needs the WebAssembly target. It builds against `ledger_core` on the same commit,
+# by path.
+[workspace]
+
+# The repository's ban on unsafe code holds here too. rustc does not report the lint inside code
+# another crate's macro generates, so wasm-bindgen's glue passes while this crate's own code is
+# checked.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ledger_core = { path = "../../../crates/ledger_core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasm-bindgen = "=0.2.130"
+# `SigningKey::from_seed` leaves wiping the seed to its caller.
+zeroize = "1.8"
+
+[dev-dependencies]
+proptest = "1.6.0"
+# The devnet's own key derivation, to check the copy in `funded_seed` against. Native tests only.
+starknet-pq-devnet = { path = "../../../crates/starknet-pq-devnet" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+# Tests derive SLH-DSA keys and sign with them, which takes seconds unoptimized.
+[profile.dev.package."*"]
+opt-level = 3
