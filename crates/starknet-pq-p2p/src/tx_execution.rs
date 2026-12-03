@@ -32,10 +32,11 @@ use core::num::NonZeroU64;
 use ledger_core::{
     AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel,
     BalanceError, CancelBody, DefinitionChange, DelayParams, DelayedSlot, DelayedSlots,
-    ExecuteBody, GasEffect, KeyHash, NetworkId, TakeSlotError, TransactionBody, action_gas,
-    action_wait_seconds, balance_after, cancel_gas, canceled_slot_wait_seconds, fee_in_block,
-    longest_action_wait_seconds, longest_lowering_wait_seconds, lowering_wait_seconds, max_fee,
-    num_required_signatures, priority_fee_per_gas, release_gas, release_point,
+    ExecuteBody, GasEffect, KeyHash, NetworkId, NumRequiredSignatures, TakeSlotError,
+    TransactionBody, action_gas, action_wait_seconds, balance_after, cancel_gas,
+    canceled_slot_wait_seconds, fee_in_block, longest_action_wait_seconds,
+    longest_lowering_wait_seconds, lowering_wait_seconds, max_fee, num_required_signatures,
+    priority_fee_per_gas, release_gas, release_point,
 };
 
 use ledger_core::transaction::total_amount;
@@ -400,7 +401,7 @@ struct CheckedAction<'a> {
     /// The sender's definition: the one in the state, or the one its first action declares.
     definition: AccountDefinition,
     /// `S` of the gas table: the signatures the state asks of it.
-    num_signatures: usize,
+    num_signatures: NumRequiredSignatures,
 }
 
 impl CheckedAction<'_> {
@@ -505,7 +506,7 @@ fn request_transfers(
         canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
         longest_action_wait_seconds(&action.definition, params.delay_params.alert_delays()),
     )?;
-    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::WAITS);
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
     write_request(state, action, slots);
@@ -555,7 +556,7 @@ fn request_change(
         canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
         longest_action_wait_seconds(&action.definition, params.delay_params.alert_delays()),
     )?;
-    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::WAITS);
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
@@ -579,7 +580,7 @@ fn request_alert(
         return Err(TxFailure::AlertAtCurrentLevel { level });
     }
     if level > current_level {
-        let gas = action_gas(action.body, action.num_signatures, GasEffect::Nothing);
+        let gas = action_gas(action.body, action.num_signatures, GasEffect::NOTHING);
         let fee = action.fee(params, pricing, gas)?;
         action.sender.balance =
             balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
@@ -598,7 +599,7 @@ fn request_alert(
         lowering_wait_seconds(alert_delays, current_level),
         longest_lowering_wait_seconds(alert_delays),
     )?;
-    let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
+    let gas = action_gas(action.body, action.num_signatures, GasEffect::WAITS);
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
@@ -929,7 +930,7 @@ fn release_lowering(
     level: AlertLevel,
 ) -> Result<TxOutcome, TxFailure> {
     let address = due.address();
-    let gas = release_gas(GasEffect::Nothing);
+    let gas = release_gas(GasEffect::NOTHING);
     let fee = due.fee(params, pricing, gas)?;
     due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)?;
     due.account.alert_level = level;

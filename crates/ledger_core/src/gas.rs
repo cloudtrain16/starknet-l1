@@ -139,6 +139,34 @@ const _: () = assert!(
     "a maximal transaction of the account design fits a block"
 );
 
+// The gas of a transaction of the account design is summed in a `u64` from counts held in
+// narrower types: a signature count in a `u16`, the counts of a list of transfers in a `u8`,
+// and the bytes of a body or of a definition in a `u16`. Every cap fits its type, so each count
+// is exact; and even at the widest values of the types, whatever the caps, the terms of the gas
+// table sum to a `u64`, so no sum below overflows.
+const _: () = assert!(
+    MAX_RECIPIENTS <= u8::MAX as usize,
+    "the counts of a list of transfers fit a u8"
+);
+const _: () = assert!(
+    MAX_ACCOUNT_DEFINITION_BYTES <= u16::MAX as usize,
+    "the length of a definition fits a u16"
+);
+const _: () = assert!(
+    CANCEL_BODY_BYTES <= MAX_ACTION_BODY_BYTES
+        && EXECUTE_BODY_BYTES <= MAX_ACTION_BODY_BYTES
+        && MAX_ACTION_BODY_BYTES <= u16::MAX as usize,
+    "the length of every body of the account design fits a u16"
+);
+const _: () = assert!(
+    u16::MAX as u128
+        * (SIGNATURE_VERIFICATION_GAS + BODY_BYTE_GAS + 2 * DEFINITION_BYTE_GAS) as u128
+        + u8::MAX as u128 * (BALANCE_CHANGE_GAS + RECORD_CREATE_GAS) as u128
+        + (BALANCE_CHANGE_GAS + DELAYED_ROW_GAS) as u128
+        <= u64::MAX as u128,
+    "the gas of the widest counts the types hold fits a u64"
+);
+
 /// Counts distinct recipients in `transfers` for which `record_exists` returns false.
 /// Multiple transfers to the same new address create one account record.
 pub fn num_new_recipients(
@@ -157,70 +185,110 @@ pub fn num_new_recipients(
         .count()
 }
 
+/// `S` of the gas table: how many signatures the state asks of an action or a cancel. Built
+/// only by [`num_required_signatures`], from at most two thresholds of at most [`MAX_KEYS`]
+/// each, so it is at most `2 × MAX_KEYS`.
+///
+/// ```compile_fail,E0423
+/// // A count past the cap cannot be built outside `num_required_signatures`.
+/// let _ = ledger_core::NumRequiredSignatures(17);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumRequiredSignatures(u16);
+
 /// Signature count for an action or cancel (gas table, item 30). Add the account's threshold
 /// to the custody guardian's threshold when `custodian_definition` is present.
 pub fn num_required_signatures(
     definition: &AccountDefinition,
     custodian_definition: Option<&AccountDefinition>,
-) -> usize {
-    usize::from(definition.threshold())
-        + custodian_definition.map_or(0, |custodian| usize::from(custodian.threshold()))
+) -> NumRequiredSignatures {
+    // Two `u8` thresholds sum to at most 510, which a `u16` holds.
+    NumRequiredSignatures(
+        u16::from(definition.threshold())
+            + custodian_definition.map_or(0, |custodian| u16::from(custodian.threshold())),
+    )
 }
 
 /// What a transaction of the account design does to the state when it executes, as far as gas
 /// measures it (the gas table of `docs/P2P_DESIGN.md`, item 30). The block that includes the
 /// transaction decides which, not the signer: one transfer pays at once in one state and waits
 /// in another.
+///
+/// Its counts are built only by [`Self::pays`] and [`Self::writes`], from a list of transfers
+/// and a definition, so none is past the cap of what it counts.
+///
+/// ```compile_fail,E0423
+/// // Its counts cannot be built outside `pays` and `writes`.
+/// let _ = ledger_core::GasEffect(todo!());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GasEffect {
-    /// Nothing beyond what every transaction pays for: an alert that raises the level, a
-    /// cancel, the release of an alert lowering.
+pub struct GasEffect(Effect);
+
+/// The cases of a [`GasEffect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
     Nothing,
-    /// A request that waits: a transfer, a definition change or an alert lowering that becomes
-    /// a row of `delayed_actions`.
     Waits,
-    /// A transfer that pays now, at once or by its release: `num_transfers` credits, of which
-    /// `num_created_records` create their recipient's record ([`Self::pays`]).
+    /// `num_transfers` credits, of which `num_created_records` create their recipient's
+    /// record.
     PaysTransfers {
-        num_transfers: usize,
-        num_created_records: usize,
+        num_transfers: u8,
+        num_created_records: u8,
     },
-    /// A definition change that takes effect, at once or by its release: the changed
-    /// definition, of `num_definition_bytes` encoded bytes, is written ([`Self::writes`]).
-    WritesDefinition { num_definition_bytes: usize },
+    /// The changed definition, of `num_definition_bytes` encoded bytes, is written.
+    WritesDefinition {
+        num_definition_bytes: u16,
+    },
 }
 
 impl GasEffect {
-    /// The effect of paying `transfers` in a state where `record_exists` says which addresses
-    /// have an account record.
+    /// Nothing beyond what every transaction pays for: an alert that raises the level, a
+    /// cancel, the release of an alert lowering.
+    pub const NOTHING: Self = Self(Effect::Nothing);
+
+    /// A request that waits: a transfer, a definition change or an alert lowering that becomes
+    /// a row of `delayed_actions`.
+    pub const WAITS: Self = Self(Effect::Waits);
+
+    /// A transfer that pays now, at once or by its release: the effect of paying `transfers` in
+    /// a state where `record_exists` says which addresses have an account record. A credit per
+    /// transfer, of which those to a distinct recipient with no record create it.
     pub fn pays(transfers: &Transfers, record_exists: impl FnMut(&Address) -> bool) -> Self {
-        Self::PaysTransfers {
-            num_transfers: transfers.len(),
-            num_created_records: num_new_recipients(transfers.as_slice(), record_exists),
-        }
+        // A list holds at most `MAX_RECIPIENTS` transfers, and creates at most one record for
+        // each.
+        let narrow =
+            |count: usize| u8::try_from(count).expect("at most MAX_RECIPIENTS, which fits a u8");
+        Self(Effect::PaysTransfers {
+            num_transfers: narrow(transfers.len()),
+            num_created_records: narrow(num_new_recipients(transfers.as_slice(), record_exists)),
+        })
     }
 
-    /// The effect of writing `definition`, the definition a change gives, to the state.
+    /// A definition change that takes effect, at once or by its release: the effect of writing
+    /// `definition`, the definition a change gives, to the state.
     pub fn writes(definition: &AccountDefinition) -> Self {
-        Self::WritesDefinition {
-            num_definition_bytes: definition.encoded_len(),
-        }
+        Self(Effect::WritesDefinition {
+            num_definition_bytes: u16::try_from(definition.encoded_len()).expect(
+                "a definition encodes to at most MAX_ACCOUNT_DEFINITION_BYTES, which fits a u16",
+            ),
+        })
     }
 
     /// The gas the effect adds to what every transaction pays for.
     const fn gas(self) -> u64 {
-        match self {
-            Self::Nothing => 0,
-            Self::Waits => DELAYED_ROW_GAS,
-            Self::PaysTransfers {
+        match self.0 {
+            Effect::Nothing => 0,
+            Effect::Waits => DELAYED_ROW_GAS,
+            Effect::PaysTransfers {
                 num_transfers,
                 num_created_records,
-            } => (num_transfers as u64)
-                .saturating_mul(BALANCE_CHANGE_GAS)
-                .saturating_add((num_created_records as u64).saturating_mul(RECORD_CREATE_GAS)),
-            Self::WritesDefinition {
+            } => {
+                num_transfers as u64 * BALANCE_CHANGE_GAS
+                    + num_created_records as u64 * RECORD_CREATE_GAS
+            }
+            Effect::WritesDefinition {
                 num_definition_bytes,
-            } => (num_definition_bytes as u64).saturating_mul(DEFINITION_BYTE_GAS),
+            } => num_definition_bytes as u64 * DEFINITION_BYTE_GAS,
         }
     }
 }
@@ -228,39 +296,44 @@ impl GasEffect {
 /// What every transaction of the account design pays for: `num_signatures` signature
 /// verifications, the `num_body_bytes` of its encoded body, and the balance change of the
 /// account that pays its fee.
-const fn base_gas(num_signatures: usize, num_body_bytes: usize) -> u64 {
-    (num_signatures as u64)
-        .saturating_mul(SIGNATURE_VERIFICATION_GAS)
-        .saturating_add((num_body_bytes as u64).saturating_mul(BODY_BYTE_GAS))
-        .saturating_add(BALANCE_CHANGE_GAS)
+const fn base_gas(num_signatures: u16, num_body_bytes: u16) -> u64 {
+    num_signatures as u64 * SIGNATURE_VERIFICATION_GAS
+        + num_body_bytes as u64 * BODY_BYTE_GAS
+        + BALANCE_CHANGE_GAS
 }
 
 /// Gas for `body` with the signature count from [`num_required_signatures`] and the
 /// [`GasEffect`] determined by the block state. Writing a declared definition costs gas
-/// even when the action waits. [`KIND_GAS_MAX`] bounds the gas for a valid action.
-pub fn action_gas(body: &ActionBody, num_signatures: usize, effect: GasEffect) -> u64 {
-    let num_declared_bytes = body
-        .declaration
-        .as_ref()
-        .map_or(0, |declaration| declaration.definition.encoded_len());
-    base_gas(num_signatures, body.encoded_len())
-        .saturating_add((num_declared_bytes as u64).saturating_mul(DEFINITION_BYTE_GAS))
-        .saturating_add(effect.gas())
+/// even when the action waits. At most [`KIND_GAS_MAX`]: every count it reads is within its
+/// cap.
+pub fn action_gas(
+    body: &ActionBody,
+    num_signatures: NumRequiredSignatures,
+    effect: GasEffect,
+) -> u64 {
+    let num_body_bytes = u16::try_from(body.encoded_len())
+        .expect("an action body encodes to at most MAX_ACTION_BODY_BYTES, which fits a u16");
+    let declared_gas = body.declaration.as_ref().map_or(0, |declaration| {
+        GasEffect::writes(&declaration.definition).gas()
+    });
+    base_gas(num_signatures.0, num_body_bytes) + declared_gas + effect.gas()
 }
 
 /// The gas of a cancel, where the state asks for `num_signatures` signatures
 /// ([`num_required_signatures`]): what every transaction pays for, and nothing else. The
 /// amounts a cancel returns go to the account that pays its fee, in the one balance change.
-pub const fn cancel_gas(num_signatures: usize) -> u64 {
-    base_gas(num_signatures, CANCEL_BODY_BYTES)
+pub const fn cancel_gas(num_signatures: NumRequiredSignatures) -> u64 {
+    // Exact: the body's length fits a `u16`, asserted with the caps above.
+    base_gas(num_signatures.0, CANCEL_BODY_BYTES as u16)
 }
 
 /// The gas of an execute, which releases a delayed action that has `effect` now: what every
 /// transaction pays for, with no signature, and the effect. The release of a transfer has
 /// [`GasEffect::pays`], the release of a definition change has [`GasEffect::writes`] of the
-/// definition it gives, and the release of an alert lowering has [`GasEffect::Nothing`].
+/// definition it gives, and the release of an alert lowering has [`GasEffect::NOTHING`].
 pub const fn release_gas(effect: GasEffect) -> u64 {
-    base_gas(0, EXECUTE_BODY_BYTES).saturating_add(effect.gas())
+    // Exact: the body's length fits a `u16`, asserted with the caps above.
+    base_gas(0, EXECUTE_BODY_BYTES as u16) + effect.gas()
 }
 
 #[cfg(test)]
