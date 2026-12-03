@@ -269,6 +269,11 @@ fn the_manifests_agree_on_the_api_port() {
     let ingress = manifest("api-ingress.yaml");
     assert!(ingress.contains("    requestPath: /health\n    port: 9545\n"));
     assert!(ingress.contains("      port: 9545\n      targetPort: api\n"));
+    // The Ingress redirects HTTP to HTTPS through the FrontendConfig the same file defines.
+    assert!(ingress.contains(
+        "kind: FrontendConfig\nmetadata:\n  name: api\nspec:\n  redirectToHttps:\n    enabled: true\n"
+    ));
+    assert!(ingress.contains("    networking.gke.io/v1beta1.FrontendConfig: api\n"));
     // Both Services select the API pods.
     assert!(api.contains("  selector:\n    app: spq-api\n"));
     assert!(ingress.contains("  selector:\n    app: spq-api\n"));

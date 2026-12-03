@@ -5,12 +5,13 @@
 #   kubectl apply -n <namespace> -f api-ingress.yaml
 #
 # Before applying, set the host (twice below) to a name whose DNS record you can point at the
-# load balancer's address, and decide where the certificate comes from: the Ingress reads it
-# from the Secret `spq-api-tls`, which cert-manager fills if the cluster runs it and the
-# Ingress carries its annotation (see below), or which you create.
+# load balancer's address, and the issuer annotation to a cert-manager issuer of the cluster.
+# cert-manager fills the Secret `spq-api-tls`, which the Ingress reads its certificate from.
+# Without cert-manager, drop the four certificate annotations and create that Secret.
 #
 # The API is not authenticated and anyone who reaches it can read every account and send
-# transactions. To limit who does, attach a Cloud Armor policy in the BackendConfig.
+# transactions. To limit who does, or how often, attach a Cloud Armor policy in the
+# BackendConfig.
 apiVersion: cloud.google.com/v1
 kind: BackendConfig
 metadata:
@@ -25,6 +26,18 @@ spec:
     timeoutSec: 5
   # securityPolicy:
   #   name: <a Cloud Armor policy of the project>
+---
+# Port 80 stays open and answers every request with a redirect to HTTPS, so the API is never
+# served in plaintext, and a certificate challenge over HTTP (ACME HTTP-01) still arrives: the
+# authority follows the redirect.
+apiVersion: networking.gke.io/v1beta1
+kind: FrontendConfig
+metadata:
+  name: api
+spec:
+  redirectToHttps:
+    enabled: true
+    responseCodeName: PERMANENT_REDIRECT
 ---
 # A Service of its own for the load balancer, so that api.yaml stays free of GKE's annotations.
 apiVersion: v1
@@ -49,15 +62,17 @@ metadata:
   name: api
   annotations:
     kubernetes.io/ingress.class: gce
-    # HTTPS only: without this the load balancer also answers on port 80.
-    kubernetes.io/ingress.allow-http: "false"
-    # With cert-manager and an issuer in the cluster, one of the two below. The issuer must
-    # prove the name over DNS (ACME DNS-01). An HTTP-01 issuer does not work with this file:
-    # its challenge arrives on port 80 at the first issuance and again at every renewal, and
-    # with HTTP off the load balancer has no port 80. Turning HTTP on for it would also serve
-    # the API in plaintext.
-    # cert-manager.io/cluster-issuer: <issuer>
-    # kubernetes.io/tls-acme: "true"
+    networking.gke.io/v1beta1.FrontendConfig: api
+    # The certificate, from cert-manager. An issuer of this namespace; for one of the whole
+    # cluster the annotation is cert-manager.io/cluster-issuer. With an HTTP-01 issuer, its
+    # solver must answer through this Ingress (`http01.ingress.name: api` in the issuer, or
+    # the `gce` class), which the edit-in-place annotation lets it do. Until the certificate
+    # is issued the load balancer serves a temporary self-signed one, so the Ingress has its
+    # HTTPS side from the start. A DNS-01 issuer needs neither of the last two.
+    kubernetes.io/tls-acme: "true"
+    cert-manager.io/issuer: letsencrypt
+    acme.cert-manager.io/http01-edit-in-place: "true"
+    cert-manager.io/issue-temporary-certificate: "true"
 spec:
   tls:
     - hosts:
