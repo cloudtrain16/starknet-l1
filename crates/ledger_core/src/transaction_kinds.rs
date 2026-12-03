@@ -20,8 +20,8 @@ use crate::authorization::{Authorization, AuthorizationError, MAX_AUTHORIZATION_
 use crate::encoding::{Decode, DecodeError, Encode, Reader};
 use crate::hash::{DIGEST_LEN, DomainTag, LedgerHash};
 use crate::transaction::{
-    AMOUNT_BYTES, Address, Amount, MAX_RECIPIENTS, NONCE_BYTES, Nonce, TRANSFER_BYTES, Transfers,
-    TxHash, have_positive_amounts,
+    AMOUNT_BYTES, Address, Amount, KeyHash, MAX_RECIPIENTS, NONCE_BYTES, Nonce, TRANSFER_BYTES,
+    Transfers, TxHash, have_positive_amounts,
 };
 
 /// Domain tag of an action's hash.
@@ -307,8 +307,9 @@ pub struct ActionBody {
     /// Whether the custody guardian of the sender's definition signs this action beside the
     /// sender (AS-N-09). It is part of the hash both sign, so nobody can strip the custody
     /// authorization from a transaction, or add one, and keep it valid: an action carries a
-    /// custody authorization exactly when this is set, which a decoder and
-    /// [`Transaction::verify`] check. Never set on an [`Action::Alert`].
+    /// custody authorization exactly when this is set, which a decoder,
+    /// [`Transaction::verify`] and [`Transaction::check_signer_keys`] check. Never set on an
+    /// [`Action::Alert`].
     pub signed_with_custodian: bool,
     /// The sender's definition with its salt, present exactly when `nonce` is 0: the account's
     /// first transaction declares the account (section 4), and may act in the same transaction.
@@ -499,6 +500,15 @@ pub struct AccountAuthorization {
     pub custody: Option<Authorization>,
 }
 
+impl AccountAuthorization {
+    /// The length of the encoding, in bytes, computed without encoding it: the owner's
+    /// authorization, the custody tag and the custody authorization when present. At most
+    /// [`MAX_ACCOUNT_AUTHORIZATION_BYTES`].
+    pub fn encoded_len(&self) -> usize {
+        self.owner.encoded_len() + 1 + self.custody.as_ref().map_or(0, Authorization::encoded_len)
+    }
+}
+
 impl Encode for AccountAuthorization {
     fn encode_to(&self, out: &mut Vec<u8>) {
         self.owner.encode_to(out);
@@ -550,11 +560,11 @@ pub struct CancelBody {
     pub priority: Amount,
     /// Whether the custody guardian of the account's definition signs this cancel beside the
     /// account's keys. As for an action, it is part of the hash both sign, and a cancel
-    /// carries a custody authorization exactly when it is set, which a decoder and
-    /// [`Transaction::verify`] check. A cancel is valid only in the form of the action it
-    /// names: set exactly when that action was signed with the custodian, which the node
-    /// reads from the state. So the account's keys alone cancel what they alone requested,
-    /// and the custody guardian alone cancels nothing.
+    /// carries a custody authorization exactly when it is set, which a decoder,
+    /// [`Transaction::verify`] and [`Transaction::check_signer_keys`] check. A cancel is valid
+    /// only in the form of the action it names: set exactly when that action was signed with
+    /// the custodian, which the node reads from the state. So the account's keys alone cancel
+    /// what they alone requested, and the custody guardian alone cancels nothing.
     pub signed_with_custodian: bool,
 }
 
@@ -751,6 +761,14 @@ impl TransactionBody {
         }
     }
 
+    /// The body of an action; `None` for a cancel and an execute.
+    pub fn action_body(&self) -> Option<&ActionBody> {
+        match self {
+            Self::Action(body) => Some(body),
+            Self::Cancel(_) | Self::Execute(_) => None,
+        }
+    }
+
     const fn kind_byte(&self) -> u8 {
         match self {
             Self::Action(_) => KIND_ACTION,
@@ -814,6 +832,20 @@ pub enum Transaction {
     Execute { body: ExecuteBody },
 }
 
+/// The hashes of the keys whose signatures a transaction carries
+/// ([`PublicKey::key_hash`](crate::PublicKey::key_hash)): the owner's, then the custody
+/// guardian's. What execution compares with the definitions in the state, where it checks that
+/// each is a key of the definition it signs under and that they meet its threshold. The default
+/// value, with neither, is an execute's, which nobody signs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SignerKeyHashes {
+    /// The hash of the owner authorization's key; `None` only for an execute.
+    pub owner: Option<KeyHash>,
+    /// The hash of the custody authorization's key; `None` for a transaction that carries no
+    /// custody authorization.
+    pub custodian: Option<KeyHash>,
+}
+
 impl Transaction {
     /// Longest encoding of any kind, in bytes: the kind byte, the longest action body and the
     /// longest authorization. A cancel is shorter, since its body is fixed-size and small.
@@ -855,6 +887,158 @@ impl Transaction {
             Self::Action { body, .. } => Some(body.sender),
             Self::Cancel { .. } | Self::Execute { .. } => None,
         }
+    }
+
+    /// The sender's nonce an action expects. `None` for a cancel and an execute, which carry
+    /// no nonce: the pending transaction they name is valid once.
+    pub fn nonce(&self) -> Option<Nonce> {
+        self.action_body().map(|body| body.nonce)
+    }
+
+    /// The network the transaction is for, which a body of every kind names.
+    pub const fn network(&self) -> NetworkId {
+        match self {
+            Self::Action { body, .. } => body.network,
+            Self::Cancel { body, .. } => body.network,
+            Self::Execute { body } => body.network,
+        }
+    }
+
+    /// The body of an action; `None` for a cancel and an execute.
+    pub fn action_body(&self) -> Option<&ActionBody> {
+        match self {
+            Self::Action { body, .. } => Some(body),
+            Self::Cancel { .. } | Self::Execute { .. } => None,
+        }
+    }
+
+    /// The length of the encoding, in bytes, computed without encoding it: the kind byte, the
+    /// body, and the authorization of a kind that carries one. At most
+    /// [`Self::MAX_ENCODED_BYTES`].
+    pub fn encoded_len(&self) -> usize {
+        1 + match self {
+            Self::Action {
+                body,
+                authorization,
+            } => body.encoded_len() + authorization.encoded_len(),
+            Self::Cancel { authorization, .. } => CANCEL_BODY_BYTES + authorization.encoded_len(),
+            Self::Execute { .. } => EXECUTE_BODY_BYTES,
+        }
+    }
+
+    /// The authorization of an action or a cancel: the owner's, and the custody guardian's
+    /// when it co-signs. `None` for an execute, which nobody signs.
+    pub fn account_authorization(&self) -> Option<&AccountAuthorization> {
+        match self {
+            Self::Action { authorization, .. } | Self::Cancel { authorization, .. } => {
+                Some(authorization)
+            }
+            Self::Execute { .. } => None,
+        }
+    }
+
+    /// How many signatures the transaction carries: 0 for an execute, 1 for an action or a
+    /// cancel the owner signs alone, 2 for one the custody guardian co-signs. Not how many the
+    /// state asks for, which is what gas charges
+    /// ([`num_required_signatures`](crate::num_required_signatures)).
+    pub fn num_signatures(&self) -> usize {
+        self.account_authorization().map_or(0, |authorization| {
+            1 + usize::from(authorization.custody.is_some())
+        })
+    }
+
+    /// The owner's authorization, when it is the only signature the transaction carries: an
+    /// action or a cancel with no custody authorization. `None` for one the custody guardian
+    /// co-signs, and for an execute, which carries none. This is the one definition of a
+    /// transaction that carries exactly one signature.
+    pub fn sole_signature(&self) -> Option<&Authorization> {
+        self.account_authorization()
+            .and_then(|authorization| match authorization.custody {
+                None => Some(&authorization.owner),
+                Some(_) => None,
+            })
+    }
+
+    /// The hashes of the keys of the signatures the transaction carries, which this does not
+    /// verify: for a transaction whose signatures were verified before it was kept. It is
+    /// what [`Self::verify_signatures`] returns when they verify.
+    pub fn signer_key_hashes(&self) -> SignerKeyHashes {
+        self.account_authorization()
+            .map_or_else(SignerKeyHashes::default, |authorization| SignerKeyHashes {
+                owner: Some(authorization.owner.public_key().key_hash()),
+                custodian: authorization
+                    .custody
+                    .as_ref()
+                    .map(|custody| custody.public_key().key_hash()),
+            })
+    }
+
+    /// Whether the signers' keys can authorize the transaction in some state, on the
+    /// transaction alone: no state is read and no signature is verified.
+    ///
+    /// - An action or a cancel carries a custody authorization exactly when its body says it
+    ///   is signed with the custodian.
+    /// - An account's first action carries its declaration, which is the definition its
+    ///   signers are checked against when it executes, since the state holds none for the
+    ///   account yet. The owner's key is one of the declaration's keys.
+    ///
+    /// The owner's key of any later action, and of a cancel, is checked against the
+    /// definition the state holds when the transaction executes, and so is the custody
+    /// guardian's key against the guardian's own definition. A first action that declares a
+    /// threshold above one is not refused here: that is the state's rule too.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifyError::CustodyMismatch`] for the first rule, then
+    /// [`VerifyError::NotAnAccountKey`] for the second.
+    pub fn check_signer_keys(&self) -> Result<(), VerifyError> {
+        match self {
+            Self::Action {
+                body,
+                authorization,
+            } => {
+                check_custody_presence(authorization, body.signed_with_custodian)?;
+                match &body.declaration {
+                    Some(declaration) => {
+                        check_owner_key(&authorization.owner, &declaration.definition)
+                    }
+                    None => Ok(()),
+                }
+            }
+            Self::Cancel {
+                body,
+                authorization,
+            } => check_custody_presence(authorization, body.signed_with_custodian),
+            Self::Execute { .. } => Ok(()),
+        }
+    }
+
+    /// Whether the transaction's signatures are good, as far as they can be judged without
+    /// the state: [`Self::check_signer_keys`], then each signature it carries, the owner's and
+    /// the custody guardian's, verifies on [`Self::tx_hash`] under its own key. The keys it
+    /// returns are then what the signatures attest, and execution checks them against the
+    /// definitions at the transaction's point in its block: whether each is one of the keys
+    /// it signs for, and whether they meet the threshold. An execute carries no signature and
+    /// always verifies, with no key.
+    ///
+    /// This, not [`Self::verify`], is how a node checks a transaction before it executes it:
+    /// `verify` needs the definition of the account that authorizes the transaction, which
+    /// for a later action or a cancel only the state at its point holds.
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken, in the order above: [`Self::check_signer_keys`]'s errors, then
+    /// [`VerifyError::Authorization`] for a signature that does not verify, the owner's first.
+    pub fn verify_signatures(&self) -> Result<SignerKeyHashes, VerifyError> {
+        self.check_signer_keys()?;
+        if let Some(authorization) = self.account_authorization() {
+            let tx_hash = self.tx_hash();
+            authorization.owner.verify_tx_signature(&tx_hash)?;
+            if let Some(custody) = &authorization.custody {
+                custody.verify_tx_signature(&tx_hash)?;
+            }
+        }
+        Ok(self.signer_key_hashes())
     }
 
     /// Whether the authorizations authorize the transaction under `definition`, the definition
@@ -928,6 +1112,21 @@ fn verify_account(
     definition: &AccountDefinition,
     tx_hash: &TxHash,
 ) -> Result<(), VerifyError> {
+    check_custody_presence(authorization, signed_with_custodian)?;
+    verify_owner(&authorization.owner, definition, tx_hash)?;
+    match (&authorization.custody, definition.custody_guardian()) {
+        (None, _) => Ok(()),
+        (Some(custody), Some(guardian)) => Ok(custody.verify_tx(&guardian, tx_hash)?),
+        (Some(_), None) => Err(VerifyError::NoCustodyGuardian),
+    }
+}
+
+/// Whether `authorization` carries a custody authorization exactly when the body says it is
+/// signed with the custodian, which it does exactly when `signed_with_custodian`.
+fn check_custody_presence(
+    authorization: &AccountAuthorization,
+    signed_with_custodian: bool,
+) -> Result<(), VerifyError> {
     let authorization_present = authorization.custody.is_some();
     if signed_with_custodian != authorization_present {
         return Err(VerifyError::CustodyMismatch {
@@ -935,12 +1134,22 @@ fn verify_account(
             authorization_present,
         });
     }
-    verify_owner(&authorization.owner, definition, tx_hash)?;
-    match (&authorization.custody, definition.custody_guardian()) {
-        (None, _) => Ok(()),
-        (Some(custody), Some(guardian)) => Ok(custody.verify_tx(&guardian, tx_hash)?),
-        (Some(_), None) => Err(VerifyError::NoCustodyGuardian),
+    Ok(())
+}
+
+/// Whether the key of `authorization` is one of the keys of `definition`: its hash is one of
+/// the definition's key hashes.
+fn check_owner_key(
+    authorization: &Authorization,
+    definition: &AccountDefinition,
+) -> Result<(), VerifyError> {
+    let public_key = authorization.public_key();
+    if !definition.key_hashes().contains(&public_key.key_hash()) {
+        return Err(VerifyError::NotAnAccountKey {
+            key_address: public_key.address(),
+        });
     }
+    Ok(())
 }
 
 /// Whether `authorization` is the account's own on `tx_hash` under `definition`: a signature by
@@ -955,12 +1164,7 @@ fn verify_owner(
     if threshold > 1 {
         return Err(VerifyError::ThresholdNotMet { threshold });
     }
-    let public_key = authorization.public_key();
-    if !definition.key_hashes().contains(&public_key.key_hash()) {
-        return Err(VerifyError::NotAnAccountKey {
-            key_address: public_key.address(),
-        });
-    }
+    check_owner_key(authorization, definition)?;
     Ok(authorization.verify_tx_signature(tx_hash)?)
 }
 

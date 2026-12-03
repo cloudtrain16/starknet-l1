@@ -13,8 +13,8 @@ use crate::transaction::{
 };
 use crate::{
     Address, Amount, DecodeError, Definition, DefinitionError, Digest, DomainTag, Encode,
-    LedgerHash, LedgerHasher, Nonce, SigningKey, Transaction, Transfer, Transfers, TxBody,
-    decode_exact,
+    LedgerHash, LedgerHasher, Nonce, SignerKeyHashes, SigningKey, Transaction, Transfer, Transfers,
+    TxBody, VerifyError, decode_exact,
 };
 use proptest::prelude::*;
 
@@ -234,6 +234,64 @@ fn test_verify_accepts_the_senders_signature_and_names_each_failure() {
             key_address: transaction.body.sender
         })
     );
+}
+
+#[test]
+fn test_the_stand_ins_read_what_the_account_designs_methods_read() {
+    let transaction = signed(SignatureScheme::MlDsa44, sample_body());
+    let key_hash = transaction.authorization.public_key().key_hash();
+    // Under the default definition the key's hash is the sender's address.
+    assert_eq!(Address(key_hash.0), transaction.body.sender);
+    assert_eq!(Transaction::MAX_ENCODED_BYTES, MAX_TRANSACTION_BYTES);
+    assert_eq!(transaction.sender(), Some(transaction.body.sender));
+    assert_eq!(transaction.nonce(), Some(Nonce(7)));
+    // The body of 80 bytes, two transfers and three definition bytes, then the authorization:
+    // its tag, its key of 1,312 bytes and its signature of 2,420.
+    assert_eq!(
+        transaction.encoded_len(),
+        80 + 2 * 48 + 3 + 1 + 1_312 + 2_420
+    );
+    assert_eq!(transaction.encoded_len(), 3_912);
+    assert_eq!(transaction.encoded_len(), transaction.encode().len());
+    assert_eq!(transaction.num_signatures(), 1);
+    assert_eq!(
+        transaction.sole_signature(),
+        Some(&transaction.authorization)
+    );
+    let owner_alone = SignerKeyHashes {
+        owner: Some(key_hash),
+        custodian: None,
+    };
+    assert_eq!(transaction.signer_key_hashes(), owner_alone);
+    assert_eq!(transaction.check_signer_keys(), Ok(()));
+    assert_eq!(transaction.verify_signatures(), Ok(owner_alone));
+    assert_eq!(transaction.body(), transaction.body);
+    assert_eq!(transaction.clone().into_body(), transaction.body);
+
+    // What `verify` refuses, `verify_signatures` refuses with the same cause, while the check
+    // on the keys alone passes: the key is checked with the signature.
+    let mut other_body = transaction.clone();
+    other_body.body.priority = Amount(9);
+    assert_eq!(other_body.check_signer_keys(), Ok(()));
+    assert_eq!(
+        other_body.verify_signatures(),
+        Err(VerifyError::Authorization(
+            AuthorizationError::InvalidSignature
+        ))
+    );
+    let mut other_sender = transaction.clone();
+    other_sender.body.sender = Address(digest(0x99));
+    assert_eq!(other_sender.check_signer_keys(), Ok(()));
+    assert_eq!(
+        other_sender.verify_signatures(),
+        Err(VerifyError::Authorization(
+            AuthorizationError::KeyMismatch {
+                key_address: transaction.body.sender
+            }
+        ))
+    );
+    // The key that signed is reported unverified, whoever's it is.
+    assert_eq!(other_sender.signer_key_hashes(), owner_alone);
 }
 
 #[test]

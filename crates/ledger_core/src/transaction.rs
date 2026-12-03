@@ -15,6 +15,7 @@ use crate::authorization::{Authorization, AuthorizationError, MAX_AUTHORIZATION_
 use crate::encoding::{BoundedBytes, BoundedVec, Decode, DecodeError, Encode, Reader, encode_len};
 use crate::fee::priority_fee_per_gas;
 use crate::hash::{DIGEST_LEN, Digest, DomainTag, LedgerHash};
+use crate::transaction_kinds::{SignerKeyHashes, VerifyError};
 
 /// Most transfers in one transaction: a body holds 0 to 16, and longer lists are rejected when
 /// built or decoded. The original design gives the list no bound (Definition 1) and leaves the bound on a
@@ -393,6 +394,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// The longest encoding, in bytes: [`MAX_TRANSACTION_BYTES`]. A stand-in under the name the
+    /// account design's [`Transaction`](crate::transaction_kinds::Transaction) gives its bound,
+    /// so code can move to that name before the node moves to that transaction; it is removed
+    /// then, with every other stand-in here.
+    pub const MAX_ENCODED_BYTES: usize = MAX_TRANSACTION_BYTES;
+
     /// The transaction hash, `body.tx_hash()`.
     pub fn tx_hash(&self) -> TxHash {
         self.body.tx_hash()
@@ -404,6 +411,80 @@ impl Transaction {
     pub fn verify(&self) -> Result<(), AuthorizationError> {
         self.authorization
             .verify_tx(&self.body.sender, &self.tx_hash())
+    }
+
+    // Stand-ins under the names of the account design's transaction
+    // (`transaction_kinds::Transaction`), so code can read either through the same methods
+    // before the node moves to that transaction. They are removed then, with this type.
+
+    /// The body's sender, always present. A stand-in for the account design's method, which
+    /// gives `None` for a cancel and an execute.
+    pub fn sender(&self) -> Option<Address> {
+        Some(self.body.sender)
+    }
+
+    /// The body's nonce, always present. A stand-in for the account design's method, which
+    /// gives `None` for a cancel and an execute.
+    pub fn nonce(&self) -> Option<Nonce> {
+        Some(self.body.nonce)
+    }
+
+    /// The length of the encoding, in bytes, computed without encoding it: the body, then the
+    /// authorization. At most [`Self::MAX_ENCODED_BYTES`]. A stand-in for the account design's
+    /// method.
+    pub fn encoded_len(&self) -> usize {
+        self.body.encoded_len() + self.authorization.encoded_len()
+    }
+
+    /// How many signatures the transaction carries: always 1, its sender's. A stand-in for the
+    /// account design's method, which gives 0 to 2.
+    pub fn num_signatures(&self) -> usize {
+        1
+    }
+
+    /// The transaction's one signature, its sender's, always present. A stand-in for the
+    /// account design's method, which gives `None` for a transaction that carries none or two.
+    pub fn sole_signature(&self) -> Option<&Authorization> {
+        Some(&self.authorization)
+    }
+
+    /// The hash of the key that signs, not verified, as the owner's; never a custodian's. A
+    /// stand-in for the account design's method. Under the default definition the key's hash
+    /// is the sender's address once [`Self::verify`] passes.
+    pub fn signer_key_hashes(&self) -> SignerKeyHashes {
+        SignerKeyHashes {
+            owner: Some(self.authorization.public_key().key_hash()),
+            custodian: None,
+        }
+    }
+
+    /// Always `Ok`: the sender's key is checked with its signature, by
+    /// [`Self::verify_signatures`]. A stand-in for the account design's method.
+    pub fn check_signer_keys(&self) -> Result<(), VerifyError> {
+        Ok(())
+    }
+
+    /// [`Self::verify`], and the key that signed when it passes. A stand-in for the account
+    /// design's method. Unlike that one, it checks the key against the sender, as `verify`
+    /// does: this transaction's sender is its key's address, so that check needs no state.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifyError::Authorization`] with what [`Self::verify`] returns.
+    pub fn verify_signatures(&self) -> Result<SignerKeyHashes, VerifyError> {
+        self.verify().map_err(VerifyError::Authorization)?;
+        Ok(self.signer_key_hashes())
+    }
+
+    /// A copy of the body. A stand-in for the account design's method, which builds its body
+    /// from its kind; here it is the `body` field.
+    pub fn body(&self) -> TxBody {
+        self.body.clone()
+    }
+
+    /// The body, with the authorization dropped. A stand-in for the account design's method.
+    pub fn into_body(self) -> TxBody {
+        self.body
     }
 }
 

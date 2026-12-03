@@ -11,7 +11,8 @@
 //! The account design, pending integration into the node, uses [`action_gas`], [`cancel_gas`] and
 //! [`release_gas`]. Account thresholds determine the signature charge. An action may
 //! take effect immediately or pay to store a request for later execution
-//! (`docs/P2P_DESIGN.md`, item 30).
+//! (`docs/P2P_DESIGN.md`, item 30). Without the state, [`least_gas`] and [`action_max_gas`]
+//! bound that gas from below and above.
 //!
 //! Gas costs and limits are provisional (original design §8).
 
@@ -19,10 +20,11 @@ use crate::account_definition::{AccountDefinition, MAX_ACCOUNT_DEFINITION_BYTES,
 use crate::fee::{fee_in_block, max_fee};
 use crate::transaction::{
     Address, Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, Transfer, Transfers,
-    TxBody,
+    TxBody, total_amount,
 };
 use crate::transaction_kinds::{
-    ActionBody, CANCEL_BODY_BYTES, EXECUTE_BODY_BYTES, MAX_ACTION_BODY_BYTES,
+    Action, ActionBody, CANCEL_BODY_BYTES, EXECUTE_BODY_BYTES, MAX_ACTION_BODY_BYTES,
+    TransactionBody,
 };
 
 /// Authorization gas per signature the sender's definition requires: one under the default
@@ -186,11 +188,12 @@ pub fn num_new_recipients(
 }
 
 /// `S` of the gas table: how many signatures the state asks of an action or a cancel. Built
-/// only by [`num_required_signatures`], from at most two thresholds of at most [`MAX_KEYS`]
-/// each, so it is at most `2 × MAX_KEYS`.
+/// only inside this module: by [`num_required_signatures`], from at most two thresholds of at
+/// most [`MAX_KEYS`] each, and by the fewest a body allows, at most `MAX_KEYS + 1`. So it is at
+/// most `2 × MAX_KEYS`.
 ///
 /// ```compile_fail,E0423
-/// // A count past the cap cannot be built outside `num_required_signatures`.
+/// // A count past the cap cannot be built outside the gas module.
 /// let _ = ledger_core::NumRequiredSignatures(17);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +210,25 @@ pub fn num_required_signatures(
         u16::from(definition.threshold())
             + custodian_definition.map_or(0, |custodian| u16::from(custodian.threshold())),
     )
+}
+
+const _: () = assert!(
+    MAX_KEYS < 2 * MAX_KEYS,
+    "MAX_KEYS + 1, the most NumRequiredSignatures::fewest builds, fits the cap of 2 × MAX_KEYS"
+);
+
+impl NumRequiredSignatures {
+    /// Fewest signatures any state can require of an action or cancel whose body declares
+    /// `declared` (`None` if it declares none): the declared threshold or 1, plus 1 when
+    /// `signed_with_custodian`, since every threshold is at least 1. At most `MAX_KEYS + 1`,
+    /// within the cap.
+    fn fewest(declared: Option<&AccountDefinition>, signed_with_custodian: bool) -> Self {
+        // A `u8` threshold and one more fit a `u16`.
+        Self(
+            u16::from(declared.map_or(1, AccountDefinition::threshold))
+                + u16::from(signed_with_custodian),
+        )
+    }
 }
 
 /// What a transaction of the account design does to the state when it executes, as far as gas
@@ -274,6 +296,31 @@ impl GasEffect {
         })
     }
 
+    /// Writes a definition of [`MAX_ACCOUNT_DEFINITION_BYTES`], the most any change can write:
+    /// the fields it leaves unchanged come from the state.
+    // Exact: the longest definition's length fits a `u16`, asserted with the caps above.
+    const WRITES_LONGEST: Self = Self(Effect::WritesDefinition {
+        num_definition_bytes: MAX_ACCOUNT_DEFINITION_BYTES as u16,
+    });
+
+    /// The effect with less gas; `self` on a tie.
+    const fn cheaper(self, other: Self) -> Self {
+        if self.gas() <= other.gas() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// The effect with more gas; `self` on a tie.
+    const fn dearer(self, other: Self) -> Self {
+        if self.gas() >= other.gas() {
+            self
+        } else {
+            other
+        }
+    }
+
     /// The gas the effect adds to what every transaction pays for.
     const fn gas(self) -> u64 {
         match self.0 {
@@ -334,6 +381,70 @@ pub const fn cancel_gas(num_signatures: NumRequiredSignatures) -> u64 {
 pub const fn release_gas(effect: GasEffect) -> u64 {
     // Exact: the body's length fits a `u16`, asserted with the caps above.
     base_gas(0, EXECUTE_BODY_BYTES as u16) + effect.gas()
+}
+
+/// Lower bound on the gas of `body` in any state: no state charges less, so a body above the
+/// gas maximum is never valid. Replaces [`tx_min_gas`] once the node runs the account design.
+///
+/// - Action: the fewest signatures (the declared threshold or 1, plus 1 if signed with the
+///   custodian) and its cheapest effect. Transfers pay records that exist or wait, whichever
+///   costs less; an alert raises. A definition change counts no effect, since what it writes
+///   depends on the state.
+/// - Cancel: 1 signature, plus 1 if signed with the custodian.
+/// - Execute: a release with no effect.
+///
+/// Exact for transfers, cancels and executes: some state charges this much.
+pub fn least_gas(body: &TransactionBody) -> u64 {
+    match body {
+        TransactionBody::Action(action) => {
+            let declared = action
+                .declaration
+                .as_ref()
+                .map(|declaration| &declaration.definition);
+            let num_signatures =
+                NumRequiredSignatures::fewest(declared, action.signed_with_custodian);
+            let effect = match &action.action {
+                Action::Transfers(transfers) => {
+                    GasEffect::pays(transfers, |_| true).cheaper(GasEffect::WAITS)
+                }
+                Action::ChangeDefinition(_) | Action::Alert(_) => GasEffect::NOTHING,
+            };
+            action_gas(action, num_signatures, effect)
+        }
+        TransactionBody::Cancel(cancel) => cancel_gas(NumRequiredSignatures::fewest(
+            None,
+            cancel.signed_with_custodian,
+        )),
+        TransactionBody::Execute(_) => release_gas(GasEffect::NOTHING),
+    }
+}
+
+/// Upper bound on the gas of `body` in any state that requires `num_signatures`
+/// ([`num_required_signatures`]). Counts the dearest effect: transfers that create a record
+/// for every distinct recipient, or a wait; for a change, a definition of
+/// [`MAX_ACCOUNT_DEFINITION_BYTES`] or a wait; for an alert, a wait. Pass the result to
+/// [`action_max_cost`]. Replaces [`tx_max_gas`] once the node runs the account design.
+pub fn action_max_gas(body: &ActionBody, num_signatures: NumRequiredSignatures) -> u64 {
+    let effect = match &body.action {
+        Action::Transfers(transfers) => GasEffect::pays(transfers, |_| false),
+        Action::ChangeDefinition(_) => GasEffect::WRITES_LONGEST,
+        Action::Alert(_) => GasEffect::NOTHING,
+    };
+    action_gas(body, num_signatures, effect.dearer(GasEffect::WAITS))
+}
+
+/// The most a block that includes `body` takes from its sender at `gas` units: its transfers,
+/// which leave the balance whether they pay now or wait, plus `gas` at its `price` (original design
+/// §2.4). A change or an alert transfers nothing, and a later release is its own transaction.
+/// `None` if the sum overflows a `u128`, which no balance covers. Replaces [`tx_max_cost`]
+/// once the node runs the account design.
+pub fn action_max_cost(body: &ActionBody, gas: u64) -> Option<Amount> {
+    let fees = max_fee(gas, body.price)?;
+    let transferred = match &body.action {
+        Action::Transfers(transfers) => total_amount(transfers.as_slice())?,
+        Action::ChangeDefinition(_) | Action::Alert(_) => Amount(0),
+    };
+    transferred.checked_add(*fees).map(Amount)
 }
 
 #[cfg(test)]

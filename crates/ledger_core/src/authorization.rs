@@ -397,6 +397,12 @@ impl Authorization {
         &self.signature
     }
 
+    /// The length of the encoding, in bytes, computed without encoding it: the scheme's tag,
+    /// key and signature, whose lengths the scheme fixes. At most [`MAX_AUTHORIZATION_BYTES`].
+    pub const fn encoded_len(&self) -> usize {
+        self.public_key.scheme.authorization_bytes()
+    }
+
     /// Whether this authorizes the transaction with hash `tx_hash` for `sender` under the default
     /// definition: the key's address is `sender`, and the signature verifies on `tx_hash` under
     /// [`TX_AUTHORIZATION_CONTEXT`].

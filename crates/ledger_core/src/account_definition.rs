@@ -228,6 +228,23 @@ impl AccountDefinition {
         })
     }
 
+    /// The definition of a single-key account: the key whose hash is `key_hash` signs alone
+    /// (threshold 1), with no delay, no AI guardians and no custody guardian. It is the
+    /// definition [`Self::new`] gives for those fields, and encodes in 50 bytes. A delay of 0
+    /// is allowed by every network ([`DelayParams::allows`](crate::DelayParams::allows)).
+    pub fn single_key(key_hash: KeyHash) -> Self {
+        // Keeps every rule of `new`: one key is 1 to `MAX_KEYS` keys and sorted, a threshold
+        // of 1 is within them, no delay is within `MAX_DELAY_SECONDS`, and no AI guardians are
+        // within `MAX_GUARDIANS` and sorted.
+        Self {
+            key_hashes: vec![key_hash],
+            threshold: 1,
+            delay_seconds: 0,
+            ai_guardians: Vec::new(),
+            custody_guardian: None,
+        }
+    }
+
     /// The hashes of the keys that may sign for the account, in increasing order (AS-N-01).
     pub fn key_hashes(&self) -> &[KeyHash] {
         &self.key_hashes

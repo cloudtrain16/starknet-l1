@@ -316,7 +316,12 @@ fn test_keys_and_signatures_must_have_their_schemes_length() {
 
 #[test]
 fn test_authorization_encodes_as_the_tag_the_key_then_the_signature_and_round_trips() {
-    for (scheme, tag) in [(ML_DSA, 0u8), (SLH_DSA, 1), (SLH_BLAKE2S, 2)] {
+    // The tag, then the length: one tag byte, the key and the signature.
+    for (scheme, tag, encoded_len) in [
+        (ML_DSA, 0u8, 1 + 1_312 + 2_420),
+        (SLH_DSA, 1, 1 + 32 + 7_856),
+        (SLH_BLAKE2S, 2, 1 + 32 + 7_856),
+    ] {
         let authorization = key(scheme, 1)
             .authorize_tx(&TxHash(Digest([0x4b; 32])))
             .expect("signs");
@@ -328,6 +333,10 @@ fn test_authorization_encodes_as_the_tag_the_key_then_the_signature_and_round_tr
             expected.len(),
             1 + scheme.public_key_bytes() + scheme.signature_bytes()
         );
+        // Computed without encoding, and within the longest of any scheme.
+        assert_eq!(authorization.encoded_len(), encoded_len);
+        assert_eq!(expected.len(), encoded_len);
+        assert!(encoded_len <= MAX_AUTHORIZATION_BYTES);
         assert_eq!(decode_exact::<Authorization>(&expected), Ok(authorization));
     }
 }

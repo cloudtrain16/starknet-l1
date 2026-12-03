@@ -238,6 +238,34 @@ fn a_definition_is_18_bytes_and_32_per_key_hash_or_address() {
 }
 
 #[test]
+fn a_single_key_definition_is_the_one_new_gives_for_one_key_alone() {
+    let only_key = key_hash(1);
+    let single = AccountDefinition::single_key(only_key);
+    assert_eq!(
+        AccountDefinition::new(vec![only_key], 1, 0, vec![], None),
+        Ok(single.clone())
+    );
+    assert_eq!(single.key_hashes(), [only_key].as_slice());
+    assert_eq!(single.threshold(), 1);
+    assert_eq!(single.delay_seconds(), 0);
+    assert_eq!(single.ai_guardians(), [].as_slice());
+    assert_eq!(single.custody_guardian(), None);
+    // The key count, the key hash, the threshold, the delay, the guardian count and the
+    // custody guardian's tag.
+    let mut expected = 1u32.to_le_bytes().to_vec();
+    expected.extend(only_key.as_bytes());
+    expected.push(1);
+    expected.extend(0u64.to_le_bytes());
+    expected.extend(0u32.to_le_bytes());
+    expected.push(0);
+    assert_eq!(expected.len(), 50);
+    assert_eq!(single.encode(), expected);
+    assert_eq!(single.encoded_len(), 50);
+    // Decoding, which checks every rule `new` checks, gives it back.
+    assert_eq!(decode_exact::<AccountDefinition>(&expected), Ok(single));
+}
+
+#[test]
 fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     // The tag and the preimage spelled out, independently of the constants and encoders under
     // test: the keys, the threshold, the delay, the AI guardians, the custody guardian, the salt.
