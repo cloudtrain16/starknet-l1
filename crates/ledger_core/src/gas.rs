@@ -1,21 +1,19 @@
-//! Gas (original design §3): the block space a transaction takes, a function of its body and of the state
-//! it executes against, and the most a transaction can cost its sender.
+//! A block header commits to the sum of its transactions' gas. Today the node charges a flat
+//! rate per required signature.
 //!
-//! Two transactions are measured here. The one the node runs on today ([`tx_gas`]): what the
-//! state decides is how many account records it creates, since a transfer to an address with
-//! no record creates one and pays for it (original design §3.2), and its sender's definition is the
-//! default one, so its authorization always costs one signature verification. And the
-//! transaction of the account design ([`action_gas`], [`cancel_gas`], [`release_gas`]), by the
-//! gas table of `docs/P2P_DESIGN.md`, item 30: there the state also decides how many
-//! signatures are asked for, and whether an action takes effect or waits. The node does not
-//! use the second yet.
+//! TODO: If signature schemes have different costs, multisig pricing needs more than the
+//! threshold from account state. The threshold tells us how many keys must sign, but not
+//! which schemes signed.
 //!
-//! A block's header commits to the sum of its transactions' gas, so every case has one
-//! formula, computed from the body and the state and never from the signatures that were
-//! relayed.
+//! The running node charges [`tx_gas`] for a [`TxBody`]. Each transaction requires one
+//! signature and pays for any account records it creates (original design §3).
 //!
-//! The design fixes what gas measures, not its values: every cost and limit here is a
-//! placeholder (original design §8).
+//! The account design, pending integration into the node, uses [`action_gas`], [`cancel_gas`] and
+//! [`release_gas`]. Account thresholds determine the signature charge. An action may
+//! take effect immediately or pay to store a request for later execution
+//! (`docs/P2P_DESIGN.md`, item 30).
+//!
+//! Gas costs and limits are provisional (original design §8).
 
 use crate::account_definition::{AccountDefinition, MAX_ACCOUNT_DEFINITION_BYTES, MAX_KEYS};
 use crate::fee::{fee_in_block, max_fee};
@@ -56,18 +54,13 @@ const _: () = assert!(
     "a maximal transaction fits a block"
 );
 
-/// How many account records the transaction with `body` creates in a state where
-/// `record_exists` says which addresses have one: its distinct recipients that have none. Two
-/// transfers to one new address create it once.
+/// Counts new records for `body` using [`num_new_recipients`].
 pub fn num_created_records(body: &TxBody, record_exists: impl FnMut(&Address) -> bool) -> usize {
     num_new_recipients(body.transfers.as_slice(), record_exists)
 }
 
-/// The gas of the transaction with `body` in a state where it creates `num_created_records`
-/// account records (original design §3.1): one signature verification; one balance change for the sender
-/// and one per transfer; the encoded body's bytes; the records it creates and the new
-/// definition's bytes. At most [`GAS_MAX`] when `num_created_records` is at most the number of
-/// transfers.
+/// Gas for `body` when it creates `num_created_records` account records (original design §3.1).
+/// Pass the count from [`num_created_records`], which keeps the result within [`GAS_MAX`].
 pub fn tx_gas(body: &TxBody, num_created_records: usize) -> u64 {
     // Lengths are capped far below u64::MAX, so these casts and sums cannot overflow.
     let num_transfers = body.transfers.len() as u64;
@@ -146,9 +139,8 @@ const _: () = assert!(
     "a maximal transaction of the account design fits a block"
 );
 
-/// How many account records paying `transfers` creates in a state where `record_exists` says
-/// which addresses have one: their distinct recipients that have none. Two transfers to one
-/// new address create it once.
+/// Counts distinct recipients in `transfers` for which `record_exists` returns false.
+/// Multiple transfers to the same new address create one account record.
 pub fn num_new_recipients(
     transfers: &[Transfer],
     mut record_exists: impl FnMut(&Address) -> bool,
@@ -165,13 +157,8 @@ pub fn num_new_recipients(
         .count()
 }
 
-/// `S` of the gas table: the signatures the state asks of an action or a cancel of the account
-/// with `definition`. That is its threshold, plus the threshold of `custodian_definition`, the
-/// custody guardian's own definition, for a transaction that is signed with the custodian and
-/// `None` for one that is not.
-///
-/// Gas charges what the state asks for and not what an authorization carries: a block commits
-/// to bodies, and two nodes can hold different signatures for one transaction.
+/// Signature count for an action or cancel (gas table, item 30). Add the account's threshold
+/// to the custody guardian's threshold when `custodian_definition` is present.
 pub fn num_required_signatures(
     definition: &AccountDefinition,
     custodian_definition: Option<&AccountDefinition>,
@@ -248,17 +235,9 @@ const fn base_gas(num_signatures: usize, num_body_bytes: usize) -> u64 {
         .saturating_add(BALANCE_CHANGE_GAS)
 }
 
-/// The gas of the action with `body`, where the state asks for `num_signatures` signatures
-/// ([`num_required_signatures`]) and the action has `effect` in the block that includes it:
-/// what every transaction pays for, the bytes of the definition it declares, which is written
-/// to the state whether the action then takes effect or waits, and the effect. At most
-/// [`KIND_GAS_MAX`] for an effect the body can have and up to [`MAX_KEYS`] signatures of the
-/// account and of its custody guardian each.
-///
-/// An alert that raises the level has [`GasEffect::Nothing`]; a transfer, a definition change
-/// or a lowering that waits has [`GasEffect::Waits`]; a transfer that pays at once has
-/// [`GasEffect::pays`] and a definition change that takes effect at once has
-/// [`GasEffect::writes`] of the definition it gives.
+/// Gas for `body` with the signature count from [`num_required_signatures`] and the
+/// [`GasEffect`] determined by the block state. Writing a declared definition costs gas
+/// even when the action waits. [`KIND_GAS_MAX`] bounds the gas for a valid action.
 pub fn action_gas(body: &ActionBody, num_signatures: usize, effect: GasEffect) -> u64 {
     let num_declared_bytes = body
         .declaration
