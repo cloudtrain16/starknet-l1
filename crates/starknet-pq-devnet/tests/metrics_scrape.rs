@@ -75,7 +75,7 @@ fn relay_config() -> DevnetConfig {
         },
         relay_txs: true,
         producer_id: None,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -446,7 +446,7 @@ async fn scrape_a_producer_on_disk(
     let listen_addr = printed
         .listen_addr()
         .expect("`listening on` is printed before `metrics on`");
-    let miner = launch(&config.miner_of_network(1, vec![listen_addr]))
+    let miner = launch(&config.miner_of_network(vec![listen_addr]))
         .await
         .unwrap();
     let started = Instant::now();

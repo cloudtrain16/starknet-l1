@@ -50,7 +50,7 @@ fn config(params: ChainParams, peers: Vec<SocketAddr>, producer_id: Option<u64>)
         params,
         relay_txs: true,
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -152,7 +152,7 @@ async fn the_difficulty_follows_the_rule_and_every_node_of_the_network_agrees() 
     };
     let producer = launch(&producer_config).await.unwrap();
     // The miner checks every candidate's target under the same rule before it seals it.
-    let miner_config = |producer_addr| producer_config.miner_of_network(1, vec![producer_addr]);
+    let miner_config = |producer_addr| producer_config.miner_of_network(vec![producer_addr]);
     let miner = launch(&miner_config(producer.handle().local_addr().unwrap()))
         .await
         .unwrap();

@@ -25,7 +25,7 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         },
         relay_txs: true,
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -45,7 +45,7 @@ async fn a_peer_given_by_name_is_resolved_and_dialed() {
     let producer = launch(&config(Some(1), vec![])).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
     let port = producer_addr.port();
-    let miner = launch(&config(None, vec![]).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(None, vec![]).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     // `localhost` may resolve to an IPv6 address too, where nothing listens: the IPv4 one

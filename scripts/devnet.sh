@@ -117,7 +117,7 @@ done
 for ((i = 0; i < miner_count; i++)); do
     miner_args=(miner --listen "127.0.0.1:$((base_port + 80 + i))" --network "$network" \
         --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
-        --run-secs "$run_secs" --miner "$((i + 1))" --seed "$((2026 + i))")
+        --run-secs "$run_secs" --seed "$((2026 + i))")
     # Candidates are not relayed: a miner dials every producer.
     for ((j = 0; j < count; j++)); do
         miner_args+=(--peer "127.0.0.1:$((base_port + j))")

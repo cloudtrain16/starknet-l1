@@ -17,7 +17,6 @@ const TEST_DIFFICULTY: u64 = 100_000;
 /// Blocks on the chain before the checks. The chance that one producer's candidates were drawn
 /// for all of them is about `3 · 3^-12`.
 const TARGET_HEIGHT: Height = Height(12);
-const MINER: u64 = 7;
 const WAIT: Duration = Duration::from_secs(120);
 
 const PARAMS: ChainParams = ChainParams {
@@ -40,7 +39,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_millis(200),
         payment_interval: producer_id.is_none().then_some(Duration::from_millis(100)),
         split_accounts: false,
@@ -105,10 +104,9 @@ async fn producers_make_blocks_only_with_a_miner_which_seals_for_all_of_them_unp
         );
     }
 
-    let miner =
-        launch(&config(vec![], Some(1)).miner_of_network(MINER, vec![addr_0, addr_1, addr_2]))
-            .await
-            .unwrap();
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![addr_0, addr_1, addr_2]))
+        .await
+        .unwrap();
     let nodes = [&producer_0, &producer_1, &producer_2, &wallet, &miner];
     wait_for("every node on one tip at the target height", || {
         all_tips_agree_at(&nodes, TARGET_HEIGHT)

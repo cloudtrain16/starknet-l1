@@ -40,7 +40,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: producer_id.is_none().then_some(Duration::from_millis(50)),
         split_accounts: false,
@@ -59,7 +59,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
 async fn a_limited_wallet_leaves_the_other_funded_accounts_untouched() {
     let producer = launch(&config(vec![], Some(1))).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
-    let miner = launch(&config(vec![], Some(1)).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     let wallet = launch(&config(vec![producer_addr], None)).await.unwrap();

@@ -46,7 +46,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -90,7 +90,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
     // chain.
     let first_producer = launch(&config(vec![], Some(FIRST_PRODUCER))).await.unwrap();
     let first_addr = first_producer.handle().local_addr().unwrap();
-    let first_miner = launch(&config(vec![], None).miner_of_network(1, vec![first_addr]))
+    let first_miner = launch(&config(vec![], None).miner_of_network(vec![first_addr]))
         .await
         .unwrap();
     let follower = launch(&config(vec![first_addr], None)).await.unwrap();
@@ -145,7 +145,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         .await
         .unwrap();
     let second_addr = second_producer.handle().local_addr().unwrap();
-    let second_miner = launch(&config(vec![], None).miner_of_network(2, vec![second_addr]))
+    let second_miner = launch(&config(vec![], None).miner_of_network(vec![second_addr]))
         .await
         .unwrap();
     wait_for("the second producer's lead", || async {

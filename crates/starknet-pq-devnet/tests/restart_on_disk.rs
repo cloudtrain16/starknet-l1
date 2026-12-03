@@ -40,7 +40,7 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id: None,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -121,7 +121,7 @@ async fn a_restarted_producer_continues_from_its_stored_tip_and_state() {
     // First run: the producer's blocks, sealed by a miner, hold the wallet's payments.
     let producer = launch(&producer_config(&producer_dir)).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
-    let miner = launch(&config(vec![], None).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(vec![], None).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     let wallet = launch(&wallet_config(producer_addr, &wallet_dir))
@@ -186,7 +186,7 @@ async fn a_restarted_producer_continues_from_its_stored_tip_and_state() {
     // miner starts from genesis and syncs the chain from the producer before it seals.
     let producer = launch(&producer_config(&producer_dir)).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
-    let miner = launch(&config(vec![], None).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(vec![], None).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     let wallet = launch(&wallet_config(producer_addr, &wallet_dir))
@@ -334,10 +334,9 @@ async fn a_producer_restarted_while_another_mines_catches_up_and_mines_again() {
     let first_run = launch(&on_disk).await.unwrap();
     // One miner seals for both producers.
     let first_run_addr = first_run.handle().local_addr().unwrap();
-    let miner =
-        launch(&config(vec![], None).miner_of_network(1, vec![running_addr, first_run_addr]))
-            .await
-            .unwrap();
+    let miner = launch(&config(vec![], None).miner_of_network(vec![running_addr, first_run_addr]))
+        .await
+        .unwrap();
     wait_for("both producers mining payments", || async {
         let status = first_run.status().await.unwrap().producer;
         status.own_in_chain >= 2 && status.height >= Height(6) && confirmed(&wallet).await >= 3

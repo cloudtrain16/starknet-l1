@@ -72,7 +72,7 @@ fn config(
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval,
         split_accounts: false,
@@ -219,7 +219,7 @@ async fn a_late_node_syncs_the_chain_proven_on(proves_on: ProvesOn) {
     let producer = launch(&config(vec![], Some(1), None)).await.unwrap();
     let producer_addr = producer.handle().local_addr().unwrap();
     // A producer does no proof of work: the miner seals its blocks.
-    let miner = launch(&config(vec![], None, None).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(vec![], None, None).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     let prover = launch_with(

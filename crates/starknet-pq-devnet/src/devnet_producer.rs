@@ -63,8 +63,8 @@ pub struct DevnetConfig {
     /// The producer's number, which its reward address is made from; `None` to not produce
     /// blocks.
     pub producer_id: Option<u64>,
-    /// The miner's number: `Some` makes the process seal, and no seal carries it; `None` to not seal.
-    pub miner_id: Option<u64>,
+    /// Whether the process is a miner: it seals the block candidates its peers send it.
+    pub miner: bool,
     /// How often a miner draws the candidate it seals again while the tip stands.
     pub job_refresh: Duration,
     /// The time between two payments the process's wallet sends, from the accounts the genesis
@@ -95,17 +95,17 @@ pub struct DevnetConfig {
 }
 
 impl DevnetConfig {
-    /// The configuration of a miner of this configuration's network that dials `peers`: the
-    /// miner numbered `miner_id`, on a port the operating system picks, with its chain in
-    /// memory and nothing else of this process (no pool, producer, wallet or metrics).
-    pub fn miner_of_network(&self, miner_id: u64, peers: Vec<SocketAddr>) -> Self {
+    /// The configuration of a miner of this configuration's network that dials `peers`, on a
+    /// port the operating system picks, with its chain in memory and nothing else of this
+    /// process (no pool, producer, wallet or metrics).
+    pub fn miner_of_network(&self, peers: Vec<SocketAddr>) -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             peers,
             peer_names: Vec::new(),
             relay_txs: false,
             producer_id: None,
-            miner_id: Some(miner_id),
+            miner: true,
             payment_interval: None,
             split_accounts: false,
             data_dir: None,
@@ -229,8 +229,8 @@ pub async fn launch_with(
         config
             .params
             .node_config(accounts.genesis_accounts(), config.relay_txs, producer);
-    node_config.seals_candidates = config.miner_id.is_some();
-    let sealing = config.miner_id.map(|_| SealingConfig {
+    node_config.seals_candidates = config.miner;
+    let sealing = config.miner.then_some(SealingConfig {
         job_refresh: config.job_refresh,
         seed: config.seed,
     });
@@ -502,7 +502,7 @@ pub struct RunExtras {
 fn process_info(config: &DevnetConfig) -> ProcessInfo {
     let role = if config.payment_interval.is_some() {
         Role::Wallet
-    } else if config.miner_id.is_some() {
+    } else if config.miner {
         Role::Miner
     } else if config.producer_id.is_some() {
         Role::Producer

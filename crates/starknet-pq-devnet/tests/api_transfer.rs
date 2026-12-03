@@ -48,7 +48,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: true,
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: None,
         split_accounts: false,
@@ -378,7 +378,7 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
     );
 
     // --- A miner starts: the transfer is included, by the producer the API node relayed it to.
-    let miner = launch(&config(vec![], Some(1)).miner_of_network(1, vec![producer_addr]))
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![producer_addr]))
         .await
         .unwrap();
     let included = wait_for("the transfer to be included", || async {

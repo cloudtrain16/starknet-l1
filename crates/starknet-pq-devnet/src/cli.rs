@@ -27,7 +27,6 @@ pub const DEFAULT_SCHEME: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 pub const DEFAULT_SEED: u64 = 2026;
 pub const DEFAULT_STATUS_SECS: u64 = 5;
 pub const MAX_STATUS_SECS: u64 = 3_600;
-pub const DEFAULT_MINER_ID: u64 = 1;
 /// Half the default block interval: a miner changes candidate about once more per block than
 /// the candidates themselves make it.
 pub const DEFAULT_JOB_REFRESH_SECS: u64 = 5;
@@ -49,7 +48,7 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose]
-       spq-devnet miner [--listen ADDR] [--peer ADDR]... [--miner N] [--job-refresh-secs N]
+       spq-devnet miner [--listen ADDR] [--peer ADDR]... [--job-refresh-secs N]
                       [--seed N] [--data-dir DIR] [--block-interval-secs N] [--difficulty N]
                       [--fixed-difficulty] [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
@@ -79,7 +78,6 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
                         repeatable. A peer that is not up yet is dialed again until it is
   --producer N          (run) produce blocks, with the reward address made from N (1 or more);
                         without it the process only relays
-  --miner N             (miner) the miner's number, which no seal carries (1 or more, default 1)
   --job-refresh-secs N  (miner) seconds after which the candidate to seal is drawn again while
                         the candidates stand, 1 to 3600 (default 5)
   --txs-per-block N     (wallet) payments to send per block interval, 1 to 1024 (default 5),
@@ -233,7 +231,7 @@ pub fn default_config() -> DevnetConfig {
         },
         relay_txs: true,
         producer_id: None,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(DEFAULT_JOB_REFRESH_SECS),
         payment_interval: None,
         split_accounts: false,
@@ -280,7 +278,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         config.relay_txs = false;
     }
     if miner {
-        config.miner_id = Some(DEFAULT_MINER_ID);
+        config.miner = true;
     }
     let mut txs_per_block = DEFAULT_WALLET_TXS_PER_BLOCK;
     let mut flags = flags.iter();
@@ -306,7 +304,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--listen" => RunFlag::Listen,
             "--peer" => RunFlag::Peer,
             "--producer" if process == Process::Producer => RunFlag::Producer,
-            "--miner" if miner => RunFlag::Miner,
             "--job-refresh-secs" if miner => RunFlag::JobRefreshSecs,
             "--data-dir" => RunFlag::DataDir,
             "--difficulty" => RunFlag::Difficulty,
@@ -336,7 +333,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             RunFlag::Producer => {
                 config.producer_id = Some(parse_in_range(flag, value, 1, u64::MAX)?)
             }
-            RunFlag::Miner => config.miner_id = Some(parse_in_range(flag, value, 1, u64::MAX)?),
             RunFlag::JobRefreshSecs => {
                 config.job_refresh =
                     Duration::from_secs(parse_in_range(flag, value, 1, MAX_JOB_REFRESH_SECS)?);
@@ -430,7 +426,6 @@ enum RunFlag {
     Listen,
     Peer,
     Producer,
-    Miner,
     JobRefreshSecs,
     DataDir,
     Difficulty,

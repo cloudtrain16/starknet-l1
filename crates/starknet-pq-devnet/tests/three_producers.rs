@@ -41,7 +41,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         params: PARAMS,
         relay_txs: producer_id.is_some(),
         producer_id,
-        miner_id: None,
+        miner: false,
         job_refresh: Duration::from_secs(1),
         payment_interval: producer_id.is_none().then_some(Duration::from_millis(100)),
         // Each account's payments go to one of the wallet's two producers only.
@@ -110,7 +110,7 @@ async fn three_producers_converge_on_one_chain_and_one_state() {
     let addr_2 = producer_2.handle().local_addr().unwrap();
     let producers = [producer_0, producer_1, producer_2];
     // Candidates are not relayed: the miner is connected to every producer.
-    let miner = launch(&config(vec![], Some(1)).miner_of_network(1, vec![addr_0, addr_1, addr_2]))
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![addr_0, addr_1, addr_2]))
         .await
         .unwrap();
     // The wallet reaches the network through two of the producers; the third learns the

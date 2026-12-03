@@ -14,8 +14,9 @@
 #
 # Environment:
 #   ROLE              producer | miner | wallet | api | prover | prover-worker | sync
-#   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's or the
-#                     miner's number. A miner without it is miner 1
+#   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's number,
+#                     and a miner's seed is made from its ordinal. A miner without it is
+#                     miner-0
 #   PRODUCERS         number of producers in the network
 #   NETWORK, SCHEME   the network's id and signature scheme, the same in every process
 #   BLOCK_INTERVAL_SECS  the block interval the network holds (default 10), the same in every
@@ -118,12 +119,12 @@ miner)
     pod=${POD_NAME:-miner-0}
     ordinal=${pod##*-}
     if ! [[ "$ordinal" =~ ^[0-9]+$ ]]; then
-        echo "pod $pod does not end in a number: the miner's number is its ordinal + 1" >&2
+        echo "pod $pod does not end in a number: the miner's seed is made from its ordinal" >&2
         exit 1
     fi
     command=miner
     # Its own draws: two miners with one seed would seal the same candidates.
-    args+=(--miner "$((ordinal + 1))" --seed "$((2026 + ordinal))")
+    args+=(--seed "$((2026 + ordinal))")
     if [ -n "${JOB_REFRESH_SECS:-}" ]; then
         args+=(--job-refresh-secs "$JOB_REFRESH_SECS")
     fi

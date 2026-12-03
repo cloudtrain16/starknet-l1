@@ -141,7 +141,7 @@ fn an_api_pod_serves_the_api_relays_and_produces_nothing() {
     // Not a producer, a miner or the wallet: a node that follows the chain and relays the
     // transactions it is sent.
     assert_eq!(api.producer_id, None);
-    assert_eq!(api.miner_id, None);
+    assert!(!api.miner);
     assert!(api.relay_txs && api.payment_interval.is_none());
     assert_eq!(
         api.peer_names,
@@ -173,9 +173,9 @@ fn an_api_pod_serves_the_api_relays_and_produces_nothing() {
 }
 
 #[test]
-fn a_miner_pod_seals_under_its_own_number_and_dials_every_producer() {
+fn a_miner_pod_has_its_own_seed_and_dials_every_producer() {
     let miner = parsed(&[("ROLE", "miner"), ("POD_NAME", "miner-0")]);
-    assert_eq!(miner.miner_id, Some(1));
+    assert!(miner.miner);
     assert_eq!(miner.producer_id, None);
     assert!(!miner.relay_txs && miner.payment_interval.is_none());
     // The binary's default.
@@ -202,13 +202,15 @@ fn a_miner_pod_seals_under_its_own_number_and_dials_every_producer() {
         ("POD_NAME", "miner-2"),
         ("JOB_REFRESH_SECS", "30"),
     ]);
-    assert_eq!(third.miner_id, Some(3));
+    assert!(third.miner);
     assert_eq!(third.seed, 2028);
     assert_eq!(third.job_refresh, Duration::from_secs(30));
     assert_eq!(third.peer_names, miner.peer_names);
 
-    // Outside a StatefulSet there is one miner.
-    assert_eq!(parsed(&[("ROLE", "miner")]).miner_id, Some(1));
+    // Outside a StatefulSet there is one miner, with the seed of miner-0.
+    let unnamed = parsed(&[("ROLE", "miner")]);
+    assert!(unnamed.miner);
+    assert_eq!(unnamed.seed, 2026);
     let unnumbered = entrypoint(&[("ROLE", "miner"), ("POD_NAME", "miner")]);
     assert!(unnumbered.unwrap_err().contains("does not end in a number"));
 }
@@ -419,7 +421,7 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     miner_env.extend(entries.iter().copied());
     let miner = parsed(&miner_env);
     assert_eq!(miner.params, wallet.params);
-    assert_eq!(miner.miner_id, Some(1));
+    assert!(miner.miner);
     assert_eq!(miner.peer_names.len(), 3);
     // So does the API pod, which serves the API where the file says.
     let mut api_env = vec![("ROLE", "api")];
