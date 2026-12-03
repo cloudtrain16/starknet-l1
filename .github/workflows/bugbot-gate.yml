@@ -1,67 +1,66 @@
 name: Bugbot Gate
 
-# Neither Cursor Bugbot's nor Starky's own check fails, so on their own they cannot block a merge.
-# This job fails while any review thread is unresolved, not outdated, and either a Medium+ cursor[bot]
-# finding or any Starky finding (starky-lib-bot[bot], or starky-bot[bot] before the move to
-# starkware-libs; Starky has no severity levels). Passes trivially when
-# neither bot has posted (including when an app is not installed). The workflow and job keep the
-# Bugbot name because `bugbot-gate` is a required check in the main ruleset.
-#
-# Resolving a thread emits pull_request_review_thread, which cannot trigger a workflow, so a
-# failed gate stays failed until it is rerun (command in AGENTS.md) or a new push or review comment.
-#
-# On merge_group it re-checks the queued PR(s), closing the window where a finding lands after a
-# PR's green run but before the queue merges it. If no PR number can be parsed from the queue ref
-# it passes with a warning rather than freezing every merge (the pull_request path already gated).
+# Keep the job name required by the main ruleset. Both reviews and their findings gate merges.
 on:
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, ready_for_review]
   pull_request_review_comment:
     types: [created, edited, deleted]
   merge_group:
 
+# A newer run on the same PR reads the current head and threads, so an older one would only keep
+# polling. The key has the event because merge-gatekeeper treats a cancelled run as superseded only
+# by a newer run of the same workflow and event; a review comment cancelling the push's run would
+# fail it. Queue builds each keep their own run.
+concurrency:
+  group: bugbot-gate-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
+  checks: read
   contents: read
   pull-requests: read
 
 jobs:
   bugbot-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/scripts/bugbot-gate-check.sh
-          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts
 
-      - name: Check for unresolved blocking Bugbot/Starky findings (pull_request)
-        if: github.event_name != 'merge_group'
+      - name: Require completed reviews and check unresolved findings
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.event.repository.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: bash .github/scripts/bugbot-gate-check.sh
-
-      - name: Re-check queued PR(s) for unresolved blocking Bugbot/Starky findings (merge_group)
-        if: github.event_name == 'merge_group'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.event.repository.name }}
-          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
         run: |
           set -euo pipefail
-          # head_ref looks like gh-readonly-queue/<base>/pr-<N>-<sha>; a batch may hold several.
-          mapfile -t pr_numbers < <(echo "$HEAD_REF" | grep -oE 'pr-[0-9]+' | grep -oE '[0-9]+' | sort -u)
-          if [ "${#pr_numbers[@]}" -eq 0 ]; then
-            echo "::warning::Could not parse any pr-<N> from merge_group head_ref '$HEAD_REF'; skipping re-check (fail-open)."
-            exit 0
-          fi
-          rc=0
-          for pr in "${pr_numbers[@]}"; do
-            echo "Re-checking PR #$pr from merge group..."
-            if ! PR_NUMBER="$pr" bash .github/scripts/bugbot-gate-check.sh; then
-              rc=1
+          if [[ $GITHUB_EVENT_NAME == merge_group ]]; then
+            # GitHub gives each queued entry a build. The suffix is the queue base, not the PR head.
+            if [[ ! $QUEUE_REF =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+              echo "::error::Unrecognized merge queue ref: $QUEUE_REF"
+              exit 1
             fi
-          done
-          exit "$rc"
+            export PR_NUMBER=${BASH_REMATCH[1]}
+            # Retried like the wait's polls: one failed request should not drop the queue entry.
+            for attempt in 1 2 3 4 5; do
+              if HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha') &&
+                [[ $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]; then
+                break
+              fi
+              if ((attempt == 5)); then
+                echo "::error::Reading the head of PR #$PR_NUMBER failed $attempt times in a row."
+                exit 1
+              fi
+              echo "::warning::Reading the head of PR #$PR_NUMBER failed ($attempt of 5); retrying."
+              sleep 30
+            done
+            export HEAD_SHA
+          fi
+          bash .github/scripts/wait-for-bot-reviews.sh
+          bash .github/scripts/bugbot-gate-check.sh

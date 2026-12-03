@@ -23,6 +23,5 @@ jobs:
           # semgrep can exceed the 600s default; stay under the ~60-min merge-queue timeout.
           timeout: 2100
           interval: 10
-          # Starky's check run reports how its review ended and must not block: a review takes
-          # up to about 22 minutes. Its findings still block through bugbot-gate.
+          # bugbot-gate verifies Starky reviewed the PR head and checks its findings.
           ignored: Starky
