@@ -1,0 +1,76 @@
+# Gives the API (api.yaml) an HTTPS address outside the cluster, on GKE: an Ingress of the
+# `gce` class, which makes an external Application Load Balancer. Not part of the
+# kustomization, because it is GKE's and because it needs a host name of yours:
+#
+#   kubectl apply -n <namespace> -f api-ingress.yaml
+#
+# Before applying, set the host (twice below) to a name whose DNS record you can point at the
+# load balancer's address, and decide where the certificate comes from: the Ingress reads it
+# from the Secret `spq-api-tls`, which cert-manager fills if the cluster runs it and the
+# Ingress carries its annotation (see below), or which you create.
+#
+# The API is not authenticated and anyone who reaches it can read every account and send
+# transactions. To limit who does, attach a Cloud Armor policy in the BackendConfig.
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: api
+spec:
+  # The load balancer sends requests only to pods whose node has synced (GET /health, 200).
+  healthCheck:
+    type: HTTP
+    requestPath: /health
+    port: 9545
+    checkIntervalSec: 10
+    timeoutSec: 5
+  # securityPolicy:
+  #   name: <a Cloud Armor policy of the project>
+---
+# A Service of its own for the load balancer, so that api.yaml stays free of GKE's annotations.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-ingress
+  annotations:
+    # Container-native load balancing: the load balancer sends to the pods directly.
+    cloud.google.com/neg: '{"ingress": true}'
+    cloud.google.com/backend-config: '{"default": "api"}'
+spec:
+  selector:
+    app: spq-api
+  ports:
+    - name: api
+      port: 9545
+      targetPort: api
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  annotations:
+    kubernetes.io/ingress.class: gce
+    # HTTPS only: without this the load balancer also answers on port 80.
+    kubernetes.io/ingress.allow-http: "false"
+    # With cert-manager and an issuer in the cluster, one of the two below. The issuer must
+    # prove the name over DNS (ACME DNS-01). An HTTP-01 issuer does not work with this file:
+    # its challenge arrives on port 80 at the first issuance and again at every renewal, and
+    # with HTTP off the load balancer has no port 80. Turning HTTP on for it would also serve
+    # the API in plaintext.
+    # cert-manager.io/cluster-issuer: <issuer>
+    # kubernetes.io/tls-acme: "true"
+spec:
+  tls:
+    - hosts:
+        - spq-api.example.com
+      secretName: spq-api-tls
+  rules:
+    - host: spq-api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-ingress
+                port:
+                  name: api

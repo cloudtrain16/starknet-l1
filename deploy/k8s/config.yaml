@@ -5,7 +5,7 @@
 # before the difficulty was adjusted cannot continue under this file: start over. A change to
 # BLOCK_INTERVAL_SECS, DIFFICULTY, SCHEME, NETWORK or FUNDED_ACCOUNTS makes another chain: the
 # volumes of the old one refuse it (README, "Start over"). TXS_PER_BLOCK and SPLIT_ACCOUNTS
-# need only a restart of the wallet.
+# need only a restart of the wallet, and so does WALLET_ACCOUNTS.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -44,6 +44,14 @@ data:
   # about 0.4 seconds each, which 141 a minute nearly fills.
   TXS_PER_BLOCK: "141"
   SPLIT_ACCOUNTS: "true"
+  # Wallet only: it pays between the first WALLET_ACCOUNTS funded accounts and never touches
+  # the others, which are left to people who sign for them through the API (api.yaml): a
+  # nonce the wallet also spent would refuse their transactions. 500 of the 512 leave twelve,
+  # and cover 3.5 intervals of 141 payments. Unset, the wallet pays between all of them.
+  WALLET_ACCOUNTS: "500"
+  # API node only (api.yaml): the port of the JSON-RPC API; keep equal to its `api`
+  # container port and to the Services' target port.
+  API_PORT: "9545"
   # Prover only (deploy/k8s/prover): where a range closes, N, K and D of design section 8.7. A
   # block here holds more payments than RANGE_TXS, so a range is usually one block, whose proof
   # of 173 KB stands for 141 signatures of 7.9 KB; RANGE_BLOCKS closes a range of empty blocks

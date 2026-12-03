@@ -1,0 +1,127 @@
+# The API node: one pod that follows the chain without producing blocks and serves the JSON-RPC
+# API for wallets and explorers (POST /v0, docs/DEVNET.md). It answers reads from its own
+# chain and state, and relays the transactions it is sent to the producers. More replicas are
+# more API nodes behind the one Service; each has its own volume.
+#
+# The API is not authenticated, and any web page may call it. The Service here is reachable
+# inside the cluster only; api-ingress.yaml gives it an address outside.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: spq-api
+  ports:
+    - name: api
+      port: 9545
+      targetPort: api
+---
+# The headless Service a StatefulSet needs for its pods' names.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-nodes
+spec:
+  clusterIP: None
+  selector:
+    app: spq-api
+  ports:
+    - name: p2p
+      port: 9000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: api
+spec:
+  serviceName: api-nodes
+  replicas: 1
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: spq-api
+  template:
+    metadata:
+      labels:
+        app: spq-api
+      # For a Prometheus that finds its targets by annotation. Google Managed Prometheus
+      # does not read these: it takes pod-monitoring.yaml.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      # The volumes are pd-balanced Persistent Disks, from the default storage class
+      # (standard-rwo), which N4 machines cannot attach; GKE clusters may have N4 node pools.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/machine-family
+                    operator: NotIn
+                    values: [n4]
+      containers:
+        - name: api
+          image: spq-devnet
+          env:
+            - name: ROLE
+              value: api
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+            # Keep equal to API_PORT in config.yaml.
+            - name: api
+              containerPort: 9545
+            # Keep equal to METRICS_PORT in config.yaml.
+            - name: metrics
+              containerPort: 9464
+          resources:
+            # It verifies every block it follows, as a producer does, and the signature of
+            # every transaction it is sent, two at a time. Not measured yet.
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          # The ports open once the node is up: it derives the funded accounts' keys and reads
+          # its chain back from its volume first, which takes minutes on a long chain (see
+          # wallet.yaml). After 15 minutes the kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 30
+          # GET /health answers 200 only once the node has synced and its tip is the best
+          # block it stores. Until then the pod is not ready, so the Service sends it nothing
+          # and a wallet does not read a stale balance.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: api
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi

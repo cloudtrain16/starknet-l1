@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner or the
-# wallet (`spq-devnet`, in the devnet image), or the prover, one of its proving workers or a
-# node that syncs with its proofs (`spq-prover`, in the prover image, prover/Dockerfile).
+# Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner, the
+# wallet or a node that serves the API (`spq-devnet`, in the devnet image), or the prover, one
+# of its proving workers or a node that syncs with its proofs (`spq-prover`, in the prover
+# image, prover/Dockerfile).
 #
 # Producers are the pods of one StatefulSet, so producer <i> is reachable by the others at
 # <PRODUCER_PREFIX>-<i>.<PEER_DOMAIN>:<PORT>, whatever its address is after a restart. Producer
-# <i> dials the producers before it; a miner, the wallet and the prover dial all of them. A
-# syncing node dials the prover only, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PORT>, so that every
-# block it fetches comes after the prover's proofs (design section 8.4). A proving worker has
-# no node: it dials the prover's port for workers, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:
-# <PROVER_WORKERS_PORT>, and takes nothing else but the proof format.
+# <i> dials the producers before it; a miner, the wallet, an API node and the prover dial all
+# of them. A syncing node dials the prover only, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PORT>, so
+# that every block it fetches comes after the prover's proofs (design section 8.4). A proving
+# worker has no node: it dials the prover's port for workers, <PROVER_PREFIX>-0.
+# <PROVER_DOMAIN>:<PROVER_WORKERS_PORT>, and takes nothing else but the proof format.
 #
 # Environment:
-#   ROLE              producer | miner | wallet | prover | prover-worker | sync
+#   ROLE              producer | miner | wallet | api | prover | prover-worker | sync
 #   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's or the
 #                     miner's number. A miner without it is miner 1
 #   PRODUCERS         number of producers in the network
@@ -34,6 +35,10 @@
 #                     (default: the binary's)
 #   TXS_PER_BLOCK     (wallet) payments per block interval (default 5)
 #   SPLIT_ACCOUNTS    (wallet) true: each account's payments go to one producer (default true)
+#   WALLET_ACCOUNTS   (wallet) pay only between the first WALLET_ACCOUNTS funded accounts and
+#                     leave the others to people (default: all of them)
+#   API_PORT          (api) the port that serves the JSON-RPC API, POST /v0, and GET /health
+#                     (default 9545)
 #   RANGE_TXS, RANGE_BLOCKS, PROOF_DEPTH
 #                     (prover) where a range closes: N, K and D of design section 8.7 (default:
 #                     the binary's, 96, 360 and 6)
@@ -54,7 +59,7 @@
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
 set -euo pipefail
 
-role=${ROLE:?ROLE must be producer, miner, wallet, prover, prover-worker or sync}
+role=${ROLE:?ROLE must be producer, miner, wallet, api, prover, prover-worker or sync}
 producers=${PRODUCERS:?PRODUCERS must be the number of producers}
 network=${NETWORK:?NETWORK must be the network id}
 scheme=${SCHEME:?SCHEME must be the signature scheme}
@@ -139,6 +144,18 @@ wallet)
     if [ "${SPLIT_ACCOUNTS:-true}" = true ]; then
         args+=(--split-accounts)
     fi
+    if [ -n "${WALLET_ACCOUNTS:-}" ]; then
+        args+=(--wallet-accounts "$WALLET_ACCOUNTS")
+    fi
+    for ((i = 0; i < producers; i++)); do
+        peer "$i"
+    done
+    ;;
+api)
+    # A node that produces nothing: it follows the chain, answers the API from it and relays
+    # the transactions it is sent to the producers.
+    command=run
+    args+=(--api-listen "0.0.0.0:${API_PORT:-9545}")
     for ((i = 0; i < producers; i++)); do
         peer "$i"
     done
@@ -187,7 +204,7 @@ sync)
     args+=(--peer "${PROVER_PREFIX:-prover}-0.${PROVER_DOMAIN:-provers}:$port")
     ;;
 *)
-    echo "ROLE must be producer, miner, wallet, prover, prover-worker or sync, got $role" >&2
+    echo "ROLE must be producer, miner, wallet, api, prover, prover-worker or sync, got $role" >&2
     exit 1
     ;;
 esac

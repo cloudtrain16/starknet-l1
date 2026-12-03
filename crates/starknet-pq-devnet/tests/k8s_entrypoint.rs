@@ -1,12 +1,12 @@
 //! The pod entrypoint (`deploy/k8s/entrypoint.sh`) builds command lines the binary accepts:
 //! producer <i> produces as number i + 1 and dials the producers before it by name, and a
-//! miner and the wallet dial all of them.
+//! miner, the wallet and an API node dial all of them.
 
 use std::path::PathBuf;
 use std::process::Command as Process;
 use std::time::Duration;
 
-use starknet_pq_devnet::cli::{Command, parse_args};
+use starknet_pq_devnet::cli::{CliError, Command, parse_args};
 use starknet_pq_devnet::devnet_producer::DevnetConfig;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
@@ -97,6 +97,82 @@ fn the_wallet_pod_dials_every_producer_and_splits_its_accounts() {
 }
 
 #[test]
+fn the_wallet_pod_leaves_the_accounts_above_its_own_to_people() {
+    // Unset, it pays between all the funded accounts.
+    assert_eq!(parsed(&[("ROLE", "wallet")]).wallet_accounts, None);
+    let wallet = parsed(&[
+        ("ROLE", "wallet"),
+        ("FUNDED_ACCOUNTS", "512"),
+        ("WALLET_ACCOUNTS", "500"),
+    ]);
+    assert_eq!(wallet.wallet_accounts, Some(500));
+    assert_eq!(wallet.params.num_funded_accounts, 512);
+    // More than the genesis state funds: the binary refuses the command line, so the pod
+    // does not start.
+    let words = entrypoint(&[
+        ("ROLE", "wallet"),
+        ("FUNDED_ACCOUNTS", "256"),
+        ("WALLET_ACCOUNTS", "500"),
+    ])
+    .unwrap();
+    assert_eq!(
+        parse_args(words.iter().map(Into::into)),
+        Err(CliError::WalletAccountsAboveFunded {
+            wallet_accounts: 500,
+            funded_accounts: 256,
+        })
+    );
+    // No other pod reads it.
+    for role in [
+        &[("ROLE", "api")][..],
+        &[("ROLE", "producer"), ("POD_NAME", "producer-0")],
+        &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
+    ] {
+        let mut env = role.to_vec();
+        env.push(("WALLET_ACCOUNTS", "500"));
+        assert_eq!(parsed(&env).wallet_accounts, None);
+    }
+}
+
+#[test]
+fn an_api_pod_serves_the_api_relays_and_produces_nothing() {
+    let api = parsed(&[("ROLE", "api")]);
+    assert_eq!(api.api_listen, Some("0.0.0.0:9545".parse().unwrap()));
+    // Not a producer, a miner or the wallet: a node that follows the chain and relays the
+    // transactions it is sent.
+    assert_eq!(api.producer_id, None);
+    assert_eq!(api.miner_id, None);
+    assert!(api.relay_txs && api.payment_interval.is_none());
+    assert_eq!(
+        api.peer_names,
+        vec![
+            "producer-0.producers:9000",
+            "producer-1.producers:9000",
+            "producer-2.producers:9000"
+        ]
+    );
+    assert_eq!(api.listen, "0.0.0.0:9000".parse().unwrap());
+    assert_eq!(api.data_dir, Some("/data".into()));
+    assert_eq!(api.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
+    // The same network as the producers it follows.
+    let producer = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-0")]);
+    assert_eq!(api.params, producer.params);
+
+    let moved = parsed(&[("ROLE", "api"), ("API_PORT", "8080")]);
+    assert_eq!(moved.api_listen, Some("0.0.0.0:8080".parse().unwrap()));
+    // No other pod serves the API, whatever the shared configuration says.
+    for role in [
+        &[("ROLE", "wallet")][..],
+        &[("ROLE", "producer"), ("POD_NAME", "producer-0")],
+        &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
+    ] {
+        let mut env = role.to_vec();
+        env.push(("API_PORT", "9545"));
+        assert_eq!(parsed(&env).api_listen, None);
+    }
+}
+
+#[test]
 fn a_miner_pod_seals_under_its_own_number_and_dials_every_producer() {
     let miner = parsed(&[("ROLE", "miner"), ("POD_NAME", "miner-0")]);
     assert_eq!(miner.miner_id, Some(1));
@@ -147,6 +223,7 @@ fn every_pod_serves_metrics_unless_the_port_is_zero() {
         &[("ROLE", "wallet")][..],
         &[("ROLE", "producer"), ("POD_NAME", "producer-1")],
         &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
+        &[("ROLE", "api")],
     ] {
         let mut env = role.to_vec();
         env.push(("METRICS_PORT", "0"));
@@ -165,12 +242,36 @@ fn the_manifests_agree_on_the_metrics_port() {
         std::fs::read_to_string(path).unwrap()
     };
     assert!(manifest("config.yaml").contains("\n  METRICS_PORT: \"9464\"\n"));
-    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml"] {
+    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml", "api.yaml"] {
         let pods = manifest(pods);
         assert!(pods.contains("            - name: metrics\n              containerPort: 9464\n"));
         assert!(pods.contains("        prometheus.io/port: \"9464\"\n"));
     }
     assert!(manifest("pod-monitoring.yaml").contains("    - port: metrics\n"));
+}
+
+/// The API port is named in the shared configuration, which the entrypoint reads, and in the
+/// manifests, which do not read it: the container port, and the load balancer's health check.
+/// Each Service sends to the container port by its name.
+#[test]
+fn the_manifests_agree_on_the_api_port() {
+    let manifest = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/k8s")
+            .join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert!(manifest("config.yaml").contains("\n  API_PORT: \"9545\"\n"));
+    let api = manifest("api.yaml");
+    assert!(api.contains("            - name: api\n              containerPort: 9545\n"));
+    assert!(api.contains("      port: 9545\n      targetPort: api\n"));
+    assert!(api.contains("              path: /health\n              port: api\n"));
+    let ingress = manifest("api-ingress.yaml");
+    assert!(ingress.contains("    requestPath: /health\n    port: 9545\n"));
+    assert!(ingress.contains("      port: 9545\n      targetPort: api\n"));
+    // Both Services select the API pods.
+    assert!(api.contains("  selector:\n    app: spq-api\n"));
+    assert!(ingress.contains("  selector:\n    app: spq-api\n"));
 }
 
 /// A manifest that is not in the kustomization is not deployed, and a pod whose label is not
@@ -188,6 +289,7 @@ fn every_kind_of_pod_is_deployed_and_scraped() {
         ("producers.yaml", "producer", "spq-producer"),
         ("miner.yaml", "miner", "spq-miner"),
         ("wallet.yaml", "wallet", "spq-wallet"),
+        ("api.yaml", "api", "spq-api"),
     ] {
         assert!(kustomization.contains(&format!("\n  - {pods}\n")), "{pods}");
         let pods = manifest(pods);
@@ -197,7 +299,7 @@ fn every_kind_of_pod_is_deployed_and_scraped() {
         assert!(pods.contains(&format!("        app: {app}\n")));
     }
     assert!(manifest("pod-monitoring.yaml").contains(
-        "        values: [spq-producer, spq-miner, spq-wallet, spq-prover, spq-syncer]\n"
+        "        values: [spq-producer, spq-miner, spq-wallet, spq-api, spq-prover, spq-syncer]\n"
     ));
 }
 
@@ -280,6 +382,8 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
             "METRICS_PORT",
             "TXS_PER_BLOCK",
             "SPLIT_ACCOUNTS",
+            "WALLET_ACCOUNTS",
+            "API_PORT",
             "RANGE_TXS",
             "RANGE_BLOCKS",
             "PROOF_DEPTH",
@@ -300,6 +404,9 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     // 141 payments per block of a minute, each announced to one producer of the three.
     assert_eq!(wallet.payment_interval, Some(Duration::from_millis(425)));
     assert!(wallet.split_accounts);
+    // The last twelve accounts are left to people.
+    assert_eq!(wallet.wallet_accounts, Some(500));
+    assert_eq!(wallet.api_listen, None);
     assert_eq!(wallet.peer_names.len(), 3);
     assert_eq!(wallet.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
     // The miner pod takes the same file: the wallet's entries do not disturb it.
@@ -309,6 +416,13 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     assert_eq!(miner.params, wallet.params);
     assert_eq!(miner.miner_id, Some(1));
     assert_eq!(miner.peer_names.len(), 3);
+    // So does the API pod, which serves the API where the file says.
+    let mut api_env = vec![("ROLE", "api")];
+    api_env.extend(entries.iter().copied());
+    let api = parsed(&api_env);
+    assert_eq!(api.params, wallet.params);
+    assert_eq!(api.api_listen, Some("0.0.0.0:9545".parse().unwrap()));
+    assert_eq!(api.wallet_accounts, None);
 }
 
 #[test]
