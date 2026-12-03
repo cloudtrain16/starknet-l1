@@ -15,7 +15,7 @@ use ledger_core::{BoundedBytes, BoundedVec};
 use crate::hash::{Address, BlockHash};
 use crate::seal::{
     BITCOIN_HEADER_BYTES, MAX_COINBASE_TX_BYTES, MERGED_MINING_MAGIC, MERKLE_ROOT_OFFSET, Seal,
-    Sha256dHash,
+    Sha256dHash, find_magic,
 };
 use crate::units::Target;
 
@@ -80,10 +80,10 @@ impl BitcoinJob {
         let mut aux_root_reversed = Seal::commitment(block_hash, &miner_address).0;
         aux_root_reversed.reverse();
         let extra_nonce_bytes = extra_nonce.to_le_bytes();
-        if contains_magic(&aux_root_reversed) {
+        if find_magic(&aux_root_reversed).is_some() {
             return Err(BitcoinJobError::MagicInCommitment);
         }
-        if contains_magic(&extra_nonce_bytes) {
+        if find_magic(&extra_nonce_bytes).is_some() {
             return Err(BitcoinJobError::MagicInExtraNonce);
         }
 
@@ -140,11 +140,9 @@ impl BitcoinJob {
     /// Tries `max_nonces` nonces from `first_nonce` on (wrapping) and stops at the first whose
     /// header hash meets `target`.
     pub fn grind(&self, target: Target, first_nonce: u32, max_nonces: u32) -> GrindResult {
-        let mut bitcoin_header = self.bitcoin_header;
         for offset in 0..max_nonces {
             let nonce = first_nonce.wrapping_add(offset);
-            bitcoin_header[NONCE_OFFSET..].copy_from_slice(&nonce.to_le_bytes());
-            if target.is_met_by(&Seal::pow_digest_of(&bitcoin_header)) {
+            if target.is_met_by(&Seal::pow_digest_of(&self.header_with_nonce(nonce))) {
                 return GrindResult {
                     seal: Some(self.seal(nonce)),
                     num_hashes: u64::from(offset) + 1,
@@ -162,12 +160,6 @@ impl BitcoinJob {
         bitcoin_header[NONCE_OFFSET..].copy_from_slice(&nonce.to_le_bytes());
         bitcoin_header
     }
-}
-
-fn contains_magic(bytes: &[u8]) -> bool {
-    bytes
-        .windows(MERGED_MINING_MAGIC.len())
-        .any(|window| window == MERGED_MINING_MAGIC)
 }
 
 #[cfg(test)]

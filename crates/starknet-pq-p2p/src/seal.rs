@@ -48,10 +48,6 @@ pub(crate) const MERKLE_ROOT_OFFSET: usize = 4 + 32;
 /// A Merkle node is two hashes. A transaction of this size could be passed off as one.
 const MERKLE_NODE_BYTES: usize = 64;
 
-/// Bytes after the magic in the coinbase input script: the aux root, the tree size, the slot
-/// nonce.
-const COMMITMENT_BYTES: usize = 32 + 4 + 4;
-
 /// A SHA-256d hash in the byte order SHA-256 outputs it, which is the order Bitcoin hashes and
 /// stores it in. Block explorers print the reverse.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -240,15 +236,12 @@ impl Seal {
             return Err(SealError::CoinbaseNotInHeader);
         }
 
-        let magic_offset = find(input_script, &MERGED_MINING_MAGIC).ok_or(SealError::NoMagic)?;
-        let after_magic_start = &input_script[magic_offset + 1..];
-        if find(after_magic_start, &MERGED_MINING_MAGIC).is_some() {
+        let magic_offset = find_magic(input_script).ok_or(SealError::NoMagic)?;
+        if find_magic(&input_script[magic_offset + 1..]).is_some() {
             return Err(SealError::RepeatedMagic);
         }
+        // After the magic: the aux root, the tree size, the slot nonce.
         let mut commitment = Reader::new(&input_script[magic_offset + MERGED_MINING_MAGIC.len()..]);
-        if commitment.remaining_len() < COMMITMENT_BYTES {
-            return Err(SealError::CommitmentTruncated);
-        }
         let truncated = |_: DecodeError| SealError::CommitmentTruncated;
         let aux_root_reversed: [u8; 32] = commitment.take_array().map_err(truncated)?;
         let tree_size = commitment.read_u32().map_err(truncated)?;
@@ -387,11 +380,11 @@ fn read_compact_size(reader: &mut Reader<'_>) -> Result<u64, CoinbaseError> {
     Ok(value)
 }
 
-/// The offset of the first occurrence of `needle` in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+/// The offset of the first [`MERGED_MINING_MAGIC`] in `bytes`.
+pub(crate) fn find_magic(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(MERGED_MINING_MAGIC.len())
+        .position(|window| window == MERGED_MINING_MAGIC)
 }
 
 #[cfg(test)]

@@ -307,12 +307,24 @@ fn a_script_with_the_magic_twice_is_refused() {
 #[test]
 fn a_commitment_cut_short_is_refused() {
     let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
-    let mut input_script = commitment_script(&leaf, 1, 0);
-    input_script.pop();
+    let input_script = commitment_script(&leaf, 1, 0);
     assert_eq!(
         check(&seal_from_parts(&input_script, vec![], vec![])),
-        Err(SealError::CommitmentTruncated)
+        Ok(())
     );
+    // Every cut after the magic: in the aux root, the tree size or the slot nonce.
+    let after_magic = 4 + MERGED_MINING_MAGIC.len();
+    for script_len in after_magic..input_script.len() {
+        assert_eq!(
+            check(&seal_from_parts(
+                &input_script[..script_len],
+                vec![],
+                vec![]
+            )),
+            Err(SealError::CommitmentTruncated),
+            "script of {script_len} bytes"
+        );
+    }
 }
 
 #[test]

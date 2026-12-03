@@ -2,22 +2,13 @@
 //! candidate's header, one extra nonce after the other, each ground through its 2^32 header
 //! nonces. The search is memoryless, so one abandoned for another candidate loses nothing.
 
+pub use starknet_pq_p2p::bitcoin_job::GrindResult;
 use starknet_pq_p2p::bitcoin_job::{BitcoinJob, BitcoinJobError};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::Address;
-use starknet_pq_p2p::seal::Seal;
 
 /// Nonces of one Bitcoin header: the nonce is 32 bits.
 const NONCES_PER_JOB: u64 = 1 << 32;
-
-/// What one call to [`SealSearch::grind`] did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GrindResult {
-    /// The first seal tried that meets the header's target, if any did.
-    pub seal: Option<Seal>,
-    /// Hashes computed: up to and including the hit, or all that were tried.
-    pub num_hashes: u64,
-}
 
 /// The search for a seal of one header by one miner.
 #[derive(Clone, Debug)]
@@ -50,7 +41,8 @@ impl SealSearch {
         &self.header
     }
 
-    /// Whether no seal by this miner exists for this header: about one header in 2^27.
+    /// Whether no seal by this miner exists for this header
+    /// ([`BitcoinJobError::MagicInCommitment`]).
     pub const fn is_hopeless(&self) -> bool {
         self.job.is_none()
     }
@@ -64,9 +56,11 @@ impl SealSearch {
                 num_hashes: 0,
             };
         };
+        // The chunk is cut at the end of the job. A whole job left, 2^32 nonces, is more than
+        // any `max_nonces`.
         let nonces_left_in_job = NONCES_PER_JOB - self.nonces_tried_in_job;
-        let num_nonces =
-            u32::try_from(nonces_left_in_job.min(u64::from(max_nonces))).unwrap_or(max_nonces);
+        let num_nonces = u32::try_from(nonces_left_in_job)
+            .map_or(max_nonces, |nonces_left| nonces_left.min(max_nonces));
         let first_nonce = u32::try_from(self.nonces_tried_in_job)
             .expect("fewer than 2^32 nonces of the job were tried");
         let result = job.grind(self.header.difficulty_target, first_nonce, num_nonces);
@@ -79,10 +73,7 @@ impl SealSearch {
             );
             self.nonces_tried_in_job = 0;
         }
-        GrindResult {
-            seal: result.seal,
-            num_hashes: result.num_hashes,
-        }
+        result
     }
 }
 
