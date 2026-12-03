@@ -1,10 +1,6 @@
-//! Which block candidate a miner seals, without I/O or a clock.
-//!
-//! The miner earns nothing from the protocol, so every candidate on the tip is the same to it:
-//! it draws one uniformly at random, and draws again whenever the candidates change and at every
-//! job refresh, so that over time each producer's blocks are sealed as often as any other's.
-//! After it found a seal it waits: the block is on its way, and sealing a second candidate on
-//! the same tip would only make a fork.
+//! The sealer draws uniformly from eligible candidates whenever the candidate list changes
+//! or the job refreshes. Finding a seal ends the current job. Later draws skip that block
+//! hash while it remains in the candidate list.
 
 use std::collections::HashSet;
 

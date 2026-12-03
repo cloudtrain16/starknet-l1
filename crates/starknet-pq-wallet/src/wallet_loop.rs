@@ -70,10 +70,7 @@ pub type SharedWallet = Arc<Mutex<Wallet>>;
 
 /// The figures of `wallet` now.
 pub fn stats(wallet: &SharedWallet) -> WalletStats {
-    wallet
-        .lock()
-        .expect("the wallet lock is never poisoned")
-        .stats()
+    lock(wallet).stats()
 }
 
 /// How long the transactions of `wallet` took so far.
@@ -87,15 +84,12 @@ fn now_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Runs `wallet` against the node behind `handle` until the node stops: every `interval`, it
-/// reads the accounts from the node's state, announces again the transactions that are due,
-/// and sends one payment from the next account that has no transaction waiting.
+/// Every `interval`, check the chain tip and refresh account records if it changed.
+/// With peers connected, reannounce transactions that are due and send at most one
+/// new payment from the next idle account. `routing` selects the recipients of each announcement.
 ///
-/// `routing` says which peers a transaction is announced to.
-///
-/// With no peer there is nobody to send to, so it sends nothing new; when the number of peers
-/// grows, it announces every pending transaction again, since the new peer has not heard of
-/// them.
+/// An increase in peer count makes all pending transactions due for reannouncement.
+/// The task ends when the node stops.
 pub fn spawn(
     handle: NodeHandle,
     wallet: SharedWallet,
@@ -236,13 +230,8 @@ fn lock(wallet: &SharedWallet) -> std::sync::MutexGuard<'_, Wallet> {
     wallet.lock().expect("the wallet lock is never poisoned")
 }
 
-/// Reads every account's record from the node's state into the wallet, unless the node's tip
-/// is still `refreshed_at_tip`, the one the records were last read at: a record at the tip
-/// changes only when the tip does. A round on an unchanged tip then asks the node one thing,
-/// not one per account.
-///
-/// The tip is read before the records. If it moves while they are read, the next round sees
-/// another tip and reads them again.
+/// Read the tip before fetching the account records. If the tip moves during the reads,
+/// the next round sees a different hash and refreshes the records again.
 async fn refresh(
     handle: &NodeHandle,
     wallet: &SharedWallet,
