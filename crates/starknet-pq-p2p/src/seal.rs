@@ -1,13 +1,13 @@
 //! The seal of a merge-mined block: the proof that a Bitcoin-format block header carrying enough
-//! SHA-256d work commits to one StarknetPQ block and to the miner that sealed it.
+//! SHA-256d work commits to one StarknetPQ block.
 //!
 //! The format is Bitcoin merged mining as Namecoin defined it (AuxPoW, `CAuxPow::check` in
 //! namecoin-core's `src/auxpow.cpp`), so that existing pool software can produce a seal: the
 //! parent block's coinbase transaction carries, in its input script, the root of a Merkle tree
 //! of the blocks the miner works on, and each chain's leaf sits in a slot fixed by the chain's
-//! ID. Byte orders and the slot formula are Namecoin's. Three things are stricter here: the
-//! magic bytes are required, the coinbase transaction is parsed in full, and it must be longer
-//! than a Merkle node.
+//! ID. The leaf is the block hash, as in Namecoin, and so are the byte orders and the slot
+//! formula. Three things are stricter here: the magic bytes are required, the coinbase
+//! transaction is parsed in full, and it must be longer than a Merkle node.
 //!
 //! Nothing about the Bitcoin block is checked beyond that: not its previous block, its
 //! timestamp, its own target or its other transactions. The header is a container for work.
@@ -17,11 +17,8 @@ use core::fmt;
 use ledger_core::{BoundedBytes, BoundedVec, Decode, DecodeError, Encode, Reader};
 use sha2::{Digest as _, Sha256};
 
-use crate::hash::{Address, BlockHash, Digest, DomainTag, ledger_hash};
+use crate::hash::{BlockHash, Digest};
 use crate::units::Target;
-
-/// Domain tag of the commitment a seal's work covers.
-pub const SEAL_COMMITMENT_TAG: DomainTag = DomainTag::new("SNPQ/SEAL/v0");
 
 /// The bytes that announce the aux Merkle root in a coinbase input script (Namecoin's
 /// `pchMergedMiningHeader`).
@@ -134,8 +131,8 @@ pub enum SealError {
     CommitmentTruncated,
     /// The tree size in the coinbase is not two to the power of the aux branch's length.
     TreeSizeMismatch,
-    /// The commitment does not hash up the aux branch, at this chain's slot, to the aux root in
-    /// the coinbase: the seal is for another block, another miner address or another chain.
+    /// The block hash does not hash up the aux branch, at this chain's slot, to the aux root in
+    /// the coinbase: the seal is for another block or another chain.
     WrongAuxRoot,
 }
 
@@ -156,9 +153,6 @@ impl From<CoinbaseError> for SealError {
 /// The proof of work of one block (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Seal {
-    /// The miner that sealed the block. The work covers it, so it cannot be replaced; the
-    /// protocol pays it nothing.
-    pub miner_address: Address,
     /// The Bitcoin-format block header the work was done on.
     pub bitcoin_header: [u8; BITCOIN_HEADER_BYTES],
     /// The Bitcoin block's coinbase transaction, serialized without its witness: the bytes its
@@ -173,25 +167,15 @@ pub struct Seal {
 }
 
 impl Seal {
-    /// Largest encoded size, in bytes: the address, the header, and each of the three
-    /// variable parts at its cap behind its 4-byte length.
-    pub const MAX_ENCODED_BYTES: usize = 32
-        + BITCOIN_HEADER_BYTES
+    /// Largest encoded size, in bytes: the header, and each of the three variable parts at
+    /// its cap behind its 4-byte length.
+    pub const MAX_ENCODED_BYTES: usize = BITCOIN_HEADER_BYTES
         + 4
         + MAX_COINBASE_TX_BYTES
         + 4
         + MAX_COINBASE_BRANCH_LEN * 32
         + 4
         + MAX_AUX_BRANCH_LEN * 32;
-
-    /// What a miner at `miner_address` commits to when it seals the block `block_hash`:
-    /// `H(SEAL_COMMITMENT_TAG, block_hash || miner_address)`.
-    pub fn commitment(block_hash: &BlockHash, miner_address: &Address) -> Digest {
-        ledger_hash(
-            SEAL_COMMITMENT_TAG,
-            &[block_hash.as_bytes(), &miner_address.encode()],
-        )
-    }
 
     /// The hash of the Bitcoin header as a big-endian number, the way Bitcoin compares it
     /// against a target: what [`Target::is_met_by`] is given.
@@ -205,7 +189,8 @@ impl Seal {
     }
 
     /// Checks that this seal is `target`'s worth of work on the block `block_hash`, for the
-    /// chain `chain_id`.
+    /// chain `chain_id`: the Bitcoin header meets the target and commits, through its coinbase
+    /// transaction, to `block_hash` in the slot of `chain_id`, and to nothing else in that slot.
     ///
     /// # Errors
     ///
@@ -219,13 +204,6 @@ impl Seal {
         if !target.is_met_by(&self.pow_digest()) {
             return Err(SealError::WorkNotMet);
         }
-        let commitment = Self::commitment(block_hash, &self.miner_address);
-        self.check_commits_to(&Sha256dHash(commitment.0), chain_id)
-    }
-
-    /// Checks that the Bitcoin header commits, through its coinbase transaction, to `leaf` in
-    /// the slot of `chain_id`, and to nothing else in that slot.
-    fn check_commits_to(&self, leaf: &Sha256dHash, chain_id: ChainId) -> Result<(), SealError> {
         let input_script = coinbase_input_script(self.coinbase_tx.as_slice())?;
 
         let coinbase_txid = Sha256dHash::of(self.coinbase_tx.as_slice());
@@ -253,7 +231,8 @@ impl Seal {
             return Err(SealError::TreeSizeMismatch);
         }
         let slot = expected_slot(slot_nonce, chain_id, tree_height);
-        let aux_root = merkle_root_from_branch(leaf, self.aux_branch.as_slice(), slot);
+        let leaf = Sha256dHash(*block_hash.as_bytes());
+        let aux_root = merkle_root_from_branch(&leaf, self.aux_branch.as_slice(), slot);
         if aux_root.reversed() != aux_root_reversed {
             return Err(SealError::WrongAuxRoot);
         }
@@ -263,7 +242,6 @@ impl Seal {
 
 impl Encode for Seal {
     fn encode_to(&self, out: &mut Vec<u8>) {
-        self.miner_address.encode_to(out);
         out.extend_from_slice(&self.bitcoin_header);
         self.coinbase_tx.encode_to(out);
         self.coinbase_branch.encode_to(out);
@@ -274,7 +252,6 @@ impl Encode for Seal {
 impl Decode for Seal {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
-            miner_address: Address::decode_from(reader)?,
             bitcoin_header: reader.take_array()?,
             coinbase_tx: BoundedBytes::decode_named(reader, "Seal.coinbase_tx")?,
             coinbase_branch: BoundedVec::decode_named(reader, "Seal.coinbase_branch")?,

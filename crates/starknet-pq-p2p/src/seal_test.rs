@@ -24,10 +24,6 @@ fn block_hash() -> BlockHash {
     BlockHash::from([0x11; 32])
 }
 
-fn miner_address() -> Address {
-    Address::from([0x22; 32])
-}
-
 /// A coinbase transaction whose input script is `input_script`, with one output.
 fn coinbase_with_script(input_script: &[u8]) -> Vec<u8> {
     let mut coinbase_tx = Vec::new();
@@ -64,7 +60,7 @@ fn header_with_merkle_root(merkle_root: &Sha256dHash) -> [u8; BITCOIN_HEADER_BYT
     bitcoin_header
 }
 
-/// A seal of [`block_hash`] by [`miner_address`] whose coinbase has the input script
+/// A seal of [`block_hash`] whose coinbase has the input script
 /// `input_script`, under the transaction-tree siblings `coinbase_branch`.
 fn seal_from_parts(
     input_script: &[u8],
@@ -74,7 +70,6 @@ fn seal_from_parts(
     let coinbase_tx = coinbase_with_script(input_script);
     let merkle_root = merkle_root_from_branch(&Sha256dHash::of(&coinbase_tx), &coinbase_branch, 0);
     Seal {
-        miner_address: miner_address(),
         bitcoin_header: header_with_merkle_root(&merkle_root),
         coinbase_tx: BoundedBytes::new(coinbase_tx).expect("under the cap"),
         coinbase_branch: BoundedVec::new(coinbase_branch).expect("under the cap"),
@@ -82,10 +77,10 @@ fn seal_from_parts(
     }
 }
 
-/// A valid seal of [`block_hash`] by [`miner_address`] in a tree with the siblings
+/// A valid seal of [`block_hash`] in a tree with the siblings
 /// `aux_branch`, in the slot of `chain_id`.
 fn seal_in_tree(chain_id: ChainId, aux_branch: Vec<Sha256dHash>, slot_nonce: u32) -> Seal {
-    let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
+    let leaf = Sha256dHash(*block_hash().as_bytes());
     let slot = expected_slot(slot_nonce, chain_id, aux_branch.len());
     let aux_root = merkle_root_from_branch(&leaf, &aux_branch, slot);
     let tree_size = 1u32 << aux_branch.len();
@@ -140,9 +135,14 @@ const DOGECOIN_CHAIN_MERKLE_BRANCH: [&str; 6] = [
     "f818926d996189fd6e2417caee768ef684c4097dba07f55245f130b600b38e28",
 ];
 
+/// The Dogecoin block's hash as the leaf its miner committed to: the bytes Dogecoin hashes,
+/// the reverse of the display order.
+fn dogecoin_block_hash() -> BlockHash {
+    BlockHash::from(hash_from_display(DOGECOIN_BLOCK_HASH).0)
+}
+
 fn dogecoin_seal() -> Seal {
     Seal {
-        miner_address: miner_address(),
         bitcoin_header: hex(DOGECOIN_PARENT_HEADER).try_into().expect("80 bytes"),
         coinbase_tx: BoundedBytes::new(hex(DOGECOIN_COINBASE_TX)).expect("under the cap"),
         coinbase_branch: BoundedVec::new(DOGECOIN_MERKLE_BRANCH.map(hash_from_display).to_vec())
@@ -164,7 +164,7 @@ fn a_real_dogecoin_auxpow_commits_to_its_block() {
         DOGECOIN_CHAIN_INDEX
     );
     assert_eq!(
-        seal.check_commits_to(&hash_from_display(DOGECOIN_BLOCK_HASH), DOGECOIN_CHAIN_ID),
+        seal.check(&dogecoin_block_hash(), DOGECOIN_CHAIN_ID, Target::EASIEST),
         Ok(())
     );
 }
@@ -172,15 +172,16 @@ fn a_real_dogecoin_auxpow_commits_to_its_block() {
 #[test]
 fn a_real_dogecoin_auxpow_commits_to_no_other_block_or_chain() {
     let seal = dogecoin_seal();
-    let next_block_hash =
-        hash_from_display("f0fdd1e4234f28fa81e3550785c5f6a15b879949fceae8677d1d523dbff3eb2e");
+    let next_block_hash = BlockHash::from(
+        hash_from_display("f0fdd1e4234f28fa81e3550785c5f6a15b879949fceae8677d1d523dbff3eb2e").0,
+    );
     assert_eq!(
-        seal.check_commits_to(&next_block_hash, DOGECOIN_CHAIN_ID),
+        seal.check(&next_block_hash, DOGECOIN_CHAIN_ID, Target::EASIEST),
         Err(SealError::WrongAuxRoot)
     );
     // Namecoin's chain ID: another slot of the same tree.
     assert_eq!(
-        seal.check_commits_to(&hash_from_display(DOGECOIN_BLOCK_HASH), ChainId(1)),
+        seal.check(&dogecoin_block_hash(), ChainId(1), Target::EASIEST),
         Err(SealError::WrongAuxRoot)
     );
 }
@@ -241,7 +242,7 @@ fn work_above_the_target_is_refused_first() {
 }
 
 #[test]
-fn a_seal_is_for_one_block_one_miner_and_one_chain() {
+fn a_seal_is_for_one_block_and_one_chain() {
     let seal = valid_seal();
     assert_eq!(
         seal.check(&BlockHash::from([0x12; 32]), TEST_CHAIN_ID, Target::EASIEST),
@@ -251,18 +252,6 @@ fn a_seal_is_for_one_block_one_miner_and_one_chain() {
         seal.check(&block_hash(), ChainId(TEST_CHAIN_ID.0 + 1), Target::EASIEST),
         Err(SealError::WrongAuxRoot)
     );
-    let mut other_miner = seal;
-    other_miner.miner_address = Address::from([0x23; 32]);
-    assert_eq!(check(&other_miner), Err(SealError::WrongAuxRoot));
-}
-
-#[test]
-fn the_commitment_covers_the_block_hash_and_the_miner_address() {
-    let commitment = Seal::commitment(&block_hash(), &miner_address());
-    let mut preimage = block_hash().as_bytes().to_vec();
-    preimage.extend_from_slice(&miner_address().encode());
-    assert_eq!(commitment, ledger_hash(SEAL_COMMITMENT_TAG, &[&preimage]));
-    assert_eq!(preimage.len(), 64);
 }
 
 #[test]
@@ -291,7 +280,7 @@ fn a_script_without_the_magic_is_refused() {
 
 #[test]
 fn a_script_with_the_magic_twice_is_refused() {
-    let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
+    let leaf = Sha256dHash(*block_hash().as_bytes());
     let mut input_script = commitment_script(&leaf, 1, 0);
     assert_eq!(
         check(&seal_from_parts(&input_script, vec![], vec![])),
@@ -306,7 +295,7 @@ fn a_script_with_the_magic_twice_is_refused() {
 
 #[test]
 fn a_commitment_cut_short_is_refused() {
-    let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
+    let leaf = Sha256dHash(*block_hash().as_bytes());
     let input_script = commitment_script(&leaf, 1, 0);
     assert_eq!(
         check(&seal_from_parts(&input_script, vec![], vec![])),
@@ -329,7 +318,7 @@ fn a_commitment_cut_short_is_refused() {
 
 #[test]
 fn a_tree_size_that_disagrees_with_the_branch_is_refused() {
-    let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
+    let leaf = Sha256dHash(*block_hash().as_bytes());
     // A tree of two leaves, with no sibling given.
     let seal = seal_from_parts(&commitment_script(&leaf, 2, 0), vec![], vec![]);
     assert_eq!(check(&seal), Err(SealError::TreeSizeMismatch));
@@ -341,7 +330,7 @@ fn a_leaf_in_another_slot_is_refused() {
     let slot_nonce = 7;
     let slot = expected_slot(slot_nonce, TEST_CHAIN_ID, aux_branch.len());
     let other_slot = (slot + 1) % 4;
-    let leaf = Sha256dHash(Seal::commitment(&block_hash(), &miner_address()).0);
+    let leaf = Sha256dHash(*block_hash().as_bytes());
     let aux_root = merkle_root_from_branch(&leaf, &aux_branch, other_slot);
     let seal = seal_from_parts(
         &commitment_script(&aux_root, 4, slot_nonce),
@@ -505,8 +494,8 @@ fn decoding_refuses_values_over_their_caps() {
     let encoded = seal.encode();
     assert_eq!(decode_exact::<Seal>(&encoded), Ok(seal));
 
-    // The coinbase length follows the 32-byte address and the 80-byte header.
-    let coinbase_len_offset = 32 + BITCOIN_HEADER_BYTES;
+    // The coinbase length follows the 80-byte header.
+    let coinbase_len_offset = BITCOIN_HEADER_BYTES;
     let mut long_coinbase = encoded.clone();
     let over_cap = u32::try_from(MAX_COINBASE_TX_BYTES + 1).expect("fits");
     long_coinbase[coinbase_len_offset..coinbase_len_offset + 4]
@@ -542,7 +531,6 @@ fn decoding_refuses_values_over_their_caps() {
 #[test]
 fn the_largest_seal_encodes_to_the_largest_size() {
     let largest = Seal {
-        miner_address: miner_address(),
         bitcoin_header: [0xff; BITCOIN_HEADER_BYTES],
         coinbase_tx: BoundedBytes::new(vec![0xff; MAX_COINBASE_TX_BYTES]).expect("at the cap"),
         coinbase_branch: BoundedVec::new(vec![Sha256dHash([0xff; 32]); MAX_COINBASE_BRANCH_LEN])
@@ -552,7 +540,7 @@ fn the_largest_seal_encodes_to_the_largest_size() {
     };
     let encoded = largest.encode();
     assert_eq!(encoded.len(), Seal::MAX_ENCODED_BYTES);
-    assert_eq!(Seal::MAX_ENCODED_BYTES, 18_492);
+    assert_eq!(Seal::MAX_ENCODED_BYTES, 18_460);
     assert_eq!(decode_exact::<Seal>(&encoded), Ok(largest));
 }
 
@@ -563,7 +551,6 @@ fn arbitrary_hashes(max_len: usize) -> impl Strategy<Value = Vec<Sha256dHash>> {
 proptest! {
     #[test]
     fn seal_encoding_round_trips(
-        miner_address in any::<[u8; 32]>(),
         header_seed in any::<[u8; 32]>(),
         coinbase_tx in prop::collection::vec(any::<u8>(), 0..512),
         coinbase_branch in arbitrary_hashes(MAX_COINBASE_BRANCH_LEN),
@@ -573,7 +560,6 @@ proptest! {
         bitcoin_header[..32].copy_from_slice(&header_seed);
         bitcoin_header[48..].copy_from_slice(&header_seed);
         let seal = Seal {
-            miner_address: Address::from(miner_address),
             bitcoin_header,
             coinbase_tx: BoundedBytes::new(coinbase_tx).expect("under the cap"),
             coinbase_branch: BoundedVec::new(coinbase_branch).expect("under the cap"),

@@ -82,7 +82,7 @@ fn node_config() -> NodeConfig {
         invalid_cache_size: 64,
         known_inventory_size: 256,
         producer: None,
-        miner: None,
+        seals_candidates: false,
     }
 }
 

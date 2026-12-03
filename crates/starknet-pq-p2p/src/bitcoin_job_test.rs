@@ -9,30 +9,19 @@ fn block_hash() -> BlockHash {
     BlockHash::from([0x11; 32])
 }
 
-fn miner_address() -> Address {
-    Address::from([0x22; 32])
-}
-
 fn job(extra_nonce: u64) -> BitcoinJob {
-    BitcoinJob::new(&block_hash(), miner_address(), extra_nonce).unwrap()
+    BitcoinJob::new(&block_hash(), extra_nonce).unwrap()
 }
 
 #[test]
-fn a_seal_is_for_its_block_and_its_miner() {
+fn a_seal_is_for_its_block() {
     let seal = job(0).seal(9);
-    assert_eq!(seal.miner_address, miner_address());
     assert_eq!(
         seal.check(&block_hash(), TEST_CHAIN_ID, Target::EASIEST),
         Ok(())
     );
     assert_eq!(
         seal.check(&BlockHash::from([0x12; 32]), TEST_CHAIN_ID, Target::EASIEST),
-        Err(SealError::WrongAuxRoot)
-    );
-    let mut other_miner = seal;
-    other_miner.miner_address = Address::from([0x23; 32]);
-    assert_eq!(
-        other_miner.check(&block_hash(), TEST_CHAIN_ID, Target::EASIEST),
         Err(SealError::WrongAuxRoot)
     );
 }
@@ -52,13 +41,13 @@ fn a_tree_of_one_leaf_has_the_same_slot_for_every_chain() {
 }
 
 #[test]
-fn the_coinbase_is_a_bitcoin_coinbase_with_the_commitment_in_its_script() {
+fn the_coinbase_is_a_bitcoin_coinbase_with_the_block_hash_in_its_script() {
     let seal = job(0x0807_0605_0403_0201).seal(0);
     let input_script = coinbase_input_script(seal.coinbase_tx.as_slice()).unwrap();
-    let mut commitment_reversed = Seal::commitment(&block_hash(), &miner_address()).0;
-    commitment_reversed.reverse();
+    let mut block_hash_reversed = *block_hash().as_bytes();
+    block_hash_reversed.reverse();
     let mut expected_script = vec![0x03, 0x00, 0x00, 0x00, 0xfa, 0xbe, 0x6d, 0x6d];
-    expected_script.extend_from_slice(&commitment_reversed);
+    expected_script.extend_from_slice(&block_hash_reversed);
     expected_script.extend_from_slice(&[1, 0, 0, 0]);
     expected_script.extend_from_slice(&[0, 0, 0, 0]);
     expected_script.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -94,14 +83,14 @@ fn an_extra_nonce_with_the_magic_is_refused() {
     for shift in [0, 8, 32] {
         let extra_nonce = u64::from(u32::from_le_bytes(MERGED_MINING_MAGIC)) << shift;
         assert_eq!(
-            BitcoinJob::new(&block_hash(), miner_address(), extra_nonce),
+            BitcoinJob::new(&block_hash(), extra_nonce),
             Err(BitcoinJobError::MagicInExtraNonce),
             "shifted by {shift} bits"
         );
     }
     // Three bytes of the magic are not the magic.
     let almost = u64::from(u32::from_le_bytes([0xfa, 0xbe, 0x6d, 0x00]));
-    assert!(BitcoinJob::new(&block_hash(), miner_address(), almost).is_ok());
+    assert!(BitcoinJob::new(&block_hash(), almost).is_ok());
 }
 
 #[test]
@@ -153,14 +142,13 @@ proptest! {
     #[test]
     fn every_seal_of_a_job_commits_to_its_block(
         block_hash in any::<[u8; 32]>(),
-        miner_address in any::<[u8; 32]>(),
         extra_nonce in any::<u64>(),
         nonce in any::<u32>(),
     ) {
         let block_hash = BlockHash::from(block_hash);
-        let Ok(job) = BitcoinJob::new(&block_hash, Address::from(miner_address), extra_nonce)
+        let Ok(job) = BitcoinJob::new(&block_hash, extra_nonce)
         else {
-            // The magic in the commitment or the extra nonce: about one case in 2^27.
+            // The magic in the block hash or the extra nonce: about one case in 2^27.
             return Ok(());
         };
         prop_assert_eq!(

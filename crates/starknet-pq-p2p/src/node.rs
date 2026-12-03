@@ -674,7 +674,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 version: self.config.max_version,
                 network: self.config.network,
                 relay_txs: self.config.relay_txs,
-                seals_candidates: self.config.miner.is_some(),
+                seals_candidates: self.config.seals_candidates,
                 tip: tip.hash,
                 work: tip.total_work,
             }),
@@ -1084,7 +1084,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// extends the tip; one for another parent is a race with a block on its way, not a fault.
     /// The checks are a header's without its seal: the miner never sees the transactions.
     fn on_candidate(&mut self, peer: PeerId, header: BlockHeader, now: u64) {
-        if self.config.miner.is_none() || !self.is_synced() {
+        if !self.config.seals_candidates || !self.is_synced() {
             return;
         }
         let tip = self.chain.tip();

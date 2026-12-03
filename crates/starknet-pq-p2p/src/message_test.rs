@@ -234,7 +234,7 @@ fn the_candidate_messages_have_fixed_bounds_and_fail_when_cut() {
     let candidate = Message::Candidate(block.header).encode();
     assert_eq!(candidate.len(), CANDIDATE_BYTES);
     assert_eq!(CANDIDATE_BYTES, 1 + 136);
-    assert_eq!(MAX_CANDIDATE_SEAL_BYTES, 1 + 32 + 18_492);
+    assert_eq!(MAX_CANDIDATE_SEAL_BYTES, 1 + 32 + 18_460);
     let candidate_seal = Message::CandidateSeal(CandidateSeal {
         block_hash: block.hash(),
         seal: block.seal.clone(),
@@ -360,9 +360,9 @@ fn only_payloads_use_the_bulk_channel() {
 
 #[test]
 fn the_sealed_messages_fit_a_frame_at_their_largest() {
-    assert_eq!(Seal::MAX_ENCODED_BYTES, 18_492);
-    assert_eq!(MAX_HEADERS_REPLY_BYTES, 1 + 4 + 2_000 * (136 + 18_492));
-    assert_eq!(MAX_BLOCK_ANNOUNCE_BYTES, 1 + 136 + 18_492 + 4 + 16_384 * 32);
+    assert_eq!(Seal::MAX_ENCODED_BYTES, 18_460);
+    assert_eq!(MAX_HEADERS_REPLY_BYTES, 1 + 4 + 2_000 * (136 + 18_460));
+    assert_eq!(MAX_BLOCK_ANNOUNCE_BYTES, 1 + 136 + 18_460 + 4 + 16_384 * 32);
     assert_eq!(MAX_MESSAGE_BYTES, 67_108_864);
 }
 

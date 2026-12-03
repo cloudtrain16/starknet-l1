@@ -10,7 +10,6 @@ use std::{io, thread};
 
 use starknet_pq_net::service::{NodeEvent, NodeHandle};
 use starknet_pq_p2p::block::BlockHeader;
-use starknet_pq_p2p::hash::Address;
 use starknet_pq_p2p::units::PeerId;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -25,8 +24,6 @@ pub const NONCES_PER_CHUNK: u32 = 4_096;
 /// What a miner seals with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SealingConfig {
-    /// The address every seal names: the node's `MinerConfig::miner_address`.
-    pub miner_address: Address,
     /// A candidate is drawn again this long after the last draw, so that a miner does not stay
     /// on one producer's candidate while the tip stands.
     pub job_refresh: Duration,
@@ -118,7 +115,7 @@ fn sealing_thread(
     found: &UnboundedSender<FoundSeal>,
     stats: &MinerStats,
 ) {
-    let mut sealer = Sealer::new(config.miner_address, config.seed);
+    let mut sealer = Sealer::new(config.seed);
     let mut last_draw = Instant::now();
     loop {
         let mut newest = None;

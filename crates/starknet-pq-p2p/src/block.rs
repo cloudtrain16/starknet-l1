@@ -157,8 +157,8 @@ pub(crate) mod test_support {
     /// A seal of `header` that meets the easiest target; `extra_nonce` tells seals of one
     /// header apart.
     pub fn seal_with_extra_nonce(header: &BlockHeader, extra_nonce: u64) -> Seal {
-        BitcoinJob::new(&header.hash(), header.reward_address, extra_nonce)
-            .expect("a commitment without the magic")
+        BitcoinJob::new(&header.hash(), extra_nonce)
+            .expect("a block hash without the magic")
             .seal(0)
     }
 

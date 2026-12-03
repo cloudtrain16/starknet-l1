@@ -6,8 +6,8 @@ use super::*;
 use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::bitcoin_job::BitcoinJob;
 use crate::block::test_support::{header, relayed, seal, seal_with_extra_nonce, sealed};
+use crate::config::ProducerConfig;
 use crate::config::test_support::config;
-use crate::config::{MinerConfig, ProducerConfig};
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
 use crate::storage::{
@@ -4941,15 +4941,13 @@ fn past_the_held_bytes_cap_blocks_holding_nothing_are_kept_while_others_release_
 // Seals (design §6.1)
 // -------------------------------------------------------------------------------------------
 
-/// Seals that do not seal `block`: one of another block, one that names another miner, one
-/// whose Bitcoin header no longer holds its coinbase.
+/// Seals that do not seal `block`: one of another block, and one whose Bitcoin header no
+/// longer holds its coinbase.
 fn bad_seals(block: &RelayedBlock) -> Vec<Seal> {
     let of_another_block = seal(&header(block.header.parent_hash, 99));
-    let mut of_another_miner = (*block.seal).clone();
-    of_another_miner.miner_address = address(1);
     let mut with_another_merkle_root = (*block.seal).clone();
     with_another_merkle_root.bitcoin_header[40] ^= 1;
-    vec![of_another_block, of_another_miner, with_another_merkle_root]
+    vec![of_another_block, with_another_merkle_root]
 }
 
 #[test]
@@ -5155,12 +5153,8 @@ fn a_stored_block_is_relayed_and_served_with_its_seal() {
 // Block candidates and miner peers (design §6.5)
 // -------------------------------------------------------------------------------------------
 
-const MINER: u8 = 210;
-
 fn with_miner(mut config: NodeConfig) -> NodeConfig {
-    config.miner = Some(MinerConfig {
-        miner_address: address(MINER),
-    });
+    config.seals_candidates = true;
     config
 }
 
@@ -5567,9 +5561,7 @@ fn a_producer_and_a_miner_make_a_block_between_them() {
             miner.handle_message(producer_id, message, NOW);
         }
         if !sealed_by_miner && let Some((peer, candidate)) = miner.block_candidates().pop() {
-            let job_seal = BitcoinJob::new(&candidate.hash(), address(MINER), 0)
-                .unwrap()
-                .seal(0);
+            let job_seal = BitcoinJob::new(&candidate.hash(), 0).unwrap().seal(0);
             assert!(miner.submit_seal(peer, candidate.hash(), job_seal));
             sealed_by_miner = true;
         }
@@ -5584,14 +5576,10 @@ fn a_producer_and_a_miner_make_a_block_between_them() {
     assert_eq!(producer.tip().height, Height(1));
     assert_eq!(miner.tip(), producer.tip());
     let block_hash = producer.tip().hash;
-    // The seal names the miner; the reward went to the producer.
+    // Both hold the block with its seal, and the reward went to the producer.
     for node in [&producer, &miner] {
-        assert_eq!(
-            node.storage().seal(block_hash).unwrap().miner_address,
-            address(MINER)
-        );
+        assert!(node.storage().seal(block_hash).is_some());
         assert_eq!(balance(node, PRODUCER), REWARD);
-        assert_eq!(balance(node, MINER), 0);
     }
 }
 

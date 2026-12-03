@@ -63,9 +63,7 @@ fn block(parent_hash: BlockHash, height: u64, salt: u8) -> (BlockHash, StoredHea
 
 /// A seal of `stored`'s block.
 fn seal_of(stored: &StoredHeader) -> Seal {
-    BitcoinJob::new(&stored.header.hash(), stored.header.reward_address, 0)
-        .unwrap()
-        .seal(0)
+    BitcoinJob::new(&stored.header.hash(), 0).unwrap().seal(0)
 }
 
 fn tip_of(block_hash: BlockHash, stored: &StoredHeader) -> ChainTip {
@@ -631,11 +629,11 @@ fn a_file_another_process_holds_open_is_refused() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    assert_eq!(FORMAT_VERSION, 4);
+    assert_eq!(FORMAT_VERSION, 5);
     // Version 2 had the proof of work in the header row and no `seals` table. Version 3 had
     // undo records of overwritten records and created addresses, which do not decode as the
-    // rows of version 4.
-    for other_version in [1_u64, 2, 3, 5] {
+    // rows of version 4. Version 4 had a miner address in each seal.
+    for other_version in [1_u64, 2, 3, 4, 6] {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("chain.redb");
         {

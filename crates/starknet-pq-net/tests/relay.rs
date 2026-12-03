@@ -103,7 +103,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
             maturity_secs: 0,
             rebuild_interval_secs: 1,
         }),
-        miner: None,
+        seals_candidates: false,
     }
 }
 
@@ -240,9 +240,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
         }
     };
     let mined = template.header;
-    let seal = BitcoinJob::new(&mined.hash(), mined.reward_address, 0)
-        .unwrap()
-        .seal(0);
+    let seal = BitcoinJob::new(&mined.hash(), 0).unwrap().seal(0);
     let block_hash = producer
         .own_block_found(mined, seal.clone())
         .await

@@ -27,14 +27,6 @@ pub struct ProducerConfig {
     pub rebuild_interval_secs: u64,
 }
 
-/// A miner's settings; `None` for a node that seals nobody's blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MinerConfig {
-    /// The address named in every seal this miner makes. The work covers it; the protocol pays
-    /// it nothing.
-    pub miner_address: Address,
-}
-
 /// Everything a node needs besides its storage and rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeConfig {
@@ -116,7 +108,7 @@ pub struct NodeConfig {
     /// Set on a miner: the node tells its peers so in its `Handshake`, and keeps the block
     /// candidates they send it. A node may be both a producer and a miner; its own candidates
     /// then still reach it only through another miner peer, never directly.
-    pub miner: Option<MinerConfig>,
+    pub seals_candidates: bool,
 }
 
 /// A configuration the node cannot run with.
@@ -281,7 +273,7 @@ pub(crate) mod test_support {
             invalid_cache_size: 16,
             known_inventory_size: 64,
             producer: None,
-            miner: None,
+            seals_candidates: false,
         }
     }
 }

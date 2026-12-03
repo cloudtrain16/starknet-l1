@@ -1,8 +1,7 @@
 # The miner: a pod that follows the chain, takes the block candidates of every producer and
 # seals one at a time with proof of work. It is the only pod that hashes: without it the
 # producers make no blocks. More replicas are more miners (miner-0, miner-1, …), each with its
-# own address in the seals and its own draws; the difficulty adjustment takes their hash rate in
-# at the next period.
+# own draws; the difficulty adjustment takes their hash rate in at the next period.
 apiVersion: v1
 kind: Service
 metadata:

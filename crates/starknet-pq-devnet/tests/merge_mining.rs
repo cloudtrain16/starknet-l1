@@ -1,17 +1,14 @@
 //! Producers and a miner make a chain between them: producers alone make no block; once a
 //! miner is connected to all three, blocks of more than one producer join one chain on every
-//! node; every block carries a seal that names the miner and holds the work of the block's
-//! target; and the reward goes to the producers, none of it to the miner.
+//! node; every block carries a seal that holds the work of the block's target; and the reward
+//! goes to the producers.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use starknet_pq_devnet::chain_params::{
-    BLOCK_REWARD, CHAIN_ID, ChainParams, miner_address, reward_address,
-};
+use starknet_pq_devnet::chain_params::{BLOCK_REWARD, CHAIN_ID, ChainParams, reward_address};
 use starknet_pq_devnet::devnet_producer::{DevnetConfig, DevnetProducer, launch};
-use starknet_pq_p2p::storage::AccountRecord;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{Height, NetworkId};
 
@@ -136,7 +133,6 @@ async fn producers_make_blocks_only_with_a_miner_which_seals_for_all_of_them_unp
             break;
         }
         let seal = seal.expect("every block but genesis has a seal");
-        assert_eq!(seal.miner_address, miner_address(MINER));
         assert_eq!(
             seal.check(&block_hash, CHAIN_ID, stored.header.difficulty_target),
             Ok(())
@@ -152,7 +148,7 @@ async fn producers_make_blocks_only_with_a_miner_which_seals_for_all_of_them_unp
         "all {num_blocks} blocks are one producer's"
     );
 
-    // The rewards went to the producers; the miner's address was never credited, on any node.
+    // The rewards went to the producers.
     let mut rewards = 0;
     for producer_id in 1..=3 {
         let record = producer_0
@@ -163,12 +159,6 @@ async fn producers_make_blocks_only_with_a_miner_which_seals_for_all_of_them_unp
         rewards += *record.balance;
     }
     assert!(rewards >= BLOCK_REWARD * u128::from(TARGET_HEIGHT.0));
-    for node in nodes {
-        assert_eq!(
-            node.handle().account(miner_address(MINER)).await.unwrap(),
-            AccountRecord::default()
-        );
-    }
     let sealing = miner.status().await.unwrap().miner.unwrap();
     assert!(sealing.seals_sent >= TARGET_HEIGHT.0, "{sealing}");
 

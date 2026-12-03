@@ -12,7 +12,7 @@ use core::fmt;
 
 use ledger_core::{BoundedBytes, BoundedVec};
 
-use crate::hash::{Address, BlockHash};
+use crate::hash::BlockHash;
 use crate::seal::{
     BITCOIN_HEADER_BYTES, MAX_COINBASE_TX_BYTES, MERGED_MINING_MAGIC, MERKLE_ROOT_OFFSET, Seal,
     Sha256dHash, find_magic,
@@ -25,13 +25,13 @@ const NONCE_OFFSET: usize = BITCOIN_HEADER_BYTES - 4;
 /// The bytes a Bitcoin coinbase input script starts with: a push of the block height, here 0.
 const HEIGHT_PUSH: [u8; 4] = [0x03, 0x00, 0x00, 0x00];
 
-/// Why no job exists for a block, a miner address and an extra nonce.
+/// Why no job exists for a block and an extra nonce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BitcoinJobError {
-    /// The commitment itself contains the merged-mining magic, so the coinbase would carry it
-    /// twice whatever the extra nonce. About one commitment in 2^27; the block can be sealed
-    /// once its hash changes, or by a miner at another address.
-    MagicInCommitment,
+    /// The block hash itself contains the merged-mining magic, so the coinbase would carry it
+    /// twice whatever the extra nonce. About one block hash in 2^27; the block cannot be
+    /// sealed by this job, and its producer's next template, with another timestamp, can.
+    MagicInBlockHash,
     /// The extra nonce contains the merged-mining magic. Another extra nonce works.
     MagicInExtraNonce,
 }
@@ -53,35 +53,30 @@ pub struct GrindResult {
     pub num_hashes: u64,
 }
 
-/// A Bitcoin-format header and coinbase transaction that commit to one block for one miner
+/// A Bitcoin-format header and coinbase transaction that commit to one block
 /// (see the module documentation). The header's nonce is the search variable; a job whose
 /// 2^32 nonces are spent is followed by the job of the next extra nonce.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcoinJob {
-    miner_address: Address,
     coinbase_tx: BoundedBytes<MAX_COINBASE_TX_BYTES>,
     /// The header with a zero nonce.
     bitcoin_header: [u8; BITCOIN_HEADER_BYTES],
 }
 
 impl BitcoinJob {
-    /// The job of a miner at `miner_address` that seals the block `block_hash`. `extra_nonce`
+    /// The job that seals the block `block_hash`. `extra_nonce`
     /// goes into the coinbase, so each value gives another Merkle root and 2^32 more headers.
     ///
     /// # Errors
     ///
     /// A [`BitcoinJobError`] when the coinbase would carry the merged-mining magic twice.
-    pub fn new(
-        block_hash: &BlockHash,
-        miner_address: Address,
-        extra_nonce: u64,
-    ) -> Result<Self, BitcoinJobError> {
-        // One leaf: the aux root is the commitment itself, carried reversed like any aux root.
-        let mut aux_root_reversed = Seal::commitment(block_hash, &miner_address).0;
+    pub fn new(block_hash: &BlockHash, extra_nonce: u64) -> Result<Self, BitcoinJobError> {
+        // One leaf: the aux root is the block hash itself, carried reversed like any aux root.
+        let mut aux_root_reversed = *block_hash.as_bytes();
         aux_root_reversed.reverse();
         let extra_nonce_bytes = extra_nonce.to_le_bytes();
         if find_magic(&aux_root_reversed).is_some() {
-            return Err(BitcoinJobError::MagicInCommitment);
+            return Err(BitcoinJobError::MagicInBlockHash);
         }
         if find_magic(&extra_nonce_bytes).is_some() {
             return Err(BitcoinJobError::MagicInExtraNonce);
@@ -119,7 +114,6 @@ impl BitcoinJob {
             .copy_from_slice(&Sha256dHash::of(&coinbase_tx).0);
 
         Ok(Self {
-            miner_address,
             coinbase_tx: BoundedBytes::new(coinbase_tx).expect("the coinbase is far below the cap"),
             bitcoin_header,
         })
@@ -129,7 +123,6 @@ impl BitcoinJob {
     /// whatever the nonce; whether it carries enough work is [`Seal::check`]'s to say.
     pub fn seal(&self, nonce: u32) -> Seal {
         Seal {
-            miner_address: self.miner_address,
             bitcoin_header: self.header_with_nonce(nonce),
             coinbase_tx: self.coinbase_tx.clone(),
             coinbase_branch: BoundedVec::default(),

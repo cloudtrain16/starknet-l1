@@ -196,7 +196,7 @@ fn a_miner_pod_seals_under_its_own_number_and_dials_every_producer() {
     let producer = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-0")]);
     assert_eq!(miner.params, producer.params);
 
-    // A second replica is another miner, with its own address and its own draws.
+    // A second replica is another miner, with its own draws.
     let third = parsed(&[
         ("ROLE", "miner"),
         ("POD_NAME", "miner-2"),

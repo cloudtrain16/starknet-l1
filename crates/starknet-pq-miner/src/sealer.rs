@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use starknet_pq_p2p::block::BlockHeader;
-use starknet_pq_p2p::hash::{Address, BlockHash};
+use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::units::PeerId;
 
@@ -31,7 +31,6 @@ pub struct SealerStep {
 /// The miner's choice of a candidate and its search for that candidate's seal.
 #[derive(Clone, Debug)]
 pub struct Sealer {
-    miner_address: Address,
     generator: SplitMix64,
     /// The candidates the miner may seal, one per peer.
     candidates: Vec<(PeerId, BlockHeader)>,
@@ -43,10 +42,9 @@ pub struct Sealer {
 }
 
 impl Sealer {
-    /// A sealer for the miner at `miner_address`, whose draws follow from `seed`.
-    pub fn new(miner_address: Address, seed: u64) -> Self {
+    /// A sealer whose draws follow from `seed`.
+    pub fn new(seed: u64) -> Self {
         Self {
-            miner_address,
             generator: SplitMix64::new(seed),
             candidates: Vec::new(),
             done: HashSet::new(),
@@ -123,7 +121,7 @@ impl Sealer {
             let drawn = usize::try_from(self.generator.below(num_open))
                 .expect("an index below the count fits in usize");
             let (peer, header) = *open[drawn];
-            let search = SealSearch::new(header, self.miner_address);
+            let search = SealSearch::new(header);
             if search.is_hopeless() {
                 self.done.insert(header.hash());
                 continue;

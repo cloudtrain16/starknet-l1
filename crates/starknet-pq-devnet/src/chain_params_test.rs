@@ -249,19 +249,10 @@ fn a_transaction_stays_in_the_pool_an_hour_or_sixty_intervals() {
 }
 
 #[test]
-fn a_miner_address_holds_the_id_and_is_no_producers_reward_address() {
-    let mut expected = [0u8; 32];
-    expected[0] = b'm';
-    expected[31] = 3;
-    assert_eq!(miner_address(3), Address::from(expected));
-    for id in [0, 1, 3, u64::MAX] {
-        assert_eq!(miner_address(id).encode()[0], b'm');
-        assert_eq!(reward_address(id).encode()[0], 0);
-    }
-    // A node is a miner only when it is given a miner's address.
+fn a_node_of_a_devnet_seals_no_candidates_until_it_is_made_a_miner() {
     let accounts = FundedAccounts::new(&params(7, 10));
     let config = params(7, 10).node_config(accounts.genesis_accounts(), false, None);
-    assert_eq!(config.miner, None);
+    assert!(!config.seals_candidates);
 }
 
 #[test]

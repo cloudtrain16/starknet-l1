@@ -87,7 +87,7 @@ const NETWORK_PARAMS_KEY: &str = "network_params";
 const CHAIN_PROOF_KEY: &str = "chain_proof";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-pub const FORMAT_VERSION: u64 = 4;
+pub const FORMAT_VERSION: u64 = 5;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]

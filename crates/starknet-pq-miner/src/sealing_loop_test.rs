@@ -1,7 +1,7 @@
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle as ThreadHandle;
 
-use starknet_pq_p2p::hash::{BlockHash, Digest};
+use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::units::Target;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -10,10 +10,6 @@ use super::*;
 
 const CHAIN_ID: ChainId = ChainId(0x5350);
 const WAIT: Duration = Duration::from_secs(10);
-
-fn miner_address() -> Address {
-    Address::from([9; 32])
-}
 
 fn candidate(producer: u8, target: Target) -> (PeerId, BlockHeader) {
     (
@@ -43,7 +39,6 @@ fn start(job_refresh: Duration) -> RunningThread {
     let stats = Arc::new(MinerStats::default());
     let thread_stats = Arc::clone(&stats);
     let config = SealingConfig {
-        miner_address: miner_address(),
         job_refresh,
         seed: 7,
     };
@@ -83,7 +78,6 @@ fn the_thread_seals_the_candidate_it_is_given_and_stops_with_the_channel() {
     running.candidates.send(vec![(peer, header)]).unwrap();
     let found = running.next_found();
     assert_eq!((found.peer, found.block_hash), (peer, header.hash()));
-    assert_eq!(found.seal.miner_address, miner_address());
     assert_eq!(
         found.seal.check(&header.hash(), CHAIN_ID, Target::EASIEST),
         Ok(())

@@ -79,8 +79,7 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
                         repeatable. A peer that is not up yet is dialed again until it is
   --producer N          (run) produce blocks, with the reward address made from N (1 or more);
                         without it the process only relays
-  --miner N             (miner) the miner's number, which the address in its seals is made from
-                        (1 or more, default 1)
+  --miner N             (miner) the miner's number, which no seal carries (1 or more, default 1)
   --job-refresh-secs N  (miner) seconds after which the candidate to seal is drawn again while
                         the candidates stand, 1 to 3600 (default 5)
   --txs-per-block N     (wallet) payments to send per block interval, 1 to 1024 (default 5),

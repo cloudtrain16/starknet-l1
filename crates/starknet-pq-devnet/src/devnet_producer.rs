@@ -14,7 +14,7 @@ use starknet_pq_api::api_server::{ApiLimits, ApiServer};
 use starknet_pq_api::network_info::{API_VERSION, NetworkInfo, TxFormat};
 use starknet_pq_miner::sealing_loop::{self, MinerStats, SealingConfig};
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
-use starknet_pq_p2p::config::{MinerConfig, NodeConfig};
+use starknet_pq_p2p::config::NodeConfig;
 use starknet_pq_p2p::storage::{MemoryStorage, Storage};
 use starknet_pq_p2p::units::Height;
 use starknet_pq_producer::chain_watch::ChainWatch;
@@ -31,8 +31,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::chain_params::{
-    ChainParams, FundedAccounts, MAX_FUTURE_TIMESTAMP_SECS, miner_address, network_params,
-    reward_address,
+    ChainParams, FundedAccounts, MAX_FUTURE_TIMESTAMP_SECS, network_params, reward_address,
 };
 use crate::difficulty_adjustment::DifficultyAdjustment;
 use crate::fake_payments::{FakePayments, MIN_PAYMENT_INTERVAL, fake_payment_gas};
@@ -64,7 +63,7 @@ pub struct DevnetConfig {
     /// The producer's number, which its reward address is made from; `None` to not produce
     /// blocks.
     pub producer_id: Option<u64>,
-    /// The miner's number, which the address in its seals is made from; `None` to not seal.
+    /// The miner's number: `Some` makes the process seal, and no seal carries it; `None` to not seal.
     pub miner_id: Option<u64>,
     /// How often a miner draws the candidate it seals again while the tip stands.
     pub job_refresh: Duration,
@@ -230,11 +229,8 @@ pub async fn launch_with(
         config
             .params
             .node_config(accounts.genesis_accounts(), config.relay_txs, producer);
-    node_config.miner = config.miner_id.map(|miner_id| MinerConfig {
-        miner_address: miner_address(miner_id),
-    });
-    let sealing = node_config.miner.map(|miner| SealingConfig {
-        miner_address: miner.miner_address,
+    node_config.seals_candidates = config.miner_id.is_some();
+    let sealing = config.miner_id.map(|_| SealingConfig {
         job_refresh: config.job_refresh,
         seed: config.seed,
     });
@@ -289,7 +285,6 @@ pub async fn launch_with(
             let task = sealing_loop::spawn(producer.handle.clone(), sealing, Arc::clone(&stats))?;
             info!(
                 target: "devnet::miner",
-                miner_address = %sealing.miner_address,
                 job_refresh_secs = sealing.job_refresh.as_secs_f64(),
                 "miner started"
             );

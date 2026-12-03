@@ -315,7 +315,7 @@ impl ChainParams {
             invalid_cache_size: 1_024,
             known_inventory_size: 4_096,
             producer,
-            miner: None,
+            seals_candidates: false,
         }
     }
 
@@ -343,15 +343,6 @@ pub fn delay_params() -> DelayParams {
 pub fn reward_address(producer_id: u64) -> Address {
     let mut bytes = [0; 32];
     bytes[24..].copy_from_slice(&producer_id.to_be_bytes());
-    Address::from(bytes)
-}
-
-/// The address the miner numbered `miner_id` puts in its seals: an `m` in the first byte, which
-/// no reward address has, and the id in the last eight bytes, big-endian.
-pub fn miner_address(miner_id: u64) -> Address {
-    let mut bytes = [0; 32];
-    bytes[0] = b'm';
-    bytes[24..].copy_from_slice(&miner_id.to_be_bytes());
     Address::from(bytes)
 }
 

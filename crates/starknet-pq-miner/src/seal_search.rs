@@ -5,18 +5,16 @@
 pub use starknet_pq_p2p::bitcoin_job::GrindResult;
 use starknet_pq_p2p::bitcoin_job::{BitcoinJob, BitcoinJobError};
 use starknet_pq_p2p::block::BlockHeader;
-use starknet_pq_p2p::hash::Address;
 
 /// Nonces of one Bitcoin header: the nonce is 32 bits.
 const NONCES_PER_JOB: u64 = 1 << 32;
 
-/// The search for a seal of one header by one miner.
+/// The search for a seal of one header.
 #[derive(Clone, Debug)]
 pub struct SealSearch {
     header: BlockHeader,
-    miner_address: Address,
     /// `None` when no job can commit to this header (see
-    /// [`BitcoinJobError::MagicInCommitment`]).
+    /// [`BitcoinJobError::MagicInBlockHash`]).
     job: Option<BitcoinJob>,
     extra_nonce: u64,
     /// Header nonces of `job` tried so far, from nonce 0 up.
@@ -24,12 +22,11 @@ pub struct SealSearch {
 }
 
 impl SealSearch {
-    /// The search for a seal of `header` that names `miner_address`.
-    pub fn new(header: BlockHeader, miner_address: Address) -> Self {
-        let (job, extra_nonce) = job_from_extra_nonce(&header, miner_address, 0);
+    /// The search for a seal of `header`.
+    pub fn new(header: BlockHeader) -> Self {
+        let (job, extra_nonce) = job_from_extra_nonce(&header, 0);
         Self {
             header,
-            miner_address,
             job,
             extra_nonce,
             nonces_tried_in_job: 0,
@@ -41,8 +38,8 @@ impl SealSearch {
         &self.header
     }
 
-    /// Whether no seal by this miner exists for this header
-    /// ([`BitcoinJobError::MagicInCommitment`]).
+    /// Whether this search can find no seal of the header
+    /// ([`BitcoinJobError::MagicInBlockHash`]).
     pub const fn is_hopeless(&self) -> bool {
         self.job.is_none()
     }
@@ -66,31 +63,24 @@ impl SealSearch {
         let result = job.grind(self.header.difficulty_target, first_nonce, num_nonces);
         self.nonces_tried_in_job += result.num_hashes;
         if self.nonces_tried_in_job == NONCES_PER_JOB {
-            (self.job, self.extra_nonce) = job_from_extra_nonce(
-                &self.header,
-                self.miner_address,
-                self.extra_nonce.wrapping_add(1),
-            );
+            (self.job, self.extra_nonce) =
+                job_from_extra_nonce(&self.header, self.extra_nonce.wrapping_add(1));
             self.nonces_tried_in_job = 0;
         }
         result
     }
 }
 
-/// The job of `miner_address` for `header` with the first usable extra nonce from `extra_nonce`
+/// The job for `header` with the first usable extra nonce from `extra_nonce`
 /// on, and that extra nonce; no job when the header cannot be committed to.
-fn job_from_extra_nonce(
-    header: &BlockHeader,
-    miner_address: Address,
-    extra_nonce: u64,
-) -> (Option<BitcoinJob>, u64) {
+fn job_from_extra_nonce(header: &BlockHeader, extra_nonce: u64) -> (Option<BitcoinJob>, u64) {
     let block_hash = header.hash();
     let mut extra_nonce = extra_nonce;
     loop {
-        match BitcoinJob::new(&block_hash, miner_address, extra_nonce) {
+        match BitcoinJob::new(&block_hash, extra_nonce) {
             Ok(job) => return (Some(job), extra_nonce),
             Err(BitcoinJobError::MagicInExtraNonce) => extra_nonce = extra_nonce.wrapping_add(1),
-            Err(BitcoinJobError::MagicInCommitment) => return (None, extra_nonce),
+            Err(BitcoinJobError::MagicInBlockHash) => return (None, extra_nonce),
         }
     }
 }
