@@ -2037,6 +2037,108 @@ fn a_delayed_action_that_breaks_the_states_rules_is_neither_canceled_nor_release
     );
 }
 
+/// A delayed transfer whose amounts do not sum to a `u128`, seeded behind the executor's back:
+/// its request would have been refused. Its cancel, and a definition change that drops it, at
+/// once or by its release, report the broken state; none takes it for an overflow of its own.
+#[test]
+fn a_delayed_transfer_whose_amounts_do_not_fit_is_a_broken_state() {
+    let recipient = fresh(0x51);
+    let transfer_hash = TxHash(Digest([3; 32]));
+    let change_hash = TxHash(Digest([4; 32]));
+    let delayed_action = |account: &TestAccount, action: Action| {
+        DelayedAction::new(
+            account.address,
+            false,
+            Amount(PRICE),
+            Amount(PRIORITY),
+            action,
+        )
+        .expect("not an alert")
+    };
+    let unfit = Action::Transfers(transfers(&[(recipient, u128::MAX), (recipient, 1)]));
+    let waiting = |request_hash| DelayedSlot::Waiting {
+        requested_at: time(START),
+        request_hash,
+    };
+
+    // Of an account with a delay, beside a definition change that waits and is due.
+    let delayed = account(1, 100, vec![], None);
+    let mut world = World::new();
+    world.declare(&delayed);
+    world.seed(vec![
+        StateRow::DelayedAction(transfer_hash, Some(delayed_action(&delayed, unfit.clone()))),
+        StateRow::DelayedAction(
+            change_hash,
+            Some(delayed_action(
+                &delayed,
+                Action::ChangeDefinition(delay_change(200)),
+            )),
+        ),
+        StateRow::DelayedByAccount(
+            delayed.address,
+            DelayedSlots::new(
+                vec![waiting(transfer_hash)],
+                vec![waiting(change_hash)],
+                DelayedSlot::Empty,
+            )
+            .expect("two slots"),
+        ),
+    ]);
+    for end in [cancel(&delayed, transfer_hash), release(change_hash)] {
+        assert_eq!(
+            world.failure(START + 200, &end),
+            TxFailure::DelayedAmountsOverflow
+        );
+    }
+
+    // Of an account with no delay, whose definition change takes effect at once.
+    let plain_account = plain(2);
+    let mut world = World::new();
+    world.declare(&plain_account);
+    world.seed(vec![
+        StateRow::DelayedAction(transfer_hash, Some(delayed_action(&plain_account, unfit))),
+        StateRow::DelayedByAccount(
+            plain_account.address,
+            DelayedSlots::new(vec![waiting(transfer_hash)], Vec::new(), DelayedSlot::Empty)
+                .expect("one slot"),
+        ),
+    ]);
+    assert_eq!(
+        world.failure(START + 200, &change(&plain_account, 1, delay_change(200))),
+        TxFailure::DelayedAmountsOverflow
+    );
+}
+
+/// A definition change that waits, under a definition seeded behind the executor's back to one
+/// it does not apply to: nothing else changes the definition while the change waits, since a
+/// change that takes effect drops it. Its release reports the broken state, not the refusal
+/// of a request.
+#[test]
+fn a_delayed_change_that_no_longer_applies_is_a_broken_state() {
+    let delayed = account(1, 100, vec![], None);
+    let mut world = World::new();
+    world.declare(&delayed);
+    // A rotation to one key, which applies to the definition of one key of one.
+    let rotation = change(&delayed, 1, key_change(&[key_hash(9)]));
+    world
+        .apply(START, core::slice::from_ref(&rotation))
+        .unwrap();
+    // Two keys of which two sign: the one key the rotation leaves is under the threshold.
+    let two_of_two = AccountDefinition::new(vec![key_hash(1), key_hash(2)], 2, 100, vec![], None)
+        .expect("two sorted keys");
+    world.seed(vec![StateRow::AccountConfig(
+        delayed.address,
+        Some(two_of_two),
+    )]);
+    assert_eq!(
+        world.failure(START + 100, &release(rotation.tx_hash())),
+        TxFailure::DelayedChangeInvalid(AccountDefinitionError::ThresholdOutOfRange {
+            threshold: 2,
+            num_keys: 1
+        })
+    );
+}
+
 #[test]
 fn admission_holds_a_transaction_to_the_most_it_can_pay_and_writes_nothing() {
     let recipient = fresh(0x51);
@@ -2122,6 +2224,37 @@ fn amounts_and_fees_that_do_not_fit_are_invalid() {
         world.failure(START, &transfer(&alice, u64::MAX, &[(fresh(0x52), 1)])),
         TxFailure::Overflow
     );
+}
+
+/// A cancel whose returned amounts take the balance past a `u128` is an overflow, not a
+/// balance that does not cover it; a unit less, it is valid.
+#[test]
+fn a_cancel_whose_returned_amounts_do_not_fit_is_an_overflow() {
+    let recipient = fresh(0x51);
+    let delayed = account(1, 100, vec![], None);
+    let mut world = World::new();
+    world.declare(&delayed);
+    let held = 1_000_000;
+    let request = transfer(&delayed, 1, &[(recipient, held)]);
+    world.apply(START, core::slice::from_ref(&request)).unwrap();
+    let ending = cancel(&delayed, request.tx_hash());
+    let set_balance = |world: &mut World, balance: u128| {
+        let record = AccountRecord {
+            balance: Amount(balance),
+            ..world.record(delayed.address)
+        };
+        world.seed(vec![StateRow::Account(delayed.address, record)]);
+    };
+    // The largest balance to which the returned amounts still add within a `u128`.
+    let fullest = u128::MAX - held;
+
+    set_balance(&mut world, fullest + 1);
+    assert_eq!(world.failure(START + 1, &ending), TxFailure::Overflow);
+    assert_eq!(world.check(START + 1, &ending), Err(TxFailure::Overflow));
+    set_balance(&mut world, fullest);
+    assert_eq!(world.check(START + 1, &ending), Ok(CANCEL_GAS));
+    world.apply(START + 1, &[ending]).unwrap();
+    assert_eq!(world.balance(delayed.address), u128::MAX - fee(CANCEL_GAS));
 }
 
 #[test]
@@ -4403,6 +4536,8 @@ mod generated {
             TxFailure::CancelFormMismatch { .. } => "CancelFormMismatch",
             TxFailure::NoSlotOfAction => "NoSlotOfAction",
             TxFailure::NoActionOfSlot => "NoActionOfSlot",
+            TxFailure::DelayedAmountsOverflow => "DelayedAmountsOverflow",
+            TxFailure::DelayedChangeInvalid(_) => "DelayedChangeInvalid",
             TxFailure::ReleasePointOverflow => "ReleasePointOverflow",
             TxFailure::NotDue { .. } => "NotDue",
             TxFailure::PriceBelowBase => "PriceBelowBase",

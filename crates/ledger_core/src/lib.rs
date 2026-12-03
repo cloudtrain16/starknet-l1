@@ -48,7 +48,7 @@ pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,
     decode_list, encode_len, encode_list,
 };
-pub use fee::{balance_after, fee_in_block, max_fee, priority_fee_per_gas};
+pub use fee::{BalanceError, balance_after, fee_in_block, max_fee, priority_fee_per_gas};
 pub use gas::{
     BLOCK_GAS_LIMIT, DELAYED_ROW_GAS, GAS_MAX, GasEffect, KIND_GAS_MAX, action_gas, cancel_gas,
     num_created_records, num_new_recipients, num_required_signatures, release_gas, tx_debit,

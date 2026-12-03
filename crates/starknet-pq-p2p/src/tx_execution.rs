@@ -30,12 +30,12 @@
 use core::num::NonZeroU64;
 
 use ledger_core::{
-    AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel, CancelBody,
-    DefinitionChange, DelayParams, DelayedSlot, DelayedSlots, ExecuteBody, GasEffect, KeyHash,
-    NetworkId, TakeSlotError, TransactionBody, action_gas, action_wait_seconds, balance_after,
-    cancel_gas, canceled_slot_wait_seconds, fee_in_block, longest_action_wait_seconds,
-    longest_lowering_wait_seconds, lowering_wait_seconds, max_fee, num_required_signatures,
-    priority_fee_per_gas, release_gas, release_point,
+    AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel,
+    BalanceError, CancelBody, DefinitionChange, DelayParams, DelayedSlot, DelayedSlots,
+    ExecuteBody, GasEffect, KeyHash, NetworkId, TakeSlotError, TransactionBody, action_gas,
+    action_wait_seconds, balance_after, cancel_gas, canceled_slot_wait_seconds, fee_in_block,
+    longest_action_wait_seconds, longest_lowering_wait_seconds, lowering_wait_seconds, max_fee,
+    num_required_signatures, priority_fee_per_gas, release_gas, release_point,
 };
 
 use ledger_core::transaction::total_amount;
@@ -154,6 +154,15 @@ pub enum TxFailure {
     /// A slot of an account names a request under which no action waits: the state breaks
     /// its own rule.
     NoActionOfSlot,
+    /// The amounts of a delayed transfer do not sum to a `u128`: the state breaks its own
+    /// rule, since a transfer whose amounts do not is refused at its request
+    /// ([`Self::Overflow`]).
+    DelayedAmountsOverflow,
+    /// A delayed definition change does not apply to the account's definition at its release,
+    /// for the reason the error gives: the state breaks its own rule, since a change that does
+    /// not apply is refused at its request ([`Self::ChangeInvalid`]) and nothing changes the
+    /// definition while the change waits: a change that takes effect drops it.
+    DelayedChangeInvalid(AccountDefinitionError),
     /// An execute names an action whose release point does not fit a `u64`: the state breaks
     /// its own rule, since a request whose latest release point does not fit is refused
     /// ([`Self::RequestTooLate`]).
@@ -175,6 +184,15 @@ pub enum TxFailure {
 impl From<ActionBodyError> for TxFailure {
     fn from(error: ActionBodyError) -> Self {
         Self::Body(error)
+    }
+}
+
+impl From<BalanceError> for TxFailure {
+    fn from(error: BalanceError) -> Self {
+        match error {
+            BalanceError::NotCovered => Self::Balance,
+            BalanceError::Overflow => Self::Overflow,
+        }
     }
 }
 
@@ -318,6 +336,12 @@ fn alert_delay_seconds(
 /// a sum that overflows is invalid.
 fn total_of(transfers: &Transfers) -> Result<Amount, TxFailure> {
     total_amount(transfers.as_slice()).ok_or(TxFailure::Overflow)
+}
+
+/// The sum of the amounts of a delayed transfer's `transfers`, which its request found to fit a
+/// `u128` ([`total_of`]): a sum that does not is the state breaking its own rule.
+fn delayed_total_of(transfers: &Transfers) -> Result<Amount, TxFailure> {
+    total_amount(transfers.as_slice()).ok_or(TxFailure::DelayedAmountsOverflow)
 }
 
 /// Credits each recipient of `transfers` its amount, creating the record of one that has
@@ -467,8 +491,7 @@ fn request_transfers(
         let effect = GasEffect::pays(transfers, |address| state.account_exists(*address));
         let gas = action_gas(action.body, action.num_signatures, effect);
         let fee = action.fee(params, pricing, gas)?;
-        action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)
-            .ok_or(TxFailure::Balance)?;
+        action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
         state.set_account(action.address(), action.sender);
         pay(state, transfers)?;
         return Ok(fee.outcome(gas));
@@ -484,8 +507,7 @@ fn request_transfers(
     )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)
-        .ok_or(TxFailure::Balance)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
     write_request(state, action, slots);
     Ok(fee.outcome(gas))
 }
@@ -518,8 +540,7 @@ fn request_change(
         let fee = action.fee(params, pricing, gas)?;
         let returned = drop_delayed_actions(state, action.address())?;
         action.sender.balance =
-            balance_after(action.sender.balance, returned, Amount(0), fee.total)
-                .ok_or(TxFailure::Balance)?;
+            balance_after(action.sender.balance, returned, Amount(0), fee.total)?;
         let address = action.address();
         state.set_account(address, action.sender);
         state.set_account_config(address, Some(changed));
@@ -536,8 +557,7 @@ fn request_change(
     )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
     Ok(fee.outcome(gas))
 }
@@ -562,8 +582,7 @@ fn request_alert(
         let gas = action_gas(action.body, action.num_signatures, GasEffect::Nothing);
         let fee = action.fee(params, pricing, gas)?;
         action.sender.balance =
-            balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
-                .ok_or(TxFailure::Balance)?;
+            balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
         action.sender.alert_level = level;
         drop_waiting_lowering(state, action.address())?;
         state.set_account(action.address(), action.sender);
@@ -581,8 +600,7 @@ fn request_alert(
     )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
     Ok(fee.outcome(gas))
 }
@@ -691,7 +709,7 @@ fn drop_delayed_actions(
             .ok_or(TxFailure::NoActionOfSlot)?;
         if let Action::Transfers(transfers) = dropped.action() {
             returned = returned
-                .checked_add(*total_of(transfers)?)
+                .checked_add(*delayed_total_of(transfers)?)
                 .ok_or(TxFailure::Overflow)?;
         }
         state.set_delayed_action(request_hash, None);
@@ -756,11 +774,10 @@ fn execute_cancel(
     // A transfer's amounts return to the account, and count before the fee is taken. A
     // definition change and a lowering hold no coins.
     let returned = match delayed_action.action() {
-        Action::Transfers(transfers) => total_of(transfers)?,
+        Action::Transfers(transfers) => delayed_total_of(transfers)?,
         Action::ChangeDefinition(_) | Action::Alert(_) => Amount(0),
     };
-    account.balance =
-        balance_after(account.balance, returned, Amount(0), fee.total).ok_or(TxFailure::Balance)?;
+    account.balance = balance_after(account.balance, returned, Amount(0), fee.total)?;
     state.set_account(account_address, account);
     state.set_delayed_action(body.pending, None);
     state.set_delayed_by_account(account_address, slots);
@@ -866,8 +883,7 @@ fn release_transfers(
     let effect = GasEffect::pays(transfers, |address| state.account_exists(*address));
     let gas = release_gas(effect);
     let fee = due.fee(params, pricing, gas)?;
-    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)?;
     state.set_account(address, due.account);
     pay(state, transfers)?;
     due.slots
@@ -880,7 +896,8 @@ fn release_transfers(
 
 /// The release of a definition change replaces the definition, and drops every delayed action
 /// of the account, itself included. The change applied at its request, and the definition has
-/// not changed since: any change that took effect would have dropped it.
+/// not changed since: any change that took effect would have dropped it. So a change that does
+/// not apply is the state breaking its own rule.
 fn release_change(
     state: &mut BlockState<'_, impl StateStorage>,
     params: &ExecutionParams,
@@ -892,12 +909,11 @@ fn release_change(
     let address = due.address();
     let changed = definition
         .with_change(change)
-        .map_err(TxFailure::ChangeInvalid)?;
+        .map_err(TxFailure::DelayedChangeInvalid)?;
     let gas = release_gas(GasEffect::writes(&changed));
     let fee = due.fee(params, pricing, gas)?;
     let returned = drop_delayed_actions(state, address)?;
-    due.account.balance = balance_after(due.account.balance, returned, Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    due.account.balance = balance_after(due.account.balance, returned, Amount(0), fee.total)?;
     state.set_account(address, due.account);
     state.set_account_config(address, Some(changed));
     Ok(fee.outcome(gas))
@@ -915,8 +931,7 @@ fn release_lowering(
     let address = due.address();
     let gas = release_gas(GasEffect::Nothing);
     let fee = due.fee(params, pricing, gas)?;
-    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)
-        .ok_or(TxFailure::Balance)?;
+    due.account.balance = balance_after(due.account.balance, Amount(0), Amount(0), fee.total)?;
     due.account.alert_level = level;
     state.set_account(address, due.account);
     due.slots
