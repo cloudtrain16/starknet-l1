@@ -147,3 +147,79 @@ export function describeSent(sent: SentTransaction): string {
         : `In block ${status.height.toLocaleString("en-US")}, ${status.depth} deep`;
   }
 }
+
+/** The status pill a sent transaction shows, by name. */
+export type SentPill = "Included" | "Pending" | "Waiting" | "Unconfirmed" | "Replaced" | "Unknown" | "Refused";
+
+/** Where a sent transaction stands, for its Activity row. */
+export interface SentState {
+  pill: SentPill;
+  /** Whether it may still reach a block: the row reads "Sending", not "Sent". */
+  inFlight: boolean;
+  /** Where it is, in a few words: "block 119", "in the pool". */
+  where: string;
+  /** A sentence for its details, when there is more to say; `undefined` otherwise. */
+  note: string | undefined;
+}
+
+/**
+ * Where `sent` stands, with `senderNonce` the sender's nonce as last read (`undefined` when not
+ * read). A transaction the node no longer knows is Replaced once the sender's nonce has passed
+ * its own: another transaction used that nonce, and this one can never be included.
+ */
+export function sentState(sent: SentTransaction, senderNonce: number | undefined): SentState {
+  if (sent.answer.kind === "refused") {
+    return { pill: "Refused", inFlight: false, where: "refused", note: `The node refused it: ${sent.answer.reason}.` };
+  }
+  const status = sent.status;
+  if (status === undefined && sent.answer.kind === "unconfirmed") {
+    return {
+      pill: "Unconfirmed",
+      inFlight: true,
+      where: "answer lost",
+      note: `The node's answer was lost (${sent.answer.reason}). The wallet asks for its status at each block.`,
+    };
+  }
+  const kind = status?.kind ?? (sent.answer.kind === "accepted" ? sent.answer.where : "pool");
+  switch (kind) {
+    case "included":
+      return {
+        pill: "Included",
+        inFlight: false,
+        where: status?.kind === "included" ? `block ${status.height.toLocaleString("en-US")}` : "in a block",
+        note: undefined,
+      };
+    case "waiting":
+      return {
+        pill: "Waiting",
+        inFlight: true,
+        where: "held by the node",
+        note: "The node holds it outside the pool until it can enter.",
+      };
+    case "unknown":
+      if (senderNonce !== undefined && senderNonce > sent.nonce) {
+        return {
+          pill: "Replaced",
+          inFlight: false,
+          where: "not included",
+          note: `Nonce ${sent.nonce} went to another transaction, so this one can never be included. Nothing was charged for it.`,
+        };
+      }
+      return {
+        pill: "Unknown",
+        inFlight: false,
+        where: "unknown to the node",
+        note: "The node no longer knows it: its pool dropped it, or the devnet started over.",
+      };
+    default:
+      return {
+        pill: "Pending",
+        inFlight: true,
+        where: "in the pool",
+        note:
+          status?.kind === "pool" && status.priceBelowBase
+            ? "Its price is below the next base price, so it waits for the base price to fall."
+            : undefined,
+      };
+  }
+}

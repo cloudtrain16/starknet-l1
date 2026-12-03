@@ -26,6 +26,18 @@ describe("balanceChange", () => {
     });
   });
 
+  it("keeps the hash of the tip that showed the change, when the read names it", () => {
+    const change = balanceChange(
+      { balance: "10", nonce: 0, height: 4 },
+      { balance: "15", nonce: 0, height: 5, hash: "0xbeef" },
+      7,
+    );
+    expect(change?.blockHash).toBe("0xbeef");
+    expect(balanceChange({ balance: "10", nonce: 0, height: 4 }, { balance: "15", nonce: 0, height: 5 }, 7)).not.toHaveProperty(
+      "blockHash",
+    );
+  });
+
   it("records a payment in, which leaves the nonce as it was", () => {
     const change = balanceChange(
       { balance: "5", nonce: 0, height: 10 },

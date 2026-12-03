@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { activityOf } from "./activity";
+import { activityOf, ownRowHashes } from "./activity";
 import type { BalanceChange } from "./balanceHistory";
 import type { SentTransaction } from "./sentLog";
 
@@ -264,5 +264,15 @@ describe("activityOf", () => {
       ["minted"],
       ["received", "40"],
     ]);
+  });
+});
+
+describe("ownRowHashes", () => {
+  it("names the account's sends and mints, not another account's transfer into it", () => {
+    const mine = sent({ hash: "0x01", from: me, to: "0xbb" });
+    const minted = sent({ kind: "mint", hash: "0x02", from: "0xfa", to: me });
+    const fromMyOtherAccount = sent({ hash: "0x03", from: "0xcc", to: me });
+    const mintForAnother = sent({ kind: "mint", hash: "0x04", from: "0xfa", to: "0xcc" });
+    expect(ownRowHashes([mine, minted, fromMyOtherAccount, mintForAnother], me)).toEqual(new Set(["0x01", "0x02"]));
   });
 });

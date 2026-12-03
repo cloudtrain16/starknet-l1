@@ -28,6 +28,7 @@ const faucetState: AccountState = {
   nonce: 4,
   poolTx: undefined,
   tipHeight: 10,
+  tipHash: undefined,
 };
 
 const preview: TransferPreview = {

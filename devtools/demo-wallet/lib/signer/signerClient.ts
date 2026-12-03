@@ -98,6 +98,11 @@ export class SignerClient {
     return this.send({ op: "seedLength", scheme }) as Promise<number>;
   }
 
+  /** The most gas one block may use, as the node's `ledger_core` defines it. */
+  blockGasLimit(): Promise<number> {
+    return this.send({ op: "blockGasLimit" }) as Promise<number>;
+  }
+
   terminate(): void {
     this.die("the signer stopped");
   }

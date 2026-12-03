@@ -10,20 +10,47 @@ import {
   nextOwnLabel,
   randomSeedHex,
 } from "@/lib/accounts";
-import { type ActivityItem, activityOf } from "@/lib/activity";
+import { activityOf, ownRowHashes } from "@/lib/activity";
 import { formatAmount, formatDelta } from "@/lib/amounts";
 import { type BalanceChange, type BalanceSnapshot, withSnapshot } from "@/lib/balanceHistory";
+import {
+  RECEIVED_LOOKUPS,
+  changeHeights,
+  chainWindow,
+  type IncomingLookup,
+  heightsToRead,
+  inWindow,
+  lookupIncoming,
+  replacesHeld,
+  summarize,
+  tipHealth,
+  withBlocks,
+} from "@/lib/chain";
 import { type PeopleAccounts, fundedAccountsSetting, peopleAccounts } from "@/lib/faucet";
-import { type AccountState, NodeApi, type NetworkInfo, type Tip, type TxStatus, WALLET_TX_FORMAT } from "@/lib/nodeApi";
-import { parseRecipient, shortAddress } from "@/lib/recipient";
-import { type SentTransaction, describeSent, isOpen, mergeSentLogs, withSent, withStatuses } from "@/lib/sentLog";
+import {
+  type AccountState,
+  type BlockInfo,
+  NODE_API_URL,
+  NodeApi,
+  type NetworkInfo,
+  type Tip,
+  type TxStatus,
+  WALLET_TX_FORMAT,
+} from "@/lib/nodeApi";
+import { parseRecipient } from "@/lib/recipient";
+import { type SentTransaction, isOpen, mergeSentLogs, withSent, withStatuses } from "@/lib/sentLog";
 import { SignerClient } from "@/lib/signer/signerClient";
 import { globalKey, loadJson, networkKey, saveJson } from "@/lib/storage";
-import { timeAgo } from "@/lib/timeAgo";
 
+import { ActivityList } from "./ActivityList";
+import { ChainPanel, StatusStrip } from "./ChainPanel";
+import { CopyChip, CopyFull } from "./Copy";
+import { Icon } from "./Icons";
 import { MintSheet } from "./MintSheet";
 import { SendSheet } from "./SendSheet";
 
+/** The most block reads one refresh runs back to back: one asked during another, or a reorganization's. */
+const MAX_BLOCK_READ_ROUNDS = 3;
 /** How often the wallet reads the tip, in milliseconds. */
 const POLL_MS = 5_000;
 /** The devnet's name, which the API does not report. */
@@ -54,7 +81,14 @@ export function WalletApp() {
   const [signer, setSigner] = useState<SignerClient>();
   const [network, setNetwork] = useState<NetworkInfo>();
   const [tip, setTip] = useState<Tip>();
+  // What the poll last failed with: the node does not answer.
   const [nodeError, setNodeError] = useState<string>();
+  // A failure of this browser's own work, such as the signer: the node may be fine.
+  const [appError, setAppError] = useState<string>();
+  // What the last block read failed with: the chain panel and the senders lookup are stale.
+  const [blockError, setBlockError] = useState<string>();
+  // Heights a block read found no block at, as after a devnet restart to a shorter chain.
+  const [unavailable, setUnavailable] = useState<ReadonlySet<number>>(() => new Set());
   const [ownAccounts, setOwnAccounts] = useState<OwnAccount[]>([]);
   const [choice, setChoice] = useState<AccountChoice>();
   const [active, setActive] = useState<ActiveAccount>();
@@ -65,6 +99,12 @@ export function WalletApp() {
   const [theme, setTheme] = useState<Theme>("auto");
   const [now, setNow] = useState(() => Date.now());
   const [loaded, setLoaded] = useState(false);
+  // The blocks the wallet read, by height: the window up to the tip and any read on demand.
+  const [held, setHeld] = useState<Map<number, BlockInfo>>(() => new Map());
+  const [blockGasLimit, setBlockGasLimit] = useState<number>();
+  const [chainOpen, setChainOpen] = useState(false);
+  // The block the chain panel shows; `undefined` follows the tip.
+  const [selectedHeight, setSelectedHeight] = useState<number>();
 
   const scheme = network?.scheme || DEFAULT_SCHEME;
   const numFunded = network?.fundedAccounts ?? NUM_FUNDED_ACCOUNTS;
@@ -84,6 +124,7 @@ export function WalletApp() {
   useEffect(() => {
     const client = new SignerClient();
     setSigner(client);
+    client.blockGasLimit().then(setBlockGasLimit, () => setBlockGasLimit(undefined));
     return () => client.terminate();
   }, []);
 
@@ -165,9 +206,13 @@ export function WalletApp() {
           const info = await signer.loadKey(key);
           next = { label: `Account ${choice.index}`, badge: String(choice.index), address: info.address, key };
         }
-        if (!cancelled) setActive(next);
+        if (!cancelled) {
+          setActive(next);
+          // The signer works again: an earlier failure no longer holds.
+          setAppError(undefined);
+        }
       } catch (error) {
-        if (!cancelled) setNodeError(`The signer failed: ${errorText(error)}`);
+        if (!cancelled) setAppError(`The signer failed: ${errorText(error)}`);
       }
     })();
     return () => {
@@ -175,9 +220,136 @@ export function WalletApp() {
     };
   }, [signer, network, scheme, choice, ownAccounts]);
 
+  // The block the chain panel shows: none above the tip, which a devnet restart can bring below
+  // a height picked before it; the panel then follows the tip.
+  const selection = selectedHeight !== undefined && tip !== undefined && selectedHeight > tip.height ? undefined : selectedHeight;
+  useEffect(() => {
+    if (tip !== undefined && selectedHeight !== undefined && selectedHeight > tip.height) setSelectedHeight(undefined);
+  }, [tip, selectedHeight]);
+
+  // The active account's activity, and the received changes whose senders the wallet looks for:
+  // the newest `RECEIVED_LOOKUPS` of the ones Activity shows as received.
+  const myChanges = active === undefined ? undefined : tracked[active.address]?.changes;
+  const activity = useMemo(
+    () => (active === undefined ? [] : activityOf(active.address, sent, myChanges ?? [])),
+    [active, sent, myChanges],
+  );
+  const lookedUpChanges = useMemo(
+    () =>
+      activity
+        .flatMap((item) => (item.kind === "received" ? [item.change] : []))
+        .slice(0, RECEIVED_LOOKUPS),
+    [activity],
+  );
+
+  // The blocks Activity and the chain panel ask for beyond the window: the ones a received
+  // change holds, to name who sent it, and the block the panel shows.
+  const wantedHeights = useMemo(() => {
+    const heights = new Set<number>();
+    lookedUpChanges.forEach((change) => changeHeights(change).forEach((height) => heights.add(height)));
+    // The panel's block, and its parent for the time between them.
+    if (selection !== undefined) {
+      heights.add(selection);
+      if (selection > 0) heights.add(selection - 1);
+    }
+    return [...heights];
+  }, [lookedUpChanges, selection]);
+
   // The poll reads the latest state through a ref, so the interval never sees stale values.
-  const latest = useRef({ network, tip, active, watched, sent });
-  latest.current = { network, tip, active, watched, sent };
+  const latest = useRef({ network, tip, active, watched, sent, held, wantedHeights });
+  latest.current = { network, tip, active, watched, sent, held, wantedHeights };
+
+  // Block reads run one at a time, so no answer applies over a newer one: a read asked for while
+  // one runs runs again after it, from the state as it is then. `heldNow` is the held blocks as
+  // the last read left them, which only these reads write, ahead of the next render.
+  const readingBlocks = useRef(false);
+  const blocksAgain = useRef(false);
+  const heldNow = useRef(held);
+
+  // The window's missing or unlinked blocks and the wanted ones, with their bodies; the rest of
+  // what the wallet holds is dropped. A failed read leaves them missing, the next tick reads them
+  // again, and it never fails the poll: `blockError` shows it.
+  const readBlocksOnce = useCallback(
+    async (currentTip: Tip) => {
+      const blocks = heldNow.current;
+      const wanted = latest.current.wantedHeights;
+      const heights = new Set(heightsToRead(blocks, currentTip));
+      for (const height of wanted) {
+        if (height <= currentTip.height && !blocks.has(height)) heights.add(height);
+      }
+      if (heights.size === 0) {
+        // Nothing to read: an error from a read of a height no longer wanted no longer holds.
+        setBlockError(undefined);
+        return;
+      }
+      const asked = [...heights];
+      try {
+        const reads = await api.blocks(asked, true);
+        const read = reads.blocks;
+        // The heights wanted now, not when this read began: a block picked meanwhile is kept.
+        const wantedNow = new Set(latest.current.wantedHeights);
+        // And the window around the tip now: a poll may have moved it during the read.
+        const tipNow = latest.current.tip ?? currentTip;
+        const previous = heldNow.current;
+        // After a reorganization, a block kept outside the window may be the old branch's, and
+        // nothing links it to the chain: drop those, and the next read takes them again. With one
+        // read at a time, a block this read replaces is one an earlier, older read stored.
+        const reorganized = replacesHeld(previous, read);
+        const next = withBlocks(
+          previous,
+          read,
+          (height) =>
+            inWindow(height, tipNow.height) || (wantedNow.has(height) && (!reorganized || read.has(height))),
+        );
+        heldNow.current = next;
+        setHeld(next);
+        setUnavailable((before) => {
+          const after = new Set([...before].filter((height) => !next.has(height)));
+          // Only a height the node answered it has no block at, and that the wallet does not
+          // hold: a failed read says nothing of the block, and is read again.
+          for (const height of reads.missing) if (!next.has(height)) after.add(height);
+          return after;
+        });
+        setBlockError(reads.problem === undefined ? undefined : `Cannot read ${reads.problem}`);
+        // Blocks dropped as stale and still wanted are read at once, not at the next tick.
+        if (reorganized) blocksAgain.current = true;
+      } catch (error) {
+        setBlockError(`Cannot read blocks: ${errorText(error)}`);
+      }
+    },
+    [api],
+  );
+
+  const refreshBlocks = useCallback(
+    async (currentTip: Tip) => {
+      if (readingBlocks.current) {
+        blocksAgain.current = true;
+        return;
+      }
+      readingBlocks.current = true;
+      try {
+        let tipToRead = currentTip;
+        // At most a few rounds here; a chain that keeps changing under the reads waits for the
+        // next poll rather than holding this one up.
+        for (let round = 0; round < MAX_BLOCK_READ_ROUNDS; round++) {
+          blocksAgain.current = false;
+          await readBlocksOnce(tipToRead);
+          tipToRead = latest.current.tip ?? tipToRead;
+          if (!blocksAgain.current) break;
+        }
+      } finally {
+        readingBlocks.current = false;
+      }
+    },
+    [readBlocksOnce],
+  );
+
+  // A block newly wanted, such as one picked in the chain panel, is read at once, not at the
+  // next tick.
+  useEffect(() => {
+    const current = latest.current.tip;
+    if (current !== undefined) void refreshBlocks(current);
+  }, [wantedHeights, refreshBlocks]);
 
   const refreshAccounts = useCallback(
     async (height: number) => {
@@ -195,7 +367,12 @@ export function WalletApp() {
         const next = { ...previous };
         for (const [address, state] of accounts) {
           if (state instanceof Error) continue;
-          const snapshot = { balance: state.balance, nonce: state.nonce, height: state.tipHeight ?? height };
+          const snapshot = {
+            balance: state.balance,
+            nonce: state.nonce,
+            height: state.tipHeight ?? height,
+            ...(state.tipHash === undefined ? {} : { hash: state.tipHash }),
+          };
           next[address] = { ...withSnapshot(next[address], snapshot, seenAt), account: state };
         }
         return next;
@@ -230,6 +407,9 @@ export function WalletApp() {
         if (nextTip.hash !== latest.current.tip?.hash) {
           setTip(nextTip);
         }
+        // Not awaited: balances, nonces and Send do not wait on block reads. It never rejects;
+        // its errors go to `blockError`.
+        void refreshBlocks(nextTip);
         const requests = readRequests.current;
         if (nextTip.hash !== refreshedTip.current || requests !== readRequestsServed.current) {
           await refreshAccounts(nextTip.height);
@@ -245,7 +425,7 @@ export function WalletApp() {
     } finally {
       polling.current = false;
     }
-  }, [api, refreshAccounts]);
+  }, [api, refreshAccounts, refreshBlocks]);
 
   useEffect(() => {
     void poll();
@@ -283,8 +463,9 @@ export function WalletApp() {
         return [...previous, { ...account, label }];
       });
       setChoice({ kind: "own", address: account.address });
+      setAppError(undefined);
     } catch (error) {
-      setNodeError(`Could not make an account: ${errorText(error)}`);
+      setAppError(`Could not make an account: ${errorText(error)}`);
     }
   }
 
@@ -316,38 +497,92 @@ export function WalletApp() {
   }
 
   const ready = signer !== undefined && network !== undefined && tip !== undefined;
+  const windowBlocks = useMemo(() => (tip === undefined ? [] : chainWindow(held, tip)), [held, tip]);
+  const summary = useMemo(() => summarize(windowBlocks, blockGasLimit), [windowBlocks, blockGasLimit]);
+  const health = tipHealth(tip?.timestamp, now, network?.blockIntervalSecs, nodeError === undefined);
+  const myHashes = useMemo(() => new Set(sent.map((entry) => entry.hash)), [sent]);
+  // The transactions Activity already shows as the active account's own rows: what it sent, and
+  // its mints. A transfer into it from another account of this browser is still received.
+  const ownRows = useMemo(() => (active === undefined ? new Set<string>() : ownRowHashes(sent, active.address)), [sent, active]);
+  const ownAddresses = useMemo(
+    () => new Set([...ownAccounts.map((account) => account.address), ...(active === undefined ? [] : [active.address])]),
+    [ownAccounts, active],
+  );
+  const lookedUp = useMemo(
+    () => new Set(lookedUpChanges.map((change) => `${change.height}:${change.seenAt}`)),
+    [lookedUpChanges],
+  );
+  const incoming = (change: BalanceChange): IncomingLookup => {
+    if (active === undefined || !lookedUp.has(`${change.height}:${change.seenAt}`)) return "too old";
+    // Until the first tip read, a change the wallet will look up is still being read.
+    if (tip === undefined) return "reading";
+    return lookupIncoming(change, held, tip.height, unavailable, active.address, ownRows);
+  };
+  const openBlock = (height: number) => {
+    setSelectedHeight(height);
+    setChainOpen(true);
+    globalThis.scrollTo?.({ top: 0, behavior: "smooth" });
+  };
+  const lastChange = myTracked?.changes[0];
+  const shownWatched = watched.filter((entry) => !ownAddresses.has(entry.address));
 
   return (
     <>
       <header className="topbar">
-        <span className="brand">
-          SPQ demo wallet<span className="tag">devnet</span>
-        </span>
-        <span className="netline">
-          <span className={nodeError === undefined && tip !== undefined ? "dot" : "dot bad"} />
-          {NETWORK_LABEL}
-          {network !== undefined && ` · network ${network.networkId}`}
-          {tip !== undefined &&
-            ` · block ${tip.height.toLocaleString("en-US")}, ${timeAgo(tip.timestamp * 1000, now)}`}
-        </span>
-        <span className="spacer" />
-        <span className="switch" role="group" aria-label="Mode">
-          <button aria-pressed="true">Wallet</button>
-          <button aria-pressed="false" disabled title="The bench is not built yet">
-            Bench
-          </button>
-        </span>
-        <span className="switch" role="group" aria-label="Theme">
-          {(["auto", "light", "dark"] as const).map((option) => (
-            <button key={option} aria-pressed={theme === option} onClick={() => setTheme(option)}>
-              {option === "auto" ? "Auto" : option === "light" ? "Light" : "Dark"}
+        <div className="topbar-inner">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              PQ
+            </span>
+            <span className="brand-name">Demo wallet</span>
+            <span className="pill wait">{NETWORK_LABEL}</span>
+          </div>
+          <StatusStrip
+            health={health}
+            networkId={network?.networkId}
+            tip={tip}
+            now={now}
+            summary={summary}
+            window={windowBlocks}
+            open={chainOpen}
+            onToggle={() => setChainOpen((open) => !open)}
+          />
+          <span className="spacer" />
+          <span className="seg" role="group" aria-label="Mode">
+            <button aria-pressed="true">Wallet</button>
+            <button aria-pressed="false" disabled title="The bench is not built yet">
+              Bench
             </button>
-          ))}
-        </span>
+          </span>
+          <span className="seg" role="group" aria-label="Theme">
+            {(["auto", "light", "dark"] as const).map((option) => (
+              <button key={option} aria-pressed={theme === option} onClick={() => setTheme(option)}>
+                {option === "auto" ? "Auto" : option === "light" ? "Light" : "Dark"}
+              </button>
+            ))}
+          </span>
+        </div>
+        {chainOpen && (
+          <ChainPanel
+            tip={tip}
+            now={now}
+            summary={summary}
+            window={windowBlocks}
+            held={held}
+            targetSecs={network?.blockIntervalSecs}
+            blockGasLimit={blockGasLimit}
+            selectedHeight={selection}
+            onSelect={setSelectedHeight}
+            me={active?.address}
+            myHashes={myHashes}
+          />
+        )}
       </header>
 
       <main className="page">
         {nodeError !== undefined && <div className="banner">{nodeError}</div>}
+        {appError !== undefined && <div className="banner">{appError}</div>}
+        {blockError !== undefined && nodeError === undefined && <div className="banner">{blockError}</div>}
         {network?.txFormat !== undefined && network.txFormat !== WALLET_TX_FORMAT && (
           <div className="banner">
             The node takes the &ldquo;{network.txFormat}&rdquo; transaction format, and this wallet signs &ldquo;
@@ -356,7 +591,7 @@ export function WalletApp() {
         )}
 
         <div className="column main">
-          <section className="card">
+          <section className="card" aria-label="Account">
             <AccountChooser
               ownAccounts={ownAccounts}
               people={people}
@@ -368,31 +603,59 @@ export function WalletApp() {
             />
             {active !== undefined && (
               <>
-                <div className="balance">{myAccount === undefined ? "…" : formatAmount(myAccount.balance)}</div>
-                <div className="small">
-                  {myAccount === undefined
-                    ? "Reading the account…"
-                    : `Base units · nonce ${myAccount.nonce}${myAccount.exists ? "" : " · no record yet"}`}
+                <div className="balance-block">
+                  <span className="label large">
+                    Balance
+                  </span>
+                  <div className="balance-line">
+                    <span className="balance">{myAccount === undefined ? "…" : formatAmount(myAccount.balance)}</span>
+                    <span className="units">units</span>
+                  </div>
+                  <span className="label large">
+                    {myAccount === undefined ? (
+                      "Reading the account…"
+                    ) : (
+                      <>
+                        Nonce {myAccount.nonce}
+                        {myAccount.exists ? "" : " · no record yet"}
+                        {lastChange !== undefined && (
+                          <>
+                            {" · last change "}
+                            <span className="num" style={{ color: "var(--fg2)" }}>
+                              {formatDelta(BigInt(lastChange.delta))}
+                            </span>
+                            {` in block ${lastChange.height.toLocaleString("en-US")}`}
+                          </>
+                        )}
+                        {` · ${myAccount.poolTx === undefined ? "nothing" : "1 transaction"} in the pool`}
+                      </>
+                    )}
+                  </span>
                 </div>
                 {myAccount !== undefined && myAccount.balance === "0" && (
-                  <p className="note">No tokens yet: mint some from the devnet&apos;s faucet.</p>
+                  <p className="note" style={{ marginTop: 16, marginBottom: 0 }}>
+                    No tokens yet: mint some from the devnet&apos;s faucet.
+                  </p>
                 )}
                 <div className="actions">
                   <button
-                    className="btn primary big"
+                    className="btn primary"
                     onClick={() => setSheet("send")}
                     disabled={!ready || myAccount === undefined || myAccount.balance === "0"}
                   >
+                    <Icon name="out" />
                     Send
                   </button>
-                  <button className="btn big" onClick={() => setSheet("receive")}>
+                  <button className="btn" onClick={() => setSheet("receive")}>
+                    <Icon name="in" />
                     Receive
                   </button>
                   <button
-                    className={myAccount?.balance === "0" ? "btn primary big" : "btn big"}
+                    className={myAccount?.balance === "0" ? "btn primary" : "btn"}
                     onClick={() => setSheet("mint")}
                     disabled={!ready || myAccount === undefined}
                   >
+                    <Icon name="plus" />
                     Mint
                   </button>
                 </div>
@@ -401,33 +664,73 @@ export function WalletApp() {
           </section>
 
           {active !== undefined && (
-            <section className="card">
-              <h2>Activity</h2>
-              <Activity me={active} sent={sent} changes={myTracked?.changes ?? []} now={now} />
-            </section>
+            <ActivityList
+              items={activity}
+              senderNonce={myAccount?.nonce}
+              tipHeight={tip?.height}
+              now={now}
+              incoming={incoming}
+              onOpenBlock={openBlock}
+            />
           )}
         </div>
 
-        <div className="column side">
-          <section className="card">
-            <h2>Watching</h2>
+        <aside className="column side">
+          <section className="card" aria-label="Watching">
+            <div className="card-head">
+              <h2>Watching</h2>
+              <span className="label">
+                {shownWatched.length} {shownWatched.length === 1 ? "account" : "accounts"}
+              </span>
+            </div>
             <WatchList
-              watched={watched}
+              watched={shownWatched}
               faucetIndex={people?.faucet}
               tracked={tracked}
               onAdd={addWatch}
               onRemove={(address) => setWatched((previous) => previous.filter((entry) => entry.address !== address))}
             />
           </section>
-          <section className="card">
-            <h2>About this wallet</h2>
-            <p className="small">
-              A tool for testing StarknetPQ on a devnet. It signs in your browser with the node&apos;s own code,
-              compiled to WebAssembly. Accounts you create keep their key in this browser, so clearing its site data
-              loses them. Funded keys come from public seeds: never use any of this for something of value.
-            </p>
+
+          <section className="card" aria-label="Node">
+            <h2>Node</h2>
+            <div className="facts-list">
+              <Fact label="Endpoint" value={NODE_API_URL.replace(/^https?:\/\//, "")} />
+              <Fact label="Network" value={network === undefined ? "…" : `${network.networkId} · ${NETWORK_LABEL}`} />
+              <Fact label="Signature scheme" value={scheme} />
+              <Fact
+                label="Target block time"
+                value={network?.blockIntervalSecs === undefined ? "–" : `${network.blockIntervalSecs} s`}
+              />
+              <div>
+                <span className="label large">
+                  Genesis
+                </span>
+                {network?.genesisHash === undefined ? (
+                  <span className="value">–</span>
+                ) : (
+                  <CopyChip value={network.genesisHash} what="genesis hash" />
+                )}
+              </div>
+              <div>
+                <span className="label large">
+                  Node commit
+                </span>
+                {network?.nodeCommit === undefined ? (
+                  <span className="value">not reported</span>
+                ) : (
+                  <CopyChip value={network.nodeCommit} what="node commit" />
+                )}
+              </div>
+            </div>
           </section>
-        </div>
+
+          <p className="footnote">
+            For testing StarknetPQ on a devnet. Signing runs in this browser on the node&apos;s own code, compiled to
+            WebAssembly. New accounts keep their key in this browser: clearing site data loses them. Funded keys come
+            from public seeds, so never use any of this for something of value.
+          </p>
+        </aside>
       </main>
 
       {sheet === "send" && active !== undefined && myAccount !== undefined && tip !== undefined && signer !== undefined && network !== undefined && (
@@ -467,6 +770,17 @@ export function WalletApp() {
 
       {sheet === "receive" && active !== undefined && <ReceiveSheet me={active} onClose={() => setSheet(undefined)} />}
     </>
+  );
+}
+
+function Fact(props: { label: string; value: string }) {
+  return (
+    <div>
+      <span className="label large">
+        {props.label}
+      </span>
+      <span className="value num">{props.value}</span>
+    </div>
   );
 }
 
@@ -550,146 +864,23 @@ function AccountChooser(props: {
   const value = props.choice.kind === "own" ? `own:${props.choice.address}` : `funded:${props.choice.index}`;
   return (
     <div className="account">
-      <div className="avatar">{props.active?.badge ?? "…"}</div>
-      <div>
+      <div className="avatar" aria-hidden="true">
+        {props.active?.badge ?? "…"}
+      </div>
+      <div className="account-id">
         <div className="account-name">{props.active?.label ?? "Loading…"}</div>
-        <div className="small">
-          {props.active === undefined ? (
-            "Loading the key…"
-          ) : (
-            <>
-              <span className="mono">{shortAddress(props.active.address)}</span>{" "}
-              <CopyButton text={props.active.address} />
-            </>
-          )}
-        </div>
+        {props.active === undefined ? (
+          <span className="label">Loading the key…</span>
+        ) : (
+          <CopyChip value={props.active.address} what="my address" />
+        )}
       </div>
       <span className="spacer" />
-      <select aria-label="Switch account" value={value} onChange={(event) => choose(event.target.value)} className="btn">
+      <select aria-label="Switch account" value={value} onChange={(event) => choose(event.target.value)} className="account-switch">
         {options}
       </select>
     </div>
   );
-}
-
-function Activity(props: { me: ActiveAccount; sent: SentTransaction[]; changes: BalanceChange[]; now: number }) {
-  const items = activityOf(props.me.address, props.sent, props.changes);
-  if (items.length === 0) {
-    return <p className="empty">Nothing yet. Mints, transfers you send and transfers you receive show here.</p>;
-  }
-  return (
-    <ul className="rows">
-      {items.map((item) => (
-        <li key={activityKey(item)}>
-          <ActivityRow item={item} now={props.now} />
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function activityKey(item: ActivityItem): string {
-  switch (item.kind) {
-    case "sent":
-      return `sent-${item.entry.hash}-${item.entry.sentAt}`;
-    case "minted":
-      return `mint-${item.entry.hash}-${item.entry.sentAt}`;
-    case "received":
-      return `in-${item.change.height}-${item.change.seenAt}`;
-    case "elsewhere":
-      return `out-${item.change.height}-${item.change.seenAt}`;
-    case "replaced":
-      return `re-${item.change.height}-${item.change.seenAt}`;
-  }
-}
-
-function ActivityRow({ item, now }: { item: ActivityItem; now: number }) {
-  switch (item.kind) {
-    case "sent":
-      return (
-        <>
-          <div className="what">
-            <div>
-              Sent to <span className="mono">{shortAddress(item.entry.to)}</span>
-            </div>
-            <div className="small">
-              {describeSent(item.entry)} · {timeAgo(item.entry.sentAt, now)}
-            </div>
-          </div>
-          <div>
-            <div className="amount">{`−${formatAmount(item.entry.amount)}`}</div>
-            <StatusPill entry={item.entry} done="Sent" />
-          </div>
-        </>
-      );
-    case "minted":
-      return (
-        <>
-          <div className="what">
-            <div>Minted from the faucet</div>
-            <div className="small">
-              {describeSent(item.entry)} · {timeAgo(item.entry.sentAt, now)}
-            </div>
-          </div>
-          <div>
-            <div className="amount plus">{`+${formatAmount(item.entry.amount)}`}</div>
-            <StatusPill entry={item.entry} done="Minted" />
-          </div>
-        </>
-      );
-    case "received":
-      return (
-        <>
-          <div className="what">
-            <div>Received</div>
-            <div className="small">
-              In block {item.change.height.toLocaleString("en-US")}
-              {item.besideMyTransfer && ", with your transfer, net of its fee"} · {timeAgo(item.change.seenAt, now)}
-            </div>
-          </div>
-          <div className="amount plus">{formatDelta(BigInt(item.amount))}</div>
-        </>
-      );
-    case "elsewhere":
-      return (
-        <>
-          <div className="what">
-            <div>Sent from somewhere else</div>
-            <div className="small">
-              Nonce {item.change.nonceBefore} → {item.change.nonceAfter} in block{" "}
-              {item.change.height.toLocaleString("en-US")}. Is someone else using this account?
-            </div>
-          </div>
-          <div className="amount">{formatDelta(BigInt(item.change.delta))}</div>
-        </>
-      );
-    case "replaced":
-      return (
-        <>
-          <div className="what">
-            <div>Block {item.change.height.toLocaleString("en-US")} was replaced</div>
-            <div className="small">
-              Another block at that height changed your balance
-              {item.change.nonceAfter === item.change.nonceBefore
-                ? ""
-                : ` and nonce (${item.change.nonceBefore} → ${item.change.nonceAfter})`}{" "}
-              · {timeAgo(item.change.seenAt, now)}
-            </div>
-          </div>
-          <div className="amount">{formatDelta(BigInt(item.change.delta))}</div>
-        </>
-      );
-  }
-}
-
-function StatusPill({ entry, done }: { entry: SentTransaction; done: string }) {
-  if (entry.answer.kind === "refused") return <span className="pill bad">Refused</span>;
-  if (entry.answer.kind === "unconfirmed" && entry.status === undefined) {
-    return <span className="pill wait">Unconfirmed</span>;
-  }
-  if (entry.status?.kind === "included") return <span className="pill now">{done}</span>;
-  if (entry.status?.kind === "unknown") return <span className="pill can">Unknown</span>;
-  return <span className="pill pool">In pool</span>;
 }
 
 function WatchList(props: {
@@ -712,35 +903,46 @@ function WatchList(props: {
       {props.watched.length === 0 ? (
         <p className="empty">Watch any account to see its balance change, block by block.</p>
       ) : (
-        <ul className="rows">
+        <div>
           {props.watched.map((entry) => {
             const info = props.tracked[entry.address];
             const last = info?.changes[0];
+            const name = entry.index === undefined ? "Address" : `Account ${entry.index}`;
             return (
-              <li key={entry.address}>
-                <div className="what">
-                  <div>
-                    {entry.index === undefined ? "Address" : `Account ${entry.index}`}{" "}
-                    <span className="mono small">{shortAddress(entry.address)}</span>
+              <div key={entry.address} className="watch-row">
+                <span className="watch-avatar" aria-hidden="true">
+                  {entry.index === undefined ? "0x" : entry.index}
+                </span>
+                <div className="row-main">
+                  <div className="watch-head">
+                    <span style={{ fontWeight: 500 }}>{name}</span>
+                    <span className="num" style={{ fontWeight: 600 }}>
+                      {info?.account === undefined ? "" : formatAmount(info.account.balance)}
+                    </span>
                   </div>
-                  <div className="small">
+                  <span>
+                    <CopyChip value={entry.address} what={`${name} address`} />
+                  </span>
+                  <span className="label">
                     {info?.account === undefined
                       ? "Reading…"
                       : last === undefined
                         ? `Nonce ${info.account.nonce} · no change seen yet`
                         : `${formatDelta(BigInt(last.delta))} in block ${last.height.toLocaleString("en-US")} · nonce ${info.account.nonce}`}
-                  </div>
+                  </span>
                 </div>
-                <div>
-                  <div className="amount">{info?.account === undefined ? "" : formatAmount(info.account.balance)}</div>
-                  <button className="btn link small" onClick={() => props.onRemove(entry.address)}>
-                    Remove
-                  </button>
-                </div>
-              </li>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={`Stop watching ${name}`}
+                  onClick={() => props.onRemove(entry.address)}
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </div>
             );
           })}
-        </ul>
+        </div>
       )}
       <div className="inline">
         <input
@@ -757,6 +959,9 @@ function WatchList(props: {
         </button>
       </div>
       {error !== undefined && <p className="error">{error}</p>}
+      <p className="label" style={{ margin: "8px 0 0" }}>
+        Your own accounts are in the account menu.
+      </p>
     </>
   );
 }
@@ -767,36 +972,15 @@ function ReceiveSheet(props: { me: ActiveAccount; onClose: () => void }) {
       <div className="sheet">
         <h2 id="receive-title">Receive</h2>
         <div className="step">{props.me.label}</div>
-        <p className="mono">{props.me.address}</p>
+        <CopyFull value={props.me.address} what="my address" />
         <p className="small">Anyone on the devnet can pay this address.</p>
         <div className="sheet-actions">
-          <CopyButton text={props.me.address} label="Copy address" />
-          <button className="btn primary big" onClick={props.onClose}>
+          <button className="btn primary" onClick={props.onClose}>
             Done
           </button>
         </div>
       </div>
     </div>
-  );
-}
-
-function CopyButton(props: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      className={props.label === undefined ? "btn link" : "btn big"}
-      onClick={() => {
-        navigator.clipboard
-          .writeText(props.text)
-          .then(() => {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1_500);
-          })
-          .catch(() => setCopied(false));
-      }}
-    >
-      {copied ? "Copied" : (props.label ?? "Copy")}
-    </button>
   );
 }
 

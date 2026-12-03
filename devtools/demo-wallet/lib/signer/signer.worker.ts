@@ -6,6 +6,7 @@
 
 import init, {
   WalletKey,
+  blockGasLimit,
   decodeTransaction,
   previewTransfer,
   seedLength,
@@ -60,6 +61,9 @@ function handle(request: SignerRequest): unknown {
       return JSON.parse(decodeTransaction(request.raw));
     case "seedLength":
       return seedLength(request.scheme);
+    case "blockGasLimit":
+      // A u64 crosses as a BigInt; 30,000,000 fits a number exactly.
+      return Number(blockGasLimit());
   }
 }
 

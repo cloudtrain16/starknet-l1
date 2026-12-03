@@ -10,12 +10,19 @@ export interface BalanceSnapshot {
   nonce: number;
   /** The height of the tip the read saw. */
   height: number;
+  /** The hash of that tip; `undefined` when the node did not name it. */
+  hash?: string;
 }
 
 /** A change between two reads of one account. */
 export interface BalanceChange {
   /** The height of the tip that first showed the new balance. */
   height: number;
+  /**
+   * That tip's hash, which names the block at `height` the change came with; `undefined` for a
+   * change recorded before the wallet kept it, or when the node did not name its tip.
+   */
+  blockHash?: string;
   /**
    * The height of the read before it: the change holds the blocks after `heightBefore` up to
    * `height` (inclusive), more than one when reads skipped blocks. Equal to `height` when a
@@ -53,6 +60,7 @@ export function balanceChange(
   }
   return {
     height: current.height,
+    ...(current.hash === undefined ? {} : { blockHash: current.hash }),
     heightBefore: previous.height,
     delta: (BigInt(current.balance) - BigInt(previous.balance)).toString(),
     balance: current.balance,

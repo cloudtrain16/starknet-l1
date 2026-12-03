@@ -28,6 +28,7 @@ const polled: AccountState = {
   nonce: 1,
   poolTx: undefined,
   tipHeight: 118,
+  tipHash: undefined,
 };
 
 const preview: TransferPreview = {

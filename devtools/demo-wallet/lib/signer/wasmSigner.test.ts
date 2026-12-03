@@ -92,6 +92,10 @@ describe("the signer in WebAssembly", () => {
     key.free();
   });
 
+  it("gives the block gas limit of ledger_core", () => {
+    expect(signer.blockGasLimit()).toBe(30_000_000n);
+  });
+
   it("makes the key of a seed the browser drew, as the native build does", () => {
     // The same seed and address as the signer's Rust test seed_key_test, so both builds agree.
     const key = signer.WalletKey.fromSeed("SLH-BLAKE2s-128s", "0x" + "09".repeat(48));

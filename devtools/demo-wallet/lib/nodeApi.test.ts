@@ -6,6 +6,7 @@ import {
   NodeApiError,
   TIMED_OUT,
   parseAccount,
+  parseBlock,
   parseNetwork,
   parseStatus,
   parseSubmit,
@@ -80,7 +81,7 @@ describe("parsers, on the tab's phase 1 shapes", () => {
         nonce: 7,
         pool_tx: hash,
       }),
-    ).toEqual({ address: "0x01", exists: true, balance: "1000000", nonce: 7, poolTx: hash, tipHeight: 1234 });
+    ).toEqual({ address: "0x01", exists: true, balance: "1000000", nonce: 7, poolTx: hash, tipHeight: 1234, tipHash: hash });
     expect(parseAccount("0x02", { exists: false, balance: "0", nonce: 0, pool_tx: null }).poolTx).toBeUndefined();
   });
 
@@ -364,5 +365,88 @@ describe("NodeApi.account", () => {
     const failure = await api.account("0x02").catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(NodeApiError);
     expect((failure as NodeApiError).message).toBe("not an address");
+  });
+});
+
+/** Block 5 of a local devnet as spq-devnet answered it with bodies, cut to the faucet's mint. */
+const BLOCK_5 = {
+  hash: "0x051f150daaef33f1f63785cbc559875eb14de7e6764ddbe43d8c6189754fd87a",
+  height: 5,
+  parent_hash: "0x9bf3702ecbd064dc122122c12613a8dcdba446fcb6f419fa488d1788de83c18e",
+  timestamp: 1796311308,
+  gas: 391336,
+  base_price: "1",
+  reward_address: "0x0000000000000000000000000000000000000000000000000000000000000001",
+  tx_list_commitment: "0x904fc3dc26cf0da38da777819083289af6718c272aa3960e0f942f01819274c7",
+  tx_hashes: ["0x3d742f43a4336479ad0aec66a7b4b88ca7f425e92f7f0f64ed13cdc957751430"],
+  transactions: [
+    {
+      hash: "0x3d742f43a4336479ad0aec66a7b4b88ca7f425e92f7f0f64ed13cdc957751430",
+      sender: "0x1a4eafcf6e443b78b953e13bab5146287aab9320f9cb070975f867b705a7315c",
+      nonce: 0,
+      price: "2",
+      priority: "1",
+      transfers: [{ recipient: "0xeb7be699b8bf72ca295110c303c268d4205ed27f4e60457f4e82930bd4bcf17c", amount: "1000000000" }],
+      definition: null,
+    },
+  ],
+};
+
+describe("NodeApi.blocks", () => {
+  it("reads a block with its bodies, as the node answers it", () => {
+    expect(parseBlock(BLOCK_5)).toEqual({
+      hash: BLOCK_5.hash,
+      height: 5,
+      parentHash: BLOCK_5.parent_hash,
+      timestamp: 1796311308,
+      gas: 391336,
+      basePrice: "1",
+      rewardAddress: BLOCK_5.reward_address,
+      txHashes: BLOCK_5.tx_hashes,
+      transactions: [
+        {
+          hash: BLOCK_5.tx_hashes[0],
+          sender: "0x1a4eafcf6e443b78b953e13bab5146287aab9320f9cb070975f867b705a7315c",
+          nonce: 0,
+          price: "2",
+          priority: "1",
+          transfers: [{ recipient: "0xeb7be699b8bf72ca295110c303c268d4205ed27f4e60457f4e82930bd4bcf17c", amount: "1000000000" }],
+        },
+      ],
+    });
+    // Without bodies, and with bodies the node does not hold.
+    expect(parseBlock({ ...BLOCK_5, transactions: undefined }).transactions).toBeUndefined();
+    expect(parseBlock({ ...BLOCK_5, transactions: null }).transactions).toBeUndefined();
+    expect(() => parseBlock({ ...BLOCK_5, tx_hashes: "0x01" })).toThrow("the node's transaction hashes are not a list");
+  });
+
+  it("asks for each height by name in one batch, and tells a missing block from a failed read", async () => {
+    const { batches, fetchImpl } = nodeFetch((_method, params) => {
+      switch (params?.block_id) {
+        case 5:
+          return { result: BLOCK_5 };
+        case 6:
+          return { result: null };
+        case 7:
+          return { error: { code: -32603, message: "NODE_STOPPED" } };
+        default:
+          // An answer for another height than the one asked.
+          return { result: BLOCK_5 };
+      }
+    });
+    const reads = await new NodeApi(endpoint, fetchImpl).blocks([5, 6, 7, 8], true);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.map((call) => call.params)).toEqual([
+      { block_id: 5, bodies: true },
+      { block_id: 6, bodies: true },
+      { block_id: 7, bodies: true },
+      { block_id: 8, bodies: true },
+    ]);
+    expect([...reads.blocks.keys()]).toEqual([5]);
+    expect(reads.blocks.get(5)?.hash).toBe(BLOCK_5.hash);
+    // A null answer is a block the node does not have; an error or another height is a failed read.
+    expect(reads.missing).toEqual([6]);
+    expect(reads.failed).toEqual([7, 8]);
+    expect(reads.problem).toBe("block 7: NODE_STOPPED");
   });
 });

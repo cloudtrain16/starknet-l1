@@ -6,6 +6,7 @@ import {
   describeSent,
   isOpen,
   mergeSentLogs,
+  sentState,
   withSent,
   withStatuses,
 } from "./sentLog";
@@ -204,5 +205,56 @@ describe("describeSent before the first status read", () => {
     expect(describeSent(sent("0x1", { answer: { kind: "accepted", hash: "0x1", where: "included" } }))).toBe(
       "In a block",
     );
+  });
+});
+
+describe("sentState", () => {
+  const included = { kind: "included", blockHash: "0xff", height: 18442, position: 3, depth: 2 } as const;
+
+  it("names the pill and the place for each status", () => {
+    expect(sentState(sent("0x1", { status: included }), 4)).toEqual({
+      pill: "Included",
+      inFlight: false,
+      where: "block 18,442",
+      note: undefined,
+    });
+    expect(sentState(sent("0x1"), 3)).toEqual({ pill: "Pending", inFlight: true, where: "in the pool", note: undefined });
+    expect(sentState(sent("0x1", { status: { kind: "pool", priceBelowBase: true } }), 3).note).toBe(
+      "Its price is below the next base price, so it waits for the base price to fall.",
+    );
+    expect(sentState(sent("0x1", { status: { kind: "waiting" } }), 3).pill).toBe("Waiting");
+    expect(sentState(sent("0x1", { answer: { kind: "accepted", hash: "0x1", where: "included" } }), 3)).toEqual({
+      pill: "Included",
+      inFlight: false,
+      where: "in a block",
+      note: undefined,
+    });
+  });
+
+  it("is Replaced once the sender's nonce passed it, and Unknown before", () => {
+    const unknown = sent("0x1", { nonce: 3, status: { kind: "unknown" } });
+    expect(sentState(unknown, 4)).toEqual({
+      pill: "Replaced",
+      inFlight: false,
+      where: "not included",
+      note: "Nonce 3 went to another transaction, so this one can never be included. Nothing was charged for it.",
+    });
+    expect(sentState(unknown, 3).pill).toBe("Unknown");
+    expect(sentState(unknown, undefined).pill).toBe("Unknown");
+  });
+
+  it("says a refusal and a lost answer", () => {
+    expect(
+      sentState(sent("0x1", { answer: { kind: "refused", reason: "the pool is full (POOL_FULL)", code: "POOL_FULL" } }), 3),
+    ).toEqual({ pill: "Refused", inFlight: false, where: "refused", note: "The node refused it: the pool is full (POOL_FULL)." });
+    const lost = sent("0x1", { answer: { kind: "unconfirmed", hash: "0x1", reason: "Failed to fetch" } });
+    expect(sentState(lost, 3)).toEqual({
+      pill: "Unconfirmed",
+      inFlight: true,
+      where: "answer lost",
+      note: "The node's answer was lost (Failed to fetch). The wallet asks for its status at each block.",
+    });
+    // Once a status is read, the lost answer no longer matters.
+    expect(sentState({ ...lost, status: included }, 4).pill).toBe("Included");
   });
 });

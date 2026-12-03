@@ -59,6 +59,58 @@ export interface AccountState {
   poolTx: string | undefined;
   /** The height of the tip the node read. */
   tipHeight: number | undefined;
+  /** The hash of the tip the node read. */
+  tipHash: string | undefined;
+}
+
+/** One transfer of a transaction in a block. */
+export interface BlockTransfer {
+  recipient: string;
+  /** In base units, a decimal string. */
+  amount: string;
+}
+
+/** A transaction's body as spq_getBlock decodes it: no authorization. */
+export interface BlockTx {
+  hash: string;
+  sender: string;
+  nonce: number;
+  /** The most it pays per unit of gas, a decimal string. */
+  price: string;
+  /** The most of that which goes to the producer, a decimal string. */
+  priority: string;
+  transfers: BlockTransfer[];
+}
+
+/** What a read of several blocks found. */
+export interface BlockReads {
+  /** The blocks read, by height. */
+  blocks: Map<number, BlockInfo>;
+  /** The heights the node has no block at: its answer was `null`. */
+  missing: number[];
+  /** The heights whose read failed, or whose answer is malformed or names another height. */
+  failed: number[];
+  /** The first failure, for a message; `undefined` when none failed. */
+  problem: string | undefined;
+}
+
+/** A block, from spq_getBlock. */
+export interface BlockInfo {
+  hash: string;
+  height: number;
+  parentHash: string;
+  /** In seconds since the Unix epoch. */
+  timestamp: number;
+  /** The gas its transactions used. */
+  gas: number;
+  /** The base price per unit of gas in this block, a decimal string. */
+  basePrice: string;
+  /** Where the block's reward went: its producer's address. */
+  rewardAddress: string;
+  /** Its transactions' hashes, in block order. */
+  txHashes: string[];
+  /** Its transactions' bodies, in block order; `undefined` when they were not asked for or the node does not hold them all. */
+  transactions: BlockTx[] | undefined;
 }
 
 /** The names of the node's refusals, by JSON-RPC error code (the tab's "Errors" table). */
@@ -227,6 +279,40 @@ export class NodeApi {
       return refusal(outcome.error);
     }
     return parseSubmit(outcome.result);
+  }
+
+  /**
+   * The blocks at `heights` on the node's current chain, with their transactions' bodies when
+   * `bodies` is set, read in batches of at most `MAX_BATCH_CALLS`: the blocks read, the heights
+   * the node answered it has no block at (`null`), and the heights whose read failed or whose
+   * answer is malformed or names another height, with the first such problem.
+   */
+  async blocks(heights: number[], bodies: boolean): Promise<BlockReads> {
+    const outcomes = await this.batch(
+      heights.map((height) => ({ method: "spq_getBlock", params: { block_id: height, bodies } })),
+    );
+    const reads: BlockReads = { blocks: new Map(), missing: [], failed: [], problem: undefined };
+    const fail = (height: number, problem: string) => {
+      reads.failed.push(height);
+      reads.problem ??= `block ${height}: ${problem}`;
+    };
+    heights.forEach((height, index) => {
+      const outcome = outcomes[index];
+      if (outcome === undefined) return fail(height, "no answer");
+      if ("error" in outcome) return fail(height, outcome.error.message);
+      if (outcome.result === null) {
+        reads.missing.push(height);
+        return;
+      }
+      try {
+        const block = parseBlock(outcome.result);
+        if (block.height !== height) return fail(height, `the node answered block ${block.height}`);
+        reads.blocks.set(height, block);
+      } catch (error) {
+        fail(height, error instanceof Error ? error.message : String(error));
+      }
+    });
+    return reads;
   }
 
   /**
@@ -488,6 +574,10 @@ export function parseAccount(address: string, value: unknown): AccountState {
     poolTx: poolTx === undefined || poolTx === null ? undefined : asHex(poolTx, "pool transaction"),
     tipHeight:
       typeof tip === "object" && tip !== null ? optionalNumber((tip as Record<string, unknown>).height) : undefined,
+    tipHash:
+      typeof tip === "object" && tip !== null && typeof (tip as Record<string, unknown>).hash === "string"
+        ? asHex((tip as Record<string, unknown>).hash, "tip hash")
+        : undefined,
   };
 }
 
@@ -520,4 +610,48 @@ export function parseStatus(value: unknown): TxStatus {
     default:
       throw new NodeApiError(-32603, `unknown transaction status: ${kind}`, value);
   }
+}
+
+function parseTransfer(value: unknown): BlockTransfer {
+  const record = asRecord(value, "transfer");
+  return {
+    recipient: asHex(field(record, "recipient"), "recipient"),
+    amount: asDecimal(field(record, "amount"), "amount"),
+  };
+}
+
+function parseBlockTx(value: unknown): BlockTx {
+  const record = asRecord(value, "transaction");
+  const transfers = field(record, "transfers");
+  if (!Array.isArray(transfers)) {
+    throw new NodeApiError(-32603, "the node's transfers are not a list", value);
+  }
+  return {
+    hash: asHex(field(record, "hash"), "transaction hash"),
+    sender: asHex(field(record, "sender"), "sender"),
+    nonce: asNumber(field(record, "nonce"), "nonce"),
+    price: asDecimal(field(record, "price"), "price"),
+    priority: asDecimal(field(record, "priority"), "priority"),
+    transfers: transfers.map(parseTransfer),
+  };
+}
+
+export function parseBlock(value: unknown): BlockInfo {
+  const record = asRecord(value, "block");
+  const txHashes = field(record, "txHashes");
+  if (!Array.isArray(txHashes)) {
+    throw new NodeApiError(-32603, "the node's transaction hashes are not a list", value);
+  }
+  const transactions = field(record, "transactions");
+  return {
+    hash: asHex(field(record, "hash"), "block hash"),
+    height: asNumber(field(record, "height"), "block height"),
+    parentHash: asHex(field(record, "parentHash"), "parent hash"),
+    timestamp: asNumber(field(record, "timestamp"), "block timestamp"),
+    gas: asNumber(field(record, "gas"), "block gas"),
+    basePrice: asDecimal(field(record, "basePrice"), "base price"),
+    rewardAddress: asHex(field(record, "rewardAddress"), "reward address"),
+    txHashes: txHashes.map((hash) => asHex(hash, "transaction hash")),
+    transactions: Array.isArray(transactions) ? transactions.map(parseBlockTx) : undefined,
+  };
 }

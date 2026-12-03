@@ -74,7 +74,8 @@ export type SignerRequest =
       balance: string;
     }
   | { id: number; op: "decodeTransaction"; raw: string }
-  | { id: number; op: "seedLength"; scheme: string };
+  | { id: number; op: "seedLength"; scheme: string }
+  | { id: number; op: "blockGasLimit" };
 
 export type SignerResponse =
   | { id: number; ok: true; value: unknown }

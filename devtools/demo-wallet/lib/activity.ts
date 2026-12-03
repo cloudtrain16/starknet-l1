@@ -130,3 +130,16 @@ function myTransfersFrom(
 function holdsBlock(change: BalanceChange, height: number): boolean {
   return change.heightBefore < height && height <= change.height;
 }
+
+/**
+ * The hashes of the transactions Activity shows as rows of their own for the account at
+ * `address`: the transfers it sent and its mints. A transfer into it from another account this
+ * browser holds is not one of them: for this account it is received.
+ */
+export function ownRowHashes(sent: SentTransaction[], address: string): Set<string> {
+  return new Set(
+    sent
+      .filter((entry) => (entry.kind === "mint" ? entry.to === address : entry.from === address))
+      .map((entry) => entry.hash),
+  );
+}
