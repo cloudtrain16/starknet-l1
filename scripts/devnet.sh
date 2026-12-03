@@ -19,7 +19,9 @@
 # 9000), RUN_SECS (0 = until this script is interrupted, default 0), LATE_JOINER_AFTER_SECS
 # (default 60, 0 for none), TXS_PER_BLOCK (payments the wallet sends per block interval,
 # default 5, 0 for no wallet), WALLET_PEERS (producers the wallet connects to, default 1), SPLIT_ACCOUNTS (1: the
-# wallet announces each account's payments to one of its producers only, default 0), DATA_DIR (a directory
+# wallet announces each account's payments to one of its producers only, default 0), WALLET_ACCOUNTS (the
+# wallet pays between the first that many funded accounts only and leaves the others to people; unset = all),
+# API_PORT (the first producer serves the JSON-RPC API on 127.0.0.1:API_PORT; unset = no API), DATA_DIR (a directory
 # where every process keeps its chain and state, in a subdirectory of its own, and continues
 # from them on the next run; unset = in memory, every run starts from genesis).
 #
@@ -93,6 +95,9 @@ start_node() {
     if [ -n "$data_dir" ]; then
         args+=(--data-dir "$data_dir/producer-$index")
     fi
+    if [ "$index" -eq 0 ] && [ -n "${API_PORT:-}" ]; then
+        args+=(--api-listen "127.0.0.1:$API_PORT")
+    fi
     "$node_bin" "${args[@]}" "$@" >"devnet-logs/producer-$index.log" 2>&1 &
     pids+=($!)
     echo "producer-$index: pid $! on 127.0.0.1:$((base_port + index)) (producer $producer)"
@@ -135,6 +140,9 @@ if [ "$txs_per_block" -gt 0 ]; then
     fi
     if [ "${SPLIT_ACCOUNTS:-0}" = 1 ]; then
         wallet_peers+=(--split-accounts)
+    fi
+    if [ -n "${WALLET_ACCOUNTS:-}" ]; then
+        wallet_peers+=(--wallet-accounts "$WALLET_ACCOUNTS")
     fi
     "$node_bin" wallet --listen "127.0.0.1:$((base_port + 99))" --network "$network" \
         --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \

@@ -6008,3 +6008,150 @@ fn a_producer_whose_rule_knows_no_target_offers_no_template() {
         .collect();
     assert_eq!(offered, vec![]);
 }
+
+// -------------------------------------------------------------------------------------------
+// Where the node holds a transaction (the RPC API's status query)
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn a_transaction_is_found_in_a_block_the_pool_or_the_waiting_cache() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let cheap = transaction(1, 0, 10, 2, 100);
+    let dear = transaction(1, 0, 12, 2, 100);
+    let unpriced = below_base_price(2, 3);
+    let other = transaction(3, 0, 2, 2, 100);
+    assert_eq!(node.tx_placement(cheap.tx_hash()), TxPlacement::Unknown);
+
+    deliver(&mut node, peer, &cheap);
+    assert_eq!(
+        node.tx_placement(cheap.tx_hash()),
+        TxPlacement::Pool {
+            price_below_base: false
+        }
+    );
+    // A dearer transaction of the same nonce takes the pool's place; the first one waits.
+    deliver(&mut node, peer, &dear);
+    assert_eq!(node.tx_placement(cheap.tx_hash()), TxPlacement::Waiting);
+    // A price below the base price is pooled, and said to be below it.
+    assert_eq!(
+        node.submit_transaction(unpriced.clone(), NOW),
+        SubmitOutcome::Placed(Placement::Pool)
+    );
+    // Its announcement to the peer, which the next delivery does not expect.
+    node.drain_actions();
+    assert_eq!(
+        node.tx_placement(unpriced.tx_hash()),
+        TxPlacement::Pool {
+            price_below_base: true
+        }
+    );
+
+    deliver(&mut node, peer, &other);
+    let block = block_on(node.tip().hash, &[&other, &dear], 1);
+    announce(&mut node, peer, &block);
+    assert_eq!(node.tip().hash, block.hash());
+    assert_eq!(
+        node.tx_placement(other.tx_hash()),
+        TxPlacement::Included {
+            block_hash: block.hash(),
+            height: Height(1),
+            position: 0
+        }
+    );
+    assert_eq!(
+        node.tx_placement(dear.tx_hash()),
+        TxPlacement::Included {
+            block_hash: block.hash(),
+            height: Height(1),
+            position: 1
+        }
+    );
+    assert_eq!(
+        node.tx_placement(unpriced.tx_hash()),
+        TxPlacement::Pool {
+            price_below_base: true
+        }
+    );
+}
+
+#[test]
+fn a_transaction_listed_only_off_the_current_chain_is_not_included() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &tx);
+    let genesis = node.tip().hash;
+    let with_tx = block_on(genesis, &[&tx], 1);
+    announce(&mut node, peer, &with_tx);
+    assert_eq!(node.tip().hash, with_tx.hash());
+
+    // A heavier branch without it takes the tip: two empty blocks on genesis.
+    let empty = block_on(genesis, &[], 2);
+    let heavier = block_on(empty.hash(), &[], 3);
+    announce(&mut node, peer, &empty);
+    announce(&mut node, peer, &heavier);
+    assert_eq!(node.tip().hash, heavier.hash());
+
+    // The block that lists it is still stored, off the current chain: the transaction is back
+    // in the pool, not included.
+    assert_eq!(
+        node.storage().blocks_including(tx.tx_hash()),
+        vec![with_tx.hash()]
+    );
+    assert_eq!(
+        node.tx_placement(tx.tx_hash()),
+        TxPlacement::Pool {
+            price_below_base: false
+        }
+    );
+}
+
+#[test]
+fn a_start_that_finds_an_unconnected_stored_block_says_its_tip_is_not_the_best() {
+    // A node at genesis, and one that connected a block: each tip is its best stored block,
+    // at once after a start and before any fork choice has run.
+    let mut node = new_node();
+    assert!(node.tip_is_best_stored_block());
+    let peer = pool_peer(&mut node, 1);
+    let first = block_on(node.tip().hash, &[], 1);
+    announce(&mut node, peer, &first);
+    assert!(node.tip_is_best_stored_block());
+    let config = node.config().clone();
+    let node: TestNode = Node::new(config.clone(), node.into_storage(), rules(), NOW);
+    assert_eq!(node.tip().hash, first.hash());
+    assert!(node.tip_is_best_stored_block());
+
+    // A stop between storing a block and connecting it: the block is in the tables, and the
+    // tip is still its parent.
+    let second = block_on(first.hash(), &[], 2);
+    let first_stored = *node.chain().get(first.hash()).unwrap();
+    let mut storage = node.into_storage();
+    storage.write(vec![WriteOp::PutBlock {
+        block_hash: second.hash(),
+        stored: StoredHeader {
+            header: second.header,
+            height: Height(2),
+            total_work: first_stored
+                .total_work
+                .plus(second.header.difficulty_target.work()),
+            status: BlockStatus::Stored,
+        },
+        seal: Some(second.seal.clone()),
+        tx_ids: vec![],
+    }]);
+    let mut node: TestNode = Node::new(config, storage, rules(), NOW);
+    node.drain_actions();
+    assert_eq!(node.tip().hash, first.hash());
+    assert!(!node.tip_is_best_stored_block());
+    // The search at the start is not one of fork choice's.
+    assert_eq!(node.metrics().stored_block_scans, 0);
+
+    // The next stored block makes fork choice run, which connects what was left behind.
+    let peer = pool_peer(&mut node, 1);
+    let third = block_on(second.hash(), &[], 3);
+    announce(&mut node, peer, &third);
+    assert_eq!(node.tip().hash, third.hash());
+    assert!(node.tip_is_best_stored_block());
+    assert_eq!(node.metrics().stored_block_scans, 1);
+}

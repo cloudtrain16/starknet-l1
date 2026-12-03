@@ -47,6 +47,8 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
         seed: 1,
         data_dir: data_dir.map(Path::to_path_buf),
         metrics_listen: None,
+        api_listen: None,
+        wallet_accounts: None,
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,

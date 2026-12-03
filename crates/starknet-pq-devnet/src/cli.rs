@@ -41,16 +41,19 @@ pub const USAGE: &str = "\
 usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-dir DIR]
                       [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
                       [--scheme NAME] [--network N] [--funded-accounts N]
-                      [--metrics-listen ADDR] [--status-secs N] [--run-secs N] [--verbose]
+                      [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
+                      [--run-secs N] [--verbose]
        spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-block N] [--seed N]
-                      [--split-accounts] [--data-dir DIR] [--block-interval-secs N]
-                      [--difficulty N] [--fixed-difficulty] [--scheme NAME] [--network N]
-                      [--funded-accounts N] [--metrics-listen ADDR] [--status-secs N]
+                      [--split-accounts] [--wallet-accounts N] [--data-dir DIR]
+                      [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
+                      [--scheme NAME] [--network N] [--funded-accounts N]
+                      [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose]
        spq-devnet miner [--listen ADDR] [--peer ADDR]... [--miner N] [--job-refresh-secs N]
                       [--seed N] [--data-dir DIR] [--block-interval-secs N] [--difficulty N]
                       [--fixed-difficulty] [--scheme NAME] [--network N] [--funded-accounts N]
-                      [--metrics-listen ADDR] [--status-secs N] [--run-secs N] [--verbose]
+                      [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
+                      [--run-secs N] [--verbose]
 
 `run` runs one block producer of a StarknetPQ development network: the real producer (relay,
 sync, templates, signature verification, execution) with the devnet's parameters. A producer
@@ -86,6 +89,10 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --split-accounts      (wallet) announce each account's payments to one producer only, the
                         accounts dealt out over the connected producers; the other producers
                         learn them from that one. Without it, to all connected producers
+  --wallet-accounts N   (wallet) pay only between the first N funded accounts, 2 to
+                        --funded-accounts (default: all of them). The others are left to
+                        people: the wallet neither spends from them nor pays them, so their
+                        nonces and balances move only by what their users send
   --seed N              (wallet) seed of the fabricated payments; (miner) seed of the draws
                         (default 2026)
   --data-dir DIR        keep the chain, the state and the pool in DIR and continue from them
@@ -109,6 +116,10 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --metrics-listen ADDR answer GET /metrics on ADDR (ip:port) with the process's figures in
                         the Prometheus text format; without it there is no metrics endpoint.
                         Not authenticated: keep it inside the deployment
+  --api-listen ADDR     serve the JSON-RPC API for wallets on ADDR (ip:port): POST /v0, and
+                        GET /health for a load balancer; without it there is no API. Not
+                        authenticated, and any web page may call it: give it a public
+                        address only behind a load balancer that ends TLS and limits clients
   --status-secs N       seconds between status lines, 1 to 3600 (default 5)
   --run-secs N          stop after N seconds; 0 runs until Ctrl-C (default 0)
   --verbose             log at debug level";
@@ -148,6 +159,12 @@ pub enum CliError {
     NotAnAddress { flag: String, value: String },
     /// The value of `--scheme` names no signature scheme.
     UnknownScheme(String),
+    /// `--wallet-accounts` names more accounts than the network funds (`--funded-accounts`,
+    /// or its default).
+    WalletAccountsAboveFunded {
+        wallet_accounts: u64,
+        funded_accounts: u64,
+    },
     /// An argument is not valid UTF-8; `lossy` shows it with replacement characters.
     NotUnicode { lossy: String },
 }
@@ -186,6 +203,14 @@ impl fmt::Display for CliError {
                 formatter,
                 "unknown signature scheme `{name}`: ML-DSA-44, SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s"
             ),
+            Self::WalletAccountsAboveFunded {
+                wallet_accounts,
+                funded_accounts,
+            } => write!(
+                formatter,
+                "`--wallet-accounts` is {wallet_accounts}, above the {funded_accounts} accounts \
+                 the network funds"
+            ),
             Self::NotUnicode { lossy } => write!(formatter, "argument `{lossy}` is not UTF-8"),
         }
     }
@@ -216,6 +241,8 @@ pub fn default_config() -> DevnetConfig {
         seed: DEFAULT_SEED,
         data_dir: None,
         metrics_listen: None,
+        api_listen: None,
+        wallet_accounts: None,
         status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
         run_for: None,
         verbose: false,
@@ -286,6 +313,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             "--difficulty" => RunFlag::Difficulty,
             "--scheme" => RunFlag::Scheme,
             "--txs-per-block" if wallet => RunFlag::TxsPerBlock,
+            "--wallet-accounts" if wallet => RunFlag::WalletAccounts,
+            "--api-listen" => RunFlag::ApiListen,
             "--network" => RunFlag::Network,
             "--funded-accounts" => RunFlag::FundedAccounts,
             "--block-interval-secs" => RunFlag::BlockIntervalSecs,
@@ -326,6 +355,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
             RunFlag::TxsPerBlock => {
                 txs_per_block = parse_in_range(flag, value, 1, MAX_FUNDED_ACCOUNTS)?;
             }
+            RunFlag::WalletAccounts => {
+                config.wallet_accounts = Some(parse_in_range(
+                    flag,
+                    value,
+                    MIN_FUNDED_ACCOUNTS,
+                    MAX_FUNDED_ACCOUNTS,
+                )?);
+            }
+            RunFlag::ApiListen => config.api_listen = Some(parse_addr(flag, value)?),
             RunFlag::FundedAccounts => {
                 config.params.num_funded_accounts =
                     parse_in_range(flag, value, MIN_FUNDED_ACCOUNTS, MAX_FUNDED_ACCOUNTS)?;
@@ -348,6 +386,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
                 config.run_for = (run_secs > 0).then(|| Duration::from_secs(run_secs));
             }
         }
+    }
+    // After every flag: the number of funded accounts may follow on the command line.
+    if let Some(wallet_accounts) = config.wallet_accounts
+        && wallet_accounts > config.params.num_funded_accounts
+    {
+        return Err(CliError::WalletAccountsAboveFunded {
+            wallet_accounts,
+            funded_accounts: config.params.num_funded_accounts,
+        });
     }
     if wallet {
         // After every flag: the block interval may follow the payments on the command line.
@@ -390,6 +437,8 @@ enum RunFlag {
     Difficulty,
     Scheme,
     TxsPerBlock,
+    WalletAccounts,
+    ApiListen,
     Network,
     FundedAccounts,
     BlockIntervalSecs,

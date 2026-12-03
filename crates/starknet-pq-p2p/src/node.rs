@@ -36,6 +36,7 @@ use crate::storage::{
 use crate::transaction::{
     Amount, Nonce, Transaction, TxBody, authorization_digest, size_bytes, tx_min_gas,
 };
+use crate::tx_placement::TxPlacement;
 use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
 use crate::waiting::Waiting;
 
@@ -373,6 +374,10 @@ pub struct Node<S, R> {
     /// after every fork choice; it is not at a start, since a stop between storing a block and
     /// connecting it leaves a better block behind.
     tip_is_best_stored_block: bool,
+    /// Whether the tip was the best stored block when the node started, found by one search
+    /// then. It was not if a stop landed between storing a block and connecting it; fork
+    /// choice does not read this, and searches in its first run either way.
+    tip_was_best_stored_block_at_start: bool,
     metrics: NodeMetrics,
     actions: Vec<Action>,
     /// For each peer, the index in `actions` of the last message queued to its control
@@ -436,6 +441,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .into_iter()
             .filter(|(_, banned_at)| Self::ban_end(&config, *banned_at) > now)
             .collect();
+        let start_tip = chain.tip().hash;
+        let tip_was_best_stored_block_at_start = chain.best_block(Some(start_tip)) == start_tip;
         let mut node = Self {
             executor: Executor::new(config.account_cache_size),
             pool: TxPool::new(config.pool_limits),
@@ -459,6 +466,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             producer,
             proofs: None,
             tip_is_best_stored_block: false,
+            tip_was_best_stored_block_at_start,
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
             last_control_send: HashMap::new(),
@@ -545,6 +553,46 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// The account's record at the tip (design §4.2, `view`).
     pub fn account(&self, address: Address) -> AccountRecord {
         self.executor.view(&self.storage, address)
+    }
+
+    /// Whether the tip is the best block the node stores (design §4.5 step 10), so that its
+    /// state is the latest the node can show. It is after every fork choice. After a start it
+    /// is too, unless a stop landed between storing a block and connecting it: then it is not
+    /// until the first fork choice, which the next stored block starts.
+    pub const fn tip_is_best_stored_block(&self) -> bool {
+        self.tip_is_best_stored_block || self.tip_was_best_stored_block_at_start
+    }
+
+    /// Where the node holds `tx_id`: in a block of the current chain, with its position there;
+    /// else in the pool or the waiting cache; else nowhere it can tell.
+    pub fn tx_placement(&self, tx_id: TxHash) -> TxPlacement {
+        for block_hash in self.storage.blocks_including(tx_id) {
+            if !self.chain.is_on_main_chain(block_hash) {
+                continue;
+            }
+            let (Some(stored), Some(tx_ids)) = (
+                self.chain.get(block_hash),
+                self.storage.block_txs(block_hash),
+            ) else {
+                continue;
+            };
+            if let Some(position) = tx_ids.iter().position(|listed| *listed == tx_id) {
+                return TxPlacement::Included {
+                    block_hash,
+                    height: stored.height,
+                    position,
+                };
+            }
+        }
+        if self.pool.contains(tx_id) {
+            return TxPlacement::Pool {
+                price_below_base: self.pool.eligible_priority_fee(tx_id).is_none(),
+            };
+        }
+        if self.waiting.contains(tx_id) {
+            return TxPlacement::Waiting;
+        }
+        TxPlacement::Unknown
     }
 
     pub fn peer(&self, peer: PeerId) -> Option<&Peer> {

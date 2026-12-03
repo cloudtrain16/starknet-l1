@@ -47,19 +47,36 @@ pub fn fake_payment_gas() -> u64 {
 /// function of the seed, the account and the nonce.
 pub struct FakePayments {
     accounts: Arc<FundedAccounts>,
+    /// The first accounts of `accounts`, which pay each other; the rest are never paid.
+    num_paying_accounts: usize,
     seed: u64,
 }
 
 impl FakePayments {
-    /// Payments between `accounts`; `seed` picks the amounts, priorities and recipients.
-    pub const fn new(accounts: Arc<FundedAccounts>, seed: u64) -> Self {
-        Self { accounts, seed }
+    /// Payments between the first `num_paying_accounts` of `accounts`; `seed` picks the
+    /// amounts, priorities and recipients.
+    ///
+    /// # Panics
+    ///
+    /// If `num_paying_accounts` is below 2 or above the number of accounts: a payment needs
+    /// another funded account to go to.
+    pub fn new(accounts: Arc<FundedAccounts>, num_paying_accounts: usize, seed: u64) -> Self {
+        assert!(
+            (2..=accounts.len()).contains(&num_paying_accounts),
+            "{num_paying_accounts} paying accounts of {} funded",
+            accounts.len()
+        );
+        Self {
+            accounts,
+            num_paying_accounts,
+            seed,
+        }
     }
 
-    /// The payment of funded account `account` at `nonce`: one transfer to another funded
+    /// The payment of paying account `account` at `nonce`: one transfer to another paying
     /// account.
     pub fn payment(&self, account: usize, nonce: u64) -> Payment {
-        let num_accounts = self.accounts.len() as u64;
+        let num_accounts = self.num_paying_accounts as u64;
         let mut generator = SplitMix64(
             self.seed
                 ^ (account as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)

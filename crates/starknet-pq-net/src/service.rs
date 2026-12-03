@@ -22,7 +22,8 @@ use starknet_pq_p2p::producer::Template;
 use starknet_pq_p2p::rules::ConsensusRules;
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{AccountRecord, ChainTip, Storage, StoredHeader};
-use starknet_pq_p2p::transaction::Transaction;
+use starknet_pq_p2p::transaction::{Transaction, TxBody};
+use starknet_pq_p2p::tx_placement::TxPlacement;
 use starknet_pq_p2p::units::{Height, NetworkId, PeerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -90,6 +91,80 @@ pub enum NodeEvent {
     BlockCandidates(Vec<(PeerId, BlockHeader)>),
 }
 
+/// An account as the node holds it at its tip, read in one turn of the service: the record and
+/// the pool transaction belong to `tip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountAtTip {
+    pub tip: ChainTip,
+    pub record: AccountRecord,
+    /// The account's transaction in the pool, if it has one: the pool holds at most one per
+    /// account.
+    pub pool_tx: Option<TxHash>,
+}
+
+/// The tip with its header, and the base price of the block after it, read in one turn of the
+/// service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TipWithHeader {
+    pub tip: ChainTip,
+    pub header: BlockHeader,
+    /// The base price the next block will carry, from the consensus rules.
+    pub next_base_price: u128,
+}
+
+/// Where the node holds a transaction, and the tip it looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxStatus {
+    pub tip: ChainTip,
+    pub placement: TxPlacement,
+}
+
+/// Which stored block a read is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSelector {
+    /// The tip.
+    Tip,
+    /// The block with this hash, on the current chain or off it.
+    Hash(BlockHash),
+    /// The current chain's block at this height.
+    Height(Height),
+}
+
+/// A stored block: its header and transaction list, and its transactions' bodies when they
+/// were asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockContents {
+    pub hash: BlockHash,
+    pub stored: StoredHeader,
+    pub tx_ids: Vec<TxHash>,
+    /// The bodies, in block order: `None` when not asked for, or when the node does not hold
+    /// them all.
+    pub bodies: Option<Vec<TxBody>>,
+}
+
+/// Whether the node has caught up with its peers, for a health check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncState {
+    pub tip_height: Height,
+    /// Whether no header sync or block download from a peer is under way
+    /// ([`Node::is_synced`]): what a producer waits for before it produces.
+    pub synced: bool,
+    /// Whether the tip is the best block the node stores
+    /// ([`Node::tip_is_best_stored_block`]): not after a start that found a stored block it
+    /// had not connected, until the next stored block makes fork choice run.
+    pub tip_is_best_stored_block: bool,
+    pub num_peers: usize,
+}
+
+/// What became of a transaction handed to the node, with its sender's account read in the same
+/// turn of the service: after a refusal, the record and the pool transaction are those the
+/// refusal was decided against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitReport {
+    pub outcome: SubmitOutcome,
+    pub sender_account: AccountAtTip,
+}
+
 /// The service stopped, so the handle's request could not be served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceStopped;
@@ -108,6 +183,7 @@ const STATIC_PEER_WARN_EVERY: u32 = 12;
 enum Command {
     SubmitTransaction(Box<Transaction>, oneshot::Sender<SubmitOutcome>),
     SubmitTransactionTo(Box<Transaction>, PeerId, oneshot::Sender<SubmitOutcome>),
+    SubmitTransactionReporting(Box<Transaction>, oneshot::Sender<SubmitReport>),
     PoolPeers(oneshot::Sender<Vec<(PeerId, SocketAddr)>>),
     RemoveStaticPeer(SocketAddr),
     RebroadcastTransaction(TxHash, oneshot::Sender<bool>),
@@ -126,6 +202,11 @@ enum Command {
     NumPeers(oneshot::Sender<usize>),
     HasTx(TxHash, oneshot::Sender<bool>),
     Account(Address, oneshot::Sender<AccountRecord>),
+    AccountAtTip(Address, oneshot::Sender<AccountAtTip>),
+    TipWithHeader(oneshot::Sender<Option<TipWithHeader>>),
+    TxStatus(TxHash, oneshot::Sender<TxStatus>),
+    BlockContents(BlockSelector, bool, oneshot::Sender<Option<BlockContents>>),
+    SyncState(oneshot::Sender<SyncState>),
     Template(oneshot::Sender<Option<Template>>),
     Header(BlockHash, oneshot::Sender<Option<StoredHeader>>),
     NumBlockTxs(BlockHash, oneshot::Sender<Option<usize>>),
@@ -200,6 +281,16 @@ impl NodeHandle {
         transaction: Transaction,
     ) -> Result<SubmitOutcome, ServiceStopped> {
         self.ask(|reply| Command::SubmitTransaction(Box::new(transaction), reply))
+            .await
+    }
+
+    /// [`Self::submit_transaction`], also returning the sender's account as it stood in the
+    /// same turn of the service, after the node placed or refused the transaction.
+    pub async fn submit_transaction_reporting(
+        &self,
+        transaction: Transaction,
+    ) -> Result<SubmitReport, ServiceStopped> {
+        self.ask(|reply| Command::SubmitTransactionReporting(Box::new(transaction), reply))
             .await
     }
 
@@ -299,6 +390,40 @@ impl NodeHandle {
     /// The account's balance and nonce at the tip.
     pub async fn account(&self, address: Address) -> Result<AccountRecord, ServiceStopped> {
         self.ask(|reply| Command::Account(address, reply)).await
+    }
+
+    /// The account's record and its pool transaction, with the tip they belong to.
+    pub async fn account_at_tip(&self, address: Address) -> Result<AccountAtTip, ServiceStopped> {
+        self.ask(|reply| Command::AccountAtTip(address, reply))
+            .await
+    }
+
+    /// The tip, its header and the next block's base price; `None` only if the tip's header
+    /// is missing from the node's index, which a sound node never has.
+    pub async fn tip_with_header(&self) -> Result<Option<TipWithHeader>, ServiceStopped> {
+        self.ask(Command::TipWithHeader).await
+    }
+
+    /// Where the node holds the transaction ([`Node::tx_placement`]), with the tip it looked
+    /// at.
+    pub async fn tx_status(&self, tx_id: TxHash) -> Result<TxStatus, ServiceStopped> {
+        self.ask(|reply| Command::TxStatus(tx_id, reply)).await
+    }
+
+    /// The selected stored block with its transaction list, and the bodies if `with_bodies`;
+    /// `None` for a block the node does not store, or a height above the tip.
+    pub async fn block_contents(
+        &self,
+        selector: BlockSelector,
+        with_bodies: bool,
+    ) -> Result<Option<BlockContents>, ServiceStopped> {
+        self.ask(|reply| Command::BlockContents(selector, with_bodies, reply))
+            .await
+    }
+
+    /// Whether the node has caught up with its peers, and how many it has.
+    pub async fn sync_state(&self) -> Result<SyncState, ServiceStopped> {
+        self.ask(Command::SyncState).await
     }
 
     pub async fn template(&self) -> Result<Option<Template>, ServiceStopped> {
@@ -570,12 +695,56 @@ where
         info!(target: "net::service", "stopped");
     }
 
+    /// The account at `address` as the node holds it now.
+    fn account_at_tip(&self, address: Address) -> AccountAtTip {
+        AccountAtTip {
+            tip: self.node.tip(),
+            record: self.node.account(address),
+            pool_tx: self.node.pool().of_sender(address),
+        }
+    }
+
+    /// The stored block `selector` names, for [`NodeHandle::block_contents`].
+    fn block_contents(&self, selector: BlockSelector, with_bodies: bool) -> Option<BlockContents> {
+        let chain = self.node.chain();
+        let hash = match selector {
+            BlockSelector::Tip => chain.tip().hash,
+            BlockSelector::Hash(hash) => hash,
+            BlockSelector::Height(height) => chain.main_chain_at(height)?,
+        };
+        let stored = *chain.get(hash)?;
+        let storage = self.node.storage();
+        let tx_ids = storage.block_txs(hash)?;
+        let bodies = if with_bodies {
+            storage
+                .tx_bodies(&tx_ids)
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        Some(BlockContents {
+            hash,
+            stored,
+            tx_ids,
+            bodies,
+        })
+    }
+
     /// Returns `false` on shutdown.
     fn handle_command(&mut self, command: Command) -> bool {
         let now = now_secs();
         match command {
             Command::SubmitTransaction(transaction, reply) => {
                 let _ = reply.send(self.node.submit_transaction(*transaction, now));
+            }
+            Command::SubmitTransactionReporting(transaction, reply) => {
+                let sender = transaction.body.sender;
+                let outcome = self.node.submit_transaction(*transaction, now);
+                let _ = reply.send(SubmitReport {
+                    outcome,
+                    sender_account: self.account_at_tip(sender),
+                });
             }
             Command::SubmitTransactionTo(transaction, peer, reply) => {
                 let _ = reply.send(self.node.submit_transaction_to(*transaction, peer, now));
@@ -628,6 +797,34 @@ where
             }
             Command::Account(address, reply) => {
                 let _ = reply.send(self.node.account(address));
+            }
+            Command::AccountAtTip(address, reply) => {
+                let _ = reply.send(self.account_at_tip(address));
+            }
+            Command::TipWithHeader(reply) => {
+                let tip = self.node.tip();
+                let _ = reply.send(self.node.chain().get(tip.hash).map(|stored| TipWithHeader {
+                    tip,
+                    header: stored.header,
+                    next_base_price: self.node.pool().base_price(),
+                }));
+            }
+            Command::TxStatus(tx_id, reply) => {
+                let _ = reply.send(TxStatus {
+                    tip: self.node.tip(),
+                    placement: self.node.tx_placement(tx_id),
+                });
+            }
+            Command::BlockContents(selector, with_bodies, reply) => {
+                let _ = reply.send(self.block_contents(selector, with_bodies));
+            }
+            Command::SyncState(reply) => {
+                let _ = reply.send(SyncState {
+                    tip_height: self.node.tip().height,
+                    synced: self.node.is_synced(),
+                    tip_is_best_stored_block: self.node.tip_is_best_stored_block(),
+                    num_peers: self.node.num_peers(),
+                });
             }
             Command::Template(reply) => {
                 let _ = reply.send(self.node.template().cloned());

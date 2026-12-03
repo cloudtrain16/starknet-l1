@@ -57,6 +57,8 @@ fn config(params: ChainParams, peers: Vec<SocketAddr>, producer_id: Option<u64>)
         seed: 1,
         data_dir: None,
         metrics_listen: None,
+        api_listen: None,
+        wallet_accounts: None,
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,

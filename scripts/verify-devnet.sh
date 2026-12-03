@@ -5,7 +5,8 @@
 # Starts two block producers, a miner that seals for both and a wallet on localhost, in memory,
 # and checks from their metrics endpoints that the chain grows, the miner sealed its blocks, the
 # wallet's payments are included, both producers are on the same tip, and no process judged a
-# signature or a block invalid. Prints one line
+# signature or a block invalid; and from the second producer's JSON-RPC API that it answers its
+# health check and names a tip at that height. Prints one line
 # per step, so a failure names the step that failed, and then the last lines of every log.
 # A process of this run that exits fails the run at once, so the figures read always come
 # from the processes started here, never from an earlier run still holding the ports.
@@ -51,13 +52,14 @@ common=(--network 4242 --difficulty 9000000 --fixed-difficulty --block-interval-
 names=(producer-0 producer-1 wallet miner)
 metrics_ports=("$((base_port + 100))" "$((base_port + 101))" "$((base_port + 199))"
     "$((base_port + 198))")
+api_port=$((base_port + 150))
 
 "$node_bin" run --listen "127.0.0.1:$base_port" --producer 1 \
     --metrics-listen "127.0.0.1:${metrics_ports[0]}" "${common[@]}" \
     >"$log_dir/producer-0.log" 2>&1 &
 pids+=($!)
 "$node_bin" run --listen "127.0.0.1:$((base_port + 1))" --producer 2 \
-    --peer "127.0.0.1:$base_port" \
+    --peer "127.0.0.1:$base_port" --api-listen "127.0.0.1:$api_port" \
     --metrics-listen "127.0.0.1:${metrics_ports[1]}" "${common[@]}" \
     >"$log_dir/producer-1.log" 2>&1 &
 pids+=($!)
@@ -191,8 +193,23 @@ nothing_invalid() {
     [ "$total" -eq 0 ]
 }
 
+# The second producer's API: the health check passes, and spq_getTip names a tip at the target
+# height or above.
+api_answers() {
+    local health tip height
+    health=$(curl --silent --max-time 2 --noproxy '*' --output /dev/null \
+        --write-out '%{http_code}' "http://127.0.0.1:$api_port/health" || true)
+    tip=$(curl --silent --max-time 2 --noproxy '*' --header 'Content-Type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"spq_getTip"}' \
+        "http://127.0.0.1:$api_port/v0" || true)
+    height=$(printf '%s' "$tip" | sed -n 's/.*"height":\([0-9][0-9]*\).*/\1/p')
+    seen="health check: HTTP ${health:-no answer}; spq_getTip: ${tip:-no answer}"
+    [ "$health" = 200 ] && [ -n "$height" ] && [ "$height" -ge "$target_height" ]
+}
+
 step "every process answers on its metrics endpoint" all_answer
 step "the chain reaches height $target_height on every process" chain_grows
+step "the second producer's API passes its health check and names the tip" api_answers
 step "the miner sealed the chain's blocks and the producers hashed nothing" miner_sealed
 step "the wallet's payments are included in blocks" payments_included
 step "both producers are on the same tip" producers_agree

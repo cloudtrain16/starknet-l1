@@ -38,5 +38,6 @@ pub mod seal;
 pub mod storage;
 pub mod transaction;
 pub mod tx_execution;
+pub mod tx_placement;
 pub mod units;
 pub mod waiting;

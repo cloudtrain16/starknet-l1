@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use starknet_pq_api::api_server::{ApiLimits, ApiServer};
+use starknet_pq_api::network_info::{API_VERSION, NetworkInfo, TxFormat};
 use starknet_pq_miner::sealing_loop::{self, MinerStats, SealingConfig};
 use starknet_pq_net::service::{NodeHandle, ServiceStopped};
 use starknet_pq_p2p::config::{MinerConfig, NodeConfig};
@@ -29,7 +31,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::chain_params::{
-    ChainParams, FundedAccounts, miner_address, network_params, reward_address,
+    ChainParams, FundedAccounts, MAX_FUTURE_TIMESTAMP_SECS, miner_address, network_params,
+    reward_address,
 };
 use crate::difficulty_adjustment::DifficultyAdjustment;
 use crate::fake_payments::{FakePayments, MIN_PAYMENT_INTERVAL, fake_payment_gas};
@@ -79,6 +82,13 @@ pub struct DevnetConfig {
     /// Where [`run`] answers `GET /metrics` in the Prometheus text format; `None` for no
     /// metrics endpoint.
     pub metrics_listen: Option<SocketAddr>,
+    /// Where [`run`] serves the JSON-RPC API for wallets ([`starknet_pq_api`]); `None` for no
+    /// API.
+    pub api_listen: Option<SocketAddr>,
+    /// How many of the funded accounts the process's wallet pays between, the first ones, 2
+    /// at least; `None` for all of them. The others are left to people: the wallet neither
+    /// spends from them nor pays them.
+    pub wallet_accounts: Option<u64>,
     pub status_interval: Duration,
     /// How long [`run`] runs; `None` until interrupted.
     pub run_for: Option<Duration>,
@@ -101,6 +111,8 @@ impl DevnetConfig {
             split_accounts: false,
             data_dir: None,
             metrics_listen: None,
+            api_listen: None,
+            wallet_accounts: None,
             ..self.clone()
         }
     }
@@ -167,7 +179,8 @@ impl fmt::Display for DevnetStatus {
 ///
 /// # Errors
 ///
-/// See [`launch_on_storage_with`]. With a data directory also: the directory or its database file
+/// See [`launch_on_storage_with`]. A wallet limited to fewer than two accounts
+/// (`config.wallet_accounts`) has nobody to pay. With a data directory also: the directory or its database file
 /// could not be created or opened, another process holds the file, or the file holds the chain
 /// of a network with another genesis block, signature scheme, funded accounts or difficulty
 /// adjustment.
@@ -192,7 +205,24 @@ pub async fn launch_with(
         .await
         .map_err(|error| RunError::Io(std::io::Error::other(error)))?;
     let accounts = Arc::new(accounts);
-    let wallet_keys = with_wallet.then(|| accounts.keys());
+    // The accounts the wallet pays between: the first ones, all of them unless told otherwise.
+    let num_wallet_accounts = config
+        .wallet_accounts
+        .and_then(|wallet_accounts| usize::try_from(wallet_accounts).ok())
+        .map_or(accounts.len(), |wallet_accounts| {
+            wallet_accounts.min(accounts.len())
+        });
+    if with_wallet && num_wallet_accounts < 2 {
+        return Err(RunError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a wallet needs two accounts to pay between, and has {num_wallet_accounts}"),
+        )));
+    }
+    let wallet_keys = with_wallet.then(|| {
+        let mut keys = accounts.keys();
+        keys.truncate(num_wallet_accounts);
+        keys
+    });
     let producer = config
         .producer_id
         .map(|producer_id| ChainParams::producer_config(reward_address(producer_id)));
@@ -238,7 +268,8 @@ pub async fn launch_with(
                     keep_nonces: WALLET_KEEP_NONCES,
                 },
             )));
-            let payments = FakePayments::new(Arc::clone(&accounts), config.seed);
+            let payments =
+                FakePayments::new(Arc::clone(&accounts), num_wallet_accounts, config.seed);
             let task = wallet_loop::spawn(
                 producer.handle.clone(),
                 Arc::clone(&wallet),
@@ -396,6 +427,21 @@ impl DevnetProducer {
         })
     }
 
+    /// Serves the JSON-RPC API on `listener`, for the node of this process on the network
+    /// `params` describes. The API runs until the returned server is stopped or dropped.
+    ///
+    /// # Errors
+    ///
+    /// The listener could not be handed to the server.
+    pub fn serve_api(&self, params: &ChainParams, listener: TcpListener) -> io::Result<ApiServer> {
+        starknet_pq_api::api_server::serve(
+            listener,
+            self.handle().clone(),
+            api_network_info(params),
+            ApiLimits::default(),
+        )
+    }
+
     /// The main chain as the producer reported it; held while the guard lives, so keep it short.
     pub async fn chain_watch(&self) -> MutexGuard<'_, ChainWatch> {
         self.producer.chain_watch().await
@@ -411,6 +457,26 @@ impl DevnetProducer {
             miner_task.abort();
         }
         self.producer.shutdown().await;
+    }
+}
+
+/// The commit the binary was built from, when the build named one in `SPQ_NODE_COMMIT` (the
+/// image build does: see the `Dockerfile`).
+pub const NODE_COMMIT: Option<&str> = option_env!("SPQ_NODE_COMMIT");
+
+/// What the API's `spq_getNetwork` answers for the devnet `params` describe.
+pub fn api_network_info(params: &ChainParams) -> NetworkInfo {
+    NetworkInfo {
+        api_version: API_VERSION,
+        network_id: params.network.0,
+        genesis_hash: params.genesis().hash(),
+        scheme: params.scheme.name(),
+        tx_format: TxFormat::Transfer,
+        block_interval_secs: params.block_interval_secs,
+        max_future_timestamp_secs: MAX_FUTURE_TIMESTAMP_SECS,
+        funded_accounts: Some(params.num_funded_accounts),
+        // An empty value is a build that was given no commit.
+        node_commit: NODE_COMMIT.filter(|commit| !commit.is_empty()),
     }
 }
 
@@ -517,6 +583,11 @@ pub async fn run_with(
         Some(metrics_listen) => Some(TcpListener::bind(metrics_listen).await?),
         None => None,
     };
+    // Bound before the launch too: a taken API port fails as early.
+    let api_listener = match config.api_listen {
+        Some(api_listen) => Some(TcpListener::bind(api_listen).await?),
+        None => None,
+    };
     let mut info = process_info(config);
     if let Some(role) = extras.role {
         info.role = role;
@@ -527,6 +598,19 @@ pub async fn run_with(
         .on_launch
         .map(|on_launch| on_launch(producer.handle().clone()));
     let extra_metrics = extras.extra_metrics;
+    let api_server = match api_listener {
+        Some(api_listener) => match producer.serve_api(&config.params, api_listener) {
+            Ok(api_server) => Some(api_server),
+            Err(error) => {
+                if let Some(extra_task) = extra_task {
+                    extra_task.abort();
+                }
+                producer.shutdown().await;
+                return Err(error.into());
+            }
+        },
+        None => None,
+    };
     // Every exit from here on, an error included, passes the cleanup below.
     let served = async {
         if let Some(local_addr) = producer.handle().local_addr() {
@@ -534,6 +618,9 @@ pub async fn run_with(
         }
         if let Some(metrics_listener) = &metrics_listener {
             writeln!(out, "metrics on {}", metrics_listener.local_addr()?)?;
+        }
+        if let Some(api_server) = &api_server {
+            writeln!(out, "api on {}", api_server.local_addr())?;
         }
         let deadline = config.run_for.map(|run_for| Instant::now() + run_for);
         let until_deadline = async move {
@@ -591,6 +678,10 @@ pub async fn run_with(
     .await;
     if let Some(extra_task) = extra_task {
         extra_task.abort();
+    }
+    // Before the node: a call in flight is answered or fails, and none starts on a stopped node.
+    if let Some(api_server) = api_server {
+        api_server.stop().await;
     }
     producer.shutdown().await;
     served

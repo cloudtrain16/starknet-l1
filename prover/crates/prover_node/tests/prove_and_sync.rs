@@ -81,6 +81,8 @@ fn config(
         run_for: None,
         data_dir: None,
         metrics_listen: None,
+        api_listen: None,
+        wallet_accounts: None,
         verbose: false,
     }
 }

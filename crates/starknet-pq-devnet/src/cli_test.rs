@@ -57,6 +57,8 @@ fn every_flag_applies() {
         "/var/lib/spq/producer-3",
         "--metrics-listen",
         "0.0.0.0:9100",
+        "--api-listen",
+        "127.0.0.1:9545",
         "--funded-accounts",
         "300",
         "--block-interval-secs",
@@ -87,6 +89,8 @@ fn every_flag_applies() {
             seed: DEFAULT_SEED,
             data_dir: Some("/var/lib/spq/producer-3".into()),
             metrics_listen: Some(addr("0.0.0.0:9100")),
+            api_listen: Some(addr("127.0.0.1:9545")),
+            wallet_accounts: None,
             status_interval: Duration::from_secs(2),
             run_for: Some(Duration::from_secs(60)),
             verbose: true,
@@ -543,4 +547,116 @@ fn the_difficulty_is_fixed_only_when_asked() {
         parse(&["run", "--fixed-difficulty", "yes"]),
         Err(CliError::UnknownFlag("yes".to_string()))
     );
+}
+
+#[test]
+fn there_is_no_api_unless_an_address_is_given_and_every_process_takes_one() {
+    for command in ["run", "wallet", "miner"] {
+        let Ok(Command::Run(config)) = parse(&[command]) else {
+            panic!("{command} parses");
+        };
+        assert_eq!(config.api_listen, None);
+        let Ok(Command::Run(config)) = parse(&[command, "--api-listen", "127.0.0.1:9545"]) else {
+            panic!("{command} takes --api-listen");
+        };
+        assert_eq!(config.api_listen, Some(addr("127.0.0.1:9545")));
+    }
+    // A name is for peers only: the process binds this address itself.
+    assert_eq!(
+        parse(&["run", "--api-listen", "localhost:9545"]),
+        Err(CliError::NotAnAddress {
+            flag: "--api-listen".to_string(),
+            value: "localhost:9545".to_string(),
+        })
+    );
+    assert_eq!(
+        parse(&["run", "--api-listen"]),
+        Err(CliError::MissingValue {
+            flag: "--api-listen".to_string(),
+        })
+    );
+}
+
+#[test]
+fn a_wallet_pays_between_all_funded_accounts_unless_told_how_many() {
+    let Ok(Command::Run(config)) = parse(&["wallet"]) else {
+        panic!("wallet parses");
+    };
+    assert_eq!(config.wallet_accounts, None);
+    let Ok(Command::Run(config)) = parse(&["wallet", "--wallet-accounts", "200"]) else {
+        panic!("wallet takes --wallet-accounts");
+    };
+    assert_eq!(config.wallet_accounts, Some(200));
+    // All of them, said outright, and the fewest that can pay each other.
+    for (funded, wallet_accounts) in [("512", "512"), ("512", "2"), ("2", "2")] {
+        let Ok(Command::Run(config)) = parse(&[
+            "wallet",
+            "--funded-accounts",
+            funded,
+            "--wallet-accounts",
+            wallet_accounts,
+        ]) else {
+            panic!("{wallet_accounts} of {funded} parses");
+        };
+        assert_eq!(config.wallet_accounts, wallet_accounts.parse().ok());
+    }
+    // Only a wallet has accounts to pay from.
+    for command in ["run", "miner"] {
+        assert_eq!(
+            parse(&[command, "--wallet-accounts", "4"]),
+            Err(CliError::UnknownFlag("--wallet-accounts".to_string()))
+        );
+    }
+}
+
+#[test]
+fn a_wallet_cannot_pay_from_fewer_than_two_accounts_or_more_than_are_funded() {
+    for out_of_range in ["0", "1", "1025"] {
+        assert_eq!(
+            parse(&["wallet", "--wallet-accounts", out_of_range]),
+            Err(CliError::OutOfRange {
+                flag: "--wallet-accounts".to_string(),
+                min: 2,
+                max: 1_024,
+                value: out_of_range.to_string(),
+            })
+        );
+    }
+    // Above the default number of funded accounts.
+    assert_eq!(
+        parse(&["wallet", "--wallet-accounts", "257"]),
+        Err(CliError::WalletAccountsAboveFunded {
+            wallet_accounts: 257,
+            funded_accounts: 256,
+        })
+    );
+    // Above the number given, whichever flag comes first.
+    for flags in [
+        ["--wallet-accounts", "9", "--funded-accounts", "8"],
+        ["--funded-accounts", "8", "--wallet-accounts", "9"],
+    ] {
+        let mut args = vec!["wallet"];
+        args.extend(flags);
+        assert_eq!(
+            parse(&args),
+            Err(CliError::WalletAccountsAboveFunded {
+                wallet_accounts: 9,
+                funded_accounts: 8,
+            })
+        );
+    }
+    assert_eq!(
+        CliError::WalletAccountsAboveFunded {
+            wallet_accounts: 9,
+            funded_accounts: 8,
+        }
+        .to_string(),
+        "`--wallet-accounts` is 9, above the 8 accounts the network funds"
+    );
+}
+
+#[test]
+fn usage_names_the_api_and_the_wallet_account_flags() {
+    assert!(USAGE.contains("--api-listen ADDR"));
+    assert!(USAGE.contains("--wallet-accounts N"));
 }

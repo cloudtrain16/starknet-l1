@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 starknet-pq-metrics = { path = "../starknet-pq-metrics" }
+starknet-pq-api = { path = "../starknet-pq-api" }
 starknet-pq-miner = { path = "../starknet-pq-miner" }
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-producer = { path = "../starknet-pq-producer" }
@@ -27,4 +28,5 @@ tracing = { version = "0.1.0", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
+serde_json = { version = "1.0.140", default-features = false, features = ["std"] }
 tempfile = "3.27.0"

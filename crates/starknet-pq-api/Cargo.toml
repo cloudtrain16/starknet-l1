@@ -1,0 +1,29 @@
+[package]
+name = "starknet-pq-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The node's JSON-RPC API for wallets and explorers: account and chain reads, transaction submission and status, over HTTP"
+
+[lints]
+workspace = true
+
+[dependencies]
+ledger_core = { path = "../ledger_core" }
+starknet-pq-net = { path = "../starknet-pq-net" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p" }
+# The JSON-RPC server: HTTP today, and WebSocket for the block stream later. Its `server`
+# feature alone: no client, no macros.
+jsonrpsee = { version = "0.26.2", default-features = false, features = ["server"] }
+# The types of jsonrpsee's HTTP requests and responses, for the layer in front of it. Already in
+# the tree through jsonrpsee.
+http = "1.3"
+tower = { version = "0.5.2", default-features = false }
+serde = { version = "1.0.219", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.140", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "net", "sync"] }
+tracing = { version = "0.1.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+proptest = { workspace = true }

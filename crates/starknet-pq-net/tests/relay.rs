@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use ledger_core::{AlertDelays, DelayParams, SigningKey};
 use starknet_pq_net::framing::{read_message, write_message};
-use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, start};
+use starknet_pq_net::service::{
+    AccountAtTip, BlockContents, BlockSelector, NodeEvent, NodeHandle, ServiceConfig, SubmitReport,
+    SyncState, TipWithHeader, TxStatus, start,
+};
 use starknet_pq_net::transport::{NoSessionAuth, dial};
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
@@ -24,10 +27,11 @@ use starknet_pq_p2p::node::{Node, OwnProofRefused, Placement, Refusal, SubmitOut
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::seal::ChainId;
-use starknet_pq_p2p::storage::MemoryStorage;
+use starknet_pq_p2p::storage::{AccountRecord, MemoryStorage};
 use starknet_pq_p2p::transaction::{
     Amount, Nonce, SignatureScheme, Transaction, Transfer, Transfers, TxBody, tx_gas,
 };
+use starknet_pq_p2p::tx_placement::TxPlacement;
 use starknet_pq_p2p::units::{Height, NetworkId, ProtocolVersion, Target, Work};
 use starknet_pq_p2p::waiting::WaitingLimits;
 
@@ -484,4 +488,132 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
         node.message_stats()[kind("Txs")].num_sent == NUM_REQUESTS
     })
     .await;
+}
+
+/// The reads a process outside the node asks through the handle, as the JSON-RPC API does:
+/// each answers in one turn of the service, so what it returns belongs to one tip, and a
+/// refused submission comes back with the sender's account of the turn that refused it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_submission_reports_the_senders_account_of_its_own_turn() {
+    let node = spawn_node(true, false).await;
+    let payer = PAYER.address();
+    let recipient = Address(Digest([7; 32]));
+    let genesis_tip = node.tip().await.unwrap();
+    assert_eq!(genesis_tip.height, Height::GENESIS);
+
+    // Before anything is sent: the funded record, no pool transaction, nothing to catch up on.
+    let funded = AccountAtTip {
+        tip: genesis_tip,
+        record: AccountRecord {
+            balance: Amount(PAYER_FUNDS),
+            ..AccountRecord::default()
+        },
+        pool_tx: None,
+    };
+    assert_eq!(node.account_at_tip(payer).await.unwrap(), funded);
+    assert_eq!(
+        node.sync_state().await.unwrap(),
+        SyncState {
+            tip_height: Height::GENESIS,
+            synced: true,
+            tip_is_best_stored_block: true,
+            num_peers: 0,
+        }
+    );
+    assert_eq!(
+        node.tip_with_header().await.unwrap(),
+        Some(TipWithHeader {
+            tip: genesis_tip,
+            header: genesis(),
+            next_base_price: 1,
+        })
+    );
+
+    // Pooled: the report's account already names it.
+    let first = payment(0, recipient, 100);
+    let first_id = first.tx_hash();
+    let pooled = AccountAtTip {
+        pool_tx: Some(first_id),
+        ..funded.clone()
+    };
+    assert_eq!(
+        node.submit_transaction_reporting(first).await.unwrap(),
+        SubmitReport {
+            outcome: SubmitOutcome::Placed(Placement::Pool),
+            sender_account: pooled.clone(),
+        }
+    );
+    assert_eq!(
+        node.tx_status(first_id).await.unwrap(),
+        TxStatus {
+            tip: genesis_tip,
+            placement: TxPlacement::Pool {
+                price_below_base: false
+            },
+        }
+    );
+
+    // Refused: another transaction at the same nonce that pays no more, then the next nonce
+    // before this one is included. Each report carries the pool transaction and the nonce the
+    // refusal was decided against.
+    let rival = payment(0, recipient, 101);
+    let rival_id = rival.tx_hash();
+    assert_eq!(
+        node.submit_transaction_reporting(rival).await.unwrap(),
+        SubmitReport {
+            outcome: SubmitOutcome::Placed(Placement::Refused(Refusal::MarginNotMet)),
+            sender_account: pooled.clone(),
+        }
+    );
+    assert_eq!(
+        node.submit_transaction_reporting(payment(1, recipient, 100))
+            .await
+            .unwrap(),
+        SubmitReport {
+            outcome: SubmitOutcome::Placed(Placement::Refused(Refusal::NonceAhead)),
+            sender_account: pooled,
+        }
+    );
+    assert_eq!(
+        node.tx_status(rival_id).await.unwrap().placement,
+        TxPlacement::Unknown
+    );
+
+    // Blocks: the genesis block by each way of naming it, with and without its bodies, and
+    // nothing above the tip or under an unknown hash.
+    let genesis_block = BlockContents {
+        hash: genesis_tip.hash,
+        stored: node.header(genesis_tip.hash).await.unwrap().unwrap(),
+        tx_ids: vec![],
+        bodies: None,
+    };
+    for selector in [
+        BlockSelector::Tip,
+        BlockSelector::Hash(genesis_tip.hash),
+        BlockSelector::Height(Height::GENESIS),
+    ] {
+        assert_eq!(
+            node.block_contents(selector, false).await.unwrap(),
+            Some(genesis_block.clone()),
+            "{selector:?}"
+        );
+        assert_eq!(
+            node.block_contents(selector, true).await.unwrap(),
+            Some(BlockContents {
+                bodies: Some(vec![]),
+                ..genesis_block.clone()
+            }),
+            "{selector:?} with bodies"
+        );
+    }
+    for selector in [
+        BlockSelector::Height(Height(1)),
+        BlockSelector::Hash(BlockHash(Digest([9; 32]))),
+    ] {
+        assert_eq!(
+            node.block_contents(selector, true).await.unwrap(),
+            None,
+            "{selector:?}"
+        );
+    }
 }
