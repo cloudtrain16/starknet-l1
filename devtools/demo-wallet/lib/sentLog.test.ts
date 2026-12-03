@@ -79,6 +79,53 @@ describe("withSent", () => {
     expect(log).toHaveLength(MAX_SENT_KEPT);
     expect(log[0]?.hash).toBe(`0x${MAX_SENT_KEPT + 2}`);
   });
+
+  it("keeps one entry for a transaction sent twice, which has one hash", () => {
+    const included = { kind: "included", blockHash: "0xff", height: 119, position: 0, depth: 1 } as const;
+    const first = sent("0x1", { sentAt: 10, status: included });
+    const other = sent("0x2", { sentAt: 20 });
+    // The same transfer at the same nonce, signed again: the node answers with where it is.
+    const again = sent("0x1", { sentAt: 30, answer: { kind: "accepted", hash: "0x1", where: "included" } });
+    // The newer answer wins, with its status: the poll reads where the transaction is again.
+    expect(withSent([other, first], again)).toEqual([
+      other,
+      { ...first, answer: { kind: "accepted", hash: "0x1", where: "included" }, status: undefined },
+    ]);
+  });
+
+  it("keeps an accepted send's answer and status when its second send is lost", () => {
+    const first = sent("0x1", { sentAt: 10, status: { kind: "pool", priceBelowBase: false } });
+    const lost = sent("0x1", { sentAt: 30, answer: { kind: "unconfirmed", hash: "0x1", reason: "Failed to fetch" } });
+    expect(withSent([first], lost)).toEqual([first]);
+  });
+
+  it("keeps an accepted send's answer and status when its second send is refused", () => {
+    const first = sent("0x1", { sentAt: 10, status: { kind: "pool", priceBelowBase: false } });
+    const refused = sent("0x1", {
+      sentAt: 30,
+      answer: { kind: "refused", reason: "the pool is full (POOL_FULL)", code: "POOL_FULL" },
+    });
+    expect(withSent([first], refused)).toEqual([first]);
+  });
+
+  it("opens a send the poll had closed when its resend is accepted or lost", () => {
+    // Dropped from the pool, then sent again and accepted.
+    const dropped = sent("0x1", { sentAt: 10, status: { kind: "unknown" } });
+    const accepted = sent("0x1", { sentAt: 30 });
+    const [reopened] = withSent([dropped], accepted);
+    expect(reopened).toEqual({ ...dropped, status: undefined });
+    expect(isOpen(reopened as SentTransaction)).toBe(true);
+
+    // Refused, then sent again and its answer lost: the node may hold it.
+    const refused = sent("0x1", {
+      sentAt: 10,
+      answer: { kind: "refused", reason: "the pool is full (POOL_FULL)", code: "POOL_FULL" },
+    });
+    const lost = sent("0x1", { sentAt: 30, answer: { kind: "unconfirmed", hash: "0x1", reason: "Failed to fetch" } });
+    const [retried] = withSent([refused], lost);
+    expect(retried).toEqual({ ...refused, answer: lost.answer, status: undefined });
+    expect(isOpen(retried as SentTransaction)).toBe(true);
+  });
 });
 
 describe("describeSent", () => {
@@ -118,6 +165,24 @@ describe("mergeSentLogs", () => {
       status: { kind: "included", blockHash: "0xff", height: 12, position: 0, depth: 1 },
     });
     expect(mergeSentLogs([stored], [held])).toEqual([held]);
+  });
+
+  it("holds a transaction once, at its first send time, though a log holds it twice", () => {
+    const included = { kind: "included", blockHash: "0xff", height: 119, position: 0, depth: 1 } as const;
+    const firstSend = sent("0x1", { sentAt: 10, status: included });
+    const secondSend = sent("0x1", { sentAt: 30, status: included });
+    const other = sent("0x2", { sentAt: 20 });
+    expect(mergeSentLogs([secondSend, other, firstSend], [])).toEqual([other, { ...secondSend, sentAt: 10 }]);
+  });
+
+  it("keeps the accepted copy of a transaction a log holds refused, then accepted", () => {
+    const refused = sent("0x1", {
+      sentAt: 10,
+      answer: { kind: "refused", reason: "the pool is full (POOL_FULL)", code: "POOL_FULL" },
+    });
+    const accepted = sent("0x1", { sentAt: 30, status: { kind: "pool", priceBelowBase: false } });
+    // Stored newest first, as `withSent` used to write it: the refused copy comes last.
+    expect(mergeSentLogs([accepted, refused], [])).toEqual([{ ...accepted, sentAt: 10 }]);
   });
 
   it("keeps at most the log's bound", () => {

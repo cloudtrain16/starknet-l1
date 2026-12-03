@@ -347,14 +347,18 @@ function asNodeApiError(error: unknown): NodeApiError {
 function toError(value: unknown): NodeApiError {
   const error = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
   const code = typeof error.code === "number" ? error.code : -32603;
-  const message = typeof error.message === "string" ? error.message : "the node answered an error";
+  const name = typeof error.message === "string" ? error.message : "the node answered an error";
+  // JSON-RPC's own errors carry their detail as a string in `data` ("Invalid params" names the
+  // parameter and why), so it goes in the message a person reads.
+  const message = typeof error.data === "string" && error.data !== "" ? `${name}: ${error.data}` : name;
   return new NodeApiError(code, message, error.data);
 }
 
 /** A submission's error as a refusal, with the fields the tab's "Errors" table names. */
 function refusal(error: NodeApiError): SubmitOutcome {
   const data = (typeof error.data === "object" && error.data !== null ? error.data : {}) as Record<string, unknown>;
-  const outcome: SubmitOutcome = { kind: "refused", reason: error.message, code: REFUSAL_NAMES[error.code] };
+  const code = REFUSAL_NAMES[error.code];
+  const outcome: SubmitOutcome = { kind: "refused", reason: refusalText(code, error.message, data), code };
   const expectedNonce = field(data, "expectedNonce");
   if (typeof expectedNonce === "number") {
     outcome.expectedNonce = expectedNonce;
@@ -364,6 +368,41 @@ function refusal(error: NodeApiError): SubmitOutcome {
     outcome.poolTx = poolTx;
   }
   return outcome;
+}
+
+/**
+ * What the refusal named `code` means, for a person: the node's message is only the name, and
+ * its detail is in `data`. A code the wallet does not know keeps the node's `message`.
+ */
+function refusalText(code: string | undefined, message: string, data: Record<string, unknown>): string {
+  const expectedNonce = field(data, "expectedNonce");
+  const nonceText = typeof expectedNonce === "number" ? ` ${expectedNonce}` : "";
+  switch (code) {
+    case "MALFORMED_TRANSACTION": {
+      const reason = field(data, "reason");
+      return `the transaction does not decode${typeof reason === "string" ? `: ${reason}` : ""} (${code})`;
+    }
+    case "INVALID_SIGNATURE":
+      return `the signature does not verify for this account (${code})`;
+    case "NEVER_INCLUDABLE":
+      return `no block can ever include this transaction (${code})`;
+    case "NONCE_EXPIRED":
+      return `the account already used this nonce: its next is${nonceText} (${code})`;
+    case "NONCE_AHEAD":
+      return `the nonce is ahead of the account's${nonceText}: an account has one transaction in flight at a time (${code})`;
+    case "GAS_ABOVE_MAX":
+      return `the transaction uses more gas than one transaction may (${code})`;
+    case "BALANCE_NOT_COVERED":
+      return `the balance does not cover the most this transaction can cost (${code})`;
+    case "POOL_FULL":
+      return `the node's pool is full and this transaction pays too little to enter it (${code})`;
+    case "MARGIN_NOT_MET":
+      return `the account already has a transaction in the pool, and this one does not outbid it (${code})`;
+    case "WAITING_FULL":
+      return `the node has no room to keep this transaction until it can enter the pool (${code})`;
+    default:
+      return message;
+  }
 }
 
 /** The field named `camelName`, or its snake_case spelling. */

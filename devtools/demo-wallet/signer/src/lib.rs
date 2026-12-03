@@ -8,8 +8,7 @@
 //! strings as `0x` and lowercase hex.
 //!
 //! It builds the transaction format the node runs today, `ledger_core::transaction`. When the
-//! node moves to `ledger_core::transaction_kinds` (milestone M2 of the transactions work plan),
-//! this crate moves with it.
+//! node moves to `ledger_core::transaction_kinds`, this crate moves with it.
 
 mod decimal_amount;
 mod funded_seed;

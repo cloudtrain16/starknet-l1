@@ -145,6 +145,17 @@ fn says_when_the_price_is_below_the_base_price_or_the_balance_is_short() {
 }
 
 #[test]
+fn refuses_a_transfer_whose_amount_and_fee_do_not_fit_a_u128() {
+    // The amount fits, and so does the most the fee can be, 106,096; their sum does not.
+    let amount = (u128::MAX - 100_000).to_string();
+    let body = transfer_body(address(1), &request(&[(2, &amount)])).unwrap();
+    assert_eq!(
+        preview_transfer(&body, 0, 1, u128::MAX),
+        Err(TransferError::Overflow)
+    );
+}
+
+#[test]
 fn signs_a_transaction_the_node_decodes_and_verifies() {
     let key = ml_dsa_key();
     let body = transfer_body(key.address(), &request(&[(2, "250000")])).unwrap();

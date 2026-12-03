@@ -1,12 +1,5 @@
 /** Who a person means by what they typed in the To field: a funded index, or an address. */
 
-/**
- * The lowest and highest funded index kept for people: dev-01's own load wallet stays off
- * accounts 500 to 511 (a flag of the node API work). The faucet is one of them.
- */
-export const PEOPLE_FIRST_INDEX = 500;
-export const PEOPLE_LAST_INDEX = 511;
-
 export type RecipientInput =
   | { kind: "index"; index: number }
   | { kind: "address"; address: string }

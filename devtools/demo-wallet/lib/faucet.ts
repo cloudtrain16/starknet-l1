@@ -9,10 +9,64 @@
  */
 
 import type { SubmitOutcome } from "./nodeApi";
-import { PEOPLE_LAST_INDEX } from "./recipient";
 
-/** The faucet's funded index: the last of the people's range unless the deployment says otherwise. */
-export const FAUCET_INDEX = Number(process.env.NEXT_PUBLIC_FAUCET_INDEX ?? PEOPLE_LAST_INDEX);
+/**
+ * How many of the last funded accounts a devnet leaves to people: dev-01's load wallet pays
+ * between the first 500 of its 512 (`--wallet-accounts 500`).
+ */
+export const NUM_PEOPLE_ACCOUNTS = 12;
+
+/** How many accounts a devnet funds when the node does not say: dev-01's. */
+export const DEFAULT_FUNDED_ACCOUNTS = 512;
+
+/**
+ * The count of funded accounts a deployment sets in `text` (`NEXT_PUBLIC_FUNDED_ACCOUNTS`), or
+ * `DEFAULT_FUNDED_ACCOUNTS` when it sets none or something that is not a whole number of at
+ * least 2, the fewest a devnet funds.
+ */
+export function fundedAccountsSetting(text: string | undefined): number {
+  const value = text === undefined || text.trim() === "" ? Number.NaN : Number(text);
+  return Number.isSafeInteger(value) && value >= 2 ? value : DEFAULT_FUNDED_ACCOUNTS;
+}
+
+/** The faucet's funded index when the deployment names one (`NEXT_PUBLIC_FAUCET_INDEX`). */
+const FAUCET_INDEX_SETTING =
+  process.env.NEXT_PUBLIC_FAUCET_INDEX === undefined || process.env.NEXT_PUBLIC_FAUCET_INDEX.trim() === ""
+    ? undefined
+    : Number(process.env.NEXT_PUBLIC_FAUCET_INDEX);
+
+/** The funded accounts a devnet leaves to people, and the faucet among them. */
+export interface PeopleAccounts {
+  /** The first of them. */
+  first: number;
+  /** The last of them, inclusive. */
+  last: number;
+  /** The faucet's funded index, one of `first` to `last`. */
+  faucet: number;
+  /** The ones a person may act as: all of them but the faucet, lowest first. */
+  pickable: number[];
+}
+
+/**
+ * The last `NUM_PEOPLE_ACCOUNTS` of the `numFundedAccounts` a devnet funds (500 to 511 of 512),
+ * which its load wallet stays off. The faucet is `faucetIndex` when that is one of them, and the
+ * last of them otherwise: an account the load wallet pays from would race it for nonces.
+ */
+export function peopleAccounts(
+  numFundedAccounts: number,
+  faucetIndex: number | undefined = FAUCET_INDEX_SETTING,
+): PeopleAccounts {
+  const last = Math.max(numFundedAccounts - 1, 0);
+  const first = Math.max(numFundedAccounts - NUM_PEOPLE_ACCOUNTS, 0);
+  const faucet =
+    faucetIndex !== undefined && Number.isSafeInteger(faucetIndex) && faucetIndex >= first && faucetIndex <= last
+      ? faucetIndex
+      : last;
+  const pickable = Array.from({ length: last - first + 1 }, (_, offset) => first + offset).filter(
+    (index) => index !== faucet,
+  );
+  return { first, last, faucet, pickable };
+}
 
 /** What Mint sends when the person changes nothing: enough for thousands of transfers' fees. */
 export const DEFAULT_MINT_AMOUNT = "1000000000";

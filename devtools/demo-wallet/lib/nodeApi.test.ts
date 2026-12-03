@@ -149,20 +149,20 @@ describe("NodeApi", () => {
 
   it("takes a refusal as an answer, with its name and fields", async () => {
     const expired = nodeFetch(() => ({
-      error: { code: 4, message: "nonce 6 is below the account's 7", data: { expected_nonce: 7 } },
+      error: { code: 4, message: "NONCE_EXPIRED", data: { expected_nonce: 7 } },
     }));
     expect(await new NodeApi(endpoint, expired.fetchImpl).submit("0x00")).toEqual({
       kind: "refused",
-      reason: "nonce 6 is below the account's 7",
+      reason: "the account already used this nonce: its next is 7 (NONCE_EXPIRED)",
       code: "NONCE_EXPIRED",
       expectedNonce: 7,
     });
     const margin = nodeFetch(() => ({
-      error: { code: 9, message: "the pool holds this account's transaction", data: { pool_tx: hash } },
+      error: { code: 9, message: "MARGIN_NOT_MET", data: { pool_tx: hash } },
     }));
     expect(await new NodeApi(endpoint, margin.fetchImpl).submit("0x00")).toEqual({
       kind: "refused",
-      reason: "the pool holds this account's transaction",
+      reason: "the account already has a transaction in the pool, and this one does not outbid it (MARGIN_NOT_MET)",
       code: "MARGIN_NOT_MET",
       poolTx: hash,
     });
@@ -172,6 +172,36 @@ describe("NodeApi", () => {
       reason: "something new",
       code: undefined,
     });
+  });
+
+  it("reads the node's own answers: a refusal's detail in data, and a params error's", async () => {
+    // As spq-devnet answered them (feat/node-api at 8724182).
+    const malformed = nodeFetch(() => ({
+      error: { code: 1, message: "MALFORMED_TRANSACTION", data: { reason: "input ended: needed 32 bytes, 1 left" } },
+    }));
+    expect(await new NodeApi(endpoint, malformed.fetchImpl).submit("0x00")).toEqual({
+      kind: "refused",
+      reason: "the transaction does not decode: input ended: needed 32 bytes, 1 left (MALFORMED_TRANSACTION)",
+      code: "MALFORMED_TRANSACTION",
+    });
+    const ahead = nodeFetch(() => ({ error: { code: 5, message: "NONCE_AHEAD", data: { expected_nonce: 3 } } }));
+    expect(await new NodeApi(endpoint, ahead.fetchImpl).submit("0x00")).toEqual({
+      kind: "refused",
+      reason:
+        "the nonce is ahead of the account's 3: an account has one transaction in flight at a time (NONCE_AHEAD)",
+      code: "NONCE_AHEAD",
+      expectedNonce: 3,
+    });
+    const badParams = nodeFetch(() => ({
+      error: {
+        code: -32602,
+        message: "Invalid params",
+        data: "character 0 after 0x is not a lowercase hex digit at line 1 column 80",
+      },
+    }));
+    await expect(new NodeApi(endpoint, badParams.fetchImpl).account("0xEB")).rejects.toThrow(
+      "Invalid params: character 0 after 0x is not a lowercase hex digit at line 1 column 80",
+    );
   });
 
   it("maps a malformed result to that address alone", async () => {
@@ -259,10 +289,10 @@ describe("NodeApi.submitSigned", () => {
       hash,
       where: "pool",
     });
-    const refused = nodeFetch(() => ({ error: { code: 7, message: "the balance does not cover it" } }));
+    const refused = nodeFetch(() => ({ error: { code: 7, message: "BALANCE_NOT_COVERED" } }));
     expect(await new NodeApi(endpoint, refused.fetchImpl).submitSigned(raw, hash)).toEqual({
       kind: "refused",
-      reason: "the balance does not cover it",
+      reason: "the balance does not cover the most this transaction can cost (BALANCE_NOT_COVERED)",
       code: "BALANCE_NOT_COVERED",
     });
   });

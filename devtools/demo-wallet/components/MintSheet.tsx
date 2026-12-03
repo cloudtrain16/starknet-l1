@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { ActiveAccount, KeyRef } from "@/lib/accounts";
 import { describeAmountInputError, formatAmount, parseAmountInput } from "@/lib/amounts";
-import { DEFAULT_MINT_AMOUNT, FAUCET_INDEX, MAX_MINT_AMOUNT, MAX_MINT_ATTEMPTS, isFaucetBusy } from "@/lib/faucet";
+import { DEFAULT_MINT_AMOUNT, MAX_MINT_AMOUNT, MAX_MINT_ATTEMPTS, isFaucetBusy } from "@/lib/faucet";
 import type { AccountState, NodeApi } from "@/lib/nodeApi";
 import { shortAddress } from "@/lib/recipient";
 import { type SentTransaction, describeSent } from "@/lib/sentLog";
@@ -16,6 +16,8 @@ interface MintSheetProps {
   signer: SignerClient;
   networkId: number;
   scheme: string;
+  /** The funded index of the faucet that pays the mint. */
+  faucetIndex: number;
   /** The network's block interval in seconds, when the node reports it: how long to wait for a block. */
   blockIntervalSecs: number | undefined;
   /** The account that receives the mint. */
@@ -37,7 +39,7 @@ type Step =
  * derives, to the person's own account. The faucet pays the fee.
  */
 export function MintSheet(props: MintSheetProps) {
-  const faucetKey: KeyRef = { kind: "funded", network: props.networkId, scheme: props.scheme, index: FAUCET_INDEX };
+  const faucetKey: KeyRef = { kind: "funded", network: props.networkId, scheme: props.scheme, index: props.faucetIndex };
   const [amountText, setAmountText] = useState(formatAmount(DEFAULT_MINT_AMOUNT));
   const [faucet, setFaucet] = useState<{ address: string; state: AccountState | undefined }>();
   const [step, setStep] = useState<Step>({ kind: "form", error: undefined });
@@ -134,7 +136,7 @@ export function MintSheet(props: MintSheetProps) {
           const sent: SentTransaction = {
             kind: "mint",
             hash: signed.hash,
-            fromLabel: `Faucet (account ${FAUCET_INDEX})`,
+            fromLabel: `Faucet (account ${props.faucetIndex})`,
             from: faucet.address,
             nonce: request.nonce,
             to: props.me.address,
@@ -183,7 +185,7 @@ export function MintSheet(props: MintSheetProps) {
             <dl className="facts">
               <dt>From the faucet</dt>
               <dd>
-                Account {FAUCET_INDEX}{" "}
+                Account {props.faucetIndex}{" "}
                 <span className="mono small">{faucet === undefined ? "…" : shortAddress(faucet.address)}</span>
               </dd>
               <dt className="small">Faucet balance</dt>

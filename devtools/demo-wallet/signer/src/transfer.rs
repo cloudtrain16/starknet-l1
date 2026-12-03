@@ -5,8 +5,8 @@
 use std::fmt;
 
 use ledger_core::{
-    Address, Amount, Encode, Nonce, SigningError, SigningKey, Transaction, Transfer, Transfers,
-    TxBody, balance_after, fee_in_block, max_fee, tx_gas,
+    Address, Amount, BalanceError, Encode, Nonce, SigningError, SigningKey, Transaction, Transfer,
+    Transfers, TxBody, balance_after, fee_in_block, max_fee, tx_gas,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +52,8 @@ pub enum TransferError {
     TooManyTransfers { num_transfers: usize },
     /// Transfer `index` moves nothing (the Amount rule).
     ZeroAmount { index: usize },
-    /// The total of the amounts, the gas times the price, or a fee does not fit a `u128`.
+    /// The total of the amounts, the most the fee can be (the gas times the price), or the
+    /// two together do not fit a `u128`.
     Overflow,
 }
 
@@ -151,7 +152,8 @@ pub struct TransferPreview {
 ///
 /// # Errors
 ///
-/// [`TransferError::Overflow`] when the total or the most the fee can be does not fit a `u128`.
+/// [`TransferError::Overflow`] when the total, the most the fee can be, or their sum does not
+/// fit a `u128`.
 pub fn preview_transfer(
     body: &TxBody,
     num_created_records: usize,
@@ -167,7 +169,13 @@ pub fn preview_transfer(
         (Some(fee), Some(burned)) => fee.checked_sub(burned),
         _ => None,
     };
-    let left = balance_after(Amount(balance), Amount(0), total_amount, most_fee);
+    // A balance that does not cover the transfer is an answer, shown as no balance after it; a
+    // sum that does not fit a u128 is an error.
+    let left = match balance_after(Amount(balance), Amount(0), total_amount, most_fee) {
+        Ok(left) => Some(left),
+        Err(BalanceError::NotCovered) => None,
+        Err(BalanceError::Overflow) => return Err(TransferError::Overflow),
+    };
     Ok(TransferPreview {
         body_bytes: body.encoded_len(),
         gas,

@@ -50,21 +50,50 @@ export function isOpen(sent: SentTransaction): boolean {
   return status !== "included" && status !== "unknown";
 }
 
-/** `log` with `sent` first, keeping at most [`MAX_SENT_KEPT`]. */
-export function withSent(log: SentTransaction[], sent: SentTransaction): SentTransaction[] {
-  return [sent, ...log].slice(0, MAX_SENT_KEPT);
+/** How much an answer says the node may hold the transaction: a refusal least. */
+const ANSWER_RANK: Record<SubmitOutcome["kind"], number> = { refused: 0, unconfirmed: 1, accepted: 2 };
+
+/**
+ * One transaction sent twice, `older` then `newer`, as one entry. A transaction's hash covers
+ * its body and not its signature, so the same transfer at the same nonce, sent again, has the
+ * same hash. The entry takes the answer that says most that the node may hold it (accepted over
+ * lost over refused), the newer of equals. When that is `newer`'s, so is the status, and an
+ * entry the poll had closed (refused, unknown to the node) is asked about again. It keeps
+ * `older`'s send time, when the transaction first went out.
+ */
+export function mergeSends(older: SentTransaction, newer: SentTransaction): SentTransaction {
+  const newerWins = ANSWER_RANK[newer.answer.kind] >= ANSWER_RANK[older.answer.kind];
+  const winner = newerWins ? newer : older;
+  return { ...older, answer: winner.answer, status: winner.status, sentAt: Math.min(older.sentAt, newer.sentAt) };
 }
 
 /**
- * The entries of `stored` and of `held`, each once, newest first, keeping at most
- * [`MAX_SENT_KEPT`]. Where both hold one, `held`'s wins: the tab's own poll keeps its statuses.
- * A tab writes its log through this, so one that loaded before another tab sent never erases
- * what that tab sent.
+ * `log` with `sent` first, keeping at most [`MAX_SENT_KEPT`]. A transaction already in the log
+ * (the same hash, sent again) stays one entry, where it was, merged by [`mergeSends`].
+ */
+export function withSent(log: SentTransaction[], sent: SentTransaction): SentTransaction[] {
+  const index = log.findIndex((entry) => entry.hash === sent.hash);
+  if (index === -1) {
+    return [sent, ...log].slice(0, MAX_SENT_KEPT);
+  }
+  return log.map((entry, at) => (at === index ? mergeSends(entry, sent) : entry));
+}
+
+/**
+ * The entries of `stored` and of `held`, one per transaction hash, newest first, keeping at most
+ * [`MAX_SENT_KEPT`]. Where both hold the same entry, `held`'s wins: the tab's own poll keeps its
+ * statuses. A tab writes its log through this, so one that loaded before another tab sent never
+ * erases what that tab sent, and a log that holds one transaction twice, from before `withSent`
+ * kept one entry per hash, holds it once again, merged by [`mergeSends`] in send-time order.
  */
 export function mergeSentLogs(stored: SentTransaction[], held: SentTransaction[]): SentTransaction[] {
   const byKey = new Map<string, SentTransaction>();
   for (const sent of [...stored, ...held]) {
-    byKey.set(`${sent.hash}:${sent.sentAt}`, sent);
+    const other = byKey.get(sent.hash);
+    byKey.set(
+      sent.hash,
+      other === undefined ? sent : other.sentAt > sent.sentAt ? mergeSends(sent, other) : mergeSends(other, sent),
+    );
   }
   return [...byKey.values()]
     .sort((first, second) => second.sentAt - first.sentAt || first.hash.localeCompare(second.hash))

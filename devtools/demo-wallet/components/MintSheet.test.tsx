@@ -74,6 +74,7 @@ function renderSheet(signer: Partial<SignerClient>, api: NodeApi, onMinted = vi.
       signer={signer as SignerClient}
       networkId={1}
       scheme={scheme}
+      faucetIndex={511}
       blockIntervalSecs={60}
       me={me}
       meExists={true}

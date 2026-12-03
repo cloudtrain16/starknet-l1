@@ -13,9 +13,9 @@ import {
 import { type ActivityItem, activityOf } from "@/lib/activity";
 import { formatAmount, formatDelta } from "@/lib/amounts";
 import { type BalanceChange, type BalanceSnapshot, withSnapshot } from "@/lib/balanceHistory";
-import { FAUCET_INDEX } from "@/lib/faucet";
+import { type PeopleAccounts, fundedAccountsSetting, peopleAccounts } from "@/lib/faucet";
 import { type AccountState, NodeApi, type NetworkInfo, type Tip, type TxStatus, WALLET_TX_FORMAT } from "@/lib/nodeApi";
-import { PEOPLE_FIRST_INDEX, PEOPLE_LAST_INDEX, parseRecipient, shortAddress } from "@/lib/recipient";
+import { parseRecipient, shortAddress } from "@/lib/recipient";
 import { type SentTransaction, describeSent, isOpen, mergeSentLogs, withSent, withStatuses } from "@/lib/sentLog";
 import { SignerClient } from "@/lib/signer/signerClient";
 import { globalKey, loadJson, networkKey, saveJson } from "@/lib/storage";
@@ -29,14 +29,9 @@ const POLL_MS = 5_000;
 /** The devnet's name, which the API does not report. */
 const NETWORK_LABEL = process.env.NEXT_PUBLIC_NETWORK_LABEL ?? "devnet";
 /** How many accounts the devnet funds, when the node does not say: 512 on dev-01. */
-const NUM_FUNDED_ACCOUNTS = Number(process.env.NEXT_PUBLIC_FUNDED_ACCOUNTS ?? 512);
+const NUM_FUNDED_ACCOUNTS = fundedAccountsSetting(process.env.NEXT_PUBLIC_FUNDED_ACCOUNTS);
 /** The scheme to sign with when the API does not name one: dev-01's. */
 const DEFAULT_SCHEME = process.env.NEXT_PUBLIC_SCHEME ?? "SLH-BLAKE2s-128s";
-/** The funded accounts a person may act as: the people's range, without the faucet. */
-const PEOPLE_INDEXES = Array.from(
-  { length: PEOPLE_LAST_INDEX - PEOPLE_FIRST_INDEX + 1 },
-  (_, offset) => PEOPLE_FIRST_INDEX + offset,
-).filter((index) => index !== FAUCET_INDEX);
 
 /** An account on the watch list. */
 interface Watched {
@@ -73,6 +68,12 @@ export function WalletApp() {
 
   const scheme = network?.scheme || DEFAULT_SCHEME;
   const numFunded = network?.fundedAccounts ?? NUM_FUNDED_ACCOUNTS;
+  // Unknown until the node says how many accounts it funds: a range from the fallback could
+  // name accounts a smaller devnet does not fund.
+  const people = useMemo(
+    () => (network === undefined ? undefined : peopleAccounts(network.fundedAccounts ?? NUM_FUNDED_ACCOUNTS)),
+    [network],
+  );
   const storeKey = useCallback(
     (name: string) =>
       network === undefined ? undefined : networkKey(network.networkId, network.genesisHash ?? scheme, name),
@@ -332,7 +333,7 @@ export function WalletApp() {
         <span className="spacer" />
         <span className="switch" role="group" aria-label="Mode">
           <button aria-pressed="true">Wallet</button>
-          <button aria-pressed="false" disabled title="The bench comes with milestone W2">
+          <button aria-pressed="false" disabled title="The bench is not built yet">
             Bench
           </button>
         </span>
@@ -358,6 +359,7 @@ export function WalletApp() {
           <section className="card">
             <AccountChooser
               ownAccounts={ownAccounts}
+              people={people}
               choice={choice}
               active={active}
               canCreate={signer !== undefined && network !== undefined}
@@ -411,6 +413,7 @@ export function WalletApp() {
             <h2>Watching</h2>
             <WatchList
               watched={watched}
+              faucetIndex={people?.faucet}
               tracked={tracked}
               onAdd={addWatch}
               onRemove={(address) => setWatched((previous) => previous.filter((entry) => entry.address !== address))}
@@ -447,12 +450,13 @@ export function WalletApp() {
         />
       )}
 
-      {sheet === "mint" && active !== undefined && signer !== undefined && network !== undefined && (
+      {sheet === "mint" && active !== undefined && signer !== undefined && network !== undefined && people !== undefined && (
         <MintSheet
           api={api}
           signer={signer}
           networkId={network.networkId}
           scheme={scheme}
+          faucetIndex={people.faucet}
           blockIntervalSecs={network.blockIntervalSecs}
           me={active}
           meExists={myAccount?.exists ?? false}
@@ -468,6 +472,8 @@ export function WalletApp() {
 
 function AccountChooser(props: {
   ownAccounts: OwnAccount[];
+  /** The funded accounts left to people, which a person may pick; `undefined` until the node says. */
+  people: PeopleAccounts | undefined;
   choice: AccountChoice | undefined;
   active: ActiveAccount | undefined;
   canCreate: boolean;
@@ -494,13 +500,15 @@ function AccountChooser(props: {
           ))}
         </optgroup>
       )}
-      <optgroup label={`Funded at genesis (${PEOPLE_FIRST_INDEX} to ${PEOPLE_LAST_INDEX}, not the faucet)`}>
-        {PEOPLE_INDEXES.map((index) => (
-          <option key={index} value={`funded:${index}`}>
-            Account {index}
-          </option>
-        ))}
-      </optgroup>
+      {props.people !== undefined && (
+        <optgroup label={`Funded at genesis (${props.people.first} to ${props.people.last}, not the faucet)`}>
+          {props.people.pickable.map((index) => (
+            <option key={index} value={`funded:${index}`}>
+              Account {index}
+            </option>
+          ))}
+        </optgroup>
+      )}
       <option value="new">New account</option>
     </>
   );
@@ -519,9 +527,16 @@ function AccountChooser(props: {
         </div>
         <div className="field" style={{ marginTop: 20 }}>
           <label htmlFor="account-pick">Or use an account funded at genesis</label>
-          <select id="account-pick" defaultValue="" onChange={(event) => choose(event.target.value)}>
+          <select
+            id="account-pick"
+            defaultValue=""
+            disabled={props.people === undefined}
+            onChange={(event) => choose(event.target.value)}
+          >
             <option value="" disabled>
-              Account {PEOPLE_FIRST_INDEX} to {PEOPLE_LAST_INDEX}
+              {props.people === undefined
+                ? "Reading the node…"
+                : `Account ${props.people.first} to ${props.people.last}`}
             </option>
             {options}
           </select>
@@ -679,6 +694,8 @@ function StatusPill({ entry, done }: { entry: SentTransaction; done: string }) {
 
 function WatchList(props: {
   watched: Watched[];
+  /** The faucet's funded index, the example in the input; `undefined` until the node says. */
+  faucetIndex: number | undefined;
   tracked: Record<string, Tracked>;
   onAdd: (input: string) => Promise<string | undefined>;
   onRemove: (address: string) => void;
@@ -728,7 +745,7 @@ function WatchList(props: {
       <div className="inline">
         <input
           aria-label="Account to watch"
-          placeholder={`${FAUCET_INDEX}, or an address`}
+          placeholder={`${props.faucetIndex ?? "An index"}, or an address`}
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {

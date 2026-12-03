@@ -80,10 +80,23 @@ export function SendSheet(props: SendSheetProps) {
         setStep({ kind: "form", error: "That is this account.", busy: false });
         return;
       }
-      const recipientState = await props.api.account(recipient);
+      // The sender read now, not at the last poll: a transfer that landed since would leave the
+      // polled nonce behind, and the same transfer signed at it again is the one already sent.
+      const [mine, recipientState] = await Promise.all([
+        props.api.account(props.me.address),
+        props.api.account(recipient),
+      ]);
+      if (mine.poolTx !== undefined) {
+        setStep({
+          kind: "form",
+          error: "This account has a transaction in the pool. The pool holds one per account: send once it is in a block.",
+          busy: false,
+        });
+        return;
+      }
       const createsRecord = !recipientState.exists;
       const request: TransferRequest = {
-        nonce: props.myAccount.nonce,
+        nonce: mine.nonce,
         price: (BigInt(props.nextBasePrice) * 2n || 1n).toString(),
         priority: "1",
         transfers: [{ recipient, amount: amount.amount }],
@@ -93,7 +106,7 @@ export function SendSheet(props: SendSheetProps) {
         request,
         createsRecord ? 1 : 0,
         props.nextBasePrice,
-        props.myAccount.balance,
+        mine.balance,
       );
       setStep({
         kind: "review",
@@ -248,8 +261,8 @@ function ReviewStep(props: {
         To {review.recipientLabel} <span className="mono small">{shortAddress(review.recipient)}</span>
       </p>
       <p className="note">
-        This transfer sends in the next block: this account has no delay. Delayed transfers come with
-        milestone W4.
+        This transfer sends in the next block: this account has no delay. The devnet has no delayed
+        transfers yet.
       </p>
       <dl className="facts">
         <dt>Fee, at most</dt>
