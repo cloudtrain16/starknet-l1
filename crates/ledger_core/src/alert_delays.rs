@@ -84,6 +84,13 @@ impl AlertDelays {
             .map_or(0, |highest| self.delay_seconds(highest))
     }
 
+    /// The delay of the highest alert level, in seconds: the longest of the table, since
+    /// [`Self::new`] keeps a higher level from delaying less. The longest an alert can make an
+    /// action wait.
+    pub const fn highest_delay_seconds(&self) -> u64 {
+        self.0[NUM_ALERT_LEVELS - 1]
+    }
+
     /// The delays in seconds, by level number.
     pub const fn delay_seconds_by_level(&self) -> [u64; NUM_ALERT_LEVELS] {
         self.0

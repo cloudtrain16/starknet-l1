@@ -65,20 +65,29 @@ pub enum DelayedSlot {
 impl DelayedSlot {
     /// Whether a request may take the slot in a block of timestamp `now`: it is empty, or its
     /// action was canceled and `canceled_wait_seconds` have passed since the request, both
-    /// ends included (free from `requested_at + canceled_wait_seconds` on). A sum that does
-    /// not fit a `u64` is a time that never comes.
+    /// ends included (free from `requested_at + canceled_wait_seconds` on).
     ///
     /// `canceled_wait_seconds` is what an action of this list waits when the account's keys
     /// alone request it, read when the question is asked. The slot does not keep who signed
     /// the canceled request.
-    pub const fn is_free(self, now: u64, canceled_wait_seconds: u64) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// [`TakeSlotError::FreeTimeOverflow`] for a canceled slot whose `requested_at +
+    /// canceled_wait_seconds` does not fit a `u64`. A request whose slot could be free that
+    /// late is invalid, so slots that hold one break the rules of the state.
+    pub const fn is_free(
+        self,
+        now: u64,
+        canceled_wait_seconds: u64,
+    ) -> Result<bool, TakeSlotError> {
         match self {
-            Self::Empty => true,
-            Self::Waiting { .. } => false,
+            Self::Empty => Ok(true),
+            Self::Waiting { .. } => Ok(false),
             Self::Canceled { requested_at } => {
                 match requested_at.get().checked_add(canceled_wait_seconds) {
-                    Some(free_from) => now >= free_from,
-                    None => false,
+                    Some(free_from) => Ok(now >= free_from),
+                    None => Err(TakeSlotError::FreeTimeOverflow),
                 }
             }
         }
@@ -176,6 +185,9 @@ pub enum TakeSlotError {
     ZeroRequestHash,
     /// The request already has a slot.
     RequestHasSlot,
+    /// A canceled slot of the list, left of every free one, is free from a time that does not
+    /// fit a `u64` ([`DelayedSlot::is_free`]): the slots break the rules of the state.
+    FreeTimeOverflow,
 }
 
 impl fmt::Display for TakeSlotError {
@@ -184,6 +196,7 @@ impl fmt::Display for TakeSlotError {
             Self::NoFreeSlot => "every slot of the list is taken",
             Self::ZeroRequestHash => "the request hash is all zeros",
             Self::RequestHasSlot => "the request already has a slot",
+            Self::FreeTimeOverflow => "a canceled slot is free from a time that does not fit a u64",
         })
     }
 }
@@ -324,9 +337,10 @@ impl DelayedSlots {
     /// # Errors
     ///
     /// [`TakeSlotError::NoFreeSlot`] when every slot of the list is taken,
-    /// [`TakeSlotError::ZeroRequestHash`] for the request hash of zeros, and
-    /// [`TakeSlotError::RequestHasSlot`] when the request already waits. The slots do not
-    /// change on an error.
+    /// [`TakeSlotError::ZeroRequestHash`] for the request hash of zeros,
+    /// [`TakeSlotError::RequestHasSlot`] when the request already waits, and
+    /// [`TakeSlotError::FreeTimeOverflow`] when a canceled slot met before a free one is free
+    /// from a time that does not fit a `u64`. The slots do not change on an error.
     pub fn take_slot(
         &mut self,
         tag: ActionTag,
@@ -350,10 +364,13 @@ impl DelayedSlots {
             requested_at: now,
             request_hash,
         };
-        let free_position = list
-            .iter()
-            .take(max_slots)
-            .position(|slot| slot.is_free(now.get(), canceled_wait_seconds));
+        let mut free_position = None;
+        for (position, slot) in list.iter().take(max_slots).enumerate() {
+            if slot.is_free(now.get(), canceled_wait_seconds)? {
+                free_position = Some(position);
+                break;
+            }
+        }
         match free_position {
             Some(position) => {
                 list[position] = taken;

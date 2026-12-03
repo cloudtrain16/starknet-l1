@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::account_definition::MAX_DELAY_SECONDS;
 use crate::alert_delays::NUM_ALERT_LEVELS;
-use crate::delayed_slots::DelayedSlot;
+use crate::delayed_slots::{DelayedSlot, TakeSlotError};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::transaction::KeyHash;
 
@@ -76,12 +76,6 @@ fn the_six_alert_cases_have_their_release_points() {
     // Level 3 was up and a lowering to level 1 took effect at hour 100: the release point
     // falls back to hour 48, which has passed.
     assert_eq!(release_hours(false, &[AlertLevel::Low]), 48);
-    let wait_seconds = action_wait_seconds(&definition(48 * HOUR), false, DELAYS[1]);
-    assert!(is_due(
-        time(REQUESTED_AT),
-        wait_seconds,
-        REQUESTED_AT + 100 * HOUR
-    ));
     // The custody guardian signed the request, and level 1 is up.
     assert_eq!(release_hours(true, &[AlertLevel::Low]), 24);
     // With no alert, such an action executes at once.
@@ -135,30 +129,14 @@ fn a_lowering_waits_the_delay_of_the_current_level() {
     assert_eq!(lowering_wait_seconds(&alert_delays, AlertLevel::None), 0);
 }
 
+/// A sum past the last time is no release point, and not a time that never comes: the request
+/// that would have it is invalid.
 #[test]
-fn an_action_is_due_from_its_release_point_on() {
-    assert_eq!(release_point(time(1_000), 500), Some(1_500));
-    assert!(!is_due(time(1_000), 500, 0));
-    assert!(!is_due(time(1_000), 500, 1_499));
-    assert!(is_due(time(1_000), 500, 1_500));
-    assert!(is_due(time(1_000), 500, 1_501));
-    assert!(is_due(time(1_000), 500, u64::MAX));
-    // With no wait it is due in the block of its request.
-    assert_eq!(release_point(time(1_000), 0), Some(1_000));
-    assert!(is_due(time(1_000), 0, 1_000));
-    assert!(!is_due(time(1_000), 0, 999));
-}
-
-#[test]
-fn a_release_point_that_overflows_never_comes() {
+fn a_release_point_that_does_not_fit_is_none() {
     assert_eq!(release_point(time(u64::MAX), 1), None);
     assert_eq!(release_point(time(2), u64::MAX - 1), None);
-    assert!(!is_due(time(u64::MAX), 1, u64::MAX));
-    assert!(!is_due(time(2), u64::MAX - 1, u64::MAX));
     // The last time that fits is still a release point.
     assert_eq!(release_point(time(1), u64::MAX - 1), Some(u64::MAX));
-    assert!(is_due(time(1), u64::MAX - 1, u64::MAX));
-    assert!(!is_due(time(1), u64::MAX - 1, u64::MAX - 1));
 }
 
 proptest! {
@@ -176,7 +154,9 @@ proptest! {
         prop_assert_eq!(wait_seconds, own_delay_seconds.max(alert_delay_seconds));
         // The bound of the storage design: no action waits longer than the longer of its own
         // delay and the delay of the highest level, whatever a guardian does.
-        prop_assert!(wait_seconds <= delay_seconds.max(DELAYS[NUM_ALERT_LEVELS - 1]));
+        let longest_wait_seconds = longest_action_wait_seconds(&definition, &alert_delays());
+        prop_assert_eq!(longest_wait_seconds, delay_seconds.max(DELAYS[NUM_ALERT_LEVELS - 1]));
+        prop_assert!(wait_seconds <= longest_wait_seconds);
         // The custody guardian's signature never lengthens a wait, and never shortens the
         // time a canceled slot stays taken.
         prop_assert!(wait_seconds <= action_wait_seconds(&definition, false, alert_delay_seconds));
@@ -187,32 +167,30 @@ proptest! {
     }
 
     #[test]
-    fn an_action_is_due_exactly_from_its_release_point(
+    fn the_release_point_is_the_sum_when_it_fits(
         requested_at in 1u64..=u64::MAX,
         wait_seconds in any::<u64>(),
-        now in any::<u64>(),
     ) {
-        let expected = u128::from(now) >= u128::from(requested_at) + u128::from(wait_seconds);
-        prop_assert_eq!(is_due(time(requested_at), wait_seconds, now), expected);
+        let sum = u128::from(requested_at) + u128::from(wait_seconds);
         prop_assert_eq!(
             release_point(time(requested_at), wait_seconds).map(u128::from),
-            Some(u128::from(requested_at) + u128::from(wait_seconds))
-                .filter(|sum| *sum <= u128::from(u64::MAX))
+            Some(sum).filter(|sum| *sum <= u128::from(u64::MAX))
         );
     }
 
     /// A release and a canceled slot ask the same question of a request's time: the two must
-    /// agree at every second, the ends and the overflow included.
+    /// agree at every second and at the ends. Where the sum does not fit, the slot reports it
+    /// rather than answer.
     #[test]
-    fn a_canceled_slot_is_free_exactly_when_its_action_would_have_been_due(
+    fn a_canceled_slot_is_free_exactly_from_its_actions_release_point(
         requested_at in prop_oneof![1u64..10_000, (u64::MAX - 10_000)..=u64::MAX],
         wait_seconds in prop_oneof![0u64..10_000, (u64::MAX - 10_000)..=u64::MAX],
         now in prop_oneof![0u64..20_000, (u64::MAX - 10_000)..=u64::MAX],
     ) {
         let slot = DelayedSlot::Canceled { requested_at: time(requested_at) };
-        prop_assert_eq!(
-            slot.is_free(now, wait_seconds),
-            is_due(time(requested_at), wait_seconds, now)
-        );
+        let expected = release_point(time(requested_at), wait_seconds)
+            .map(|release_point| now >= release_point)
+            .ok_or(TakeSlotError::FreeTimeOverflow);
+        prop_assert_eq!(slot.is_free(now, wait_seconds), expected);
     }
 }

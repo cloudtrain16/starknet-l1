@@ -249,18 +249,58 @@ fn truncated_or_padded_slots_are_rejected() {
 
 #[test]
 fn a_canceled_slot_is_free_from_the_end_of_the_wait() {
-    assert!(DelayedSlot::Empty.is_free(0, u64::MAX));
-    assert!(!waiting(1, 1).is_free(u64::MAX, 0));
+    assert_eq!(DelayedSlot::Empty.is_free(0, u64::MAX), Ok(true));
+    assert_eq!(waiting(1, 1).is_free(u64::MAX, 0), Ok(false));
     let slot = canceled(1_000);
-    assert!(!slot.is_free(1_099, 100));
-    assert!(slot.is_free(1_100, 100));
-    assert!(slot.is_free(1_101, 100));
+    assert_eq!(slot.is_free(1_099, 100), Ok(false));
+    assert_eq!(slot.is_free(1_100, 100), Ok(true));
+    assert_eq!(slot.is_free(1_101, 100), Ok(true));
     // With no wait, it is free in the block that canceled it.
-    assert!(slot.is_free(1_000, 0));
-    // A wait that ends beyond the last time never ends.
-    assert!(!slot.is_free(u64::MAX, u64::MAX));
-    assert!(!canceled(u64::MAX).is_free(u64::MAX, 1));
-    assert!(canceled(u64::MAX).is_free(u64::MAX, 0));
+    assert_eq!(slot.is_free(1_000, 0), Ok(true));
+    // A wait that ends past the last time is an error, not a time that never comes: no valid
+    // request leaves such a slot.
+    assert_eq!(
+        slot.is_free(u64::MAX, u64::MAX),
+        Err(TakeSlotError::FreeTimeOverflow)
+    );
+    assert_eq!(
+        canceled(u64::MAX).is_free(u64::MAX, 1),
+        Err(TakeSlotError::FreeTimeOverflow)
+    );
+    assert_eq!(canceled(u64::MAX).is_free(u64::MAX, 0), Ok(true));
+}
+
+#[test]
+fn a_request_meets_a_canceled_slot_free_past_the_last_time_as_an_error() {
+    let mut slots = DelayedSlots::new(
+        vec![waiting(1, 1), canceled(u64::MAX - 10)],
+        vec![],
+        DelayedSlot::Empty,
+    )
+    .unwrap();
+    let before = slots.clone();
+    assert_eq!(
+        take(&mut slots, ActionTag::Transfers, 3, 1_000),
+        Err(TakeSlotError::FreeTimeOverflow)
+    );
+    assert_eq!(slots, before);
+    // A free slot left of it is taken, and the broken one is not asked.
+    let mut slots = DelayedSlots::new(
+        vec![canceled(1), canceled(u64::MAX - 10)],
+        vec![],
+        DelayedSlot::Empty,
+    )
+    .unwrap();
+    assert_eq!(take(&mut slots, ActionTag::Transfers, 3, 1_000), Ok(0));
+    assert_eq!(
+        slots,
+        DelayedSlots::new(
+            vec![waiting(1_000, 3), canceled(u64::MAX - 10)],
+            vec![],
+            DelayedSlot::Empty
+        )
+        .unwrap()
+    );
 }
 
 /// Takes a slot of `tag` for the request of hash byte `hash_byte`, in a block of time
@@ -516,7 +556,7 @@ fn a_free_slot_past_the_limit_is_not_taken() {
     )
     .unwrap();
     let before = slots.clone();
-    assert!(canceled(1).is_free(1_000, 0));
+    assert_eq!(canceled(1).is_free(1_000, 0), Ok(true));
     assert_eq!(
         slots.take_slot(transfers, request_hash(3), time(1_000), 2, 0),
         Err(TakeSlotError::NoFreeSlot)
@@ -588,6 +628,10 @@ fn the_errors_say_which_rule_was_broken() {
     assert_eq!(
         TakeSlotError::RequestHasSlot.to_string(),
         "the request already has a slot"
+    );
+    assert_eq!(
+        TakeSlotError::FreeTimeOverflow.to_string(),
+        "a canceled slot is free from a time that does not fit a u64"
     );
 }
 
@@ -706,7 +750,10 @@ proptest! {
                     let free = |position: usize| {
                         model
                             .get(&(tag, position))
-                            .is_none_or(|slot| slot.is_free(now, CANCELED_WAIT_SECONDS))
+                            .is_none_or(|slot| {
+                                slot.is_free(now, CANCELED_WAIT_SECONDS)
+                                    .expect("the steps' times are far below the last one")
+                            })
                     };
                     let expected = if position_of(&model, hash_byte).is_some() {
                         Err(TakeSlotError::RequestHasSlot)

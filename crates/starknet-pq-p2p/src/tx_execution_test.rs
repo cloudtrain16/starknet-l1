@@ -533,7 +533,7 @@ fn a_first_action_that_waits_still_writes_the_definition_it_declares() {
     assert_eq!(
         world.failure(START + 99, &release(first.tx_hash())),
         TxFailure::NotDue {
-            release_point: Some(START + 100)
+            release_point: START + 100
         }
     );
     world
@@ -1096,7 +1096,7 @@ fn a_co_signed_transfer_skips_the_accounts_delay_and_not_an_alert() {
             assert_eq!(
                 world.failure(one_second_early, &release(tx.tx_hash())),
                 TxFailure::NotDue {
-                    release_point: Some(START + 24 * HOUR)
+                    release_point: START + 24 * HOUR
                 }
             );
             world
@@ -1290,13 +1290,13 @@ fn a_release_pays_the_stored_amounts_from_its_release_point_on_and_only_once() {
     assert_eq!(
         world.failure(START + 99, &release(request_hash)),
         TxFailure::NotDue {
-            release_point: Some(START + 100)
+            release_point: START + 100
         }
     );
     assert_eq!(
         world.check(START + 99, &release(request_hash)),
         Err(TxFailure::NotDue {
-            release_point: Some(START + 100)
+            release_point: START + 100
         })
     );
     // An unknown request.
@@ -1468,7 +1468,7 @@ impl AlertCase {
             self.world
                 .failure(START + hour * HOUR, &release(self.request)),
             TxFailure::NotDue {
-                release_point: Some(START + point_hour * HOUR)
+                release_point: START + point_hour * HOUR
             }
         );
         self
@@ -1481,7 +1481,7 @@ impl AlertCase {
         assert_eq!(
             self.world.failure(point - 1, &release(self.request)),
             TxFailure::NotDue {
-                release_point: Some(point)
+                release_point: point
             }
         );
         self.world.apply(point, &[release(self.request)]).unwrap();
@@ -1520,27 +1520,119 @@ fn the_six_alert_cases_have_their_release_points() {
     assert_eq!(at_once.world.delayed_action(at_once.request), None);
 }
 
+/// A request that waits is invalid when its latest release point, its block's timestamp plus
+/// the longest it can wait whatever the alerts do meanwhile, does not fit a `u64`. The last
+/// block in which it fits is valid, and the action is released at its own release point.
 #[test]
-fn a_release_point_that_overflows_never_comes() {
+fn a_request_whose_latest_release_point_does_not_fit_is_invalid() {
     let recipient = fresh(0x51);
+    // A delay of 100 seconds: level 3's 168 hours is the longest it can wait.
     let delayed = account(1, 100, vec![], None);
+    let last_request = u64::MAX - 168 * HOUR;
     let mut world = World::new();
     world.declare(&delayed);
     let request = transfer(&delayed, 1, &[(recipient, 700)]);
+    assert_eq!(
+        world.failure(last_request + 1, &request),
+        TxFailure::RequestTooLate
+    );
+    assert_eq!(
+        world.check(last_request + 1, &request),
+        Err(TxFailure::RequestTooLate)
+    );
+    // A definition change takes its bound at its own request, and waits only 100 seconds too.
+    assert_eq!(
+        world.failure(last_request + 1, &change(&delayed, 1, delay_change(300))),
+        TxFailure::RequestTooLate
+    );
     world
-        .apply(u64::MAX - 50, core::slice::from_ref(&request))
+        .apply(last_request, core::slice::from_ref(&request))
+        .unwrap();
+    world
+        .apply(last_request + 100, &[release(request.tx_hash())])
+        .unwrap();
+    assert_eq!(world.balance(recipient), 700);
+    // A transfer that executes at once places no release point, whatever the time.
+    let plain_account = plain(2);
+    world.declare(&plain_account);
+    world
+        .apply(u64::MAX, &[transfer(&plain_account, 1, &[(recipient, 10)])])
+        .unwrap();
+}
+
+/// The bound is the longest wait of the request's own list: the account's delay when it is
+/// longer than every alert, and for a lowering the highest alert, whatever level it lowers
+/// from, since a raise after a cancel holds the canceled slot that long.
+#[test]
+fn the_latest_release_point_counts_the_longest_wait_of_the_request() {
+    let slow = account(1, 200 * HOUR, vec![], None);
+    let mut world = World::new();
+    world.declare(&slow);
+    let last_request = u64::MAX - 200 * HOUR;
+    let request = transfer(&slow, 1, &[(fresh(0x51), 700)]);
+    assert_eq!(
+        world.failure(last_request + 1, &request),
+        TxFailure::RequestTooLate
+    );
+    world
+        .apply(last_request, core::slice::from_ref(&request))
+        .unwrap();
+
+    // A lowering from level 2 waits 48 hours, and is refused once the 168 hours of level 3
+    // would not fit.
+    let guardian = plain(2);
+    let mut world = World::new();
+    world.declare(&guardian);
+    world.set_alert_level(guardian.address, AlertLevel::Medium);
+    let last_lowering = u64::MAX - 168 * HOUR;
+    let lowering = alert(&guardian, 1, AlertLevel::Low);
+    assert_eq!(
+        world.failure(last_lowering + 1, &lowering),
+        TxFailure::RequestTooLate
+    );
+    world
+        .apply(last_lowering, core::slice::from_ref(&lowering))
+        .unwrap();
+}
+
+/// What the rule above keeps out of the state, seeded behind the executor's back: an action
+/// requested so late that its release point does not fit, and the canceled slot it leaves,
+/// free from a time past the last one. Each is reported as the broken state it is, not taken
+/// for a time that never comes.
+#[test]
+fn a_time_of_the_state_past_the_last_one_is_a_broken_state() {
+    let recipient = fresh(0x51);
+    let delayed = account(1, 100, vec![], None);
+    let request_hash = TxHash(Digest([3; 32]));
+    let late_slot = DelayedSlot::Waiting {
+        requested_at: time(u64::MAX - 10),
+        request_hash,
+    };
+    let mut world = World::new();
+    world.declare(&delayed);
+    world.seed(vec![
+        StateRow::DelayedAction(
+            request_hash,
+            Some(waiting_transfer_of_700(&delayed, recipient)),
+        ),
+        StateRow::DelayedByAccount(
+            delayed.address,
+            DelayedSlots::new(vec![late_slot], Vec::new(), DelayedSlot::Empty).expect("one slot"),
+        ),
+    ]);
+    assert_eq!(
+        world.failure(u64::MAX, &release(request_hash)),
+        TxFailure::ReleasePointOverflow
+    );
+    // A cancel asks nothing of the time. A request that meets the slot it leaves is refused,
+    // though its own time fits.
+    world
+        .apply(u64::MAX, &[cancel(&delayed, request_hash)])
         .unwrap();
     assert_eq!(
-        world.failure(u64::MAX, &release(request.tx_hash())),
-        TxFailure::NotDue {
-            release_point: None
-        }
+        world.failure(START, &transfer(&delayed, 1, &[(recipient, 10)])),
+        TxFailure::Slot(TakeSlotError::FreeTimeOverflow)
     );
-    // It can still be canceled.
-    world
-        .apply(u64::MAX, &[cancel(&delayed, request.tx_hash())])
-        .unwrap();
-    assert_eq!(world.delayed_action(request.tx_hash()), None);
 }
 
 #[test]
@@ -1764,7 +1856,7 @@ fn a_request_and_what_ends_it_can_share_a_block() {
         Err(StateFailure::Tx {
             index: 1,
             failure: TxFailure::NotDue {
-                release_point: Some(START + 100)
+                release_point: START + 100
             }
         })
     );
@@ -2535,7 +2627,7 @@ fn a_co_signed_change_executes_with_no_alert_and_waits_under_one() {
             assert_eq!(
                 world.failure(START + 24 * HOUR - 1, &release(tx.tx_hash())),
                 TxFailure::NotDue {
-                    release_point: Some(START + 24 * HOUR)
+                    release_point: START + 24 * HOUR
                 }
             );
             let released = world
@@ -2642,7 +2734,7 @@ fn the_release_of_a_change_drops_every_other_action_and_pays_from_what_returns()
     assert_eq!(
         world.failure(START + 100, &release(rotation.tx_hash())),
         TxFailure::NotDue {
-            release_point: Some(START + 101)
+            release_point: START + 101
         }
     );
     let gas = table_gas(0, 41, definition_bytes(1, 0, false) * 64);
@@ -2844,7 +2936,7 @@ fn a_lowering_waits_in_its_slot_for_the_delay_of_the_current_level_alone() {
     assert_eq!(
         world.failure(START + 168 * HOUR - 1, &release(lowering.tx_hash())),
         TxFailure::NotDue {
-            release_point: Some(START + 168 * HOUR)
+            release_point: START + 168 * HOUR
         }
     );
     let released = world
@@ -2973,7 +3065,7 @@ fn a_follower_waits_from_its_guardians_raise_on() {
     assert_eq!(
         world.failure(START + 24 * HOUR - 1, &release(after.tx_hash())),
         TxFailure::NotDue {
-            release_point: Some(START + 24 * HOUR)
+            release_point: START + 24 * HOUR
         }
     );
 }
@@ -3040,7 +3132,7 @@ fn the_release_of_a_lowering_frees_what_the_alert_held() {
     assert_eq!(
         world.failure(day_seven, &release(held.tx_hash())),
         TxFailure::NotDue {
-            release_point: Some(START + 312 * HOUR)
+            release_point: START + 312 * HOUR
         }
     );
     world
@@ -3242,6 +3334,13 @@ mod model {
 
         /// Takes the leftmost slot of the list `list` of `address`, of at most `limit` slots,
         /// that is empty or whose canceled request is `canceled_wait` old at `now`.
+        /// Takes the leftmost free slot of `list` for a request at `now`, refused when `now`
+        /// plus `longest_wait`, the longest the request or its canceled slot can wait, is past
+        /// the last time.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the model spells every input out"
+        )]
         fn take_slot(
             &mut self,
             address: Address,
@@ -3249,9 +3348,10 @@ mod model {
             limit: usize,
             now: u64,
             canceled_wait: u128,
+            longest_wait: u128,
             request_hash: TxHash,
         ) -> Option<()> {
-            if now == 0 {
+            if now == 0 || u128::from(now) + longest_wait > u128::from(u64::MAX) {
                 return None;
             }
             let slots = &mut self.slots.entry(address).or_default()[list];
@@ -3443,6 +3543,7 @@ mod model {
                         MAX_TRANSFER_SLOTS,
                         now,
                         canceled_wait,
+                        account_delay.max(ALERT_DELAYS[3]),
                         request_hash,
                     )?;
                     let gas = every_transaction + DELAYED_ROW;
@@ -3472,6 +3573,7 @@ mod model {
                         MAX_CHANGE_SLOTS,
                         now,
                         canceled_wait,
+                        account_delay.max(ALERT_DELAYS[3]),
                         request_hash,
                     )?;
                     let gas = every_transaction + DELAYED_ROW;
@@ -3503,7 +3605,15 @@ mod model {
                         return Some((gas, to_producer));
                     }
                     let lowering_wait = ALERT_DELAYS[usize::from(level)];
-                    self.take_slot(body.sender, LOWERING, 1, now, lowering_wait, request_hash)?;
+                    self.take_slot(
+                        body.sender,
+                        LOWERING,
+                        1,
+                        now,
+                        lowering_wait,
+                        ALERT_DELAYS[3],
+                        request_hash,
+                    )?;
                     let gas = every_transaction + DELAYED_ROW;
                     let (fee, to_producer) = self.fee(gas, price, priority, base_price)?;
                     let left = balance.checked_sub(fee)?;
@@ -4289,9 +4399,11 @@ mod generated {
             TxFailure::AlertAtCurrentLevel { .. } => "AlertAtCurrentLevel",
             TxFailure::Slot(_) => "Slot",
             TxFailure::WaitsAtTimeZero => "WaitsAtTimeZero",
+            TxFailure::RequestTooLate => "RequestTooLate",
             TxFailure::CancelFormMismatch { .. } => "CancelFormMismatch",
             TxFailure::NoSlotOfAction => "NoSlotOfAction",
             TxFailure::NoActionOfSlot => "NoActionOfSlot",
+            TxFailure::ReleasePointOverflow => "ReleasePointOverflow",
             TxFailure::NotDue { .. } => "NotDue",
             TxFailure::PriceBelowBase => "PriceBelowBase",
             TxFailure::GasAboveMax { .. } => "GasAboveMax",
@@ -4577,7 +4689,8 @@ mod generated {
         }
         // The rules the cast can break. The rest need what the cast does not have: another
         // network, an account past nonce 0 with no definition, a key twice, a request at time
-        // zero, a state that breaks its own rules, a gas above `gas_max`.
+        // zero or near the last time, a state that breaks its own rules, a gas above
+        // `gas_max`.
         for rule in [
             "Body",
             "NoDelayedAction",

@@ -7,6 +7,11 @@
 //! Times are block timestamps, in seconds since the Unix epoch, and waits are in seconds. The
 //! alert delay of an account is [`AlertDelays::longest_delay_seconds`] of the levels of its AI
 //! guardians.
+//!
+//! A release point moves with the alert levels, but never past the request's timestamp plus
+//! its longest wait ([`longest_action_wait_seconds`], [`longest_lowering_wait_seconds`]). A
+//! request whose latest release point does not fit a `u64` is invalid, so every release point
+//! of an action in the state, and every time a canceled slot is free from, fits one.
 
 use core::num::NonZeroU64;
 
@@ -56,20 +61,36 @@ pub const fn lowering_wait_seconds(alert_delays: &AlertDelays, current_level: Al
     alert_delays.delay_seconds(current_level)
 }
 
-/// The first block timestamp at which an action requested in a block of timestamp
-/// `requested_at` may be released, where it waits `wait_seconds`: their sum. `None` when the
-/// sum does not fit a `u64`, which is a time that never comes.
-pub const fn release_point(requested_at: NonZeroU64, wait_seconds: u64) -> Option<u64> {
-    requested_at.get().checked_add(wait_seconds)
+/// The longest a transfer or a definition change of the account with `definition` can wait
+/// from its request, and its slot stay taken once it is canceled, in seconds, whatever the
+/// alert levels of the account's AI guardians do meanwhile: the longer of the account's delay
+/// and the delay of the highest alert level. The definition cannot change in that time: a
+/// change that takes effect drops every delayed action of the account and frees all its slots.
+pub fn longest_action_wait_seconds(
+    definition: &AccountDefinition,
+    alert_delays: &AlertDelays,
+) -> u64 {
+    definition
+        .delay_seconds()
+        .max(alert_delays.highest_delay_seconds())
 }
 
-/// Whether an action requested at `requested_at` that waits `wait_seconds` may be released in
-/// a block of timestamp `now`: `now` has reached its [`release_point`], both ends included.
-pub const fn is_due(requested_at: NonZeroU64, wait_seconds: u64, now: u64) -> bool {
-    match release_point(requested_at, wait_seconds) {
-        Some(release_point) => now >= release_point,
-        None => false,
-    }
+/// The longest an alert lowering can wait from its request, and its slot stay taken once it is
+/// canceled, in seconds, whatever the account's level does meanwhile: the delay of the highest
+/// alert level.
+pub const fn longest_lowering_wait_seconds(alert_delays: &AlertDelays) -> u64 {
+    alert_delays.highest_delay_seconds()
+}
+
+/// The first block timestamp at which an action requested in a block of timestamp
+/// `requested_at` may be released, where it waits `wait_seconds`: their sum. `None` when the
+/// sum does not fit a `u64`.
+///
+/// A request whose latest release point does not fit is invalid, so for an action in the
+/// state `None` means that the state breaks its own rule. It is never a time that does not
+/// come: a caller does not read it as "not due".
+pub const fn release_point(requested_at: NonZeroU64, wait_seconds: u64) -> Option<u64> {
+    requested_at.get().checked_add(wait_seconds)
 }
 
 #[cfg(test)]

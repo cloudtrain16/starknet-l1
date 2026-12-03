@@ -24,6 +24,7 @@ fn each_level_has_its_own_delay() {
     assert_eq!(delays.delay_seconds(AlertLevel::Medium), 172_800);
     assert_eq!(delays.delay_seconds(AlertLevel::High), 604_800);
     assert_eq!(delays.delay_seconds_by_level(), DELAYS);
+    assert_eq!(delays.highest_delay_seconds(), 604_800);
 }
 
 #[test]
@@ -120,5 +121,9 @@ proptest! {
             .max()
             .unwrap_or(0);
         prop_assert_eq!(delays.longest_delay_seconds(levels), longest);
+        prop_assert_eq!(
+            delays.highest_delay_seconds(),
+            delays.longest_delay_seconds(AlertLevel::ALL)
+        );
     }
 }

@@ -30,8 +30,8 @@ pub use account_definition::{
     MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, Salt,
 };
 pub use action_wait::{
-    action_wait_seconds, canceled_slot_wait_seconds, is_due, lowering_wait_seconds,
-    own_delay_seconds, release_point,
+    action_wait_seconds, canceled_slot_wait_seconds, longest_action_wait_seconds,
+    longest_lowering_wait_seconds, lowering_wait_seconds, own_delay_seconds, release_point,
 };
 pub use alert_delays::{AlertDelays, AlertDelaysError, NUM_ALERT_LEVELS};
 pub use authorization::{

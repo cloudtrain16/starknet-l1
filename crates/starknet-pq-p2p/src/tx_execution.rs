@@ -33,8 +33,9 @@ use ledger_core::{
     AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel, CancelBody,
     DefinitionChange, DelayParams, DelayedSlot, DelayedSlots, ExecuteBody, GasEffect, KeyHash,
     NetworkId, TakeSlotError, TransactionBody, action_gas, action_wait_seconds, balance_after,
-    cancel_gas, canceled_slot_wait_seconds, fee_in_block, is_due, lowering_wait_seconds, max_fee,
-    num_required_signatures, priority_fee_per_gas, release_gas, release_point,
+    cancel_gas, canceled_slot_wait_seconds, fee_in_block, longest_action_wait_seconds,
+    longest_lowering_wait_seconds, lowering_wait_seconds, max_fee, num_required_signatures,
+    priority_fee_per_gas, release_gas, release_point,
 };
 
 use ledger_core::transaction::total_amount;
@@ -139,6 +140,12 @@ pub enum TxFailure {
     Slot(TakeSlotError),
     /// A request must wait, in a block whose timestamp is 0: a slot's time is above 0.
     WaitsAtTimeZero,
+    /// A request must wait, in a block so late that its latest release point does not fit a
+    /// `u64`: the block's timestamp plus the longest it can wait, whatever the alert levels do
+    /// meanwhile ([`longest_action_wait_seconds`], or [`longest_lowering_wait_seconds`] for an
+    /// alert lowering). Refusing it is what keeps every release point of an action in the
+    /// state, and every time a canceled slot is free from, within a `u64`.
+    RequestTooLate,
     /// A cancel is not in the form of the action it names, which was signed with the
     /// custodian exactly when `action_signed_with_custodian`.
     CancelFormMismatch { action_signed_with_custodian: bool },
@@ -147,10 +154,13 @@ pub enum TxFailure {
     /// A slot of an account names a request under which no action waits: the state breaks
     /// its own rule.
     NoActionOfSlot,
+    /// An execute names an action whose release point does not fit a `u64`: the state breaks
+    /// its own rule, since a request whose latest release point does not fit is refused
+    /// ([`Self::RequestTooLate`]).
+    ReleasePointOverflow,
     /// An execute before the action's release point: `release_point`, the first block
-    /// timestamp at which the action is due, in seconds since the Unix epoch; `None` for one
-    /// that never comes.
-    NotDue { release_point: Option<u64> },
+    /// timestamp at which the action is due, in seconds since the Unix epoch.
+    NotDue { release_point: u64 },
     /// The price is below the block's base price.
     PriceBelowBase,
     /// The gas, in the state the transaction executes against, is above `gas_max`.
@@ -470,6 +480,7 @@ fn request_transfers(
         &action,
         ActionTag::Transfers,
         canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
+        longest_action_wait_seconds(&action.definition, params.delay_params.alert_delays()),
     )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
@@ -521,6 +532,7 @@ fn request_change(
         &action,
         ActionTag::ChangeDefinition,
         canceled_slot_wait_seconds(&action.definition, alert_delay_seconds),
+        longest_action_wait_seconds(&action.definition, params.delay_params.alert_delays()),
     )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
@@ -557,8 +569,16 @@ fn request_alert(
         state.set_account(action.address(), action.sender);
         return Ok(fee.outcome(gas));
     }
-    let wait_seconds = lowering_wait_seconds(params.delay_params.alert_delays(), current_level);
-    let slots = take_request_slot(state, params, now, &action, ActionTag::Alert, wait_seconds)?;
+    let alert_delays = params.delay_params.alert_delays();
+    let slots = take_request_slot(
+        state,
+        params,
+        now,
+        &action,
+        ActionTag::Alert,
+        lowering_wait_seconds(alert_delays, current_level),
+        longest_lowering_wait_seconds(alert_delays),
+    )?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::Waits);
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)
@@ -596,6 +616,10 @@ fn changed_definition(
 /// Gives the request `action`, included in a block of timestamp `now`, the leftmost free slot
 /// of the list of `tag` among its sender's slots, where a canceled slot is free once
 /// `canceled_wait_seconds` have passed since its request. Returns the slots to write.
+///
+/// The request is refused unless `now` plus `longest_wait_seconds`, the longest it can wait
+/// or its slot stay taken once it is canceled, fits a `u64`. Every later time of the request
+/// is at most that, so none of them overflows.
 fn take_request_slot(
     state: &mut BlockState<'_, impl StateStorage>,
     params: &ExecutionParams,
@@ -603,8 +627,12 @@ fn take_request_slot(
     action: &CheckedAction<'_>,
     tag: ActionTag,
     canceled_wait_seconds: u64,
+    longest_wait_seconds: u64,
 ) -> Result<DelayedSlots, TxFailure> {
     let requested_at = NonZeroU64::new(now).ok_or(TxFailure::WaitsAtTimeZero)?;
+    if release_point(requested_at, longest_wait_seconds).is_none() {
+        return Err(TxFailure::RequestTooLate);
+    }
     let mut slots = state.delayed_by_account(action.address());
     slots
         .take_slot(
@@ -804,10 +832,10 @@ fn execute_release(
             )
         }
     };
-    if !is_due(slot.requested_at, wait_seconds, now) {
-        return Err(TxFailure::NotDue {
-            release_point: release_point(slot.requested_at, wait_seconds),
-        });
+    let release_point =
+        release_point(slot.requested_at, wait_seconds).ok_or(TxFailure::ReleasePointOverflow)?;
+    if now < release_point {
+        return Err(TxFailure::NotDue { release_point });
     }
     let action = delayed_action.action().clone();
     let due = DueAction {
