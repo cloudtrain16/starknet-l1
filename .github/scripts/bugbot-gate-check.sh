@@ -3,7 +3,9 @@
 # marks a thread outdated once its anchored lines change), and opened by either
 #   - cursor[bot] at Medium severity or higher (Bugbot puts "**<Severity> Severity**" in every
 #     finding body), or
-#   - starky-bot[bot], at any level: Starky findings carry no severity, so every one blocks.
+#   - Starky, at any level: Starky findings carry no severity, so every one blocks. Starky posts as
+#     starky-lib-bot[bot] in starkware-libs, where this repository lives, and posted as
+#     starky-bot[bot] before the move from starkware-industries; threads from both still count.
 #
 # Requires env: GH_TOKEN, OWNER, REPO, PR_NUMBER.
 set -euo pipefail
@@ -48,7 +50,10 @@ while :; do
   [ "$hasNext" = "true" ] || break
 done
 
-blocking=$(echo "$threads" | jq '
+# Starky's GraphQL logins: the starkware-libs App, and the starkware-industries App of old threads.
+starky='["starky-lib-bot", "starky-bot"]'
+
+blocking=$(echo "$threads" | jq --argjson starky "$starky" '
   [ .[]
     | select(.isResolved == false and .isOutdated == false)
     # Exact GraphQL logins of Cursor Bugbot and Starky. author can be null (deleted account), and
@@ -57,7 +62,7 @@ blocking=$(echo "$threads" | jq '
     | (.comments.nodes[0].body // "") as $body
     | select(
         ($login == "cursor" and ($body | test("\\*\\*(Critical|High|Medium) Severity\\*\\*")))
-        or $login == "starky-bot"
+        or any($starky[]; . == $login)
       )
   ]')
 
@@ -67,9 +72,10 @@ if [ "$count" -gt 0 ]; then
   {
     echo "PR #$PR_NUMBER: $count unresolved blocking review finding(s):"
     # Bugbot titles are "### <title>"; Starky's are a leading "**<title>**" line.
-    echo "$blocking" | jq -r '.[]
+    echo "$blocking" | jq -r --argjson starky "$starky" '.[]
       | .comments.nodes[0] as $comment
-      | (if ($comment.author.login // "") == "starky-bot" then "Starky" else "Bugbot" end) as $reviewer
+      | ($comment.author.login // "") as $login
+      | (if any($starky[]; . == $login) then "Starky" else "Bugbot" end) as $reviewer
       | ($comment.body // "" | (try capture("### (?<title>.*)").title catch null)
           // (try capture("^\\*\\*(?<title>[^\n]*)\\*\\*").title catch null)
           // "finding") as $title

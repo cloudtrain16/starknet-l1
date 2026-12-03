@@ -2,7 +2,8 @@ name: Bugbot Gate
 
 # Neither Cursor Bugbot's nor Starky's own check fails, so on their own they cannot block a merge.
 # This job fails while any review thread is unresolved, not outdated, and either a Medium+ cursor[bot]
-# finding or any starky-bot[bot] finding (Starky has no severity levels). Passes trivially when
+# finding or any Starky finding (starky-lib-bot[bot], or starky-bot[bot] before the move to
+# starkware-libs; Starky has no severity levels). Passes trivially when
 # neither bot has posted (including when an app is not installed). The workflow and job keep the
 # Bugbot name because `bugbot-gate` is a required check in the main ruleset.
 #
