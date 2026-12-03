@@ -31,16 +31,16 @@ while :; do
   states=$(jq -rn --arg sha "$HEAD_SHA" \
     --slurpfile runs "$check_runs_file" --slurpfile reviews "$reviews_file" '
     # The newest check run of an app on this commit: "waiting" until it completes, "reviewed" when
-    # it succeeded or was neutral with the completion message or was skipped with a summary
-    # matching $skip (null: no skip counts), and "blocked" otherwise.
+    # it succeeded or was neutral with the completion message, or was skipped or neutral with a
+    # summary matching $skip, and "blocked" otherwise.
     def check($name; $app; $message; $skip):
       ($runs | map(select(.head_sha == $sha and .name == $name and .app.id == $app)) | max_by(.id))
         as $run
       | if $run == null or $run.status != "completed" then "waiting"
         elif (($run.conclusion == "success" or $run.conclusion == "neutral")
               and (($run.output.summary // "") | test($message))) then "reviewed"
-        elif $skip != null and $run.conclusion == "skipped"
-              and (($run.output.summary // "") | test($skip)) then "reviewed"
+        elif (($run.conclusion == "skipped" or $run.conclusion == "neutral")
+              and (($run.output.summary // "") | test($skip))) then "reviewed"
         else "blocked" end;
     # Starky (app 5132634, starky-lib-bot) does not always post its check run, but it always
     # submits a PR review on the commit it read. It skips a commit whose changes it has already
@@ -49,11 +49,14 @@ while :; do
      then "reviewed"
      else check("Starky"; 5132634; "^Starky posted its review of this commit\\.$";
                 "^Starky did not review this commit \\(`no_new_changes`\\)\\.$") end) as $starky
-    # Both apps can report neutral for findings. Bugbot also reports neutral for skips.
-    # Match the completion messages; unknown formats require inspection.
+    # Both apps can report neutral for findings. Bugbot also reports neutral for skips. The one
+    # skip that counts is of a commit that changes no file since the last review Bugbot gave the
+    # PR, as after a rebase: that review stands, and its unresolved findings still block. Match
+    # the messages; unknown formats require inspection.
     | [$starky,
        check("Cursor Bugbot"; 1210556;
-             "(?:^|\n)\\*\\*Final Result:\\*\\* Bugbot completed review\\b"; null)]
+             "(?:^|\n)\\*\\*Final Result:\\*\\* Bugbot completed review\\b";
+             "(?:^|\n)\\*\\*Final Result:\\*\\* Bugbot skipped this commit because no file changed since the last review\\.(?:\n|$)")]
     | @tsv')
   read -r starky bugbot <<< "$states"
   echo "PR #$PR_NUMBER at $HEAD_SHA: Starky=$starky, Cursor Bugbot=$bugbot"
