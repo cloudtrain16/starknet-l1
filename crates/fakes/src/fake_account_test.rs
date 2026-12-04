@@ -1,9 +1,10 @@
 use ledger_core::{
-    Address, Amount, AuthorizationError, Digest, Nonce, SchemeLengthError, SignatureScheme,
-    SigningKey, Transfers, TxBody,
+    AccountDeclaration, AccountDefinition, Action, ActionBody, Address, Amount, AuthorizationError,
+    Digest, LedgerHash, LedgerHasher, NetworkId, Nonce, Salt, SchemeLengthError, SignatureScheme,
+    SignerKeyHashes, SigningKey, TransactionVersion, Transfers, TxBody, VerifyError,
 };
 
-use crate::FakeAccount;
+use crate::{FAKE_SALT_TAG, FakeAccount};
 
 #[test]
 fn test_account_is_the_key_from_its_seed() {
@@ -15,6 +16,28 @@ fn test_account_is_the_key_from_its_seed() {
         assert_eq!(account.address(), key.address());
         assert_eq!(account.signing_key().public_key(), key.public_key());
     }
+}
+
+#[test]
+fn test_declaration_is_the_keys_single_key_definition_salted_from_the_seed() {
+    for scheme in SignatureScheme::ALL {
+        let seed = vec![4; scheme.seed_bytes()];
+        let account = FakeAccount::from_seed(scheme, &seed).expect("the scheme's length");
+        let key_hash = account.signing_key().public_key().key_hash();
+        let declaration = AccountDeclaration {
+            definition: AccountDefinition::single_key(key_hash),
+            salt: Salt(LedgerHasher::hash(FAKE_SALT_TAG, &seed).0),
+        };
+        assert_eq!(account.declaration(), &declaration);
+        assert_eq!(account.definition(), &declaration.definition);
+        // The declared account is not the key's account under the default definition.
+        assert_ne!(declaration.address(), account.address());
+    }
+    // Another seed gives another salt, and another key.
+    let first = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[4; 32]).expect("32 bytes");
+    let other = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[5; 32]).expect("32 bytes");
+    assert_ne!(first.declaration().salt, other.declaration().salt);
+    assert_ne!(first.definition(), other.definition());
 }
 
 #[test]
@@ -58,6 +81,51 @@ fn test_body_of_another_sender_is_signed_but_not_authorized() {
 }
 
 #[test]
+fn test_signed_action_is_authorized_for_its_sender() {
+    let account = account();
+    for nonce in [0, 1] {
+        let body = action_body(&account, account.declaration().address(), nonce);
+        let transaction = account.sign_action(body.clone()).expect("signs");
+        assert_eq!(transaction.action_body(), Some(&body));
+        assert_eq!(transaction.num_signatures(), 1);
+        assert_eq!(
+            transaction.verify_signatures(),
+            Ok(SignerKeyHashes {
+                owner: Some(account.signing_key().public_key().key_hash()),
+                custodian: None,
+            })
+        );
+        assert_eq!(transaction.verify(account.definition()), Ok(()));
+    }
+}
+
+#[test]
+fn test_action_of_another_sender_is_signed_but_not_authorized() {
+    let account = account();
+    let other = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[5; 32]).expect("32 bytes");
+    let not_a_key = VerifyError::NotAnAccountKey {
+        key_address: account.address(),
+    };
+    // The other account's first action: its declaration does not list this account's key,
+    // which needs no state to see.
+    let first = account
+        .sign_action(action_body(&other, other.declaration().address(), 0))
+        .expect("signs");
+    assert_eq!(first.verify_signatures(), Err(not_a_key));
+    assert_eq!(first.verify(other.definition()), Err(not_a_key));
+    // A later action of the other account: the signature is this account's key's, and only
+    // the other account's definition says the key is not one of its own.
+    let later = account
+        .sign_action(action_body(&other, other.declaration().address(), 1))
+        .expect("signs");
+    assert_eq!(
+        later.verify_signatures().map(|signers| signers.owner),
+        Ok(Some(account.signing_key().public_key().key_hash()))
+    );
+    assert_eq!(later.verify(other.definition()), Err(not_a_key));
+}
+
+#[test]
 fn test_debug_shows_only_the_address() {
     let account = account();
     assert_eq!(
@@ -79,4 +147,20 @@ fn body(sender: Address) -> TxBody {
 
 fn account() -> FakeAccount {
     FakeAccount::from_seed(SignatureScheme::MlDsa44, &[4; 32]).expect("32 bytes")
+}
+
+/// An action of `declared`'s account, sent from `sender` at `nonce`, with no transfers: the
+/// declaration is `declared`'s at nonce 0.
+fn action_body(declared: &FakeAccount, sender: Address, nonce: u64) -> ActionBody {
+    ActionBody {
+        version: TransactionVersion::V0,
+        network: NetworkId(1),
+        sender,
+        nonce: Nonce(nonce),
+        price: Amount(1),
+        priority: Amount(0),
+        signed_with_custodian: false,
+        declaration: (nonce == 0).then(|| declared.declaration().clone()),
+        action: Action::Transfers(Transfers::new(Vec::new()).expect("empty")),
+    }
 }

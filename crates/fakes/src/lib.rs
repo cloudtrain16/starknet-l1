@@ -9,8 +9,9 @@ mod fake_account;
 mod rng;
 mod tx_generator;
 
-pub use fake_account::FakeAccount;
+pub use fake_account::{FAKE_SALT_TAG, FakeAccount};
 pub use rng::FakeRng;
 pub use tx_generator::{
-    FakeTx, FakeTxGenerator, MAX_FAKE_PRICE, MAX_FAKE_PRIORITY, MIN_FAKE_PRICE, funded_record,
+    FAKE_NETWORK, FakeAction, FakeTx, FakeTxGenerator, MAX_FAKE_PRICE, MAX_FAKE_PRIORITY,
+    MIN_FAKE_PRICE, funded_action_record, funded_record,
 };
