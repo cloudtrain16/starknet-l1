@@ -1,9 +1,31 @@
+use ledger_core::AlertDelays;
+
 use super::test_support::config;
 use super::*;
 
 #[test]
 fn default_test_config_is_valid() {
     assert_eq!(config().validate(), Ok(()));
+}
+
+#[test]
+fn the_execution_params_are_the_network_the_gas_cap_and_the_delay_parameters() {
+    let alert_delays = AlertDelays::new([0, 10, 20, 30])
+        .expect("no alert delays nothing and each level delays longer than the one below");
+    let delay_params =
+        DelayParams::new(2, 120, alert_delays).expect("two slots and two minutes are in bounds");
+    let mut config = config();
+    config.network = NetworkId(7);
+    config.gas_max = 1_234;
+    config.delay_params = delay_params;
+    assert_eq!(
+        config.execution_params(),
+        ExecutionParams {
+            network: NetworkId(7),
+            gas_max: 1_234,
+            delay_params,
+        }
+    );
 }
 
 #[test]

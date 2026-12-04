@@ -19,10 +19,13 @@ pub struct WaitingLimits {
     pub ttl_secs: u64,
 }
 
-/// A waiting transaction and when it was first received (seconds since the Unix epoch).
+/// A waiting transaction, the account it is listed under, and when it was first received
+/// (seconds since the Unix epoch).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitingTx {
     pub transaction: Transaction,
+    /// The account whose transaction this is, as the caller of [`Waiting::insert`] gave it.
+    pub sender: Address,
     pub received: u64,
 }
 
@@ -75,21 +78,20 @@ impl Waiting {
         self.by_sender.keys().copied()
     }
 
-    /// Adds a transaction received at `received`. Returns false if it is already here or the
-    /// cache is full.
-    pub fn insert(&mut self, transaction: Transaction, received: u64) -> bool {
+    /// Adds a transaction of account `sender` received at `received`. Returns false if it is
+    /// already here or the cache is full. The cache lists it under `sender` and does not read
+    /// the sender from the transaction.
+    pub fn insert(&mut self, transaction: Transaction, sender: Address, received: u64) -> bool {
         let tx_id = transaction.tx_hash();
         if self.by_id.contains_key(&tx_id) || self.by_id.len() >= self.limits.max_txs {
             return false;
         }
-        self.by_sender
-            .entry(transaction.body.sender)
-            .or_default()
-            .push(tx_id);
+        self.by_sender.entry(sender).or_default().push(tx_id);
         self.by_id.insert(
             tx_id,
             WaitingTx {
                 transaction,
+                sender,
                 received,
             },
         );
@@ -98,7 +100,7 @@ impl Waiting {
 
     pub fn remove(&mut self, tx_id: TxHash) -> Option<WaitingTx> {
         let removed = self.by_id.remove(&tx_id)?;
-        let sender = removed.transaction.body.sender;
+        let sender = removed.sender;
         if let Some(tx_ids) = self.by_sender.get_mut(&sender) {
             tx_ids.retain(|waiting_id| *waiting_id != tx_id);
             if tx_ids.is_empty() {

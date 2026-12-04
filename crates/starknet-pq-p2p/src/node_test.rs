@@ -799,6 +799,46 @@ fn the_replacement_margin_is_exact_up_to_the_largest_values() {
 }
 
 #[test]
+fn a_state_row_touches_the_account_it_is_under_and_a_delayed_action_touches_none() {
+    let account = address(1);
+    assert_eq!(
+        touched_address(&StateRow::Account(account, AccountRecord::default())),
+        Some(account)
+    );
+    assert_eq!(
+        touched_address(&StateRow::AccountConfig(account, None)),
+        Some(account)
+    );
+    assert_eq!(
+        touched_address(&StateRow::DelayedByAccount(
+            account,
+            DelayedSlots::default()
+        )),
+        Some(account)
+    );
+    assert_eq!(
+        touched_address(&StateRow::DelayedAction(TxHash::default(), None)),
+        None
+    );
+}
+
+#[test]
+fn the_next_block_is_stamped_now_or_a_second_after_a_tip_that_is_not_before_now() {
+    let node = new_node();
+    let tip_timestamp = node.config().genesis.timestamp;
+    assert_eq!(node.next_block_timestamp(NOW), NOW);
+    assert_eq!(
+        node.next_block_timestamp(tip_timestamp + 1),
+        tip_timestamp + 1
+    );
+    assert_eq!(node.next_block_timestamp(tip_timestamp), tip_timestamp + 1);
+    assert_eq!(
+        node.next_block_timestamp(tip_timestamp - 60),
+        tip_timestamp + 1
+    );
+}
+
+#[test]
 fn a_huge_priority_is_not_replaced_without_the_margin() {
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);

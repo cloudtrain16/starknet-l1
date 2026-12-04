@@ -1320,12 +1320,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Design §8.8, E4: the writes that replace the transactions of `block_hash`, at `height`
     /// on the current chain, held with their authorization by their bodies, if a held proof's
-    /// range holds the block.
+    /// range holds the block. `tx_ids` is the block's list of transaction IDs.
     pub(crate) fn discard_proven_authorizations(
         &mut self,
         block_hash: BlockHash,
         height: Height,
-        bodies: &[TxBody],
+        tx_ids: &[TxHash],
     ) -> Vec<WriteOp> {
         if !self.discards_proven_authorizations() {
             return Vec::new();
@@ -1341,15 +1341,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if !reaches_height {
             return Vec::new();
         }
-        let tx_ids: Vec<TxHash> = bodies.iter().map(TxBody::tx_hash).collect();
-        if self.storage.txs(&tx_ids).iter().all(Option::is_none) {
+        if self.storage.txs(tx_ids).iter().all(Option::is_none) {
             return Vec::new();
         }
         let Some(index) = self.link_holding(block_hash, height) else {
             return Vec::new();
         };
         let after = self.proofs.as_ref().expect("a link is held").links[index].after;
-        self.discards(&tx_ids, after)
+        self.discards(tx_ids, after)
     }
 
     pub(crate) fn discards_proven_authorizations(&self) -> bool {

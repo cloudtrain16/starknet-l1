@@ -16,8 +16,8 @@ fn senders_are_listed_once_each_until_their_last_transaction_leaves() {
         transaction(1, 0, 2, 2, 10),
         transaction(4, 0, 1, 2, 10),
     );
-    for tx in [&first, &second, &other] {
-        assert!(waiting.insert(tx.clone(), 1));
+    for (tx, sender) in [(&first, 1), (&second, 1), (&other, 4)] {
+        assert!(waiting.insert(tx.clone(), address(sender), 1));
     }
     let listed = |waiting: &Waiting| {
         let mut senders: Vec<Address> = waiting.senders().collect();
@@ -41,10 +41,13 @@ fn several_transactions_may_share_a_nonce() {
         transaction(1, 0, 2, 2, 10),
         transaction(1, 0, 1, 2, 10),
     );
-    assert!(waiting.insert(cheap.clone(), 1));
-    assert!(waiting.insert(cheaper.clone(), 2));
-    assert!(waiting.insert(next.clone(), 3));
-    assert!(!waiting.insert(cheap.clone(), 4), "already here");
+    assert!(waiting.insert(cheap.clone(), address(1), 1));
+    assert!(waiting.insert(cheaper.clone(), address(1), 2));
+    assert!(waiting.insert(next.clone(), address(1), 3));
+    assert!(
+        !waiting.insert(cheap.clone(), address(1), 4),
+        "already here"
+    );
     assert_eq!(waiting.len(), 3);
     assert!(waiting.contains(cheaper.tx_hash()));
     assert_eq!(waiting.get(cheaper.tx_hash()), Some(&cheaper));
@@ -69,10 +72,32 @@ fn several_transactions_may_share_a_nonce() {
 }
 
 #[test]
+fn a_transaction_is_listed_under_the_sender_it_was_inserted_with() {
+    let mut waiting = waiting(8);
+    // The cache does not read the sender from the transaction: account 1's transaction
+    // inserted under account 5 is account 5's.
+    let listed = transaction(1, 0, 3, 2, 10);
+    assert!(waiting.insert(listed.clone(), address(5), 7));
+    assert!(waiting.has_sender(address(5)));
+    assert!(!waiting.has_sender(address(1)));
+    assert_eq!(waiting.senders().collect::<Vec<_>>(), vec![address(5)]);
+    assert!(waiting.take_sender(address(1)).is_empty());
+    assert_eq!(
+        waiting.remove(listed.tx_hash()),
+        Some(WaitingTx {
+            transaction: listed,
+            sender: address(5),
+            received: 7,
+        })
+    );
+    assert!(!waiting.has_sender(address(5)));
+}
+
+#[test]
 fn the_size_limit_refuses_new_entries() {
     let mut waiting = waiting(1);
-    assert!(waiting.insert(transaction(1, 1, 5, 2, 10), 0));
-    assert!(!waiting.insert(transaction(2, 1, 5, 2, 10), 0));
+    assert!(waiting.insert(transaction(1, 1, 5, 2, 10), address(1), 0));
+    assert!(!waiting.insert(transaction(2, 1, 5, 2, 10), address(2), 0));
     assert_eq!(waiting.limits().max_txs, 1);
 }
 
@@ -81,9 +106,9 @@ fn take_sender_removes_and_returns_every_transaction_of_the_sender_and_no_other(
     let mut waiting = waiting(8);
     let (third, second) = (transaction(1, 3, 5, 2, 10), transaction(1, 2, 5, 2, 10));
     let other_sender = transaction(2, 1, 5, 2, 10);
-    waiting.insert(third.clone(), 7);
-    waiting.insert(second.clone(), 8);
-    waiting.insert(other_sender.clone(), 9);
+    waiting.insert(third.clone(), address(1), 7);
+    waiting.insert(second.clone(), address(1), 8);
+    waiting.insert(other_sender.clone(), address(2), 9);
     // The order is not part of the contract: the caller sorts.
     let mut taken: Vec<(TxHash, u64)> = waiting
         .take_sender(address(1))
@@ -105,8 +130,8 @@ fn take_sender_removes_and_returns_every_transaction_of_the_sender_and_no_other(
 fn old_entries_are_dropped() {
     let mut waiting = waiting(8);
     let (old, fresh) = (transaction(1, 1, 5, 2, 10), transaction(2, 1, 5, 2, 10));
-    waiting.insert(old.clone(), 10);
-    waiting.insert(fresh.clone(), 20);
+    waiting.insert(old.clone(), address(1), 10);
+    waiting.insert(fresh.clone(), address(2), 20);
     assert_eq!(waiting.drop_received_before(10), 0);
     assert_eq!(waiting.drop_received_before(20), 1);
     assert!(!waiting.contains(old.tx_hash()));
@@ -171,13 +196,17 @@ proptest::proptest! {
         let mut waiting = waiting(5);
         // (index into `CANDIDATES`, received).
         let mut model: Vec<(usize, u64)> = Vec::new();
-        let sender_of = |candidate: usize| CANDIDATES[candidate].body.sender;
+        let sender_of = |candidate: usize| {
+            CANDIDATES[candidate]
+                .sender()
+                .expect("every candidate names its sender")
+        };
         for operation in operations {
             match operation {
                 Operation::Insert { candidate, received } => {
                     let fits = model.len() < 5 && !model.iter().any(|(held, _)| *held == candidate);
                     proptest::prop_assert_eq!(
-                        waiting.insert(CANDIDATES[candidate].clone(), received),
+                        waiting.insert(CANDIDATES[candidate].clone(), sender_of(candidate), received),
                         fits
                     );
                     if fits {

@@ -10,6 +10,7 @@ use crate::hash::Address;
 use crate::message::{MAX_HEADERS_PER_MESSAGE, MAX_LOCATOR_HASHES};
 use crate::pool::PoolLimits;
 use crate::transaction::SignatureScheme;
+use crate::tx_execution::ExecutionParams;
 use crate::units::{NetworkId, ProtocolVersion};
 use crate::waiting::WaitingLimits;
 
@@ -154,6 +155,16 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl NodeConfig {
+    /// What the network fixes for the execution of a transaction: `network`, `gas_max` and
+    /// `delay_params`.
+    pub const fn execution_params(&self) -> ExecutionParams {
+        ExecutionParams {
+            network: self.network,
+            gas_max: self.gas_max,
+            delay_params: self.delay_params,
+        }
+    }
+
     /// Checks the bounds the node relies on.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_txs_per_block == 0 || self.max_txs_per_block > MAX_TXS_PER_BLOCK_WIRE {

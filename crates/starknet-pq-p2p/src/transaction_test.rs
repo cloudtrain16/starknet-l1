@@ -35,6 +35,14 @@ fn the_id_covers_the_body_and_the_digest_covers_the_authorization() {
     // The same body signed by another key: the same ID, another authorization.
     let other = signed_by(7, tx.body.clone());
     assert_eq!(tx.tx_hash(), other.tx_hash());
+    let digest_of = |transaction: &Transaction| {
+        AuthorizationDigest(ledger_hash(
+            AUTHORIZATION_DIGEST_TAG,
+            &[&transaction.authorization.encode()],
+        ))
+    };
+    assert_eq!(authorization_digest(&tx), digest_of(&tx));
+    assert_eq!(authorization_digest(&other), digest_of(&other));
     assert_ne!(authorization_digest(&tx), authorization_digest(&other));
     assert!(other.verify().is_err());
     assert_ne!(tx.tx_hash(), transaction(1, 1, 5, 2, 100).tx_hash());

@@ -11,7 +11,7 @@ use crate::authorization_proof::{
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock, SealedHeader};
 use crate::hash::{BlockHash, TxHash};
 use crate::seal::Seal;
-use crate::transaction::{MAX_TRANSACTION_BYTES, MAX_TX_BODY_BYTES, Transaction, TxBody};
+use crate::transaction::{MAX_TX_BODY_BYTES, Transaction, TxBody};
 use crate::units::{NetworkId, ProtocolVersion, Work};
 use ledger_core::{Decode, DecodeError, Encode, Reader, decode_list, encode_list};
 
@@ -541,8 +541,11 @@ impl Decode for Message {
 }
 
 /// Longest encoded `Txs` reply, in bytes.
-pub const MAX_TXS_REPLY_BYTES: usize =
-    1 + 4 + MAX_TX_IDS_PER_REQUEST * MAX_TRANSACTION_BYTES + 4 + MAX_TX_IDS_PER_REQUEST * 32;
+pub const MAX_TXS_REPLY_BYTES: usize = 1
+    + 4
+    + MAX_TX_IDS_PER_REQUEST * Transaction::MAX_ENCODED_BYTES
+    + 4
+    + MAX_TX_IDS_PER_REQUEST * 32;
 /// Longest encoded `Headers` reply, in bytes: every seal at its largest, about 37 MB. A seal a
 /// simulated miner makes is under 250 bytes.
 pub const MAX_HEADERS_REPLY_BYTES: usize =

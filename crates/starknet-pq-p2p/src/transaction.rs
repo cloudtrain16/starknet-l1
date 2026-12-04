@@ -25,7 +25,7 @@ pub fn authorization_digest(transaction: &Transaction) -> AuthorizationDigest {
 
 /// Encoded size, in bytes: what the pool's byte limit counts.
 pub fn size_bytes(transaction: &Transaction) -> usize {
-    transaction.body.encoded_len() + transaction.authorization.encode().len()
+    transaction.encoded_len()
 }
 
 #[cfg(test)]

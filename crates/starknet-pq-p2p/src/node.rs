@@ -1422,7 +1422,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// Step 2: one no block can ever include is not admitted. Step 4: the state checks and
     /// the replacement margin, which cost little, come before the authorization. They are
     /// skipped for a transaction a pending block lists (step 3): the block needs it whatever
-    /// the tip's state says of it. Step 5 (and step 3): the authorization. An invalid one is
+    /// the tip's state says of it. They are skipped too for one whose signing keys fail the
+    /// check that reads no state ([`Transaction::check_signer_keys`]), so that step 5 judges
+    /// it an invalid signature and not a state refusal. Step 5 (and step 3): the
+    /// authorization. An invalid one is
     /// never held: the ID covers the body alone, so it would stand in for the real
     /// transaction in every block that lists the ID. `metrics.txs_refused` and
     /// `metrics.invalid_signatures` are counted here.
@@ -1431,6 +1434,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return Err(NotAdmitted::NeverIncludable);
         }
         if !self.pending.lists(transaction.tx_hash())
+            && transaction.check_signer_keys().is_ok()
             && let Err(refusal) = self.check_before_authorization(transaction)
         {
             self.metrics.txs_refused += 1;
@@ -1467,17 +1471,26 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// authorization. Every account has the default definition, so the public key must hash to
     /// the sender's address and the signature must verify on the transaction hash under it.
     /// Checked once, on arrival; the verdict is kept (across a reorg: design §4.9, open).
+    ///
+    /// A transaction that carries no signature has nothing to verify: it passes, and is
+    /// neither counted nor given a verdict. `metrics.signatures_verified` counts each
+    /// signature of one that is verified.
     fn authorization_verifies(&mut self, transaction: &Transaction) -> bool {
+        let num_signatures = transaction.num_signatures();
+        if num_signatures == 0 {
+            return true;
+        }
         let verdict_key = (transaction.tx_hash(), authorization_digest(transaction));
         if self.invalid_signatures.contains(&verdict_key) {
             return false;
         }
-        self.metrics.signatures_verified += 1;
-        let valid = transaction.verify().is_ok();
-        if !valid {
+        // A metric: a count of signatures, at most two for each transaction.
+        self.metrics.signatures_verified += num_signatures as u64;
+        let signatures_valid = transaction.verify_signatures().is_ok();
+        if !signatures_valid {
             self.invalid_signatures.insert(verdict_key);
         }
-        valid
+        signatures_valid
     }
 
     /// E1 for a transaction whose authorization verified: the hold for the pending blocks that
@@ -1562,11 +1575,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         let replaced = self.storage.tx(pool_tx);
                         let replaced_entry = self.remove_from_pool(pool_tx);
                         if let (Some(replaced), Some(replaced_entry)) = (replaced, replaced_entry) {
-                            self.waiting.insert(replaced, replaced_entry.first_seen);
+                            self.waiting.insert(
+                                replaced,
+                                replaced_entry.sender,
+                                replaced_entry.first_seen,
+                            );
                         }
                         self.enter_pool(transaction, entry, offer, now)
                     } else {
-                        self.wait(transaction, offer.seen)
+                        self.wait(transaction, sender, offer.seen)
                     }
                 } else {
                     let fee = self.pool.priority_fee(entry.price, entry.priority);
@@ -1631,9 +1648,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         Placement::Pool
     }
 
-    fn wait(&mut self, transaction: Transaction, received: u64) -> Placement {
+    /// Puts a verified transaction of account `sender` in `waiting`, received at `received`.
+    fn wait(&mut self, transaction: Transaction, sender: Address, received: u64) -> Placement {
         if self.waiting.contains(transaction.tx_hash())
-            || self.waiting.insert(transaction, received)
+            || self.waiting.insert(transaction, sender, received)
         {
             Placement::Waiting
         } else {
@@ -2509,30 +2527,22 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.chain.best_block(Some(stood_on))
     }
 
-    /// The transaction bodies of a stored block, in block order: what executing it reads.
-    /// Some are held without their authorization (design §8.8).
-    fn block_bodies(&self, block_hash: BlockHash) -> Vec<TxBody> {
-        let tx_ids = self.storage.block_txs(block_hash).unwrap_or_default();
+    /// The ordered transaction IDs of a stored block.
+    fn stored_block_tx_ids(&self, block_hash: BlockHash) -> Vec<TxHash> {
+        self.storage
+            .block_txs(block_hash)
+            .expect("a stored block's list of transaction IDs is stored with it")
+    }
+
+    /// The bodies of `tx_ids`, a stored block's transactions, in the same order: what
+    /// executing the block reads. Some are held without their authorization (design §8.8).
+    fn block_bodies(&self, tx_ids: &[TxHash]) -> Vec<TxBody> {
         // Read in one go: a block holds up to thousands.
         self.storage
-            .tx_bodies(&tx_ids)
+            .tx_bodies(tx_ids)
             .into_iter()
             .map(|body| body.expect("a stored block's transactions are stored"))
             .collect()
-    }
-
-    /// The accounts a block's application or reversal changes.
-    fn touch(&mut self, header: &BlockHeader, bodies: &[TxBody]) {
-        self.touched.insert(header.reward_address);
-        for body in bodies {
-            self.touched.insert(body.sender);
-            self.touched.extend(
-                body.transfers
-                    .as_slice()
-                    .iter()
-                    .map(|transfer| transfer.recipient),
-            );
-        }
     }
 
     /// E5: reverts the tip block and takes it off the current chain.
@@ -2544,12 +2554,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .get(block_hash)
             .expect("the tip is stored")
             .header;
-        let bodies = self.block_bodies(block_hash);
+        let tx_ids = self.stored_block_tx_ids(block_hash);
         // The executor reads no node storage: the undo record is read here and handed to it.
         let undo = self
             .storage
             .block_undo(block_hash)
             .expect("disconnect: a block of the current chain has an undo record");
+        // The accounts the reversal changes are those of the rows it writes back.
+        self.touched
+            .extend(undo.rows_before.iter().filter_map(touched_address));
         let mut ops = self.executor.revert(&header, undo);
         self.undone_since_tip_change = true;
         self.chain.disconnect_tip();
@@ -2563,9 +2576,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // current chain: a request first drops proofs of abandoned headers, which that branch's
         // would seem to be. Peers are asked once the event is handled (design §8.4 step 1).
         self.metrics.blocks_disconnected += 1;
-        self.metrics.txs_disconnected += bodies.len() as u64;
-        self.returning.extend(bodies.iter().map(TxBody::tx_hash));
-        self.touch(&header, &bodies);
+        self.metrics.txs_disconnected += tx_ids.len() as u64;
+        self.returning.extend(tx_ids);
     }
 
     /// E4: applies a stored child of the tip, which is its state validation, and makes it the
@@ -2574,7 +2586,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     fn connect_block(&mut self, block_hash: BlockHash, now: u64) -> bool {
         let stored = *self.chain.get(block_hash).expect("a stored block");
         let header = stored.header;
-        let bodies = self.block_bodies(block_hash);
+        let tx_ids = self.stored_block_tx_ids(block_hash);
+        let bodies = self.block_bodies(&tx_ids);
         let limits = GasLimits {
             gas_max: self.config.gas_max,
             block_gas_limit: self.config.block_gas_limit,
@@ -2586,23 +2599,27 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.state_invalid(block_hash, now);
             return false;
         };
+        // The accounts the block changes are those of the state rows it writes: its
+        // senders, its recipients and the address its reward goes to.
+        self.touched.extend(ops.iter().filter_map(|op| match op {
+            WriteOp::PutStateRow(row) => touched_address(row),
+            _ => None,
+        }));
         self.chain.connect(block_hash);
         ops.push(WriteOp::ConnectTip {
             tip: self.chain.tip(),
         });
-        for body in &bodies {
-            let tx_id = body.tx_hash();
+        for tx_id in tx_ids.iter().copied() {
             if self.pool.remove(tx_id).is_some() {
                 ops.push(WriteOp::DeletePoolMember { tx_id });
             }
             self.waiting.remove(tx_id);
         }
         // A block a held proof covers keeps its bodies only (design §8.8).
-        ops.extend(self.discard_proven_authorizations(block_hash, stored.height, &bodies));
+        ops.extend(self.discard_proven_authorizations(block_hash, stored.height, &tx_ids));
         self.storage.write(ops);
         self.metrics.blocks_connected += 1;
-        self.metrics.txs_connected += bodies.len() as u64;
-        self.touch(&header, &bodies);
+        self.metrics.txs_connected += tx_ids.len() as u64;
         true
     }
 
@@ -2643,11 +2660,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             if !seen.insert(tx_id) || self.pool.contains(tx_id) || self.is_included(tx_id) {
                 continue;
             }
-            if let Some(transaction) = self.storage.tx(tx_id) {
-                returning
-                    .entry(transaction.body.sender)
-                    .or_default()
-                    .push(transaction);
+            // A transaction that names no sender is placed under no account.
+            if let Some(transaction) = self.storage.tx(tx_id)
+                && let Some(sender) = transaction.sender()
+            {
+                returning.entry(sender).or_default().push(transaction);
             }
         }
         // The pool's order is by the priority fee at the next block's base price.
@@ -3352,6 +3369,20 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
+    /// The timestamp of a block this node would build on the tip at `now`, both in seconds
+    /// since the Unix epoch: `now`, or one second after the tip's where the tip is stamped at
+    /// `now` or ahead of it, since every header is stamped after its parent.
+    fn next_block_timestamp(&self, now: u64) -> u64 {
+        let tip_header = self
+            .chain
+            .get(self.chain.tip().hash)
+            .expect("tip is stored")
+            .header;
+        // A tip stamped `u64::MAX` has no later second: the result is then the tip's own
+        // timestamp, far past the bound on a block's timestamp, so nothing is built on it.
+        now.max(tip_header.timestamp.saturating_add(1))
+    }
+
     /// Builds the next template and emits it if it changed, or if `force` (a new tip or
     /// timestamp). Emits `Template(None)` when block production must stop: while the node is
     /// not synced, when the difficulty rule cannot say the target of the tip's child, or while
@@ -3370,10 +3401,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         let tip = self.chain.tip();
         let tip_header = self.chain.get(tip.hash).expect("tip is stored");
-        // After the parent's, as every header must be. A tip stamped ahead of this node's
-        // clock moves the block ahead with it; past the bound no node would take the block
-        // yet, this one included, so none is built until the clock catches up.
-        let timestamp = now.max(tip_header.header.timestamp.saturating_add(1));
+        // A tip stamped ahead of this node's clock moves the block ahead with it; past the
+        // bound no node would take the block yet, this one included, so none is built until
+        // the clock catches up.
+        let timestamp = self.next_block_timestamp(now);
         let stamped_in_bound =
             timestamp <= now.saturating_add(self.config.max_future_timestamp_secs);
         let template = (self.is_synced() && stamped_in_bound)
@@ -3668,6 +3699,18 @@ fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
     }
     queued_ids.extend_from_slice(tx_ids);
     true
+}
+
+/// The account a block's application or reversal changes by writing `row`: the address the
+/// row is under. `None` for a delayed action's row, which is under its request's hash: the
+/// executor writes the slots row of the action's account whenever it writes the action's.
+fn touched_address(row: &StateRow) -> Option<Address> {
+    match row {
+        StateRow::Account(address, _)
+        | StateRow::AccountConfig(address, _)
+        | StateRow::DelayedByAccount(address, _) => Some(*address),
+        StateRow::DelayedAction(..) => None,
+    }
 }
 
 /// Timestamps strictly increase along a chain, so the chain's time never goes back and a
