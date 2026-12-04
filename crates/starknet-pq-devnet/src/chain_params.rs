@@ -6,7 +6,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ledger_core::{
-    AlertDelays, BLOCK_GAS_LIMIT, DelayParams, Encode, GAS_MAX, NUM_ALERT_LEVELS, SigningKey,
+    AccountDeclaration, AccountDefinition, AlertDelays, BLOCK_GAS_LIMIT, DelayParams, Encode,
+    GAS_MAX, NUM_ALERT_LEVELS, Salt, SigningKey,
 };
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
@@ -18,6 +19,7 @@ use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::{NetworkId, ProtocolVersion, Target};
 use starknet_pq_p2p::waiting::WaitingLimits;
+use starknet_pq_wallet::wallet::WalletAccount;
 
 use crate::devnet_rules::DevnetRules;
 use crate::difficulty_adjustment::DifficultyAdjustment;
@@ -25,6 +27,8 @@ use crate::difficulty_adjustment::DifficultyAdjustment;
 /// Domain tag of a funded account's key seed, `H(tag, network id, index, counter)`, so that
 /// networks differ in their genesis accounts.
 pub const FUNDED_KEY_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-ACCOUNT/v0");
+/// Domain tag of the salt of a funded account's declaration, `H(tag, network id, index)`.
+pub const FUNDED_SALT_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-ACCOUNT-SALT/v0");
 /// Domain tag of the digest of a network's genesis accounts in [`network_params`].
 pub const GENESIS_ACCOUNTS_TAG: DomainTag = DomainTag::new("SNPQ/DEVNET-GENESIS-ACCOUNTS/v0");
 
@@ -121,8 +125,15 @@ pub struct ChainParams {
 /// The accounts a devnet's genesis state funds, with their signing keys: a devnet account's
 /// key is derived from the network id, so anyone can sign for it. Deriving the keys takes a
 /// moment under the hash-based schemes, so this is built once and shared.
+///
+/// Each account also has its declaration under the account design: its key signs alone, with
+/// no delay and no guardians, under a salt derived from the network id and the index. The
+/// genesis state funds the key's address under the default definition until the node runs the
+/// account design.
 pub struct FundedAccounts {
     keys: Vec<Arc<SigningKey>>,
+    /// The declaration of each account, in account order.
+    declarations: Vec<AccountDeclaration>,
 }
 
 impl FundedAccounts {
@@ -158,14 +169,21 @@ impl FundedAccounts {
                 .map(|derivation| derivation.join().expect("deriving a key does not panic"))
                 .collect()
         });
-        let keys = (0..num_accounts)
+        let keys: Vec<Arc<SigningKey>> = (0..num_accounts)
             .map(|index| {
                 let thread = (index % num_threads) as usize;
                 let position = (index / num_threads) as usize;
                 Arc::clone(&per_thread[thread][position])
             })
             .collect();
-        Self { keys }
+        let declarations = (0..num_accounts)
+            .zip(&keys)
+            .map(|(index, key)| AccountDeclaration {
+                definition: AccountDefinition::single_key(key.public_key().key_hash()),
+                salt: params.funded_salt(index),
+            })
+            .collect();
+        Self { keys, declarations }
     }
 
     pub fn len(&self) -> usize {
@@ -186,10 +204,24 @@ impl FundedAccounts {
         self.keys[index].address()
     }
 
-    /// The signing keys, in account order, shared with the wallet that pays from these
-    /// accounts.
-    pub fn keys(&self) -> Vec<Arc<SigningKey>> {
-        self.keys.clone()
+    /// The declaration of account `index` under the account design: the single-key
+    /// definition of its key, with the salt `H(FUNDED_SALT_TAG, network id, index)`.
+    pub fn declaration(&self, index: usize) -> &AccountDeclaration {
+        &self.declarations[index]
+    }
+
+    /// The accounts as the wallet that pays from them takes them, in account order: each
+    /// key, shared, with its declaration.
+    pub fn wallet_accounts(&self) -> Vec<WalletAccount> {
+        self.keys
+            .iter()
+            .zip(&self.declarations)
+            .map(|(key, declaration)| {
+                WalletAccount::new(Arc::clone(key), declaration.clone()).expect(
+                    "a funded account's declaration is the single-key definition of its key",
+                )
+            })
+            .collect()
     }
 
     /// The state after genesis: every account holds [`FUNDED_BALANCE`].
@@ -240,6 +272,15 @@ impl ChainParams {
         }
         seed.truncate(self.scheme.seed_bytes());
         seed
+    }
+
+    /// The salt of funded account `index`'s declaration.
+    fn funded_salt(&self, index: u64) -> Salt {
+        let digest = ledger_hash(
+            FUNDED_SALT_TAG,
+            &[&self.network.0.to_be_bytes(), &index.to_be_bytes()],
+        );
+        Salt(*digest.as_bytes())
     }
 
     /// How the target follows the block times; `None` for a fixed difficulty.

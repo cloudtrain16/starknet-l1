@@ -48,9 +48,10 @@ fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
     assert_eq!(genesis[3].0, accounts.address(3));
     assert_eq!(accounts.key(3).address(), accounts.address(3));
     assert_eq!(accounts.key(3).scheme(), SignatureScheme::MlDsa44);
-    let keys = accounts.keys();
-    assert_eq!(keys.len(), accounts.len());
-    assert_eq!(keys[3].address(), accounts.address(3));
+    let wallet_accounts = accounts.wallet_accounts();
+    assert_eq!(wallet_accounts.len(), accounts.len());
+    assert_eq!(wallet_accounts[3].key().address(), accounts.address(3));
+    assert_eq!(wallet_accounts[3].declaration(), accounts.declaration(3));
     // The same network gives the same accounts; another network, others.
     assert_eq!(
         FundedAccounts::new(&params(7, 99)).address(3),
@@ -60,6 +61,49 @@ fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
         FundedAccounts::new(&params(8, 10)).address(3),
         accounts.address(3)
     );
+}
+
+#[test]
+fn a_funded_account_declares_its_key_alone_under_a_salt_of_its_network_and_index() {
+    let accounts = FundedAccounts::new(&params(7, 10));
+    let salt = |network: u64, index: u64| {
+        let digest = ledger_hash(
+            FUNDED_SALT_TAG,
+            &[&network.to_be_bytes(), &index.to_be_bytes()],
+        );
+        Salt(*digest.as_bytes())
+    };
+    assert_eq!(
+        accounts.declaration(3),
+        &AccountDeclaration {
+            definition: AccountDefinition::single_key(accounts.key(3).public_key().key_hash()),
+            salt: salt(7, 3),
+        }
+    );
+    // The key signs alone, at once, with no guardians.
+    let definition = &accounts.declaration(3).definition;
+    assert_eq!(
+        definition.key_hashes(),
+        [accounts.key(3).public_key().key_hash()]
+    );
+    assert_eq!(definition.threshold(), 1);
+    assert_eq!(definition.delay_seconds(), 0);
+    assert!(definition.ai_guardians().is_empty());
+    assert_eq!(definition.custody_guardian(), None);
+    // The salt differs per index and per network, and repeats for the same two.
+    assert_ne!(accounts.declaration(3).salt, accounts.declaration(4).salt);
+    assert_eq!(
+        FundedAccounts::new(&params(7, 99)).declaration(3),
+        accounts.declaration(3)
+    );
+    assert_eq!(
+        FundedAccounts::new(&params(8, 10)).declaration(3).salt,
+        salt(8, 3)
+    );
+    assert_ne!(salt(8, 3), salt(7, 3));
+    // The declared account is not the key's account under the default definition, which is
+    // the one the genesis state funds.
+    assert_ne!(accounts.declaration(3).address(), accounts.address(3));
 }
 
 #[test]

@@ -134,11 +134,8 @@ pub fn spawn(
             }
             let now = now_secs();
             let due = lock(&wallet).due_rebroadcasts(now);
-            for transaction in due {
+            for (account, transaction) in due {
                 let tx_id = transaction.tx_hash();
-                let Some(account) = lock(&wallet).account_of(transaction.body.sender) else {
-                    continue;
-                };
                 if announce(&handle, routing, account, transaction)
                     .await
                     .is_err()
@@ -174,10 +171,10 @@ pub fn spawn(
                 let signed = unsigned.sign();
                 (signed, started.elapsed())
             });
-            let transaction = match signed.await {
-                Ok((Ok(transaction), signing_time)) => {
+            let signed = match signed.await {
+                Ok((Ok(signed), signing_time)) => {
                     lock(&wallet).record_signing(signing_time);
-                    transaction
+                    signed
                 }
                 Ok((Err(error), _)) => {
                     warn!(target: "wallet", account, %error, "payment not sent");
@@ -185,11 +182,12 @@ pub fn spawn(
                 }
                 Err(_) => break,
             };
+            let transaction = signed.transaction.clone();
             let tx_id = transaction.tx_hash();
-            let tx_nonce = transaction.body.nonce;
+            let tx_nonce = signed.nonce;
             // Sent now, not at the start of the round: signing and the announcements before
             // it took time that is not this transaction's wait for a block.
-            lock(&wallet).record_sent(account, transaction.clone(), now_secs());
+            lock(&wallet).record_sent(account, signed, now_secs());
             match announce(&handle, routing, account, transaction).await {
                 Ok(outcome) if node_holds(outcome) => {
                     debug!(target: "wallet", account, %tx_id, ?outcome, "transaction sent");

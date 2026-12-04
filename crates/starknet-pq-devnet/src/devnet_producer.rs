@@ -217,10 +217,10 @@ pub async fn launch_with(
             format!("a wallet needs two accounts to pay between, and has {num_wallet_accounts}"),
         )));
     }
-    let wallet_keys = with_wallet.then(|| {
-        let mut keys = accounts.keys();
-        keys.truncate(num_wallet_accounts);
-        keys
+    let payers = with_wallet.then(|| {
+        let mut payers = accounts.wallet_accounts();
+        payers.truncate(num_wallet_accounts);
+        payers
     });
     let producer = config
         .producer_id
@@ -253,11 +253,11 @@ pub async fn launch_with(
             launch_on_storage_with(node_config, storage, rules, &run, proofs).await?
         }
     };
-    let wallet = wallet_keys
+    let wallet = payers
         .zip(config.payment_interval)
-        .map(|(keys, payment_interval)| {
+        .map(|(payers, payment_interval)| {
             let wallet: SharedWallet = Arc::new(Mutex::new(Wallet::new(
-                keys,
+                payers,
                 WalletConfig {
                     rebroadcast_after_secs: REBROADCAST_AFTER_INTERVALS
                         .saturating_mul(params.block_interval_secs),

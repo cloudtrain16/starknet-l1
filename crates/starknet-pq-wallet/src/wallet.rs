@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ledger_core::{
-    AccountRecord, Address, Amount, Nonce, SigningError, SigningKey, Transaction, Transfers,
-    TxBody, tx_max_cost, tx_max_gas,
+    AccountDeclaration, AccountRecord, Address, Amount, KeyHash, Nonce, SigningError, SigningKey,
+    Transaction, Transfers, TxBody, tx_max_cost, tx_max_gas,
 };
 use starknet_pq_metrics::histogram::Histogram;
 
@@ -103,9 +103,81 @@ struct Sent {
     inclusion_timed: bool,
 }
 
-/// One account: its key, what the node's state says about it, and what was sent from it.
-struct Account {
+/// Why a key and a declaration do not make an account the wallet can pay from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalletAccountError {
+    /// The declaration's definition does not list the hash of the key, `key_hash`.
+    KeyNotInDefinition { key_hash: KeyHash },
+    /// The definition asks for `threshold` signatures, and the wallet signs with one key.
+    ThresholdAboveOne { threshold: u8 },
+}
+
+impl fmt::Display for WalletAccountError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyNotInDefinition { key_hash } => write!(
+                formatter,
+                "the declared definition does not list the key, whose hash is {key_hash}"
+            ),
+            Self::ThresholdAboveOne { threshold } => write!(
+                formatter,
+                "the declared definition asks for {threshold} signatures, and the wallet signs \
+                 with one key"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WalletAccountError {}
+
+/// An account the wallet pays from: a signing key, and the declaration of the account of the
+/// account design that the key signs for alone.
+pub struct WalletAccount {
     key: Arc<SigningKey>,
+    declaration: AccountDeclaration,
+}
+
+impl WalletAccount {
+    /// The account that `declaration` declares, signed for by `key`.
+    ///
+    /// # Errors
+    ///
+    /// The declaration's definition does not list the key's hash, or asks for more than one
+    /// signature: the wallet signs with this key alone.
+    pub fn new(
+        key: impl Into<Arc<SigningKey>>,
+        declaration: AccountDeclaration,
+    ) -> Result<Self, WalletAccountError> {
+        let key = key.into();
+        let key_hash = key.public_key().key_hash();
+        if !declaration.definition.key_hashes().contains(&key_hash) {
+            return Err(WalletAccountError::KeyNotInDefinition { key_hash });
+        }
+        let threshold = declaration.definition.threshold();
+        if threshold != 1 {
+            return Err(WalletAccountError::ThresholdAboveOne { threshold });
+        }
+        Ok(Self { key, declaration })
+    }
+
+    /// The account's signing key.
+    pub fn key(&self) -> &SigningKey {
+        &self.key
+    }
+
+    /// The declaration of the account: what its first action carries, and what its address
+    /// under the account design is the hash of.
+    pub fn declaration(&self) -> &AccountDeclaration {
+        &self.declaration
+    }
+}
+
+/// One account: its key and declaration, what the node's state says about it, and what was
+/// sent from it.
+struct Account {
+    account: WalletAccount,
+    /// The address the account pays from: its key's under the default definition, until the
+    /// node runs the account design.
     address: Address,
     record: AccountRecord,
     sent: BTreeMap<u64, Sent>,
@@ -118,17 +190,28 @@ pub struct UnsignedPayment {
     key: Arc<SigningKey>,
 }
 
+/// A signed payment, with the nonce of its account that it was signed at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedPayment {
+    pub transaction: Transaction,
+    pub nonce: Nonce,
+}
+
 impl UnsignedPayment {
     /// Signs the payment with its account's key.
     ///
     /// # Errors
     ///
     /// The scheme's signing failed.
-    pub fn sign(self) -> Result<Transaction, PayError> {
+    pub fn sign(self) -> Result<SignedPayment, PayError> {
         let authorization = self.key.authorize_tx(&self.body.tx_hash())?;
-        Ok(Transaction {
-            body: self.body,
-            authorization,
+        let nonce = self.body.nonce;
+        Ok(SignedPayment {
+            transaction: Transaction {
+                body: self.body,
+                authorization,
+            },
+            nonce,
         })
     }
 }
@@ -179,22 +262,16 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    /// A wallet over the accounts of `keys`, numbered in that order. Every account starts with
-    /// the record of an address the state does not know; [`Self::observe`] sets the real one.
-    pub fn new<K: Into<Arc<SigningKey>>>(
-        keys: impl IntoIterator<Item = K>,
-        config: WalletConfig,
-    ) -> Self {
-        let accounts = keys
+    /// A wallet over `accounts`, numbered in that order. Every account starts with the record
+    /// of an address the state does not know; [`Self::observe`] sets the real one.
+    pub fn new(accounts: impl IntoIterator<Item = WalletAccount>, config: WalletConfig) -> Self {
+        let accounts = accounts
             .into_iter()
-            .map(|key| {
-                let key = key.into();
-                Account {
-                    address: key.address(),
-                    key,
-                    record: AccountRecord::default(),
-                    sent: BTreeMap::new(),
-                }
+            .map(|account| Account {
+                address: account.key.address(),
+                account,
+                record: AccountRecord::default(),
+                sent: BTreeMap::new(),
             })
             .collect();
         Self {
@@ -218,13 +295,6 @@ impl Wallet {
     /// The address of account `account`.
     pub fn address(&self, account: usize) -> Address {
         self.accounts[account].address
-    }
-
-    /// The number of the account at `address`, if it is one of the wallet's.
-    pub fn account_of(&self, address: Address) -> Option<usize> {
-        self.accounts
-            .iter()
-            .position(|account| account.address == address)
     }
 
     /// What the node's state said about account `account` when last observed.
@@ -282,8 +352,9 @@ impl Wallet {
         payment: Payment,
         now: u64,
     ) -> Result<Transaction, PayError> {
-        let transaction = self.prepare(account, payment)?.sign()?;
-        self.record_sent(account, transaction.clone(), now);
+        let signed = self.prepare(account, payment)?.sign()?;
+        let transaction = signed.transaction.clone();
+        self.record_sent(account, signed, now);
         Ok(transaction)
     }
 
@@ -314,15 +385,15 @@ impl Wallet {
         }
         Ok(UnsignedPayment {
             body,
-            key: Arc::clone(&entry.key),
+            key: Arc::clone(&entry.account.key),
         })
     }
 
-    /// Records `transaction`, signed from a [`Self::prepare`] of `account`, as sent at `now`.
-    pub fn record_sent(&mut self, account: usize, transaction: Transaction, now: u64) {
-        let nonce = *transaction.body.nonce;
+    /// Records `signed`, signed from a [`Self::prepare`] of `account`, as sent at `now`.
+    pub fn record_sent(&mut self, account: usize, signed: SignedPayment, now: u64) {
+        let nonce = *signed.nonce;
         let sent = Sent {
-            transaction,
+            transaction: signed.transaction,
             first_sent: now,
             last_broadcast: now,
             confirmed: false,
@@ -340,19 +411,19 @@ impl Wallet {
         }
     }
 
-    /// The transactions to announce again at `now`: for each account, the one sent at its
-    /// current nonce, if it was last announced at least `rebroadcast_after_secs` ago. They are
-    /// marked as announced at `now`.
-    pub fn due_rebroadcasts(&mut self, now: u64) -> Vec<Transaction> {
+    /// The transactions to announce again at `now`, each with the number of its account: for
+    /// each account, the one sent at its current nonce, if it was last announced at least
+    /// `rebroadcast_after_secs` ago. They are marked as announced at `now`.
+    pub fn due_rebroadcasts(&mut self, now: u64) -> Vec<(usize, Transaction)> {
         let after = self.config.rebroadcast_after_secs;
         let mut due = Vec::new();
-        for account in &mut self.accounts {
+        for (index, account) in self.accounts.iter_mut().enumerate() {
             let Some(sent) = account.sent.get_mut(&*account.record.nonce) else {
                 continue;
             };
             if sent.last_broadcast.saturating_add(after) <= now {
                 sent.last_broadcast = now;
-                due.push(sent.transaction.clone());
+                due.push((index, sent.transaction.clone()));
             }
         }
         self.rebroadcasts += due.len() as u64;

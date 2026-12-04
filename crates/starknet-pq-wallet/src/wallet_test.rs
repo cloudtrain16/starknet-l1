@@ -1,4 +1,4 @@
-use ledger_core::{AlertLevel, Transfer, tx_max_gas};
+use ledger_core::{AccountDefinition, AlertLevel, Salt, Transfer, tx_max_gas};
 
 use super::*;
 
@@ -12,9 +12,22 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::ml_dsa_44(&[seed; 32])
 }
 
+/// The declaration of a single-key account of key `seed`, salted with `seed`.
+fn declaration(seed: u8) -> AccountDeclaration {
+    AccountDeclaration {
+        definition: AccountDefinition::single_key(key(seed).public_key().key_hash()),
+        salt: Salt([seed; 32]),
+    }
+}
+
+/// The account of key `seed` under its single-key declaration.
+fn account(seed: u8) -> WalletAccount {
+    WalletAccount::new(key(seed), declaration(seed)).expect("the declaration lists the key")
+}
+
 /// A wallet of accounts 1 and 2, each observed with `FUNDS` at nonce 0.
 fn wallet() -> Wallet {
-    let mut wallet = Wallet::new(vec![key(1), key(2)], CONFIG);
+    let mut wallet = Wallet::new(vec![account(1), account(2)], CONFIG);
     wallet.observe(0, record(FUNDS, 0), 1_000);
     wallet.observe(1, record(FUNDS, 0), 1_000);
     wallet
@@ -39,6 +52,46 @@ fn payment(amount: u128) -> Payment {
         price: Amount(3),
         priority: Amount(1),
     }
+}
+
+#[test]
+fn an_account_is_a_key_and_a_declaration_the_key_signs_for_alone() {
+    let account = account(1);
+    assert_eq!(account.key().public_key(), key(1).public_key());
+    assert_eq!(account.declaration(), &declaration(1));
+    // A declaration that does not list the key.
+    assert_eq!(
+        WalletAccount::new(key(1), declaration(2)).err(),
+        Some(WalletAccountError::KeyNotInDefinition {
+            key_hash: key(1).public_key().key_hash()
+        })
+    );
+    // A declaration that lists the key and asks for a second signature.
+    let mut key_hashes = vec![
+        key(1).public_key().key_hash(),
+        key(2).public_key().key_hash(),
+    ];
+    key_hashes.sort();
+    let two_of_two = AccountDeclaration {
+        definition: AccountDefinition::new(key_hashes.clone(), 2, 0, Vec::new(), None)
+            .expect("two sorted keys and a threshold of two"),
+        salt: Salt([1; 32]),
+    };
+    assert_eq!(
+        WalletAccount::new(key(1), two_of_two).err(),
+        Some(WalletAccountError::ThresholdAboveOne { threshold: 2 })
+    );
+    // One of two keys signs alone: the wallet can pay from it.
+    let one_of_two = AccountDeclaration {
+        definition: AccountDefinition::new(key_hashes, 1, 0, Vec::new(), None)
+            .expect("two sorted keys and a threshold of one"),
+        salt: Salt([1; 32]),
+    };
+    assert!(WalletAccount::new(key(1), one_of_two).is_ok());
+    assert_eq!(
+        WalletAccountError::ThresholdAboveOne { threshold: 2 }.to_string(),
+        "the declared definition asks for 2 signatures, and the wallet signs with one key"
+    );
 }
 
 #[test]
@@ -126,10 +179,10 @@ fn a_transaction_not_included_in_time_is_announced_again() {
     let mut wallet = wallet();
     let tx = wallet.pay(0, payment(100), 1_000).unwrap();
     assert!(wallet.due_rebroadcasts(1_029).is_empty());
-    assert_eq!(wallet.due_rebroadcasts(1_030), vec![tx.clone()]);
+    assert_eq!(wallet.due_rebroadcasts(1_030), vec![(0, tx.clone())]);
     // The clock starts again from the rebroadcast.
     assert!(wallet.due_rebroadcasts(1_059).is_empty());
-    assert_eq!(wallet.due_rebroadcasts(1_060), vec![tx]);
+    assert_eq!(wallet.due_rebroadcasts(1_060), vec![(0, tx)]);
     assert_eq!(wallet.stats().rebroadcasts, 2);
     // Once included, it is never announced again.
     wallet.observe(0, record(FUNDS - 400, 1), 1_000);
@@ -143,24 +196,30 @@ fn a_payment_prepared_and_signed_apart_is_recorded_only_when_handed_back() {
     // Nothing is recorded while it is being signed.
     assert!(wallet.is_idle(0));
     assert_eq!(wallet.stats().sent, 0);
-    let tx = unsigned.sign().unwrap();
-    assert_eq!(tx.verify(), Ok(()));
-    wallet.record_sent(0, tx.clone(), 1_000);
+    let signed = unsigned.sign().unwrap();
+    assert_eq!(signed.nonce, Nonce(0));
+    assert_eq!(signed.transaction.body.nonce, Nonce(0));
+    assert_eq!(signed.transaction.verify(), Ok(()));
+    wallet.record_sent(0, signed.clone(), 1_000);
     assert!(!wallet.is_idle(0));
     assert_eq!(wallet.stats().sent, 1);
     assert_eq!(wallet.prepare(0, payment(100)).err(), Some(PayError::Busy));
-    assert_eq!(wallet.due_rebroadcasts(1_030), vec![tx]);
+    assert_eq!(
+        wallet.due_rebroadcasts(1_030),
+        vec![(0, signed.transaction)]
+    );
 }
 
 #[test]
 fn a_new_peer_makes_the_pending_transactions_due_at_once() {
     let mut wallet = wallet();
-    let pending = wallet.pay(0, payment(100), 1_000).unwrap();
-    let _included = wallet.pay(1, payment(100), 1_000).unwrap();
-    wallet.observe(1, record(FUNDS - 400, 1), 1_000);
+    let _included = wallet.pay(0, payment(100), 1_000).unwrap();
+    let pending = wallet.pay(1, payment(100), 1_000).unwrap();
+    wallet.observe(0, record(FUNDS - 400, 1), 1_000);
     assert!(wallet.due_rebroadcasts(1_001).is_empty());
     wallet.announce_pending_again();
-    assert_eq!(wallet.due_rebroadcasts(1_001), vec![pending]);
+    // The transaction comes with the number of its account, the wallet's second.
+    assert_eq!(wallet.due_rebroadcasts(1_001), vec![(1, pending)]);
     // The clock starts again from that announcement.
     assert!(wallet.due_rebroadcasts(1_030).is_empty());
 }
@@ -178,7 +237,7 @@ fn a_reorg_makes_a_confirmed_transaction_pending_again_without_signing_a_new_one
     assert!(!wallet.is_idle(0));
     assert_eq!(wallet.pay(0, payment(100), 1_100), Err(PayError::Busy));
     // The same transaction is announced again, not a new one for the same nonce.
-    assert_eq!(wallet.due_rebroadcasts(1_100), vec![tx]);
+    assert_eq!(wallet.due_rebroadcasts(1_100), vec![(0, tx)]);
     wallet.observe(0, record(FUNDS - 400, 1), 1_000);
     assert_eq!(wallet.stats().confirmed, 1);
 }
