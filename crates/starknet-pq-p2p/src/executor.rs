@@ -30,7 +30,7 @@ use crate::transaction::{
     Amount, Nonce, Transaction, TransactionBody, TxBody, num_created_records, tx_debit, tx_gas,
     tx_max_cost,
 };
-use crate::tx_execution::{ExecutionParams, Pricing, Signers, TxFailure, execute_tx};
+use crate::tx_execution::{ExecutionParams, Pricing, Signers, TxFailure, TxOutcome, execute_tx};
 
 /// The gas limits of the Gas rule (design §4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,8 @@ pub enum StateFailure {
     GasAboveMax { index: usize },
     /// The header's `gas` is not the sum of the gas of its transactions, which is `found`.
     GasMismatch { header_gas: u64, found: u128 },
-    /// The header's `gas` is above `block_gas_limit`.
+    /// The header's `gas` is above `block_gas_limit`. From [`Executor::block_gas`]: the gas of
+    /// the transactions does not fit a header's `u64`, so it is above every limit.
     GasAboveLimit,
     /// A balance or a nonce would overflow.
     Overflow { index: usize },
@@ -276,45 +277,45 @@ impl Executor {
             base_price: u128::from(header.base_price),
         };
         let mut state = BlockState::new(self, storage);
-        let mut gas_sum = 0u128;
-        let mut priority_fees = 0u128;
-        for (index, transaction) in transactions.iter().enumerate() {
-            let outcome = execute_tx(
-                &mut state,
-                params,
-                pricing,
-                header.timestamp,
-                transaction.body,
-                transaction.signers,
-            )
-            .map_err(|failure| StateFailure::Tx { index, failure })?;
-            gas_sum += u128::from(outcome.gas);
-            priority_fees = priority_fees
-                .checked_add(outcome.priority_fee)
-                .ok_or(StateFailure::Overflow { index })?;
-        }
-        let block_totals = BlockTotals {
-            num_txs: transactions.len(),
-            gas_sum,
-            priority_fees,
-        };
+        let block_totals =
+            execute_transactions(&mut state, params, pricing, header.timestamp, transactions)?;
         close_block(&mut state, rules, block_gas_limit, header, block_totals)?;
         let (rows, rows_before) = state.into_rows();
         Ok(self.write_block(header, rows, rows_before))
     }
 
+    /// The gas that [`Self::apply_kinds`] requires of the header of a block after the tip that
+    /// holds `transactions`, stamped `now`, in seconds since the Unix epoch, at `base_price`:
+    /// the sum of their gas, each executed against the state the ones before it left. A
+    /// transaction that would fail the block fails this with the same [`StateFailure`]. The
+    /// block's gas limit is not checked. Nothing is written.
+    pub fn block_gas(
+        &self,
+        storage: &impl StateStorage,
+        params: &ExecutionParams,
+        base_price: u128,
+        now: u64,
+        transactions: &[SignedBody<'_>],
+    ) -> Result<u64, StateFailure> {
+        let mut state = BlockState::new(self, storage);
+        let pricing = Pricing::InBlock { base_price };
+        let block_totals = execute_transactions(&mut state, params, pricing, now, transactions)?;
+        u64::try_from(block_totals.gas_sum).map_err(|_| StateFailure::GasAboveLimit)
+    }
+
     /// Checks one transaction of the account design against the state at the tip, as
     /// admission does (design §4.4 step 4): every rule of [`crate::tx_execution`], with the
     /// most the transaction can pay in place of its fee, in a block that would be stamped
-    /// `now`, in seconds since the Unix epoch. Returns its gas at the tip's state. Nothing is
-    /// written.
+    /// `now`, in seconds since the Unix epoch. Returns what it would take: its gas at the tip's
+    /// state, and whether it would wait, so that admission can refuse what waits without
+    /// repeating the rules of waiting. Nothing is written.
     pub fn check_kind_at_tip(
         &self,
         storage: &impl StateStorage,
         params: &ExecutionParams,
         now: u64,
         transaction: SignedBody<'_>,
-    ) -> Result<u64, TxFailure> {
+    ) -> Result<TxOutcome, TxFailure> {
         let mut state = BlockState::new(self, storage);
         execute_tx(
             &mut state,
@@ -324,7 +325,6 @@ impl Executor {
             transaction.body,
             transaction.signers,
         )
-        .map(|outcome| outcome.gas)
     }
 
     /// The writes of a block that passed: the rows it wrote, which also go to the cache, and
@@ -395,6 +395,39 @@ struct BlockTotals {
     gas_sum: u128,
     /// The sum of the producer's part of their fees.
     priority_fees: u128,
+}
+
+/// Executes `transactions` in order against `state`, in a block stamped `now` under `pricing`,
+/// and returns what they came to, or the failure of the first that fails.
+fn execute_transactions(
+    state: &mut BlockState<'_, impl StateStorage>,
+    params: &ExecutionParams,
+    pricing: Pricing,
+    now: u64,
+    transactions: &[SignedBody<'_>],
+) -> Result<BlockTotals, StateFailure> {
+    let mut gas_sum = 0u128;
+    let mut priority_fees = 0u128;
+    for (index, transaction) in transactions.iter().enumerate() {
+        let outcome = execute_tx(
+            state,
+            params,
+            pricing,
+            now,
+            transaction.body,
+            transaction.signers,
+        )
+        .map_err(|failure| StateFailure::Tx { index, failure })?;
+        gas_sum += u128::from(outcome.gas);
+        priority_fees = priority_fees
+            .checked_add(outcome.priority_fee)
+            .ok_or(StateFailure::Overflow { index })?;
+    }
+    Ok(BlockTotals {
+        num_txs: transactions.len(),
+        gas_sum,
+        priority_fees,
+    })
 }
 
 /// What follows a block's last transaction: the Gas rule on the block, then the producer's

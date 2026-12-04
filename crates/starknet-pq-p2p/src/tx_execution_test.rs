@@ -407,9 +407,14 @@ impl World {
     }
 
     /// The transaction against the tip, as admission checks it for a block stamped `now`.
-    fn check(&self, now: u64, tx: &Tx) -> Result<u64, TxFailure> {
+    fn outcome_at_tip(&self, now: u64, tx: &Tx) -> Result<TxOutcome, TxFailure> {
         self.executor
             .check_kind_at_tip(&self.storage, &self.params, now, tx.signed())
+    }
+
+    /// The gas of [`Self::outcome_at_tip`].
+    fn check(&self, now: u64, tx: &Tx) -> Result<u64, TxFailure> {
+        self.outcome_at_tip(now, tx).map(|outcome| outcome.gas)
     }
 }
 
@@ -1008,8 +1013,10 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
         world.declare(sender);
         world.set_alert_level(guardian.address, guardian_level);
         let tx = transfer(sender, 1, &[(recipient, 700)]);
+        // Admission is told whether it would wait.
+        let at_tip = world.outcome_at_tip(START, &tx);
         let applied = world.apply(START, core::slice::from_ref(&tx)).unwrap();
-        (world, tx.tx_hash(), applied)
+        (world, tx.tx_hash(), applied, at_tip)
     };
 
     // It executes: the recipient is paid in this block.
@@ -1019,8 +1026,14 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
         (&plain_account, AlertLevel::High),
         (&guarded, AlertLevel::None),
     ] {
-        let (world, request_hash, applied) = run(sender, guardian_level);
+        let (world, request_hash, applied, at_tip) = run(sender, guardian_level);
         let gas = TRANSFER_BASE_GAS + 500 + 20_000;
+        let outcome = TxOutcome {
+            gas,
+            priority_fee: 0,
+            waits: false,
+        };
+        assert_eq!(at_tip, Ok(outcome));
         assert_eq!(applied.gas, vec![gas]);
         assert_eq!(world.balance(recipient), 700);
         assert_eq!(world.balance(sender.address), FUNDS - 700 - fee(gas));
@@ -1034,8 +1047,14 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
         (&guarded, AlertLevel::Low),
         (&guarded, AlertLevel::High),
     ] {
-        let (world, request_hash, applied) = run(sender, guardian_level);
+        let (world, request_hash, applied, at_tip) = run(sender, guardian_level);
         let gas = TRANSFER_BASE_GAS + 20_000;
+        let outcome = TxOutcome {
+            gas,
+            priority_fee: 0,
+            waits: true,
+        };
+        assert_eq!(at_tip, Ok(outcome));
         assert_eq!(applied.gas, vec![gas]);
         assert_eq!(world.balance(recipient), 0);
         assert_eq!(world.balance(sender.address), FUNDS - 700 - fee(gas));
@@ -2313,19 +2332,49 @@ fn the_gas_of_a_transaction_reads_what_the_ones_before_it_wrote() {
     let alice = plain(1);
     let mut world = World::new();
     world.declare(&alice);
-    let applied = world
-        .apply(
-            START,
-            &[
-                transfer(&alice, 1, &[(fresh(0x51), 5)]),
-                transfer(&alice, 2, &[(fresh(0x51), 5)]),
-            ],
-        )
-        .unwrap();
+    let txs = [
+        transfer(&alice, 1, &[(fresh(0x51), 5)]),
+        transfer(&alice, 2, &[(fresh(0x51), 5)]),
+    ];
     // The second transfer finds the record the first created, and pays for no new one.
+    let gas = vec![TRANSFER_BASE_GAS + 500 + 20_000, TRANSFER_BASE_GAS + 500];
+    // So does the dry run of a block of them, which fails where the block would: here at a
+    // base price above their price.
+    let signed: Vec<SignedBody<'_>> = txs.iter().map(Tx::signed).collect();
+    let block_gas = |base_price: u128| {
+        world
+            .executor
+            .block_gas(&world.storage, &world.params, base_price, START, &signed)
+    };
+    assert_eq!(block_gas(1), Ok(gas.iter().sum()));
     assert_eq!(
-        applied.gas,
-        vec![TRANSFER_BASE_GAS + 500 + 20_000, TRANSFER_BASE_GAS + 500]
+        block_gas(PRICE + 1),
+        Err(StateFailure::Tx {
+            index: 0,
+            failure: TxFailure::PriceBelowBase
+        })
+    );
+    // It wrote nothing, and the block whose header has that gas applies.
+    let applied = world.apply(START, &txs).unwrap();
+    assert_eq!(applied.gas, gas);
+}
+
+#[test]
+fn the_signers_of_a_transaction_are_the_key_hashes_it_carries() {
+    let co_signed = SignerKeyHashes {
+        owner: Some(key_hash(1)),
+        custodian: Some(key_hash(2)),
+    };
+    assert_eq!(
+        Signers::from(&co_signed),
+        Signers {
+            owner: &[key_hash(1)],
+            custodian: &[key_hash(2)]
+        }
+    );
+    assert_eq!(
+        Signers::from(&SignerKeyHashes::default()),
+        Signers::default()
     );
 }
 
@@ -3569,10 +3618,12 @@ mod model {
         }
 
         /// The gas of `tx` against this state, held to the most it can pay, for a block that
-        /// would be stamped `now`: what admission asks. `None` when it is invalid. Nothing
-        /// changes.
-        pub fn check_at_most(&self, now: u64, tx: &Tx) -> Option<u64> {
-            self.clone().try_apply(now, None, tx).map(|(gas, _)| gas)
+        /// would be stamped `now`, and whether it would wait: what admission asks. `None` when
+        /// it is invalid. Nothing changes.
+        pub fn check_at_most(&self, now: u64, tx: &Tx) -> Option<(u64, bool)> {
+            let mut after = self.clone();
+            let (gas, _) = after.try_apply(now, None, tx)?;
+            Some((gas, after.waiting.contains_key(&tx.tx_hash())))
         }
 
         fn try_apply(
@@ -4672,9 +4723,13 @@ mod generated {
             for spec in &block.txs {
                 let tx = build(&cast, &after, &requests, spec);
                 // Admission against the tip, before the block: the executor and the model
-                // agree on the verdict and the gas, held to the most the transaction can pay.
+                // agree on the verdict, the gas, held to the most the transaction can pay, and
+                // whether it waits.
                 prop_assert_eq!(
-                    world.check(now, &tx).ok(),
+                    world
+                        .outcome_at_tip(now, &tx)
+                        .ok()
+                        .map(|outcome| (outcome.gas, outcome.waits)),
                     model.check_at_most(now, &tx),
                     "admission of {:?}",
                     tx

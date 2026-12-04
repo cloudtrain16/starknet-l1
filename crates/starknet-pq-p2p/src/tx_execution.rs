@@ -32,8 +32,8 @@ use core::num::NonZeroU64;
 use ledger_core::{
     AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel,
     BalanceError, CancelBody, DefinitionChange, DelayParams, DelayedSlot, DelayedSlots,
-    ExecuteBody, GasEffect, KeyHash, NetworkId, NumRequiredSignatures, TakeSlotError,
-    TransactionBody, action_gas, action_wait_seconds, balance_after, cancel_gas,
+    ExecuteBody, GasEffect, KeyHash, NetworkId, NumRequiredSignatures, SignerKeyHashes,
+    TakeSlotError, TransactionBody, action_gas, action_wait_seconds, balance_after, cancel_gas,
     canceled_slot_wait_seconds, fee_in_block, longest_action_wait_seconds,
     longest_lowering_wait_seconds, lowering_wait_seconds, max_fee, num_required_signatures,
     priority_fee_per_gas, release_gas, release_point,
@@ -55,6 +55,17 @@ pub struct Signers<'a> {
     /// The keys that signed for the account's custody guardian: none unless the transaction
     /// is signed with the custodian.
     pub custodian: &'a [KeyHash],
+}
+
+impl<'a> From<&'a SignerKeyHashes> for Signers<'a> {
+    /// The signers of a transaction whose signatures carry `key_hashes`: none, or one key per
+    /// role.
+    fn from(key_hashes: &'a SignerKeyHashes) -> Self {
+        Self {
+            owner: key_hashes.owner.as_slice(),
+            custodian: key_hashes.custodian.as_slice(),
+        }
+    }
 }
 
 /// What a network fixes for the execution of a transaction.
@@ -205,6 +216,9 @@ pub struct TxOutcome {
     /// The part of its fee that is the block producer's: its gas at its priority fee. Zero
     /// under [`Pricing::AtMost`], where no block gives a priority fee.
     pub priority_fee: u128,
+    /// Whether it became a delayed action of its account: a transfer, a definition change or
+    /// an alert lowering that waits for its execute. A block's validity does not read it.
+    pub waits: bool,
 }
 
 /// The fee of a transaction of `gas` units under `pricing`, and the producer's part of it.
@@ -214,11 +228,13 @@ struct Fee {
 }
 
 impl Fee {
-    /// What a transaction of `gas` units that pays this fee took.
-    const fn outcome(&self, gas: u64) -> TxOutcome {
+    /// What a transaction of `gas` units that pays this fee took, where `waits` says whether
+    /// it became a delayed action.
+    const fn outcome(&self, gas: u64, waits: bool) -> TxOutcome {
         TxOutcome {
             gas,
             priority_fee: self.priority_fee,
+            waits,
         }
     }
 }
@@ -495,7 +511,7 @@ fn request_transfers(
         action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
         state.set_account(action.address(), action.sender);
         pay(state, transfers)?;
-        return Ok(fee.outcome(gas));
+        return Ok(fee.outcome(gas, false));
     }
     let slots = take_request_slot(
         state,
@@ -510,7 +526,7 @@ fn request_transfers(
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
     write_request(state, action, slots);
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, true))
 }
 
 /// A definition change takes effect at once when its wait is 0: it replaces the definition
@@ -545,7 +561,7 @@ fn request_change(
         let address = action.address();
         state.set_account(address, action.sender);
         state.set_account_config(address, Some(changed));
-        return Ok(fee.outcome(gas));
+        return Ok(fee.outcome(gas, false));
     }
     let slots = take_request_slot(
         state,
@@ -560,7 +576,7 @@ fn request_change(
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, true))
 }
 
 /// An alert that raises the account's level takes effect at once, and drops a lowering that
@@ -587,7 +603,7 @@ fn request_alert(
         action.sender.alert_level = level;
         drop_waiting_lowering(state, action.address())?;
         state.set_account(action.address(), action.sender);
-        return Ok(fee.outcome(gas));
+        return Ok(fee.outcome(gas, false));
     }
     let alert_delays = params.delay_params.alert_delays();
     let slots = take_request_slot(
@@ -603,7 +619,7 @@ fn request_alert(
     let fee = action.fee(params, pricing, gas)?;
     action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
     write_request(state, action, slots);
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, true))
 }
 
 /// The definition `change` gives the account at `address`, whose definition is `definition`:
@@ -782,10 +798,7 @@ fn execute_cancel(
     state.set_account(account_address, account);
     state.set_delayed_action(body.pending, None);
     state.set_delayed_by_account(account_address, slots);
-    Ok(TxOutcome {
-        gas,
-        priority_fee: fee.priority_fee,
-    })
+    Ok(fee.outcome(gas, false))
 }
 
 /// A delayed action whose execute passed its checks up to its kind's own: what the release of
@@ -892,7 +905,7 @@ fn release_transfers(
         .expect("execute_release found the request's slot in these slots");
     state.set_delayed_action(due.request_hash, None);
     state.set_delayed_by_account(address, due.slots);
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, false))
 }
 
 /// The release of a definition change replaces the definition, and drops every delayed action
@@ -917,7 +930,7 @@ fn release_change(
     due.account.balance = balance_after(due.account.balance, returned, Amount(0), fee.total)?;
     state.set_account(address, due.account);
     state.set_account_config(address, Some(changed));
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, false))
 }
 
 /// The release of an alert lowering sets the account's level to the one it names, and empties
@@ -940,7 +953,7 @@ fn release_lowering(
         .expect("execute_release found the request's slot in these slots");
     state.set_delayed_action(due.request_hash, None);
     state.set_delayed_by_account(address, due.slots);
-    Ok(fee.outcome(gas))
+    Ok(fee.outcome(gas, false))
 }
 
 #[cfg(test)]
