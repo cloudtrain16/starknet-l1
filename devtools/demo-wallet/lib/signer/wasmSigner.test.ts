@@ -24,8 +24,9 @@ beforeAll(async () => {
 
 describe("the signer in WebAssembly", () => {
   it("derives dev-01's funded account 450 at the address the devnet gives it", () => {
-    // The Rust test funded_seed_test checks the derivation against the devnet's own code; this
-    // pins the address the browser build derives for dev-01 (network 1, SLH-BLAKE2s-128s).
+    // The Rust test funded_seed_test checks the derivation against addresses the devnet's tests
+    // also pin; this pins the address the browser build derives for dev-01 (network 1,
+    // SLH-BLAKE2s-128s).
     const key = signer.WalletKey.funded(1n, 450, "SLH-BLAKE2s-128s");
     expect(key.address).toBe("0x9e9e145e840ca3d8bbade52673dad2a9d3c94d7fa82aa5f914acdc8fe35f29dc");
     expect(key.scheme).toBe("SLH-BLAKE2s-128s");

@@ -3,8 +3,9 @@
 //! counter)` under [`FUNDED_KEY_TAG`], concatenated and cut to the scheme's seed length.
 //!
 //! A copy, because the devnet crate pulls in tokio, which does not build for WebAssembly. The
-//! tests check it against the devnet's own accounts. Once the derivation is in a crate
-//! without tokio, this copy goes.
+//! tests check it against addresses the devnet's own tests pin too, so a change to either
+//! derivation fails one of them. Once the derivation is in a crate without tokio, this copy
+//! goes.
 
 use ledger_core::{DomainTag, LedgerHash, LedgerHasher, SignatureScheme};
 

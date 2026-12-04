@@ -29,8 +29,6 @@ zeroize = "1.8"
 
 [dev-dependencies]
 proptest = "1.6.0"
-# The devnet's own key derivation, to check the copy in `funded_seed` against. Native tests only.
-starknet-pq-devnet = { path = "../../../crates/starknet-pq-devnet" }
 
 [profile.release]
 opt-level = 3

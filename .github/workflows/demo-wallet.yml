@@ -1,15 +1,15 @@
 name: Demo wallet
 
 # The demo wallet (devtools/demo-wallet), a dev and testing tool outside the Rust workspace. It
-# runs only when the wallet changes, so it never holds up the node's pull requests. Its signer
-# builds against crates/ledger_core by path, so a ledger change can break it without this job
-# noticing until the wallet next changes.
+# runs when the wallet changes, and when crates/ledger_core does, since its signer builds
+# against ledger_core by path: a ledger change that breaks the wallet fails here, in its own
+# pull request. The signer depends on no other crate of the repository.
 on:
   push:
     branches: [main]
-    paths: ["devtools/demo-wallet/**", ".github/workflows/demo-wallet.yml"]
+    paths: ["devtools/demo-wallet/**", "crates/ledger_core/**", ".github/workflows/demo-wallet.yml"]
   pull_request:
-    paths: ["devtools/demo-wallet/**", ".github/workflows/demo-wallet.yml"]
+    paths: ["devtools/demo-wallet/**", "crates/ledger_core/**", ".github/workflows/demo-wallet.yml"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'PR' || github.sha }}
