@@ -42,7 +42,7 @@ export type ActivityItem =
  */
 export function activityOf(address: string, sent: SentTransaction[], changes: BalanceChange[]): ActivityItem[] {
   const mine = sent.filter((entry) => entry.kind === "transfer" && entry.from === address);
-  const mints = sent.filter((entry) => entry.kind === "mint" && entry.to === address);
+  const mints = sent.filter((entry) => entry.kind === "mint" && paysTo(entry, address));
   // A transfer the node refused, or no longer knows (dropped from the pool, or a devnet that
   // started over), used no nonce: someone else's transaction at that nonce is not ours. Of two
   // sends at one nonce, the newer is the one that can have used it.
@@ -139,7 +139,12 @@ function holdsBlock(change: BalanceChange, height: number): boolean {
 export function ownRowHashes(sent: SentTransaction[], address: string): Set<string> {
   return new Set(
     sent
-      .filter((entry) => (entry.kind === "mint" ? entry.to === address : entry.from === address))
+      .filter((entry) => (entry.kind === "mint" ? paysTo(entry, address) : entry.from === address))
       .map((entry) => entry.hash),
   );
+}
+
+/** Whether one of `sent`'s transfers pays `address`. */
+function paysTo(sent: SentTransaction, address: string): boolean {
+  return sent.transfers.some((transfer) => transfer.to === address);
 }

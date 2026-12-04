@@ -60,6 +60,29 @@ describe("the signer in WebAssembly", () => {
     key.free();
   });
 
+  it("signs a transaction to several recipients, one repeated, that decodes back in order", () => {
+    const key = signer.WalletKey.funded(1n, 450, "SLH-BLAKE2s-128s");
+    const first = "0x" + "5a".repeat(32);
+    const second = "0x" + "6b".repeat(32);
+    const transfers = [
+      { recipient: first, amount: "1000" },
+      { recipient: second, amount: "20" },
+      { recipient: first, amount: "3" },
+    ];
+    const request = { nonce: 4, price: "2", priority: "1", transfers };
+    const signed = JSON.parse(key.signTransfer(JSON.stringify(request)));
+    // 128 bytes for one transfer, and 48 for each more: a 32-byte recipient and a 16-byte amount.
+    expect(signed.bodyBytes).toBe(224);
+    const view = JSON.parse(signer.decodeTransaction(signed.raw));
+    expect(view).toMatchObject({ hash: signed.hash, sender: key.address, nonce: 4, transfers, signatureVerifies: true });
+    // The gas of one transfer (53,048) with two more balance changes (500 each), 96 more body
+    // bytes (16 each) and one new account (20,000), counted once though it is paid twice.
+    const preview = JSON.parse(signer.previewTransfer(key.address, JSON.stringify(request), 1, "1", "1000000"));
+    expect(preview.gas).toBe(53_048 + 2 * 500 + 96 * 16 + 20_000);
+    expect(preview.totalAmount).toBe("1023");
+    key.free();
+  });
+
   it("prices a transfer with the node's gas", () => {
     const preview = JSON.parse(
       signer.previewTransfer(

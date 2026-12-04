@@ -139,7 +139,7 @@ export function MintSheet(props: MintSheetProps) {
             fromLabel: `Faucet (account ${props.faucetIndex})`,
             from: faucet.address,
             nonce: request.nonce,
-            to: props.me.address,
+            transfers: [{ to: props.me.address, amount: parsed.amount }],
             amount: parsed.amount,
             gas: preview.gas,
             maxFee: preview.maxFee,

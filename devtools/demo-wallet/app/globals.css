@@ -977,6 +977,49 @@ input:focus-visible {
   overflow-wrap: anywhere;
 }
 
+/* The Send sheet's transfers */
+.transfer-row {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 32px;
+  gap: 8px;
+  align-items: end;
+}
+.transfer-row .field {
+  margin-bottom: 8px;
+}
+.transfer-row .icon-btn {
+  margin-bottom: 14px;
+}
+.transfer-tools {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin: 4px 0 10px;
+}
+.paste {
+  min-height: 132px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12.5px;
+  resize: vertical;
+}
+.review-transfers {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+}
+.review-transfers li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--row-line);
+}
+
 /* Sheets */
 .overlay {
   position: fixed;

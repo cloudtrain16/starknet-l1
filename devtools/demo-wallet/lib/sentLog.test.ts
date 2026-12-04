@@ -6,20 +6,23 @@ import {
   describeSent,
   isOpen,
   mergeSentLogs,
+  normalizeSentLog,
+  recipientsOf,
   sentState,
   withSent,
   withStatuses,
 } from "./sentLog";
 
-function sent(hash: string, overrides: Partial<SentTransaction> = {}): SentTransaction {
+function sent(hash: string, { to, ...overrides }: Partial<SentTransaction> & { to?: string } = {}): SentTransaction {
+  const amount = overrides.amount ?? "1000";
   return {
     kind: "transfer",
     hash,
     fromLabel: "Account 500",
     from: "0xaa",
     nonce: 3,
-    to: "0xbb",
-    amount: "1000",
+    transfers: [{ to: to ?? "0xbb", amount }],
+    amount,
     gas: 53_048,
     maxFee: "106096",
     sentAt: 0,
@@ -256,5 +259,36 @@ describe("sentState", () => {
     });
     // Once a status is read, the lost answer no longer matters.
     expect(sentState({ ...lost, status: included }, 4).pill).toBe("Included");
+  });
+});
+
+describe("normalizeSentLog", () => {
+  it("turns an entry stored with one recipient into its one transfer, and keeps a new one as it is", () => {
+    const { transfers: _transfers, ...withoutTransfers } = sent("0x1", { amount: "250000" });
+    const old = { ...withoutTransfers, to: "0xbb" };
+    const current = sent("0x2", { transfers: [{ to: "0xcc", amount: "1" }, { to: "0xdd", amount: "2" }], amount: "3" });
+    expect(normalizeSentLog([old, current])).toEqual([
+      { ...withoutTransfers, transfers: [{ to: "0xbb", amount: "250000" }] },
+      current,
+    ]);
+  });
+
+  it("reads anything that is not a list as an empty log", () => {
+    expect(normalizeSentLog(undefined)).toEqual([]);
+    expect(normalizeSentLog({ hash: "0x1" })).toEqual([]);
+  });
+});
+
+describe("recipientsOf", () => {
+  it("names each recipient once, in the order the transfers first name it", () => {
+    const entry = sent("0x1", {
+      transfers: [
+        { to: "0xcc", amount: "1" },
+        { to: "0xbb", amount: "2" },
+        { to: "0xcc", amount: "3" },
+      ],
+      amount: "6",
+    });
+    expect(recipientsOf(entry)).toEqual(["0xcc", "0xbb"]);
   });
 });

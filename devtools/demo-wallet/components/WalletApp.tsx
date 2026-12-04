@@ -38,7 +38,7 @@ import {
   WALLET_TX_FORMAT,
 } from "@/lib/nodeApi";
 import { parseRecipient } from "@/lib/recipient";
-import { type SentTransaction, isOpen, mergeSentLogs, withSent, withStatuses } from "@/lib/sentLog";
+import { type SentTransaction, isOpen, mergeSentLogs, normalizeSentLog, withSent, withStatuses } from "@/lib/sentLog";
 import { SignerClient } from "@/lib/signer/signerClient";
 import { globalKey, loadJson, networkKey, saveJson } from "@/lib/storage";
 
@@ -157,7 +157,8 @@ export function WalletApp() {
     // A choice made while the network was still being read wins over the stored one.
     setChoice((previous) => previous ?? loadJson<AccountChoice | undefined>(choiceKey, undefined));
     setWatched(loadJson<Watched[]>(storeKey("watched") ?? "", []));
-    setSent(loadJson<SentTransaction[]>(storeKey("sent") ?? "", []));
+    // A log stored before a transaction could pay several recipients is converted as it loads.
+    setSent(normalizeSentLog(loadJson<unknown>(storeKey("sent") ?? "", [])));
     setTracked(loadJson<Record<string, Tracked>>(storeKey("tracked") ?? "", {}));
     setLoaded(true);
   }, [storeKey]);
@@ -181,7 +182,7 @@ export function WalletApp() {
   }, [persist, storeKey, ownAccounts]);
   useEffect(() => {
     const key = storeKey("sent") ?? "";
-    persist("sent", mergeSentLogs(loadJson<SentTransaction[]>(key, []), sent));
+    persist("sent", mergeSentLogs(normalizeSentLog(loadJson<unknown>(key, [])), sent));
   }, [persist, storeKey, sent]);
 
   // The account the wallet acts as, with its key loaded in the worker.

@@ -6,15 +6,16 @@ import type { SentTransaction } from "./sentLog";
 
 const me = "0xaa";
 
-function sent(overrides: Partial<SentTransaction>): SentTransaction {
+function sent({ to, ...overrides }: Partial<SentTransaction> & { to?: string }): SentTransaction {
+  const amount = overrides.amount ?? "1000";
   return {
     kind: "transfer",
     hash: "0x01",
     fromLabel: "My account 1",
     from: me,
     nonce: 3,
-    to: "0xbb",
-    amount: "1000",
+    transfers: [{ to: to ?? "0xbb", amount }],
+    amount,
     gas: 53_048,
     maxFee: "106096",
     sentAt: 100,

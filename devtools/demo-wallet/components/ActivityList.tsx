@@ -6,7 +6,7 @@ import type { ActivityItem } from "@/lib/activity";
 import { formatAmount, formatDelta } from "@/lib/amounts";
 import type { BalanceChange } from "@/lib/balanceHistory";
 import { BLOCKS_PER_LOOKUP, type IncomingLookup, type IncomingTransfer } from "@/lib/chain";
-import { type SentPill, type SentTransaction, sentState } from "@/lib/sentLog";
+import { type SentPill, type SentTransaction, recipientsOf, sentState } from "@/lib/sentLog";
 import { timeAgo } from "@/lib/timeAgo";
 
 import { CopyChip, CopyFull } from "./Copy";
@@ -126,6 +126,8 @@ interface RowView {
   tone: "out" | "in" | "mint" | "pending" | "replaced" | "refused";
   title: string;
   party: { value: string; what: string } | undefined;
+  /** How many more distinct counterparties than the chip shows. */
+  more: number;
   hash: string | undefined;
   where: string;
   at: number;
@@ -151,6 +153,7 @@ function Row(
           <div className="row-title">
             <span>{view.title}</span>
             {view.party !== undefined && <CopyChip value={view.party.value} what={view.party.what} />}
+            {view.more > 0 && <span className="label">+{view.more} more</span>}
           </div>
           <div className="row-meta label">
             {view.hash !== undefined && (
@@ -203,6 +206,7 @@ function rowView(props: ActivityListProps & { item: ActivityItem }): RowView {
         tone: "out",
         title: "Sent from somewhere else",
         party: undefined,
+        more: 0,
         hash: undefined,
         where: blockWhere(item.change.height),
         at: item.change.seenAt,
@@ -219,6 +223,7 @@ function rowView(props: ActivityListProps & { item: ActivityItem }): RowView {
         tone: "replaced",
         title: `Block ${item.change.height.toLocaleString("en-US")} was replaced`,
         party: undefined,
+        more: 0,
         hash: undefined,
         where: "another block at its height",
         at: item.change.seenAt,
@@ -242,6 +247,9 @@ function sentView(entry: SentTransaction, mint: boolean, props: ActivityListProp
   const sign = mint ? "+" : "−";
   const void_ = state.pill === "Replaced" || state.pill === "Refused" || state.pill === "Unknown";
   const status = entry.status?.kind === "included" ? entry.status : undefined;
+  const recipients = recipientsOf(entry);
+  const first = recipients[0] ?? "";
+  const whom = recipients.length > 1 ? ` ${recipients.length} accounts` : "";
   return {
     icon: state.pill === "Refused" ? "x" : void_ ? "undo" : state.inFlight ? "clock" : mint ? "plus" : "out",
     tone: state.pill === "Refused" ? "refused" : void_ ? "replaced" : state.inFlight ? "pending" : mint ? "mint" : "out",
@@ -253,12 +261,9 @@ function sentView(entry: SentTransaction, mint: boolean, props: ActivityListProp
           : state.inFlight
             ? "Minting from the faucet"
             : "Minted from the faucet"
-      : state.pill === "Refused"
-        ? "Not sent to"
-        : state.inFlight
-          ? "Sending to"
-          : "Sent to",
-    party: mint ? { value: entry.from, what: "faucet address" } : { value: entry.to, what: "recipient address" },
+      : `${state.pill === "Refused" ? "Not sent to" : state.inFlight ? "Sending to" : "Sent to"}${whom}`,
+    party: mint ? { value: entry.from, what: "faucet address" } : { value: first, what: "recipient address" },
+    more: mint ? 0 : recipients.length - 1,
     hash: entry.hash,
     where: state.where,
     at: entry.sentAt,
@@ -275,9 +280,21 @@ function sentView(entry: SentTransaction, mint: boolean, props: ActivityListProp
         <Cell wide label={mint ? `From the faucet (${entry.fromLabel.replace(/^Faucet \((.*)\)$/, "$1")})` : "From"}>
           <CopyFull value={entry.from} what={mint ? "faucet address" : "sender address"} />
         </Cell>
-        <Cell wide label="To">
-          <CopyFull value={entry.to} what="recipient address" />
-        </Cell>
+        {entry.transfers.length === 1 ? (
+          <Cell wide label="To">
+            <CopyFull value={first} what="recipient address" />
+          </Cell>
+        ) : (
+          entry.transfers.map((transfer, index) => (
+            <Cell
+              key={`${transfer.to}-${index}`}
+              wide
+              label={`Transfer ${index + 1} of ${entry.transfers.length} · ${formatAmount(transfer.amount)}`}
+            >
+              <CopyFull value={transfer.to} what={`recipient ${index + 1} address`} />
+            </Cell>
+          ))
+        )}
         <Cell label="Nonce">
           <span className="num">{entry.nonce}</span>
         </Cell>
@@ -358,6 +375,7 @@ function receivedView(
           ? "Received"
           : "Received from",
     party: oneSender === undefined ? undefined : { value: oneSender, what: "sender address" },
+    more: 0,
     hash: only?.txHash,
     where: receivedWhere(change, transfers),
     at: change.seenAt,

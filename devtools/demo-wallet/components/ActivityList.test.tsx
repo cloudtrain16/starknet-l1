@@ -27,15 +27,16 @@ const change: BalanceChange = {
   seenAt: now - 5 * 60_000,
 };
 
-function sent(overrides: Partial<SentTransaction>): SentTransaction {
+function sent({ to, ...overrides }: Partial<SentTransaction> & { to?: string }): SentTransaction {
+  const amount = overrides.amount ?? "1";
   return {
     kind: "transfer",
     hash: "0x" + "3f0e".repeat(16),
     fromLabel: "My account 1",
     from: me,
     nonce: 1,
-    to: "0x" + "0f94".repeat(16),
-    amount: "1",
+    transfers: [{ to: to ?? "0x" + "0f94".repeat(16), amount }],
+    amount,
     gas: 53_048,
     maxFee: "106096",
     sentAt: now - 84_000,
@@ -156,6 +157,32 @@ describe("ActivityList", () => {
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Mints" }));
     expect(screen.getByText("Nothing of this kind yet.")).toBeDefined();
+  });
+
+  it("shows a transaction to several recipients as one row, with each transfer in its details", () => {
+    const second = "0x" + "744d".repeat(16);
+    const third = "0x" + "cd6c".repeat(16);
+    const first = "0x" + "0f94".repeat(16);
+    const multi = sent({
+      transfers: [
+        { to: first, amount: "100" },
+        { to: second, amount: "20" },
+        { to: third, amount: "3" },
+        { to: first, amount: "4" },
+      ],
+      amount: "127",
+      status: { kind: "included", blockHash: "0xff", height: 119, position: 0, depth: 9 },
+    });
+    renderList([{ kind: "sent", at: multi.sentAt, entry: multi }], []);
+    const row = screen.getByRole("listitem");
+    expect(within(row).getByText("Sent to 3 accounts")).toBeDefined();
+    expect(within(row).getByTitle(first)).toBeDefined();
+    expect(within(row).getByText("+2 more")).toBeDefined();
+    expect(within(row).getByText("−127")).toBeDefined();
+    fireEvent.click(within(row).getByRole("button", { name: "Show details" }));
+    expect(within(row).getByText("Transfer 1 of 4 · 100")).toBeDefined();
+    expect(within(row).getByText("Transfer 4 of 4 · 4")).toBeDefined();
+    expect(within(row).getByRole("button", { name: "Copy recipient 3 address" })).toBeDefined();
   });
 
   it("shows no depth for a block above the tip, as after a devnet restart to a shorter chain", () => {

@@ -49,8 +49,11 @@ const signed: SignedTransfer = {
   signingMs: 260,
 };
 
-/** A node at height 119, where `me` is at nonce 2, with `myPoolTx` in its pool. */
-function node(myPoolTx: string | null = null): typeof fetch {
+/**
+ * A node at height 119, where `me` is at nonce 2, with `myPoolTx` in its pool; the addresses in
+ * `newAccounts` have no record yet.
+ */
+function node(myPoolTx: string | null = null, newAccounts: ReadonlySet<string> = new Set()): typeof fetch {
   return (async (_url: string | URL | Request, init?: RequestInit) => {
     const calls = JSON.parse(String(init?.body)) as { id: number; method: string; params?: { address?: string } }[];
     const answers = calls.map((call) => ({
@@ -61,7 +64,9 @@ function node(myPoolTx: string | null = null): typeof fetch {
           ? { hash: signed.hash, status: "pool" }
           : call.params?.address === me.address
             ? { tip: { hash: "0x" + "22".repeat(32), height: 119 }, exists: true, balance: "999893903", nonce: 2, pool_tx: myPoolTx }
-            : { tip: { hash: "0x" + "22".repeat(32), height: 119 }, exists: true, balance: "5", nonce: 0, pool_tx: null },
+            : newAccounts.has(String(call.params?.address))
+              ? { tip: { hash: "0x" + "22".repeat(32), height: 119 }, exists: false, balance: "0", nonce: 0, pool_tx: null }
+              : { tip: { hash: "0x" + "22".repeat(32), height: 119 }, exists: true, balance: "5", nonce: 0, pool_tx: null },
     }));
     return new Response(JSON.stringify(answers), { status: 200 });
   }) as typeof fetch;
@@ -124,5 +129,79 @@ describe("SendSheet", () => {
       "This account has a transaction in the pool. The pool holds one per account: send once it is in a block.",
     );
     expect(signer.previewTransfer).not.toHaveBeenCalled();
+  });
+
+  it("sends to several recipients in one transaction, counting a new account once", async () => {
+    const account500 = "0x" + "0f94".repeat(16);
+    const fresh = "0x" + "ee".repeat(32);
+    const loadKey = vi.fn<SignerClient["loadKey"]>().mockResolvedValue({
+      address: account500,
+      publicKey: "0x00",
+      scheme,
+      loadMs: 0,
+    });
+    const previewTransfer = vi.fn<SignerClient["previewTransfer"]>().mockResolvedValue(preview);
+    const signTransfer = vi.fn<SignerClient["signTransfer"]>().mockResolvedValue(signed);
+    const onSent = renderSheet({ loadKey, previewTransfer, signTransfer }, node(null, new Set([fresh])));
+
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "500" } });
+    fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "1,000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add recipient" }));
+    fireEvent.change(screen.getByLabelText("To, transfer 2"), { target: { value: fresh } });
+    fireEvent.change(screen.getByLabelText("Amount, transfer 2"), { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add recipient" }));
+    fireEvent.change(screen.getByLabelText("To, transfer 3"), { target: { value: fresh } });
+    fireEvent.change(screen.getByLabelText("Amount, transfer 3"), { target: { value: "3" } });
+    expect(screen.getByText(/3 transfers, 1,023 in all/)).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
+
+    await screen.findByText(/appears more than once\. The chain allows it/);
+    expect(screen.getByText("1,023")).toBeDefined();
+    // One new account though it is paid twice.
+    expect(previewTransfer.mock.calls[0]?.[2]).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
+
+    expect(signTransfer.mock.calls[0]?.[1].transfers).toEqual([
+      { recipient: account500, amount: "1000" },
+      { recipient: fresh, amount: "20" },
+      { recipient: fresh, amount: "3" },
+    ]);
+    const entry = onSent.mock.calls[0]?.[0] as SentTransaction;
+    expect(entry.transfers).toEqual([
+      { to: account500, amount: "1000" },
+      { to: fresh, amount: "20" },
+      { to: fresh, amount: "3" },
+    ]);
+    expect(entry.amount).toBe("1023");
+  });
+
+  it("takes a pasted list as rows, and names the row that is wrong", async () => {
+    const previewTransfer = vi.fn<SignerClient["previewTransfer"]>().mockResolvedValue(preview);
+    renderSheet({ previewTransfer }, node());
+
+    fireEvent.click(screen.getByRole("button", { name: "Paste a list" }));
+    fireEvent.change(screen.getByLabelText("Transfers, one per line"), {
+      target: { value: `${recipient}, 5\n${me.address}, 7` },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Use these" }));
+    expect(screen.getByLabelText("To, transfer 2")).toHaveProperty("value", me.address);
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
+    await screen.findByText("Transfer 2: That is this account.");
+    expect(previewTransfer).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove transfer 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Paste a list" }));
+    fireEvent.change(screen.getByLabelText("Transfers, one per line"), { target: { value: "500" } });
+    fireEvent.click(screen.getByRole("button", { name: "Use these" }));
+    expect(screen.getByText('Line 1 is not a recipient and an amount: "500".')).toBeDefined();
+  });
+
+  it("stops adding rows at the most a transaction holds", () => {
+    renderSheet({}, node());
+    const add = screen.getByRole("button", { name: "Add recipient" });
+    for (let row = 1; row < 16; row++) fireEvent.click(add);
+    expect(screen.getByLabelText("To, transfer 16")).toBeDefined();
+    expect(add).toHaveProperty("disabled", true);
   });
 });

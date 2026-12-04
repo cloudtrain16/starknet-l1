@@ -5,9 +5,19 @@
 
 import type { SubmitOutcome, TxStatus } from "./nodeApi";
 
+/** One transfer of a sent transaction. */
+export interface SentTransfer {
+  to: string;
+  /** In base units, a decimal string. */
+  amount: string;
+}
+
 /** One transaction this browser sent. */
 export interface SentTransaction {
-  /** A transfer from the person's account, or a mint: a transfer from the faucet to them. */
+  /**
+   * A transaction from the person's account, paying one or more recipients, or a mint: one
+   * transfer from the faucet to them.
+   */
   kind: "transfer" | "mint";
   /** The transaction's hash, 0x hex. */
   hash: string;
@@ -16,8 +26,9 @@ export interface SentTransaction {
   from: string;
   /** The sender's nonce the transaction used. */
   nonce: number;
-  to: string;
-  /** The amount sent, a decimal string. */
+  /** Its transfers in body order, 1 to `MAX_TRANSFERS`; a recipient may appear more than once. */
+  transfers: SentTransfer[];
+  /** The sum of the transfers' amounts, a decimal string. */
   amount: string;
   /** The gas the wallet computed for it. */
   gas: number;
@@ -222,4 +233,23 @@ export function sentState(sent: SentTransaction, senderNonce: number | undefined
             : undefined,
       };
   }
+}
+
+/**
+ * A sent log as stored, each entry with its list of transfers. A log written before a
+ * transaction could pay several recipients holds one `to` per entry instead: it becomes that one
+ * transfer of the entry's amount. Anything that is not a list reads as an empty log.
+ */
+export function normalizeSentLog(stored: unknown): SentTransaction[] {
+  if (!Array.isArray(stored)) return [];
+  return stored.map((entry: SentTransaction & { to?: string }) => {
+    if (Array.isArray(entry.transfers)) return entry;
+    const { to, ...rest } = entry;
+    return { ...rest, transfers: [{ to: to ?? "", amount: entry.amount }] };
+  });
+}
+
+/** The distinct recipients of `sent`, in the order its transfers first name them. */
+export function recipientsOf(sent: SentTransaction): string[] {
+  return [...new Set(sent.transfers.map((transfer) => transfer.to))];
 }
