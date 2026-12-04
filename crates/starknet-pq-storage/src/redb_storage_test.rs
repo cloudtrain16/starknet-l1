@@ -1,16 +1,20 @@
 use std::num::NonZeroU64;
 
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
-use ledger_core::{Action, AlertLevel, Amount, Digest, Nonce, SigningKey};
+use ledger_core::{
+    Action, ActionBody, AlertDelays, AlertLevel, Amount, BLOCK_GAS_LIMIT, DelayParams, Digest,
+    KIND_GAS_MAX, KeyHash, NetworkId, Nonce, SigningKey, TransactionBody, TransactionVersion,
+};
 use starknet_pq_p2p::authorization_proof::{
     AuthorizationProof, ChainProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
 };
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
-use starknet_pq_p2p::executor::{Executor, GasLimits, StateFailure};
+use starknet_pq_p2p::executor::{Executor, SignedBody, StateFailure};
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::{BlockStatus, MemoryStorage};
+use starknet_pq_p2p::tx_execution::{ExecutionParams, Signers};
 use starknet_pq_p2p::units::{Target, Work};
 use tempfile::TempDir;
 
@@ -1036,13 +1040,18 @@ fn assert_same_state_and_undo_records(
 /// transfer as (sender, recipient, amount) with the accounts by index.
 type GeneratedBlock = (u8, Vec<(u8, u8, u128)>);
 
-/// The bodies of `block` against the state `on_disk` holds: each nonce is the sender's at
-/// that point of the block.
-fn generated_bodies(
+/// The hash of the one key of generated account `index`: executing reads no key.
+fn generated_key_hash(index: u8) -> KeyHash {
+    KeyHash(Digest([index; 32]))
+}
+
+/// The transactions of `block` against the state `on_disk` holds, each body with the key hash
+/// of its sender, which signs it: each nonce is the sender's at that point of the block.
+fn generated_txs(
     executor: &Executor,
     on_disk: &RedbStorage,
     block: &GeneratedBlock,
-) -> Vec<TxBody> {
+) -> Vec<(TransactionBody, [KeyHash; 1])> {
     let mut num_sent = [0u64; NUM_GENERATED_ACCOUNTS as usize];
     block
         .1
@@ -1051,18 +1060,27 @@ fn generated_bodies(
             let sent = &mut num_sent[usize::from(*sender)];
             let nonce = *executor.view(on_disk, generated_address(*sender)).nonce + *sent;
             *sent += 1;
-            TxBody {
+            let body = ActionBody {
+                version: TransactionVersion::V0,
+                network: NetworkId(1),
                 sender: generated_address(*sender),
                 nonce: Nonce(nonce),
                 price: Amount(4),
                 priority: Amount(1),
-                transfers: Transfers::new(vec![Transfer {
-                    recipient: generated_address(*recipient),
-                    amount: Amount(*amount),
-                }])
-                .unwrap(),
-                definition: None,
-            }
+                signed_with_custodian: false,
+                declaration: None,
+                action: Action::Transfers(
+                    Transfers::new(vec![Transfer {
+                        recipient: generated_address(*recipient),
+                        amount: Amount(*amount),
+                    }])
+                    .unwrap(),
+                ),
+            };
+            (
+                TransactionBody::Action(Box::new(body)),
+                [generated_key_hash(*sender)],
+            )
         })
         .collect()
 }
@@ -1122,22 +1140,28 @@ proptest::proptest! {
             base_price: BasePriceRule::constant(NonZeroU64::MIN),
             reward: 1_000,
         };
-        let limits = GasLimits {
-            gas_max: ledger_core::GAS_MAX,
-            block_gas_limit: ledger_core::BLOCK_GAS_LIMIT,
+        let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800]).unwrap();
+        let params = ExecutionParams {
+            network: NetworkId(1),
+            gas_max: KIND_GAS_MAX,
+            delay_params: DelayParams::new(4, 60, alert_delays).unwrap(),
         };
         let directory = TempDir::new().unwrap();
         let mut on_disk = open(&directory);
         let mut in_memory = MemoryStorage::new();
+        // A funded account is past its first action, with the definition of its one key.
         let genesis_rows: Vec<WriteOp> = (0..NUM_GENERATED_ACCOUNTS)
             .zip(funded)
             .filter(|(_, funded)| *funded)
-            .map(|(index, _)| {
-                WriteOp::PutStateRow(StateRow::Account(
-                    generated_address(index),
-                    account(1_000_000_000_000, u64::from(index)),
-                ))
+            .flat_map(|(index, _)| {
+                let address = generated_address(index);
+                let definition = AccountDefinition::single_key(generated_key_hash(index));
+                [
+                    StateRow::Account(address, account(1_000_000_000_000, u64::from(index) + 1)),
+                    StateRow::AccountConfig(address, Some(definition)),
+                ]
             })
+            .map(WriteOp::PutStateRow)
             .collect();
         on_disk.write(genesis_rows.clone());
         in_memory.write(genesis_rows);
@@ -1149,7 +1173,17 @@ proptest::proptest! {
         let mut parent_hash = BlockHash::default();
         for block in &blocks {
             let bytes_at_tip = accounts_table_bytes(&on_disk);
-            let bodies = generated_bodies(&executor, &on_disk, block);
+            let txs = generated_txs(&executor, &on_disk, block);
+            let signed: Vec<SignedBody<'_>> = txs
+                .iter()
+                .map(|(body, owner)| SignedBody {
+                    body,
+                    signers: Signers {
+                        owner,
+                        custodian: &[],
+                    },
+                })
+                .collect();
             let mut header = BlockHeader {
                 parent_hash,
                 tx_list_commitment: Digest::default(),
@@ -1161,13 +1195,17 @@ proptest::proptest! {
             };
             // The header's gas is a function of the state: a first attempt without it names
             // the sum, unless a transaction fails or the block is empty.
-            let mut outcome = executor.apply(&on_disk, &rules, limits, &header, &bodies);
+            let mut apply = |header: &BlockHeader| {
+                executor.apply_kinds(&on_disk, &rules, &params, BLOCK_GAS_LIMIT, header, &signed)
+            };
+            let mut outcome = apply(&header);
             if let Err(StateFailure::GasMismatch { found, .. }) = outcome {
                 header.gas = u64::try_from(found).expect("the gas of a few transactions");
-                outcome = executor.apply(&on_disk, &rules, limits, &header, &bodies);
+                outcome = apply(&header);
             }
             let Ok(ops) = outcome else {
-                // A sender with no funds: the block is invalid and nothing is written.
+                // A sender that was not funded, still at nonce 0 with no definition: the block
+                // is invalid and nothing is written.
                 continue;
             };
             on_disk.write(ops.clone());
