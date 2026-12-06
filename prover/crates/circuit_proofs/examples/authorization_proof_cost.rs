@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use circuit_proofs::{
-    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, TxSignature,
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, ProofFormat, TxSignature,
 };
 use fakes::FakeTxGenerator;
 use ledger_core::SignatureScheme;
@@ -83,7 +83,7 @@ fn verify(num_signatures: usize, proof_path: &str) -> Result<(), Box<dyn std::er
         .collect();
     let proof = std::fs::read(proof_path)?;
     let start = Instant::now();
-    let verifier = AuthorizationVerifier::new(&AuthorizationProofConfig::STANDARD)?;
+    let verifier = AuthorizationVerifier::of_format(ProofFormat::Standard);
     let setup_time = start.elapsed();
     let start = Instant::now();
     verifier.verify(&proof, &entries)?;

@@ -23,30 +23,26 @@
 //!   entries and the digest of a list of them are the peer protocol's
 //!   (`starknet_pq_p2p::authorization_proof`).
 //! - `authorization_circuit`: the leaf circuit.
-//! - `authorization_tree`: the tree's shape and the output at its root.
-//! - `proof_config`: [`AuthorizationProofConfig`], the parameters of a tree.
 //! - `tree_circuits`: building and checking the leaf and fold circuits of a config.
 //! - `authorization_prover`: [`AuthorizationProver`], and [`ProofInProgress`] for signatures
 //!   that arrive over time.
-//! - `authorization_verifier`: [`AuthorizationVerifier`].
-//! - `stwo_backend`: the only module that calls the proving repo's prover, verifier and
-//!   multiverifier.
+//! - The tree's shape, the config, the formats and the verifier are the stable workspace's
+//!   (`starknet_pq_proof_verifier`), which every node has; the prover proves what that
+//!   verifier checks, and [`circuit_keys`] gives the keys it pins.
+//! - `stwo_backend`: the only module that calls the proving repo's prover and multiverifier.
 
 mod authorization_circuit;
 mod authorization_prover;
-mod authorization_tree;
-mod authorization_verifier;
 pub mod byte_wires;
-mod proof_config;
 pub mod slh_circuit;
 mod stwo_backend;
 mod tree_circuits;
 mod tx_signature;
 
 pub use authorization_prover::{AuthorizationProver, CombinedSide, ProofInProgress, ProveError};
-pub use authorization_verifier::{
-    AuthorizationVerifier, MAX_AUTHORIZATION_PROOF_BYTES, VerifyError,
+pub use starknet_pq_proof_verifier::{
+    AuthorizationProofConfig, AuthorizationVerifier, CircuitKeys, MAX_AUTHORIZATION_PROOF_BYTES,
+    ProofFormat, VerifyError,
 };
-pub use proof_config::AuthorizationProofConfig;
-pub use tree_circuits::{SetupError, TreeCircuit};
+pub use tree_circuits::{SetupError, TreeCircuit, circuit_keys};
 pub use tx_signature::TxSignature;

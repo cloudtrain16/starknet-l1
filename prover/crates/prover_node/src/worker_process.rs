@@ -14,11 +14,11 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::proof_format::ProofFormat;
 use crate::worker_protocol::{
     JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
 };
+use starknet_pq_proof_verifier::ProofFormat;
 
 /// How long a worker waits before it dials its prover again.
 pub const DEFAULT_REDIAL_INTERVAL: Duration = Duration::from_secs(5);

@@ -740,6 +740,7 @@ dependencies = [
  "fakes",
  "ledger_core",
  "starknet-pq-p2p",
+ "starknet-pq-proof-verifier",
  "stwo",
  "stwo-constraint-framework",
 ]
@@ -2050,6 +2051,7 @@ dependencies = [
  "fakes",
  "ledger_core",
  "starknet-pq-p2p",
+ "starknet-pq-proof-verifier",
  "stwo",
  "tokio",
  "tracing",
@@ -2847,6 +2849,22 @@ version = "0.1.0"
 dependencies = [
  "ledger_core",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "starknet-pq-proof-verifier"
+version = "0.1.0"
+dependencies = [
+ "blake2",
+ "circuit-common",
+ "circuit-serialize",
+ "circuit-verifier",
+ "circuits",
+ "circuits-stark-verifier",
+ "ledger_core",
+ "starknet-pq-p2p",
+ "stwo",
+ "stwo-constraint-framework",
 ]
 
 [[package]]

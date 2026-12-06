@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 
 use crate::cli::{ProverCliError, ProverCommand, parse_args};
-use crate::proof_format::ProofFormat;
 use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
+use starknet_pq_proof_verifier::ProofFormat;
 
 fn parse(args: &[&str]) -> Result<ProverCommand, ProverCliError> {
     parse_args(args.iter().map(OsString::from))

@@ -1,18 +1,17 @@
 //! Proving a list of signatures: a leaf proof per `leaf_signatures` of them, folded two by two
-//! into one root proof (see the `authorization_tree` module), all at once or as the signatures
-//! arrive.
+//! into one root proof (see `starknet_pq_proof_verifier::authorization_tree`), all at once or as
+//! the signatures arrive.
 
 use core::fmt;
 
 use circuit_prover::prover::{BaseColumnPool, SimdBackend};
 use ledger_core::{AuthorizationError, Digest, SignatureScheme};
+use starknet_pq_proof_verifier::authorization_tree::{TreeBuilder, combined_output};
+use starknet_pq_proof_verifier::{AuthorizationProofConfig, AuthorizationVerifier, VerifyError};
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
-use crate::authorization_tree::{TreeBuilder, combined_output};
-use crate::proof_config::AuthorizationProofConfig;
 use crate::stwo_backend::{
-    BackendError, ProvenNode, deserialize_proof, fold_with_witness, output_value, prove_padded,
-    serialize_proof, verify_serialized,
+    ProvenNode, deserialize_proof, fold_with_witness, output_value, prove_padded, serialize_proof,
 };
 use crate::tree_circuits::{SetupError, TreeCircuits, TreeKeys};
 use crate::tx_signature::TxSignature;
@@ -98,6 +97,8 @@ impl std::error::Error for ProveError {}
 pub struct AuthorizationProver {
     circuits: TreeCircuits,
     keys: TreeKeys,
+    /// The verifier of this tree's proofs, which checks a proof given to combine.
+    verifier: AuthorizationVerifier,
     base_column_pool: BaseColumnPool<SimdBackend>,
 }
 
@@ -110,9 +111,13 @@ impl AuthorizationProver {
     pub fn new(config: &AuthorizationProofConfig) -> Result<Self, SetupError> {
         let circuits = TreeCircuits::build(config)?;
         let keys = circuits.keys();
+        // The circuits were built, so the config has at least one signature a leaf.
+        let verifier = AuthorizationVerifier::new(config, &keys.circuit_keys())
+            .map_err(|_| SetupError::NoLeafSignatures)?;
         Ok(Self {
             circuits,
             keys,
+            verifier,
             base_column_pool: BaseColumnPool::new(),
         })
     }
@@ -187,6 +192,11 @@ impl AuthorizationProver {
         Ok(serialize_proof(&combined.proof))
     }
 
+    /// A verifier of this prover's proofs, made with the keys of the circuits it built.
+    pub fn verifier(&self) -> AuthorizationVerifier {
+        self.verifier.clone()
+    }
+
     /// The public output of the proof [`Self::combine`] makes of proofs with outputs `left` and
     /// `right`, in this order: [`crate::AuthorizationVerifier::combined_output`], for a prover
     /// that combines onto its own result.
@@ -202,21 +212,18 @@ impl AuthorizationProver {
         proof_bytes: &[u8],
         output: &Digest,
     ) -> Result<ProvenNode, ProveError> {
-        let of_backend = |error| match error {
-            BackendError::Malformed => ProveError::MalformedProof { side },
-            BackendError::Rejected => ProveError::RejectedProof { side },
-        };
-        let log_sizes = &self.keys.preprocessed_column_log_sizes;
-        let pcs_config = self.keys.pcs_config;
-        verify_serialized(
+        self.verifier
+            .verify_output(proof_bytes, output)
+            .map_err(|error| match error {
+                VerifyError::Rejected => ProveError::RejectedProof { side },
+                VerifyError::Malformed | VerifyError::Empty => ProveError::MalformedProof { side },
+            })?;
+        let proof = deserialize_proof(
             proof_bytes,
-            log_sizes,
-            pcs_config,
-            self.keys.fold_root,
-            output,
+            &self.keys.preprocessed_column_log_sizes,
+            self.keys.pcs_config,
         )
-        .map_err(of_backend)?;
-        let proof = deserialize_proof(proof_bytes, log_sizes, pcs_config).map_err(of_backend)?;
+        .map_err(|_| ProveError::MalformedProof { side })?;
         Ok(ProvenNode {
             proof,
             preprocessed_root: self.keys.fold_root,

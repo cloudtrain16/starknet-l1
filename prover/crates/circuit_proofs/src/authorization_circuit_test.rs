@@ -9,10 +9,10 @@ use ledger_core::{SignatureScheme, Transaction};
 use stwo::core::fields::qm31::QM31;
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_shape, leaf_with_witness};
-use crate::proof_config::AuthorizationProofConfig;
 use crate::stwo_backend::pad_and_preprocess;
 use crate::tx_signature::TxSignature;
 use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, authorization_list_hash};
+use starknet_pq_proof_verifier::AuthorizationProofConfig;
 
 /// Address of the first reserved wire; the circuit's eight output words sit there in order.
 const FIRST_OUTPUT_WIRE: usize = 3;

@@ -8,8 +8,7 @@ use stwo::core::fri::FriConfig;
 ///
 /// Every circuit of the tree, the leaf and the fold, is padded to `target_sizes`, so every proof
 /// has one layout and the fold verifies a leaf proof and a fold proof alike. Both circuits must
-/// fit those sizes; [`crate::AuthorizationVerifier::new`] and [`crate::AuthorizationProver::new`]
-/// check it.
+/// fit those sizes, which whoever builds them checks: the prover.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthorizationProofConfig {
     /// Signatures one leaf proof verifies, at least 1.

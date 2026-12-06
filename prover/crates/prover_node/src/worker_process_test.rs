@@ -17,12 +17,12 @@ use ledger_core::{Digest, SignatureScheme};
 use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::proof_format::ProofFormat;
 use crate::worker_process::{Job, JobWork, ServeEnded, WorkerConfig, run_worker, serve};
 use crate::worker_protocol::{
     JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
 };
+use starknet_pq_proof_verifier::ProofFormat;
 
 const FORMAT: ProofFormat = ProofFormat::InsecureTest;
 const WAIT: Duration = Duration::from_secs(300);
@@ -70,10 +70,8 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
         redial_interval: Duration::from_millis(50),
     };
     let worker = tokio::spawn(async move { run_worker(&config).await });
-    let verifier = tokio::task::spawn_blocking(|| AuthorizationVerifier::new(&FORMAT.config()))
-        .await
-        .expect("no panic")
-        .expect("the format's config builds");
+    // The verifier a node has: of the format's pinned keys, with no circuit built.
+    let verifier = AuthorizationVerifier::of_format(FORMAT);
     let range = signatures(2);
     let entries: Vec<AuthorizationEntry> = range.iter().map(TxSignature::entry).collect();
     let prove = |job| ProverMessage::Prove {
@@ -173,10 +171,8 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
         redial_interval: Duration::from_millis(50),
     };
     let worker = tokio::spawn(async move { run_worker(&config).await });
-    let verifier = tokio::task::spawn_blocking(|| AuthorizationVerifier::new(&FORMAT.config()))
-        .await
-        .expect("no panic")
-        .expect("the format's config builds");
+    // The verifier a node has: of the format's pinned keys, with no circuit built.
+    let verifier = AuthorizationVerifier::of_format(FORMAT);
     let mut prover = accept(&listener).await;
 
     // Three ranges of one signature each, proven by the worker one after the other.

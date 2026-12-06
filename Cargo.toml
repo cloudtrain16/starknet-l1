@@ -15,6 +15,16 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 blake2 = "0.10.6"
+# The verifier crates of the public proving repo, pinned to the revision the prover workspace
+# proves with (`prover/Cargo.toml`): every crate below, there and here, must use the same `rev`.
+# They build on the stable toolchain; the prover's do not.
+circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuit-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuits = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 # ML-DSA (FIPS 204), the signature scheme behind addresses and authorizations. Default features off,
 # so neither its RNG support nor its PKCS#8 encoding is enabled: keys come from seeds and signing is
 # deterministic.

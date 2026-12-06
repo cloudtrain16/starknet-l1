@@ -1,23 +1,39 @@
-//! Verifying an authorization proof against the list it claims to cover.
+//! Verifying an authorization proof against the entries it claims to cover (design §8.8).
+//!
+//! A verifier needs no circuit: the layout of a proof and its commitment config follow from the
+//! format's config, and of the two circuits it needs three hashes ([`CircuitKeys`]), which a
+//! node holds as constants pinned per format ([`ProofFormat::circuit_keys`]).
 
 use core::fmt;
 
+use circuit_common::preprocessed::layout_and_pcs_config;
+use circuit_serialize::deserialize::deserialize_proof_with_config;
+use circuit_verifier::statement::circuit_verifier_proof_config;
+use circuit_verifier::verify::{CircuitConfig, CircuitPublicData, verify_circuit};
+use circuits::blake::HashValue;
 use circuits_stark_verifier::order_hash_map::OrderedHashMap;
-use ledger_core::Digest;
+use ledger_core::{DIGEST_LEN, Digest};
 use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
+pub use starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 
 use crate::authorization_tree::{TreeHashes, combined_output, root_output};
 use crate::proof_config::AuthorizationProofConfig;
-use crate::stwo_backend::{BackendError, verify_serialized};
-use crate::tree_circuits::{SetupError, TreeCircuits};
+use crate::proof_format::ProofFormat;
 
-/// Longest proof bytes the verifier reads, checked before anything is parsed. The standard
-/// config's proof is 173,300 bytes; the peer protocol carries at most the same 256 KiB
-/// (`MAX_AUTHORIZATION_PROOF_BYTES` of `starknet-pq-p2p`).
-pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 256 * 1024;
+/// What a verifier needs of the two circuits of a format's tree: the hash of each, which the
+/// fold computes of the child it verifies and the root's output depends on, and the root of
+/// the fold circuit's preprocessed trace, which every root proof and combined proof is checked
+/// against. Building the circuits gives them; a node holds them pinned
+/// ([`ProofFormat::circuit_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CircuitKeys {
+    pub leaf_circuit_hash: [u8; DIGEST_LEN],
+    pub fold_circuit_hash: [u8; DIGEST_LEN],
+    pub fold_root: [u8; DIGEST_LEN],
+}
 
 /// Why an authorization proof was not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +60,21 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-/// Verifies authorization proofs made under one config. Keeps a few kilobytes: the fold circuit's
-/// layout and preprocessed root, and both circuits' hashes.
+/// A config whose leaves verify no signature: no tree is built of such leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoLeafSignaturesError;
+
+impl fmt::Display for NoLeafSignaturesError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "a leaf must verify at least one signature")
+    }
+}
+
+impl std::error::Error for NoLeafSignaturesError {}
+
+/// Verifies authorization proofs made under one config. Keeps a few kilobytes: the layout of
+/// a proof, the fold circuit's preprocessed root, and both circuits' hashes.
+#[derive(Clone, Debug)]
 pub struct AuthorizationVerifier {
     hashes: TreeHashes,
     preprocessed_column_log_sizes: OrderedHashMap<PreProcessedColumnId, u32>,
@@ -54,19 +83,39 @@ pub struct AuthorizationVerifier {
 }
 
 impl AuthorizationVerifier {
-    /// A verifier for `config`'s tree. Builds and commits to both circuits once, which takes
-    /// seconds; each proof after that costs one proof verification and hashing the list.
+    /// The verifier of `format`'s proofs, from the format's config and its pinned circuit
+    /// keys. It builds no circuit, so it costs nothing to make.
+    pub fn of_format(format: ProofFormat) -> Self {
+        Self::new(&format.config(), &format.circuit_keys())
+            .expect("every format's leaf verifies at least one signature")
+    }
+
+    /// A verifier of the proofs of the tree of `config`, whose circuits have `keys`. The keys
+    /// are the caller's word: with keys that are not those of `config`'s circuits it accepts
+    /// no proof of them. A prover, which builds the circuits, gives the keys it computed; a
+    /// node uses [`Self::of_format`].
     ///
     /// # Errors
     ///
-    /// The [`SetupError`] of a config whose circuits do not fit its target.
-    pub fn new(config: &AuthorizationProofConfig) -> Result<Self, SetupError> {
-        let keys = TreeCircuits::build(config)?.keys();
+    /// [`NoLeafSignaturesError`] if `config.leaf_signatures` is zero.
+    pub fn new(
+        config: &AuthorizationProofConfig,
+        keys: &CircuitKeys,
+    ) -> Result<Self, NoLeafSignaturesError> {
+        if config.leaf_signatures == 0 {
+            return Err(NoLeafSignaturesError);
+        }
+        let (preprocessed_column_log_sizes, pcs_config) =
+            layout_and_pcs_config(&config.target_sizes, config.fri_config);
         Ok(Self {
-            hashes: keys.hashes,
-            preprocessed_column_log_sizes: keys.preprocessed_column_log_sizes,
-            pcs_config: keys.pcs_config,
-            fold_root: keys.fold_root,
+            hashes: TreeHashes {
+                leaf_signatures: config.leaf_signatures,
+                leaf_circuit_hash: keys.leaf_circuit_hash,
+                fold_circuit_hash: keys.fold_circuit_hash,
+            },
+            preprocessed_column_log_sizes,
+            pcs_config,
+            fold_root: Blake2sHash(keys.fold_root),
         })
     }
 
@@ -97,7 +146,7 @@ impl AuthorizationVerifier {
     }
 
     /// The public output of the proof that combines two proofs, in this order, whose outputs
-    /// are `left` and `right` ([`crate::AuthorizationProver::combine`]). Each is the output of
+    /// are `left` and `right` (the prover's `combine`). Each is the output of
     /// a list ([`Self::list_output`]) or of an earlier combination.
     pub fn combined_output(&self, left: &Digest, right: &Digest) -> Digest {
         combined_output(left, right, &self.hashes)
@@ -129,17 +178,27 @@ impl AuthorizationVerifier {
         if proof_bytes.len() > MAX_AUTHORIZATION_PROOF_BYTES {
             return Err(VerifyError::Malformed);
         }
-        verify_serialized(
-            proof_bytes,
-            &self.preprocessed_column_log_sizes,
-            self.pcs_config,
-            self.fold_root,
-            output,
+        let proof_config =
+            circuit_verifier_proof_config(&self.preprocessed_column_log_sizes, &self.pcs_config);
+        let mut remaining = proof_bytes;
+        let proof = deserialize_proof_with_config(&mut remaining, &proof_config)
+            .map_err(|_| VerifyError::Malformed)?;
+        if !remaining.is_empty() {
+            return Err(VerifyError::Malformed);
+        }
+        verify_circuit(
+            CircuitConfig {
+                config: self.pcs_config,
+                preprocessed_column_log_sizes: self.preprocessed_column_log_sizes.clone(),
+            },
+            HashValue::from(self.fold_root),
+            proof,
+            CircuitPublicData {
+                output_digest: HashValue::from(Blake2sHash(*output.as_bytes())),
+            },
         )
-        .map_err(|error| match error {
-            BackendError::Malformed => VerifyError::Malformed,
-            BackendError::Rejected => VerifyError::Rejected,
-        })
+        .map(|_verified_circuit| ())
+        .map_err(|_| VerifyError::Rejected)
     }
 }
 

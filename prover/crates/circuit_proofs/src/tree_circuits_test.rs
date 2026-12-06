@@ -3,8 +3,9 @@
 
 use stwo::core::fri::FriConfig;
 
-use crate::proof_config::AuthorizationProofConfig;
-use crate::tree_circuits::{SetupError, TreeCircuit, TreeCircuits};
+use starknet_pq_proof_verifier::{AuthorizationProofConfig, ProofFormat};
+
+use crate::tree_circuits::{SetupError, TreeCircuit, TreeCircuits, circuit_keys};
 
 #[test]
 fn test_standard_circuits_share_one_layout() {
@@ -77,4 +78,33 @@ fn test_a_fold_over_the_target_is_refused() {
             target: 1 << 15,
         })
     );
+}
+
+/// The keys a node pins for each format (design §8.8) are the keys of the circuits this
+/// workspace builds from the format's config. A failure here means a circuit, a config or the
+/// proving revision changed what the proofs are: pin the new keys only as a new format, or
+/// where no network runs the old one.
+#[test]
+fn test_the_pinned_circuit_keys_are_those_of_the_circuits() {
+    let mut differing = Vec::new();
+    for format in ProofFormat::ALL {
+        let built = circuit_keys(&format.config()).expect("the format's config fits");
+        if format.circuit_keys() != built {
+            differing.push(format!(
+                "{format:?}: leaf_circuit_hash {}, fold_circuit_hash {}, fold_root {}",
+                hex(&built.leaf_circuit_hash),
+                hex(&built.fold_circuit_hash),
+                hex(&built.fold_root),
+            ));
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "the circuits give other keys than the pinned ones:\n{}",
+        differing.join("\n")
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

@@ -17,8 +17,8 @@
 
 use circuit_common::finalize::ComponentSizes;
 use circuit_proofs::{
-    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, CombinedSide, ProveError,
-    TxSignature, VerifyError,
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, CombinedSide,
+    ProofFormat, ProveError, TxSignature, VerifyError, circuit_keys,
 };
 use fakes::FakeTxGenerator;
 use ledger_core::{
@@ -37,7 +37,7 @@ const TRACE_ROOT_OFFSET: usize = 16;
 fn test_a_proof_verifies_for_its_own_list_only() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
-    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let verifier = verifier_of(&config);
     let signatures = signed(4);
     let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| signatures[index].entry());
     let proof = prover
@@ -104,7 +104,7 @@ fn test_a_proof_verifies_for_its_own_list_only() {
 fn test_one_transaction_is_a_leaf_folded_with_itself() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
-    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let verifier = verifier_of(&config);
     let signatures = signed(2);
     let [first, second] = [0, 1].map(|index| signatures[index].entry());
     let proof = prover.prove(&signatures[..1]).expect("authorized");
@@ -124,7 +124,7 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
     // last leaf is filled with its last transaction.
     let config = small_config(2, 1 << 20);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
-    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let verifier = verifier_of(&config);
     let signatures = signed(3);
     let list: Vec<AuthorizationEntry> = signatures.iter().map(TxSignature::entry).collect();
 
@@ -175,7 +175,7 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
     );
 
     // A verifier of another config, here one signature per leaf on a smaller trace, rejects it.
-    let one_per_leaf = AuthorizationVerifier::new(&small_config(1, 1 << 19)).expect("fits");
+    let one_per_leaf = verifier_of(&small_config(1, 1 << 19));
     assert_eq!(
         one_per_leaf.verify(&pushed, &list),
         Err(VerifyError::Rejected)
@@ -187,7 +187,7 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
 fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
-    let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
+    let verifier = verifier_of(&config);
     let signatures = signed(4);
     let entries: Vec<AuthorizationEntry> = signatures.iter().map(TxSignature::entry).collect();
     // Three lists, as three ranges of blocks would give: one, two and one transactions.
@@ -333,4 +333,52 @@ fn signed(count: usize) -> Vec<TxSignature> {
     (0..count)
         .map(|_| TxSignature::of_transaction(&generator.transaction().expect("signs").transaction))
         .collect()
+}
+
+/// Seed of the fake signatures of the committed proof vector; the stable workspace's test
+/// derives the same entries from it.
+const VECTOR_SEED: u64 = 41;
+/// The committed proof of two signatures under the insecure test format, which the stable
+/// workspace verifies with the keys it pins (`starknet-pq-proof-verifier`, `tests/pinned_proof.rs`).
+const VECTOR_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../crates/starknet-pq-proof-verifier/tests/vectors/insecure_test_two_signatures.proof"
+);
+
+/// The committed vector is what this prover makes of its signatures today, byte for byte, so
+/// the stable workspace's test checks a proof this workspace still produces. With
+/// `SPQ_WRITE_PROOF_VECTOR=1` the test writes the file first: for a new format, or a new
+/// proving revision, with the pinned keys.
+#[test]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
+fn test_the_committed_proof_vector_is_the_proof_of_its_signatures() {
+    let format = ProofFormat::InsecureTest;
+    let mut generator = FakeTxGenerator::with_scheme(VECTOR_SEED, SignatureScheme::SlhBlake2s128s);
+    let signatures: Vec<TxSignature> = (0..2)
+        .map(|_| TxSignature::of_transaction(&generator.transaction().expect("signs").transaction))
+        .collect();
+    let proof = AuthorizationProver::new(&format.config())
+        .expect("the format's config fits")
+        .prove(&signatures)
+        .expect("valid signatures");
+    if std::env::var_os("SPQ_WRITE_PROOF_VECTOR").is_some() {
+        std::fs::write(VECTOR_PATH, &proof).expect("the vector's directory exists");
+    }
+    let committed = std::fs::read(VECTOR_PATH).expect("the vector is committed");
+    assert!(
+        proof == committed,
+        "the prover no longer makes the committed proof"
+    );
+    let entries: Vec<AuthorizationEntry> = signatures.iter().map(TxSignature::entry).collect();
+    assert_eq!(
+        AuthorizationVerifier::of_format(format).verify(&committed, &entries),
+        Ok(())
+    );
+}
+
+/// A verifier of `config`'s proofs, made apart from any prover: with the keys of circuits it
+/// builds itself.
+fn verifier_of(config: &AuthorizationProofConfig) -> AuthorizationVerifier {
+    AuthorizationVerifier::new(config, &circuit_keys(config).expect("the config fits"))
+        .expect("the config's leaf verifies a signature")
 }

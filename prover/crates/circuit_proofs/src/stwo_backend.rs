@@ -1,6 +1,6 @@
 //! The steps every circuit in this crate shares: padding a finalized circuit to its tree's target
-//! sizes, proving it, folding two proofs in the multiverifier, and verifying a serialized proof.
-//! The only module that calls the proving repo's prover, verifier and multiverifier.
+//! sizes, proving it, folding two proofs in the multiverifier, and reading a serialized proof.
+//! The only module that calls the proving repo's prover and multiverifier.
 
 use circuit_common::finalize::{ComponentSizes, pad_to_targets};
 use circuit_common::preprocessed::PreprocessedCircuit;
@@ -16,7 +16,6 @@ use circuit_prover::prover::{
 use circuit_serialize::deserialize::deserialize_proof_with_config;
 use circuit_serialize::serialize::CircuitSerialize;
 use circuit_verifier::statement::circuit_verifier_proof_config;
-use circuit_verifier::verify::{CircuitConfig, CircuitPublicData, verify_circuit};
 use circuits::blake::HashValue;
 use circuits::context::FinalizedContext;
 use circuits::ivalue::{IValue, NoValue};
@@ -104,14 +103,9 @@ pub(crate) fn serialize_proof(proof: &Proof<QM31>) -> Vec<u8> {
     proof_bytes
 }
 
-/// Why the circuit verifier did not accept serialized proof bytes.
+/// The bytes are not exactly one proof in the circuit's layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackendError {
-    /// The bytes are not exactly one proof in the circuit's layout.
-    Malformed,
-    /// The bytes are a proof in the circuit's layout that the circuit verifier rejects.
-    Rejected,
-}
+pub(crate) struct MalformedProof;
 
 /// `proof_bytes` as exactly one proof of the circuit with `preprocessed_column_log_sizes`,
 /// proven under `pcs_config`. Nothing is verified.
@@ -119,13 +113,13 @@ pub(crate) fn deserialize_proof(
     proof_bytes: &[u8],
     preprocessed_column_log_sizes: &OrderedHashMap<PreProcessedColumnId, u32>,
     pcs_config: PcsConfig,
-) -> Result<Proof<QM31>, BackendError> {
+) -> Result<Proof<QM31>, MalformedProof> {
     let proof_config = circuit_verifier_proof_config(preprocessed_column_log_sizes, &pcs_config);
     let mut remaining = proof_bytes;
-    let proof = deserialize_proof_with_config(&mut remaining, &proof_config)
-        .map_err(|_| BackendError::Malformed)?;
+    let proof =
+        deserialize_proof_with_config(&mut remaining, &proof_config).map_err(|_| MalformedProof)?;
     if !remaining.is_empty() {
-        return Err(BackendError::Malformed);
+        return Err(MalformedProof);
     }
     Ok(proof)
 }
@@ -133,30 +127,4 @@ pub(crate) fn deserialize_proof(
 /// A node's public output as the fold reads it.
 pub(crate) fn output_value(output_digest: &Digest) -> HashValue<QM31> {
     HashValue::from(Blake2sHash(*output_digest.as_bytes()))
-}
-
-/// Verifies `proof_bytes` as one proof of the circuit with `preprocessed_column_log_sizes`,
-/// proven under `pcs_config`, whose preprocessed trace commits to `preprocessed_root` and whose
-/// public output is `output_digest`.
-pub(crate) fn verify_serialized(
-    proof_bytes: &[u8],
-    preprocessed_column_log_sizes: &OrderedHashMap<PreProcessedColumnId, u32>,
-    pcs_config: PcsConfig,
-    preprocessed_root: Blake2sHash,
-    output_digest: &Digest,
-) -> Result<(), BackendError> {
-    let proof = deserialize_proof(proof_bytes, preprocessed_column_log_sizes, pcs_config)?;
-    verify_circuit(
-        CircuitConfig {
-            config: pcs_config,
-            preprocessed_column_log_sizes: preprocessed_column_log_sizes.clone(),
-        },
-        HashValue::from(preprocessed_root),
-        proof,
-        CircuitPublicData {
-            output_digest: HashValue::from(Blake2sHash(*output_digest.as_bytes())),
-        },
-    )
-    .map(|_verified_circuit| ())
-    .map_err(|_| BackendError::Rejected)
 }

@@ -1,0 +1,25 @@
+[package]
+name = "starknet-pq-proof-verifier"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "StarknetPQ authorization proof verifier: checks a proof against the entries it covers, from constants pinned per proof format, on the stable toolchain"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake2.workspace = true
+circuit-common.workspace = true
+circuit-serialize.workspace = true
+circuit-verifier.workspace = true
+circuits.workspace = true
+circuits-stark-verifier.workspace = true
+ledger_core = { path = "../ledger_core" }
+starknet-pq-p2p = { path = "../starknet-pq-p2p" }
+stwo.workspace = true
+stwo-constraint-framework.workspace = true
+
+[dev-dependencies]
+fakes = { path = "../fakes" }

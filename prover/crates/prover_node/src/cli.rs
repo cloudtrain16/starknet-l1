@@ -3,8 +3,8 @@
 use core::fmt;
 use std::ffi::OsString;
 
-use crate::proof_format::ProofFormat;
 use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
+use starknet_pq_proof_verifier::ProofFormat;
 
 /// The usage text.
 pub const USAGE: &str = "\

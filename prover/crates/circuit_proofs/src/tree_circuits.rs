@@ -12,13 +12,13 @@ use circuit_multiverifier::verify::{SharedConfig, shared_config};
 use circuits::context::FinalizedContext;
 use circuits::ivalue::NoValue;
 use circuits_stark_verifier::order_hash_map::OrderedHashMap;
+use starknet_pq_proof_verifier::authorization_tree::TreeHashes;
+use starknet_pq_proof_verifier::{AuthorizationProofConfig, CircuitKeys};
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 
 use crate::authorization_circuit::leaf_shape;
-use crate::authorization_tree::TreeHashes;
-use crate::proof_config::AuthorizationProofConfig;
 use crate::stwo_backend::{circuit_hash_and_root, fold_shape, pad_and_preprocess};
 
 /// One of the tree's two circuits.
@@ -140,6 +140,28 @@ pub(crate) struct TreeKeys {
     pub pcs_config: PcsConfig,
     pub leaf_root: Blake2sHash,
     pub fold_root: Blake2sHash,
+}
+
+impl TreeKeys {
+    /// The part of the keys a verifier needs.
+    pub(crate) const fn circuit_keys(&self) -> CircuitKeys {
+        CircuitKeys {
+            leaf_circuit_hash: self.hashes.leaf_circuit_hash,
+            fold_circuit_hash: self.hashes.fold_circuit_hash,
+            fold_root: self.fold_root.0,
+        }
+    }
+}
+
+/// The keys of the two circuits of `config`'s tree, from building both and committing to their
+/// preprocessed traces, which takes seconds: what a verifier of `config`'s proofs is made
+/// with, and what a node pins per format.
+///
+/// # Errors
+///
+/// The [`SetupError`] of a config whose circuits do not fit its target.
+pub fn circuit_keys(config: &AuthorizationProofConfig) -> Result<CircuitKeys, SetupError> {
+    Ok(TreeCircuits::build(config)?.keys().circuit_keys())
 }
 
 /// `context` padded to the target and preprocessed, once it is checked to fit the target and to

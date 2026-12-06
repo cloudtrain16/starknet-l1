@@ -15,6 +15,7 @@ circuit-common.workspace = true
 circuit_proofs.workspace = true
 ledger_core.workspace = true
 starknet-pq-p2p.workspace = true
+starknet-pq-proof-verifier.workspace = true
 stwo.workspace = true
 tokio.workspace = true
 tracing.workspace = true
