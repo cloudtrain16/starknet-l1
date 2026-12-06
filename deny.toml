@@ -2,6 +2,19 @@
 
 [advisories]
 yanked = "deny"
+# Each exception comes from the proving repo's verifier crates (`starknet-pq-proof-verifier`),
+# not from a crate this workspace chose, and says why it does not reach this workspace's use
+# of them. Drop one as soon as the proving revision no longer needs it. The prover workspace has
+# its own, longer list (`prover/deny.toml`).
+ignore = [
+    # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; a
+    # verifier reads a proof and public entries only.
+    { id = "RUSTSEC-2026-0387", reason = "timing variability, via starknet-crypto; a verifier holds no secret" },
+    # Unmaintained, with no known vulnerability: procedural macros of ark-ff, which
+    # starknet-crypto brings in.
+    { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained, a proc macro via ark-ff" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, a proc macro via ark-ff" },
+]
 
 [licenses]
 allow = [
@@ -21,6 +34,33 @@ unused-allowed-license = "allow"
 [licenses.private]
 ignore = true
 
+# The proving repo's circuit crates carry no license field; the repo is StarkWare's own and
+# Apache-2.0 at its root. Each is named here, so a new crate from that repo is still checked.
+[[licenses.clarify]]
+crate = "circuit-common"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-serialize"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuit-verifier"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuits"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "circuits-stark-verifier"
+expression = "Apache-2.0"
+license-files = []
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -29,3 +69,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The proving repo, pinned by revision in `Cargo.toml`: the verifier crates only.
+allow-git = ["https://github.com/starkware-libs/proving"]
