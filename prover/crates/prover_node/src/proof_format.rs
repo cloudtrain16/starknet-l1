@@ -1,9 +1,5 @@
-//! The proof formats a prover node makes and checks, by the one-byte tag a proof names its
+//! The proof formats a prover makes, by the one-byte tag a proof names its
 //! format with (design §8.1).
-
-use core::fmt;
-use std::io;
-use std::path::Path;
 
 use circuit_common::finalize::ComponentSizes;
 use circuit_proofs::AuthorizationProofConfig;
@@ -12,11 +8,6 @@ use stwo::core::fri::FriConfig;
 
 /// The tag of [`ProofFormat::InsecureTest`].
 pub const INSECURE_TEST_PROOF_FORMAT: u8 = 255;
-/// The file in a node's data directory that names the format of the proofs it keeps there.
-pub const PROOF_FORMAT_FILE_NAME: &str = "proof_format";
-/// The most bytes [`bind_data_dir`] reads of [`PROOF_FORMAT_FILE_NAME`]: a tag in decimal and a
-/// newline take four.
-const MAX_PROOF_FORMAT_FILE_BYTES: u64 = 16;
 
 /// A proof format: the parameters of the proofs a network uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,90 +64,6 @@ impl ProofFormat {
             },
         }
     }
-}
-
-/// Why [`bind_data_dir`] refused a data directory.
-#[derive(Debug)]
-pub enum DataDirFormatError {
-    /// The directory or its format file could not be created, read or written.
-    Io(io::Error),
-    /// The format file does not hold a tag in decimal.
-    Malformed(String),
-    /// The directory keeps the proofs of another format.
-    Mismatch { stored: u8, configured: u8 },
-}
-
-impl fmt::Display for DataDirFormatError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "{PROOF_FORMAT_FILE_NAME}: {error}"),
-            Self::Malformed(contents) => write!(
-                formatter,
-                "{PROOF_FORMAT_FILE_NAME}: not a proof format tag: {contents:?}"
-            ),
-            Self::Mismatch { stored, configured } => write!(
-                formatter,
-                "the data directory keeps proofs of format {stored}, and this run checks format \
-                 {configured}: run with the same --insecure-test-proofs setting, or another data \
-                 directory"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DataDirFormatError {}
-
-impl From<io::Error> for DataDirFormatError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-/// Binds `data_dir` to `format`: records the format on the first run, and refuses a run of
-/// another format later. The node restores the proofs it stored without checking them again
-/// (design §5.3 E9), so a run of another format would authorize transactions on proofs its
-/// verifier never checked, and serve them to peers that refuse their format.
-///
-/// # Errors
-///
-/// The directory or its format file could not be created, read or written; the file does not
-/// hold a tag; or it holds another format's.
-pub fn bind_data_dir(data_dir: &Path, format: ProofFormat) -> Result<(), DataDirFormatError> {
-    std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join(PROOF_FORMAT_FILE_NAME);
-    let mut contents = String::new();
-    match std::fs::File::open(&path) {
-        Ok(file) => {
-            io::Read::read_to_string(
-                &mut io::Read::take(file, MAX_PROOF_FORMAT_FILE_BYTES),
-                &mut contents,
-            )?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Written aside and renamed into place, so a crash leaves no partial file.
-            let written = data_dir.join(format!("{PROOF_FORMAT_FILE_NAME}.new"));
-            std::fs::write(&written, format!("{}\n", format.tag()))?;
-            std::fs::rename(&written, &path)?;
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    }
-    // Only what this function writes: the tag in canonical decimal, then a newline.
-    let stored = contents
-        .strip_suffix('\n')
-        .and_then(|tag| {
-            tag.parse::<u8>()
-                .ok()
-                .filter(|parsed| parsed.to_string() == tag)
-        })
-        .ok_or_else(|| DataDirFormatError::Malformed(contents.clone()))?;
-    if stored != format.tag() {
-        return Err(DataDirFormatError::Mismatch {
-            stored,
-            configured: format.tag(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

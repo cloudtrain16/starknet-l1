@@ -1,10 +1,8 @@
-//! `spq-prover`: a prover of a StarknetPQ development network, or a node that syncs with its
-//! proofs. See `spq-prover --help`.
+//! `spq-prover`: a proving worker of a StarknetPQ development network. See `spq-prover --help`.
 
 use std::process::ExitCode;
 
 use prover_node::cli::{ProverCommand, USAGE, parse_args};
-use prover_node::prover_process::run;
 use prover_node::worker_process::run_worker;
 use tracing::Level;
 
@@ -13,31 +11,6 @@ fn main() -> ExitCode {
         Ok(ProverCommand::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
-        }
-        Ok(ProverCommand::Run(config)) => {
-            // Status lines take stdout; logs go to stderr so that neither waits on the other.
-            tracing_subscriber::fmt()
-                .with_max_level(if config.devnet.verbose {
-                    Level::DEBUG
-                } else {
-                    Level::INFO
-                })
-                .with_writer(std::io::stderr)
-                .init();
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("runtime failed to start: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match runtime.block_on(run(&config, &mut std::io::stdout())) {
-                Ok(_status) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("prover failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
         }
         Ok(ProverCommand::Work(config)) => {
             tracing_subscriber::fmt()

@@ -9,13 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use circuit_proofs::{AuthorizationProver, ProveError, SetupError};
-use ledger_core::Transaction;
+use ledger_core::{Digest, Transaction};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::proof_format::ProofFormat;
-use crate::range_prover::combine_in_order;
 use crate::worker_protocol::{
     JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
@@ -257,6 +256,27 @@ async fn serve(
         given.is_cancelled.store(true, Ordering::Release);
     }
     ended
+}
+
+/// Combines `first`, then each of `next` onto the result, in order: one fold each.
+///
+/// # Errors
+///
+/// The [`ProveError`] of the first fold that fails. Its side is the left for the proof
+/// combined so far, which for the first fold is `first`, and the right for the one of `next`.
+fn combine_in_order(
+    prover: &AuthorizationProver,
+    first: &ProofToCombine,
+    next: &[ProofToCombine],
+) -> Result<Vec<u8>, ProveError> {
+    let mut proof_bytes = first.proof_bytes.clone();
+    let mut output = Digest(first.output);
+    for proof in next {
+        let next_output = Digest(proof.output);
+        proof_bytes = prover.combine(&proof_bytes, &output, &proof.proof_bytes, &next_output)?;
+        output = prover.combined_output(&output, &next_output);
+    }
+    Ok(proof_bytes)
 }
 
 /// Does `job`'s work: proves a range's transactions, stopping between two of them if the job

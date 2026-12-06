@@ -3,13 +3,8 @@
 # miners that each dial every producer and seal their block candidates, a wallet that sends
 # signed payments to the first WALLET_PEERS of the producers (the others learn the transactions
 # from those), and after a minute a late joiner that only relays.
-# With PROVER=1 also a prover (`spq-prover prove`, design section 8.7), and the late joiner is
-# a node that syncs from the prover alone with its proofs (`spq-prover sync`), so that it takes
-# the proven ranges without verifying their signatures; it keeps its chain in memory, even with
-# DATA_DIR, so every run syncs it from genesis.
 # Each producer logs to devnet-logs/producer-<i>.log, each miner to devnet-logs/miner-<i>.log,
-# the wallet to devnet-logs/wallet.log and the prover to devnet-logs/prover.log (status lines
-# and logs together).
+# and the wallet to devnet-logs/wallet.log (status lines and logs together).
 #
 #   scripts/devnet.sh [N]
 #
@@ -25,18 +20,6 @@
 # where every process keeps its chain and state, in a subdirectory of its own, and continues
 # from them on the next run; unset = in memory, every run starts from genesis).
 #
-# Prover: PROVER (1: run one, default 0), STANDARD_PROOFS (1: the standard proof format, about
-# 13 GB of memory and every core; default 0, the insecure test format, about 3.5 GB, which
-# has no security), RANGE_TXS, RANGE_BLOCKS and PROOF_DEPTH (where a range closes, default 16, 30
-# and 2: ranges that close within minutes on this network), CHAIN_PROOF_DEPTH (blocks above a
-# range before the prover combines it onto its chain proof and drops the range's own proof,
-# default 6 where the binary's is 100, so that a short run shows it), and the late joiner comes after
-# LATE_JOINER_AFTER_SECS of 240 by default, when the first ranges are proven. Either format
-# proves about one signature in 2 seconds on 15 cores, so under the default 5 payments per
-# 10-second block the prover falls slowly behind, which is no fault. With DATA_DIR, the prover's
-# directory is bound to the format of its first run: a run with the other STANDARD_PROOFS
-# refuses to start there (its log says so), so delete "$DATA_DIR/prover" when changing it.
-#
 # Written for bash 3.2, the one macOS ships: no negative array indices, and arrays that may be
 # empty are expanded as ${array[@]+"${array[@]}"}, which `set -u` allows.
 set -euo pipefail
@@ -46,12 +29,7 @@ difficulty=${DIFFICULTY:-90000000}
 miner_count=${MINERS:-1}
 base_port=${BASE_PORT:-9000}
 run_secs=${RUN_SECS:-0}
-prover=${PROVER:-0}
-if [ "$prover" = 1 ]; then
-    late_joiner_after=${LATE_JOINER_AFTER_SECS:-240}
-else
-    late_joiner_after=${LATE_JOINER_AFTER_SECS:-60}
-fi
+late_joiner_after=${LATE_JOINER_AFTER_SECS:-60}
 block_interval_secs=${BLOCK_INTERVAL_SECS:-10}
 txs_per_block=${TXS_PER_BLOCK:-5}
 data_dir=${DATA_DIR:-}
@@ -65,15 +43,6 @@ network=1
 cd "$(dirname "$0")/.."
 cargo build --release -p starknet-pq-devnet
 node_bin=target/release/spq-devnet
-prover_args=()
-if [ "$prover" = 1 ]; then
-    # The prover workspace, on its own toolchain.
-    (cd prover && cargo build --release -p prover_node)
-    prover_bin=prover/target/release/spq-prover
-    if [ "${STANDARD_PROOFS:-0}" != 1 ]; then
-        prover_args+=(--insecure-test-proofs)
-    fi
-fi
 mkdir -p devnet-logs
 
 pids=()
@@ -153,33 +122,9 @@ if [ "$txs_per_block" -gt 0 ]; then
         "to the first $wallet_peer_count producer(s)"
 fi
 
-if [ "$prover" = 1 ]; then
-    prove_args=(prove --listen "127.0.0.1:$((base_port + 98))" --network "$network" \
-        --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
-        --run-secs "$run_secs" --peer "127.0.0.1:$base_port" ${prover_args[@]+"${prover_args[@]}"} \
-        --range-txs "${RANGE_TXS:-16}" --range-blocks "${RANGE_BLOCKS:-30}" \
-        --depth "${PROOF_DEPTH:-2}" --chain-proof-depth "${CHAIN_PROOF_DEPTH:-6}")
-    if [ -n "$data_dir" ]; then
-        prove_args+=(--data-dir "$data_dir/prover")
-    fi
-    "$prover_bin" "${prove_args[@]}" >devnet-logs/prover.log 2>&1 &
-    pids+=($!)
-    echo "prover: pid $! on 127.0.0.1:$((base_port + 98))"
-fi
-
 if [ "$late_joiner_after" -gt 0 ]; then
     sleep "$late_joiner_after"
-    if [ "$prover" = 1 ]; then
-        # From the prover alone: blocks fetched from a producer could come before its proofs.
-        "$prover_bin" sync --listen "127.0.0.1:$((base_port + count))" --network "$network" \
-            --difficulty "$difficulty" --block-interval-secs "$block_interval_secs" \
-            --run-secs "$run_secs" --peer "127.0.0.1:$((base_port + 98))" ${prover_args[@]+"${prover_args[@]}"} \
-            >"devnet-logs/producer-$count.log" 2>&1 &
-        pids+=($!)
-        echo "producer-$count: pid $! on 127.0.0.1:$((base_port + count)), syncing with proofs"
-    else
-        start_node "$count" 0 --peer "127.0.0.1:$base_port"
-    fi
+    start_node "$count" 0 --peer "127.0.0.1:$base_port"
 fi
 
 echo "logs in devnet-logs/; Ctrl-C stops every process"

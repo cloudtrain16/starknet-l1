@@ -38,7 +38,7 @@
           "title": "Chain height",
           "scorecard": {
             "timeSeriesQuery": {
-              "prometheusQuery": "max(spq_chain_height{pod!~\"prover-.*|syncer-.*\"})",
+              "prometheusQuery": "max(spq_chain_height)",
               "outputFullDuration": true
             }
           }
@@ -52,7 +52,7 @@
           "title": "Last block age",
           "scorecard": {
             "timeSeriesQuery": {
-              "prometheusQuery": "time() - max(spq_chain_tip_timestamp_seconds{pod!~\"prover-.*|syncer-.*\"})",
+              "prometheusQuery": "time() - max(spq_chain_tip_timestamp_seconds)",
               "unitOverride": "s",
               "outputFullDuration": true
             },
@@ -74,7 +74,7 @@
           "title": "Distinct tips",
           "scorecard": {
             "timeSeriesQuery": {
-              "prometheusQuery": "min_over_time(count(count_values(\"tip\", spq_chain_tip_hash_prefix{pod!~\"prover-.*|syncer-.*\"}))[2m:15s])",
+              "prometheusQuery": "min_over_time(count(count_values(\"tip\", spq_chain_tip_hash_prefix))[2m:15s])",
               "outputFullDuration": true
             },
             "thresholds": [
@@ -134,36 +134,10 @@
         "width": 6,
         "height": 6,
         "widget": {
-          "title": "Proving lag, blocks",
-          "scorecard": {
-            "timeSeriesQuery": {
-              "prometheusQuery": "max(spq_prover_lag_blocks)",
-              "outputFullDuration": true
-            },
-            "thresholds": [
-              {
-                "value": 29.5,
-                "color": "YELLOW",
-                "direction": "ABOVE"
-              },
-              {
-                "value": 59.5,
-                "color": "RED",
-                "direction": "ABOVE"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "xPos": 36,
-        "width": 6,
-        "height": 6,
-        "widget": {
           "title": "Faults, last hour",
           "scorecard": {
             "timeSeriesQuery": {
-              "prometheusQuery": "sum(increase(spq_signatures_invalid_total[1h])) + sum(increase(spq_blocks_invalid_total[1h])) + (sum(increase(spq_prover_failures_total[1h])) or vector(0)) + (sum(increase(spq_prover_chain_proof_failures_total[1h])) or vector(0))",
+              "prometheusQuery": "sum(increase(spq_signatures_invalid_total[1h])) + sum(increase(spq_blocks_invalid_total[1h]))",
               "outputFullDuration": true
             },
             "thresholds": [
@@ -177,7 +151,7 @@
         }
       },
       {
-        "xPos": 42,
+        "xPos": 36,
         "width": 6,
         "height": 6,
         "widget": {
@@ -207,7 +181,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_block_interval_seconds_sum{pod!~\"prover-.*|syncer-.*\"}[30m])) / sum(rate(spq_block_interval_seconds_count{pod!~\"prover-.*|syncer-.*\"}[30m]))",
+                  "prometheusQuery": "sum(rate(spq_block_interval_seconds_sum[30m])) / sum(rate(spq_block_interval_seconds_count[30m]))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -216,7 +190,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_block_interval_target_seconds{pod!~\"prover-.*|syncer-.*\"})",
+                  "prometheusQuery": "max(spq_block_interval_target_seconds)",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -252,7 +226,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "60 * max(rate(spq_chain_txs_connected_total{pod!~\"prover-.*|syncer-.*\"}[10m]) - rate(spq_chain_txs_disconnected_total{pod!~\"prover-.*|syncer-.*\"}[10m]))"
+                  "prometheusQuery": "60 * max(rate(spq_chain_txs_connected_total[10m]) - rate(spq_chain_txs_disconnected_total[10m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -274,24 +248,16 @@
         "width": 16,
         "height": 13,
         "widget": {
-          "title": "Chain height and proven height",
+          "title": "Chain height",
           "xyChart": {
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_chain_height{pod!~\"prover-.*|syncer-.*\"})"
+                  "prometheusQuery": "max(spq_chain_height)"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
                 "legendTemplate": "tip"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_proven_height)"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "end of the proofs"
               }
             ],
             "chartOptions": {
@@ -423,7 +389,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_block_interval_seconds_sum{pod!~\"prover-.*|syncer-.*\"}[30m])) / sum(rate(spq_block_interval_seconds_count{pod!~\"prover-.*|syncer-.*\"}[30m]))",
+                  "prometheusQuery": "sum(rate(spq_block_interval_seconds_sum[30m])) / sum(rate(spq_block_interval_seconds_count[30m]))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -432,7 +398,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_block_interval_seconds_bucket{pod!~\"prover-.*|syncer-.*\"}[30m])))",
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_block_interval_seconds_bucket[30m])))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -441,7 +407,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_block_interval_seconds_bucket{pod!~\"prover-.*|syncer-.*\"}[30m])))",
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_block_interval_seconds_bucket[30m])))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -450,7 +416,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_block_interval_target_seconds{pod!~\"prover-.*|syncer-.*\"})",
+                  "prometheusQuery": "max(spq_block_interval_target_seconds)",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -478,7 +444,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max((increase(spq_chain_txs_connected_total{pod!~\"prover-.*|syncer-.*\"}[10m]) - increase(spq_chain_txs_disconnected_total{pod!~\"prover-.*|syncer-.*\"}[10m])) / ((increase(spq_chain_blocks_connected_total{pod!~\"prover-.*|syncer-.*\"}[10m]) - increase(spq_chain_blocks_disconnected_total{pod!~\"prover-.*|syncer-.*\"}[10m])) > 0))"
+                  "prometheusQuery": "max((increase(spq_chain_txs_connected_total[10m]) - increase(spq_chain_txs_disconnected_total[10m])) / ((increase(spq_chain_blocks_connected_total[10m]) - increase(spq_chain_blocks_disconnected_total[10m])) > 0))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -486,7 +452,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_block_interval_target_seconds{pod!~\"prover-.*|syncer-.*\"}) / max(spq_wallet_payment_interval_seconds{pod!~\"prover-.*|syncer-.*\"})"
+                  "prometheusQuery": "max(spq_block_interval_target_seconds) / max(spq_wallet_payment_interval_seconds)"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -513,7 +479,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_difficulty_hashes{pod!~\"prover-.*|syncer-.*\"})"
+                  "prometheusQuery": "max(spq_difficulty_hashes)"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -539,7 +505,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "rate(spq_miner_hashes_total{pod!~\"prover-.*|syncer-.*\"}[2m]) and on (pod) spq_info{role=\"miner\",pod!~\"prover-.*|syncer-.*\"}"
+                  "prometheusQuery": "rate(spq_miner_hashes_total[2m]) and on (pod) spq_info{role=\"miner\"}"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -566,7 +532,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "100 * (delta(spq_chain_own_blocks{pod!~\"prover-.*|syncer-.*\"}[1h]) and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"}) / scalar(sum(delta(spq_chain_own_blocks{pod!~\"prover-.*|syncer-.*\"}[1h]) and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"}))"
+                  "prometheusQuery": "100 * (delta(spq_chain_own_blocks[1h]) and on (pod) spq_info{role=\"producer\"}) / scalar(sum(delta(spq_chain_own_blocks[1h]) and on (pod) spq_info{role=\"producer\"}))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -593,7 +559,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_miner_seals_stale_total{pod!~\"prover-.*|syncer-.*\"}[15m]))"
+                  "prometheusQuery": "sum(increase(spq_miner_seals_stale_total[15m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -601,7 +567,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(increase(spq_chain_blocks_dropped_total{pod!~\"prover-.*|syncer-.*\"}[15m]))"
+                  "prometheusQuery": "max(increase(spq_chain_blocks_dropped_total[15m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -638,7 +604,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket{pod!~\"prover-.*|syncer-.*\"}[15m])))",
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket[15m])))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -647,7 +613,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket{pod!~\"prover-.*|syncer-.*\"}[15m])))",
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_inclusion_seconds_bucket[15m])))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -675,7 +641,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_pool_txs{pod!~\"prover-.*|syncer-.*\"} and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"})"
+                  "prometheusQuery": "max(spq_pool_txs and on (pod) spq_info{role=\"producer\"})"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -683,7 +649,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "min(spq_pool_txs{pod!~\"prover-.*|syncer-.*\"} and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"})"
+                  "prometheusQuery": "min(spq_pool_txs and on (pod) spq_info{role=\"producer\"})"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -718,7 +684,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_txs_pooled_total{pod!~\"prover-.*|syncer-.*\"}[5m]))"
+                  "prometheusQuery": "sum(rate(spq_txs_pooled_total[5m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -726,7 +692,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_txs_waiting_total{pod!~\"prover-.*|syncer-.*\"}[5m]))"
+                  "prometheusQuery": "sum(rate(spq_txs_waiting_total[5m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -734,7 +700,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_txs_refused_total{pod!~\"prover-.*|syncer-.*\"}[5m]))"
+                  "prometheusQuery": "sum(rate(spq_txs_refused_total[5m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -761,7 +727,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_wallet_rebroadcasts_total{pod!~\"prover-.*|syncer-.*\"}[15m]))"
+                  "prometheusQuery": "sum(increase(spq_wallet_rebroadcasts_total[15m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -769,7 +735,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_wallet_txs_reverted_total{pod!~\"prover-.*|syncer-.*\"}[15m]))"
+                  "prometheusQuery": "sum(increase(spq_wallet_txs_reverted_total[15m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -788,293 +754,6 @@
       {
         "yPos": 79,
         "width": 48,
-        "height": 28,
-        "widget": {
-          "title": "Prover and proof sync",
-          "collapsibleGroup": {
-            "collapsed": true
-          }
-        }
-      },
-      {
-        "yPos": 79,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Blocks the proofs trail the tip, and connected workers",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_lag_blocks)"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "blocks behind"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_workers)"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y2",
-                "legendTemplate": "workers (right axis)"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            },
-            "y2Axis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 12,
-        "yPos": 79,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Time to prove a range",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_prover_proving_seconds_sum[1h])) / sum(rate(spq_prover_proving_seconds_count[1h]))",
-                  "unitOverride": "s"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "mean"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_prover_proving_seconds_bucket[1h])))",
-                  "unitOverride": "s"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "95th percentile"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 24,
-        "yPos": 79,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Ranges per hour: proven, abandoned, failed",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_prover_ranges_proven_total[1h]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "proven"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_prover_ranges_abandoned_total[1h]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "abandoned"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum(increase(spq_prover_failures_total[1h]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "failed"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 36,
-        "yPos": 79,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Signatures proven per minute, against payments sent",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum(rate(spq_prover_txs_proven_total[15m]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "proven"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum(rate(spq_wallet_txs_sent_total[15m]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "sent by the wallet"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "yPos": 93,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Size of the last proof",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_proof_bytes)",
-                  "unitOverride": "By"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "proof"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 12,
-        "yPos": 93,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Chain proof height, against the proven height",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_chain_proof_height)"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "chain proof reaches"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "max(spq_prover_proven_height)"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "end of the proofs"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 24,
-        "yPos": 93,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Blocks behind the nodes' tip: the prover's node and the syncer",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "scalar(max(spq_chain_height{pod!~\"prover-.*|syncer-.*\"})) - spq_chain_height{pod=~\"prover-.*|syncer-.*\"}"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "${labels.pod}"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 36,
-        "yPos": 93,
-        "width": 12,
-        "height": 14,
-        "widget": {
-          "title": "Syncer: transactions taken on a proof and signatures verified, per minute",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum(rate(spq_txs_authorized_by_proof_total{pod=~\"syncer-.*\"}[15m]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "taken on a proof"
-              },
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum(rate(spq_signatures_verified_total{pod=~\"syncer-.*\"}[15m]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "signatures verified"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "yPos": 107,
-        "width": 48,
         "height": 14,
         "widget": {
           "title": "Post-quantum cost",
@@ -1084,7 +763,7 @@
         }
       },
       {
-        "yPos": 107,
+        "yPos": 79,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1093,7 +772,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_wallet_signing_seconds_sum{pod!~\"prover-.*|syncer-.*\"}[15m])) / sum(rate(spq_wallet_signing_seconds_count{pod!~\"prover-.*|syncer-.*\"}[15m]))",
+                  "prometheusQuery": "sum(rate(spq_wallet_signing_seconds_sum[15m])) / sum(rate(spq_wallet_signing_seconds_count[15m]))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -1102,7 +781,7 @@
               },
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_signing_seconds_bucket{pod!~\"prover-.*|syncer-.*\"}[15m])))",
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(spq_wallet_signing_seconds_bucket[15m])))",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -1121,7 +800,7 @@
       },
       {
         "xPos": 16,
-        "yPos": 107,
+        "yPos": 79,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1130,7 +809,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "(rate(spq_message_handling_seconds_total{message=\"Txs\",pod!~\"prover-.*|syncer-.*\"}[10m]) / ignoring (message) rate(spq_signatures_verified_total{pod!~\"prover-.*|syncer-.*\"}[10m])) and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"}",
+                  "prometheusQuery": "(rate(spq_message_handling_seconds_total{message=\"Txs\"}[10m]) / ignoring (message) rate(spq_signatures_verified_total[10m])) and on (pod) spq_info{role=\"producer\"}",
                   "unitOverride": "s"
                 },
                 "plotType": "LINE",
@@ -1149,7 +828,7 @@
       },
       {
         "xPos": 32,
-        "yPos": 107,
+        "yPos": 79,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1158,7 +837,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum(rate(spq_message_bytes_total{message=\"Txs\",direction=\"received\",pod!~\"prover-.*|syncer-.*\"}[15m]) and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"}) / sum(rate(spq_signatures_verified_total{pod!~\"prover-.*|syncer-.*\"}[15m]) and on (pod) spq_info{role=\"producer\",pod!~\"prover-.*|syncer-.*\"})",
+                  "prometheusQuery": "sum(rate(spq_message_bytes_total{message=\"Txs\",direction=\"received\"}[15m]) and on (pod) spq_info{role=\"producer\"}) / sum(rate(spq_signatures_verified_total[15m]) and on (pod) spq_info{role=\"producer\"})",
                   "unitOverride": "By"
                 },
                 "plotType": "LINE",
@@ -1176,7 +855,7 @@
         }
       },
       {
-        "yPos": 121,
+        "yPos": 93,
         "width": 48,
         "height": 14,
         "widget": {
@@ -1187,7 +866,7 @@
         }
       },
       {
-        "yPos": 121,
+        "yPos": 93,
         "width": 24,
         "height": 14,
         "widget": {
@@ -1196,7 +875,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (message) (rate(spq_message_bytes_total{direction=\"sent\",pod!~\"prover-.*|syncer-.*\"}[5m]))",
+                  "prometheusQuery": "sum by (message) (rate(spq_message_bytes_total{direction=\"sent\"}[5m]))",
                   "unitOverride": "By/s"
                 },
                 "plotType": "STACKED_AREA",
@@ -1215,7 +894,7 @@
       },
       {
         "xPos": 24,
-        "yPos": 121,
+        "yPos": 93,
         "width": 24,
         "height": 14,
         "widget": {
@@ -1224,7 +903,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (message) (rate(spq_message_handling_seconds_total{pod!~\"prover-.*|syncer-.*\"}[5m]))"
+                  "prometheusQuery": "sum by (message) (rate(spq_message_handling_seconds_total[5m]))"
                 },
                 "plotType": "STACKED_AREA",
                 "targetAxis": "Y1",
@@ -1241,9 +920,9 @@
         }
       },
       {
-        "yPos": 135,
+        "yPos": 107,
         "width": 48,
-        "height": 28,
+        "height": 14,
         "widget": {
           "title": "Resources",
           "collapsibleGroup": {
@@ -1252,7 +931,7 @@
         }
       },
       {
-        "yPos": 135,
+        "yPos": 107,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1261,7 +940,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (pod_name) (rate(kubernetes_io:container_cpu_core_usage_time{namespace_name=\"starknet-pq\",pod_name!~\"prover-.*|syncer-.*\"}[5m]))"
+                  "prometheusQuery": "sum by (pod_name) (rate(kubernetes_io:container_cpu_core_usage_time{namespace_name=\"starknet-pq\"}[5m]))"
                 },
                 "plotType": "LINE",
                 "targetAxis": "Y1",
@@ -1279,7 +958,7 @@
       },
       {
         "xPos": 16,
-        "yPos": 135,
+        "yPos": 107,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1288,7 +967,7 @@
             "dataSets": [
               {
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (pod_name) (kubernetes_io:container_memory_used_bytes{namespace_name=\"starknet-pq\",pod_name!~\"prover-.*|syncer-.*\",memory_type=\"non-evictable\"})",
+                  "prometheusQuery": "sum by (pod_name) (kubernetes_io:container_memory_used_bytes{namespace_name=\"starknet-pq\",memory_type=\"non-evictable\"})",
                   "unitOverride": "By"
                 },
                 "plotType": "LINE",
@@ -1307,7 +986,7 @@
       },
       {
         "xPos": 32,
-        "yPos": 135,
+        "yPos": 107,
         "width": 16,
         "height": 14,
         "widget": {
@@ -1334,68 +1013,7 @@
         }
       },
       {
-        "yPos": 149,
-        "width": 24,
-        "height": 14,
-        "widget": {
-          "title": "CPU cores used, per prover pod",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (pod_name) (rate(kubernetes_io:container_cpu_core_usage_time{namespace_name=\"starknet-pq\",pod_name=~\"prover-.*|syncer-.*\"}[5m]))"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "${labels.pod_name}"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            }
-          }
-        }
-      },
-      {
-        "xPos": 24,
-        "yPos": 149,
-        "width": 24,
-        "height": 14,
-        "widget": {
-          "title": "Memory used, per prover pod (limits: prover 24 GiB, worker 22 GiB, syncer 4 GiB)",
-          "xyChart": {
-            "dataSets": [
-              {
-                "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (pod_name) (kubernetes_io:container_memory_used_bytes{namespace_name=\"starknet-pq\",pod_name=~\"prover-.*|syncer-.*\",memory_type=\"non-evictable\"})",
-                  "unitOverride": "By"
-                },
-                "plotType": "LINE",
-                "targetAxis": "Y1",
-                "legendTemplate": "${labels.pod_name}"
-              }
-            ],
-            "chartOptions": {
-              "mode": "COLOR"
-            },
-            "yAxis": {
-              "scale": "LINEAR"
-            },
-            "thresholds": [
-              {
-                "value": 23622320128,
-                "label": "worker limit",
-                "targetAxis": "Y1"
-              }
-            ]
-          }
-        }
-      },
-      {
-        "yPos": 163,
+        "yPos": 121,
         "width": 48,
         "height": 40,
         "widget": {
@@ -1406,12 +1024,12 @@
         }
       },
       {
-        "yPos": 163,
+        "yPos": 121,
         "width": 48,
         "height": 40,
         "widget": {
           "text": {
-            "content": "The first screen is the overview: eight numbers, three charts and a table of the processes. The groups under it start collapsed. Open one when the overview points at it. A healthy network has every process on the same tip, a block about every block interval, the wallet's payments included about as fast as it sends them, and proofs that follow the tip.\n\nThe nodes are producer-0, producer-1, producer-2, miner-0, wallet-0 and api-0. The prover's pods are prover-0, the prover-worker pods and syncer. Where a panel is about the nodes alone, its query leaves the prover's pods out by pod name: a syncer far behind the tip would read as a stuck node.\n\n**Overview, the numbers**\n- **Chain height**: the highest block number any node has.\n- **Last block age**: seconds since the newest tip's timestamp. Red from 5 minutes: with blocks a minute apart on average, a gap that long is rare.\n- **Distinct tips**: how many different tips the nodes are on, at its lowest in the last two minutes. The pods are scraped a few seconds apart, so they disagree for a moment around every block, and taking the lowest hides that. Red at 2: the nodes disagreed for two minutes on end, which is a fork or a stuck node.\n- **Processes reporting**: how many processes Prometheus scrapes. 6 for the nodes, one more for the prover and one more for a syncer. Red below 6.\n- **Payments waiting**: payments the wallet sent that no block includes yet. Yellow from 423, which is three blocks of 141 payments.\n- **Proving lag, blocks**: the tip's height minus the height the prover's proofs reach. Yellow from 30, red from 60. No data when no prover runs.\n- **Faults, last hour**: invalid signatures, invalid blocks, ranges the prover could not prove and chain-proof failures, all processes together. It is an estimate from counters, so one fault can read as 1.02. Red above zero.\n- **Restarts, last hour**: every pod of the namespace starknet-pq, the proving workers included. A prover killed at its memory limit shows here. Red above zero.\n\n**Overview, the charts and the table**\n- **Time between blocks, mean against target**: the mean gap between a block's timestamp and its parent's over 30 minutes, against the network's block interval. The difficulty adjustment holds the mean a little above the target.\n- **Payments per minute: sent and included**: what the wallet sends against what the chain gains, reorgs taken off. The two lines should track each other.\n- **Chain height and proven height**: the tip against the end of the prover's proofs. The gap between the lines is the number above.\n- **Processes**: one row per process that is scraped, with its chain height, connected peers, transactions in its pool, CPU cores in use, memory, database file size and time since it started. A proving worker is not a node and exposes no metrics, so it has no row. Its CPU and memory are in Resources. A producer sees the other two producers, the miner, the wallet, the API node and the prover. The syncer has the prover alone.\n\n**Chain and mining**\n- **Time between blocks**: mean, median and 95th percentile against the target. Block times are spread out, so the median sits at about 0.7 of the target and the 95th percentile at about 3 times it.\n- **Mean transactions per block**: the transactions the chain gained divided by the blocks it gained, over 10 minutes, against the payments the wallet paces per block interval. While blocks come slower than the block interval they carry more than the target, and fewer while they come faster.\n- **Difficulty**: expected hashes per block at the tip. It changes once every 60 blocks, by at most 4 times either way: up after fast blocks, down after slow ones.\n- **Hash rate per miner**: proof-of-work hashes per second of each miner pod, the only pods that hash. A drop means the miner is short of CPU.\n- **Share of the last hour's blocks per producer**: a miner draws the candidate it seals at random among the producers', so the shares should be about equal. A producer well below the others is not reached by the miner, or its candidates or blocks arrive late. Over an hour, several points either way is chance.\n- **Late seals and blocks undone by reorgs**: seals a miner found after their candidate was gone, and blocks taken off the chain because another branch won. Both stay near zero.\n\n**Transactions**\n- **Time from payment to inclusion**: from the wallet sending a payment to first seeing it in a block.\n- **Transactions waiting**: the largest and the smallest pool among the producers, which should be close, and the payments the wallet is waiting on. A producer whose pool stays apart is not getting relayed transactions.\n- **What happened to arriving transactions**: pooled, waiting (valid, but another transaction holds its sender and nonce in the pool) or refused.\n- **Wallet rebroadcasts and reverted payments**: payments announced again because they were not included in time, and confirmed payments a reorg undid.\n\n**Prover and proof sync**\n- **Blocks the proofs trail the tip, and connected workers**: the lag on the left axis and the proving workers connected to the prover on the right. Workers on spot machines go away, and the lag grows when they do.\n- **Time to prove a range**: mean and 95th percentile over an hour, not counting waits for blocks.\n- **Ranges per hour**: proven, abandoned (after a reorg or another prover's proof) and failed. A failure is a fault and the prover's log says why.\n- **Signatures proven per minute, against payments sent**: the prover keeps pace while the first line is at the second or above it.\n- **Size of the last proof**: bytes of the last proof of a range with transactions.\n- **Chain proof height, against the proven height**: how far the one proof for every range reaches. It stays at zero until the prover combines ranges onto it.\n- **Blocks behind the nodes' tip**: how far the prover's node and the syncer trail the nodes. The prover's node should stay near zero. A syncer climbs down to zero as it syncs.\n- **Syncer**: transactions it took on a proof against signatures it verified itself. While it catches up it takes proofs. On the tip it verifies the signatures past the prover's last proof.\n\n**Post-quantum cost**\n- **Time to sign a payment**: on the wallet.\n- **Time to verify a received transaction**: handling time of transaction messages per verified signature, on the producers. Mostly signature verification.\n- **Bytes received per transaction**: on the producers. Mostly the signature.\n\n**Peer-to-peer**\n- **Bytes sent, by message type**: what the nodes say to each other. Txs carries transactions, BlockAnnounce new blocks.\n- **Time spent handling messages, by type**: seconds of handling per second, all nodes together.\n\n**Resources** (CPU and memory from GKE's own metrics, database size from the processes)\n- **CPU cores used, per node pod**: the miner keeps one core busy sealing and the wallet one signing.\n- **Memory used, per node pod**: the limit is 2 GiB.\n- **Database file size**: each volume is 20 GiB. The syncer's chain is in the pod's own storage and a worker has none.\n- **CPU cores used, per prover pod**: proving takes every core a worker has, tens of them, which is why these pods have charts of their own.\n- **Memory used, per prover pod**: the limits are 24 GiB for the prover, 22 GiB for a worker and 4 GiB for the syncer. The line marks the worker's limit.",
+            "content": "The first screen is the overview: seven numbers, three charts and a table of the processes. The groups under it start collapsed. Open one when the overview points at it. A healthy network has every process on the same tip, a block about every block interval, and the wallet's payments included about as fast as it sends them.\n\nThe nodes are producer-0, producer-1, producer-2, miner-0, wallet-0 and api-0.\n\n**Overview, the numbers**\n- **Chain height**: the highest block number any node has.\n- **Last block age**: seconds since the newest tip's timestamp. Red from 5 minutes: with blocks a minute apart on average, a gap that long is rare.\n- **Distinct tips**: how many different tips the nodes are on, at its lowest in the last two minutes. The pods are scraped a few seconds apart, so they disagree for a moment around every block, and taking the lowest hides that. Red at 2: the nodes disagreed for two minutes on end, which is a fork or a stuck node.\n- **Processes reporting**: how many processes Prometheus scrapes. 6 for the nodes. Red below 6.\n- **Payments waiting**: payments the wallet sent that no block includes yet. Yellow from 423, which is three blocks of 141 payments.\n- **Faults, last hour**: invalid signatures and invalid blocks, all processes together. It is an estimate from counters, so one fault can read as 1.02. Red above zero.\n- **Restarts, last hour**: every pod of the namespace starknet-pq. Red above zero.\n\n**Overview, the charts and the table**\n- **Time between blocks, mean against target**: the mean gap between a block's timestamp and its parent's over 30 minutes, against the network's block interval. The difficulty adjustment holds the mean a little above the target.\n- **Payments per minute: sent and included**: what the wallet sends against what the chain gains, reorgs taken off. The two lines should track each other.\n- **Chain height**: the tip's height.\n- **Processes**: one row per process that is scraped, with its chain height, connected peers, transactions in its pool, CPU cores in use, memory, database file size and time since it started. A producer sees the other two producers, the miner, the wallet and the API node.\n\n**Chain and mining**\n- **Time between blocks**: mean, median and 95th percentile against the target. Block times are spread out, so the median sits at about 0.7 of the target and the 95th percentile at about 3 times it.\n- **Mean transactions per block**: the transactions the chain gained divided by the blocks it gained, over 10 minutes, against the payments the wallet paces per block interval. While blocks come slower than the block interval they carry more than the target, and fewer while they come faster.\n- **Difficulty**: expected hashes per block at the tip. It changes once every 60 blocks, by at most 4 times either way: up after fast blocks, down after slow ones.\n- **Hash rate per miner**: proof-of-work hashes per second of each miner pod, the only pods that hash. A drop means the miner is short of CPU.\n- **Share of the last hour's blocks per producer**: a miner draws the candidate it seals at random among the producers', so the shares should be about equal. A producer well below the others is not reached by the miner, or its candidates or blocks arrive late. Over an hour, several points either way is chance.\n- **Late seals and blocks undone by reorgs**: seals a miner found after their candidate was gone, and blocks taken off the chain because another branch won. Both stay near zero.\n\n**Transactions**\n- **Time from payment to inclusion**: from the wallet sending a payment to first seeing it in a block.\n- **Transactions waiting**: the largest and the smallest pool among the producers, which should be close, and the payments the wallet is waiting on. A producer whose pool stays apart is not getting relayed transactions.\n- **What happened to arriving transactions**: pooled, waiting (valid, but another transaction holds its sender and nonce in the pool) or refused.\n- **Wallet rebroadcasts and reverted payments**: payments announced again because they were not included in time, and confirmed payments a reorg undid.\n\n**Post-quantum cost**\n- **Time to sign a payment**: on the wallet.\n- **Time to verify a received transaction**: handling time of transaction messages per verified signature, on the producers. Mostly signature verification.\n- **Bytes received per transaction**: on the producers. Mostly the signature.\n\n**Peer-to-peer**\n- **Bytes sent, by message type**: what the nodes say to each other. Txs carries transactions, BlockAnnounce new blocks.\n- **Time spent handling messages, by type**: seconds of handling per second, all nodes together.\n\n**Resources** (CPU and memory from GKE's own metrics, database size from the processes)\n- **CPU cores used, per node pod**: the miner keeps one core busy sealing and the wallet one signing.\n- **Memory used, per node pod**: the limit is 2 GiB.\n- **Database file size**: each volume is 20 GiB.",
             "format": "MARKDOWN",
             "style": {}
           }

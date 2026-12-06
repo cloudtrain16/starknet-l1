@@ -305,9 +305,10 @@ fn every_kind_of_pod_is_deployed_and_scraped() {
         )));
         assert!(pods.contains(&format!("        app: {app}\n")));
     }
-    assert!(manifest("pod-monitoring.yaml").contains(
-        "        values: [spq-producer, spq-miner, spq-wallet, spq-api, spq-prover, spq-syncer]\n"
-    ));
+    assert!(
+        manifest("pod-monitoring.yaml")
+            .contains("        values: [spq-producer, spq-miner, spq-wallet, spq-api]\n")
+    );
 }
 
 #[test]
@@ -391,12 +392,6 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
             "SPLIT_ACCOUNTS",
             "WALLET_ACCOUNTS",
             "API_PORT",
-            "RANGE_TXS",
-            "RANGE_BLOCKS",
-            "PROOF_DEPTH",
-            "CHAIN_PROOF_DEPTH",
-            "PROVER_WORKERS_PORT",
-            "INSECURE_TEST_PROOFS",
         ]
     );
     let mut wallet_env = vec![("ROLE", "wallet")];

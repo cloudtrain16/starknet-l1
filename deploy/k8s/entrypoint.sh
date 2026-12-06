@@ -1,19 +1,13 @@
 #!/usr/bin/env bash
 # Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner, the
-# wallet or a node that serves the API (`spq-devnet`, in the devnet image), or the prover, one
-# of its proving workers or a node that syncs with its proofs (`spq-prover`, in the prover
-# image, prover/Dockerfile).
+# wallet or a node that serves the API (`spq-devnet`, in the devnet image).
 #
 # Producers are the pods of one StatefulSet, so producer <i> is reachable by the others at
 # <PRODUCER_PREFIX>-<i>.<PEER_DOMAIN>:<PORT>, whatever its address is after a restart. Producer
-# <i> dials the producers before it; a miner, the wallet, an API node and the prover dial all
-# of them. A syncing node dials the prover only, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PORT>, so
-# that every block it fetches comes after the prover's proofs (design section 8.4). A proving
-# worker has no node: it dials the prover's port for workers, <PROVER_PREFIX>-0.
-# <PROVER_DOMAIN>:<PROVER_WORKERS_PORT>, and takes nothing else but the proof format.
+# <i> dials the producers before it; a miner, the wallet and an API node dial all of them.
 #
 # Environment:
-#   ROLE              producer | miner | wallet | api | prover | prover-worker | sync
+#   ROLE              producer | miner | wallet | api
 #   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's number,
 #                     and a miner's seed is made from its ordinal. A miner without it is
 #                     miner-0
@@ -40,27 +34,10 @@
 #                     leave the others to people (default: all of them)
 #   API_PORT          (api) the port that serves the JSON-RPC API, POST /v0, and GET /health
 #                     (default 9545)
-#   RANGE_TXS, RANGE_BLOCKS, PROOF_DEPTH
-#                     (prover) where a range closes: N, K and D of design section 8.7 (default:
-#                     the binary's, 96, 360 and 6)
-#   CHAIN_PROOF_DEPTH (prover) the blocks above a range before it is combined onto the chain
-#                     proof and its own proof dropped (default: the binary's, 100)
-#   PROVER_WORKERS_PORT
-#                     (prover, prover-worker) the port of the prover that its proving workers
-#                     connect to; 0 or unset for a prover that proves in its own pod, which is
-#                     the default. With a port the prover proves nothing itself
-#   RANGES_IN_FLIGHT  (prover, with PROVER_WORKERS_PORT) closed ranges that wait for their
-#                     proofs at once (default: the binary's, 16): at least the number of workers
-#   INSECURE_TEST_PROOFS
-#                     (prover, prover-worker, sync) true: proofs of the insecure test format,
-#                     which a prover makes in 3.4 GB and which have no security (default false);
-#                     the prover, every proving worker and every syncing node must agree
-#   PROVER_PREFIX     (prover-worker, sync) the prover's StatefulSet name (default prover)
-#   PROVER_DOMAIN     (prover-worker, sync) the prover's headless Service (default provers)
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
 set -euo pipefail
 
-role=${ROLE:?ROLE must be producer, miner, wallet, api, prover, prover-worker or sync}
+role=${ROLE:?ROLE must be producer, miner, wallet or api}
 producers=${PRODUCERS:?PRODUCERS must be the number of producers}
 network=${NETWORK:?NETWORK must be the network id}
 scheme=${SCHEME:?SCHEME must be the signature scheme}
@@ -85,18 +62,6 @@ fi
 
 peer() {
     args+=(--peer "$prefix-$1.$domain:$port")
-}
-
-# The proof format, which the prover and every syncing node must agree on.
-proof_format() {
-    case "${INSECURE_TEST_PROOFS:-false}" in
-    true) args+=(--insecure-test-proofs) ;;
-    false) ;;
-    *)
-        echo "INSECURE_TEST_PROOFS must be true or false, got $INSECURE_TEST_PROOFS" >&2
-        exit 1
-        ;;
-    esac
 }
 
 binary=spq-devnet
@@ -161,51 +126,8 @@ api)
         peer "$i"
     done
     ;;
-prover)
-    binary=spq-prover
-    command=prove
-    proof_format
-    if [ -n "${RANGE_TXS:-}" ]; then
-        args+=(--range-txs "$RANGE_TXS")
-    fi
-    if [ -n "${RANGE_BLOCKS:-}" ]; then
-        args+=(--range-blocks "$RANGE_BLOCKS")
-    fi
-    if [ -n "${PROOF_DEPTH:-}" ]; then
-        args+=(--depth "$PROOF_DEPTH")
-    fi
-    if [ -n "${CHAIN_PROOF_DEPTH:-}" ]; then
-        args+=(--chain-proof-depth "$CHAIN_PROOF_DEPTH")
-    fi
-    if [ "${PROVER_WORKERS_PORT:-0}" != 0 ]; then
-        args+=(--workers-listen "0.0.0.0:$PROVER_WORKERS_PORT")
-        if [ -n "${RANGES_IN_FLIGHT:-}" ]; then
-            args+=(--ranges-in-flight "$RANGES_IN_FLIGHT")
-        fi
-    fi
-    for ((i = 0; i < producers; i++)); do
-        peer "$i"
-    done
-    ;;
-prover-worker)
-    binary=spq-prover
-    command=work
-    if [ "${PROVER_WORKERS_PORT:-0}" = 0 ]; then
-        echo "PROVER_WORKERS_PORT must be the prover's port for proving workers: without it the prover proves in its own pod" >&2
-        exit 1
-    fi
-    # A worker is not a node: none of the node's flags.
-    args=(--prover "${PROVER_PREFIX:-prover}-0.${PROVER_DOMAIN:-provers}:$PROVER_WORKERS_PORT")
-    proof_format
-    ;;
-sync)
-    binary=spq-prover
-    command=sync
-    proof_format
-    args+=(--peer "${PROVER_PREFIX:-prover}-0.${PROVER_DOMAIN:-provers}:$port")
-    ;;
 *)
-    echo "ROLE must be producer, miner, wallet, api, prover, prover-worker or sync, got $role" >&2
+    echo "ROLE must be producer, miner, wallet or api, got $role" >&2
     exit 1
     ;;
 esac

@@ -19,8 +19,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use crate::proving_worker::FinishedProof;
-use crate::range_prover::NotProven;
 use crate::worker_protocol::{
     JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
@@ -36,8 +34,18 @@ const JOB_DEADLINE_PER_TX: Duration = Duration::from_secs(30);
 
 /// The first number of the jobs that combine proofs. They are numbered apart from the ranges,
 /// far above them, so that abandoning ranges, which is by number, never abandons one: a
-/// combined proof the chain moved under is refused by the node, and costs one fold.
+/// combined proof nobody wants any more costs one fold.
 const FIRST_COMBINE_JOB: u64 = 1 << 63;
+
+/// A job's finished proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedProof {
+    /// The root proof's bytes.
+    pub proof_bytes: Vec<u8>,
+    /// Time the worker spent proving the job's leaves and folds, the native checks of its
+    /// signatures included.
+    pub proving_time: Duration,
+}
 
 /// What a job proves.
 enum JobWork {
@@ -53,7 +61,7 @@ struct Job {
     id: JobId,
     /// Shared, so that a job given to a second worker is not copied.
     work: Arc<JobWork>,
-    reply: oneshot::Sender<Result<FinishedProof, NotProven>>,
+    reply: oneshot::Sender<Result<FinishedProof, NotProvenReason>>,
 }
 
 /// What the tasks of the pool share.
@@ -79,7 +87,7 @@ impl Shared {
         &self,
         id: JobId,
         work: JobWork,
-    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
         let (reply, answer) = oneshot::channel();
         let goes_first = matches!(work, JobWork::Combine { .. });
         let job = Job {
@@ -201,7 +209,7 @@ impl WorkerPool {
         &self,
         job: JobId,
         transactions: Vec<Transaction>,
-    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
         self.shared.submit(job, JobWork::Range(transactions))
     }
 
@@ -236,7 +244,7 @@ impl PoolCombiner {
         &self,
         first: ProofToCombine,
         next: Vec<ProofToCombine>,
-    ) -> oneshot::Receiver<Result<FinishedProof, NotProven>> {
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
         let job = self.shared.next_combine_job.fetch_add(1, Ordering::Relaxed);
         self.shared
             .submit(JobId(job), JobWork::Combine { first, next })
@@ -375,7 +383,7 @@ async fn give_jobs(
                 NotProvenReason::Cancelled if !is_cancelled => return Some(job),
                 NotProvenReason::Cancelled => {}
                 reason => {
-                    let _ = job.reply.send(Err(NotProven::Worker(reason)));
+                    let _ = job.reply.send(Err(reason));
                 }
             },
             // The connection failed, or the worker answered another job or greeted again.

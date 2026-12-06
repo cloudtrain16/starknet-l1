@@ -5,8 +5,8 @@
 //! The worker speaks first, with [`WorkerMessage::Hello`]. The prover then gives it one range at
 //! a time with [`ProverMessage::Prove`], and the worker answers each with
 //! [`WorkerMessage::Proven`] or [`WorkerMessage::NotProven`], whatever happened to the range
-//! meanwhile. Nothing here is authenticated: the prover's node verifies every proof before it
-//! keeps it, so a worker can waste a prover's time and nothing else.
+//! meanwhile. Nothing here is authenticated: whoever takes a worker's proof verifies it before
+//! it relies on it, so a worker can waste a prover's time and nothing else.
 
 use core::fmt;
 

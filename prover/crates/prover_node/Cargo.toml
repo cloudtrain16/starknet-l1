@@ -1,6 +1,6 @@
 [package]
 name = "prover_node"
-description = "StarknetPQ prover node: a devnet node that proves the authorizations of ranges of its chain and serves the proofs, or syncs with them through the stwo verifier (design section 8)."
+description = "StarknetPQ prover: its proving workers, which prove the authorizations of ranges of the chain (design section 8)."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,11 +14,7 @@ path = "src/main.rs"
 circuit-common.workspace = true
 circuit_proofs.workspace = true
 ledger_core.workspace = true
-starknet-pq-devnet.workspace = true
-starknet-pq-metrics.workspace = true
-starknet-pq-net.workspace = true
 starknet-pq-p2p.workspace = true
-starknet-pq-producer.workspace = true
 stwo.workspace = true
 tokio.workspace = true
 tracing.workspace = true

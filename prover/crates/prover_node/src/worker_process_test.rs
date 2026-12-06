@@ -1,6 +1,7 @@
 //! A proving worker against a prover played by the test over localhost: it proves the range it
 //! is given, stops a range that is cancelled, proves a range given to it again after its
-//! connection ended, and leaves a prover that gives it two ranges at once; under the insecure
+//! connection ended, leaves a prover that gives it two ranges at once, and combines proofs in
+//! the order given, refusing one that is not of the output given for it; under the insecure
 //! test format, so it proves in seconds on a laptop. And one connection's serving against a
 //! proving thread played by the test: the end of the connection cancels the job it carried
 //! and takes no answer for it.
@@ -10,16 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use circuit_proofs::{AuthorizationVerifier, TxSender};
+use circuit_proofs::{AuthorizationVerifier, TxSender, VerifyError};
 use fakes::FakeTxGenerator;
-use ledger_core::{SignatureScheme, Transaction};
+use ledger_core::{Digest, SignatureScheme, Transaction};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::proof_format::ProofFormat;
 use crate::worker_process::{Job, JobWork, ServeEnded, WorkerConfig, run_worker, serve};
 use crate::worker_protocol::{
-    JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProverMessage, WorkerMessage, read_message,
-    write_message,
+    JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
+    read_message, write_message,
 };
 
 const FORMAT: ProofFormat = ProofFormat::InsecureTest;
@@ -159,6 +160,138 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
     match next_message(&mut prover).await {
         WorkerMessage::Proven { job, .. } => assert_eq!(job, JobId(5)),
         other => panic!("expected the proof of job 5, got {other:?}"),
+    }
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
+async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_its_output() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("a free port");
+    let config = WorkerConfig {
+        prover: listener.local_addr().expect("bound").to_string(),
+        format: FORMAT,
+        redial_interval: Duration::from_millis(50),
+    };
+    let worker = tokio::spawn(async move { run_worker(&config).await });
+    let verifier = tokio::task::spawn_blocking(|| AuthorizationVerifier::new(&FORMAT.config()))
+        .await
+        .expect("no panic")
+        .expect("the format's config builds");
+    let mut prover = accept(&listener).await;
+
+    // Three ranges of one transaction each, proven by the worker one after the other.
+    let ranges: Vec<Vec<Transaction>> = transactions(3)
+        .into_iter()
+        .map(|transaction| vec![transaction])
+        .collect();
+    let mut proofs = Vec::new();
+    for (index, range) in ranges.iter().enumerate() {
+        let job = JobId(index as u64);
+        write_message(
+            &mut prover,
+            &ProverMessage::Prove {
+                job,
+                transactions: range.clone(),
+            },
+        )
+        .await
+        .expect("written");
+        let pairs = [TxSender {
+            tx_hash: range[0].tx_hash(),
+            sender: range[0].body.sender,
+        }];
+        let output = verifier.list_output(&pairs).expect("one pair");
+        match next_message(&mut prover).await {
+            WorkerMessage::Proven {
+                job: answered,
+                proof_bytes,
+                ..
+            } => {
+                assert_eq!(answered, job);
+                proofs.push(ProofToCombine {
+                    proof_bytes,
+                    output: output.0,
+                });
+            }
+            other => panic!("expected the proof of range {index}, got {other:?}"),
+        }
+    }
+    let outputs: Vec<Digest> = proofs.iter().map(|proof| Digest(proof.output)).collect();
+
+    // The three combined in order, two folds in one job: one proof of the three ranges.
+    write_message(
+        &mut prover,
+        &ProverMessage::Combine {
+            job: JobId(10),
+            first: proofs[0].clone(),
+            next: proofs[1..].to_vec(),
+        },
+    )
+    .await
+    .expect("written");
+    let combined = match next_message(&mut prover).await {
+        WorkerMessage::Proven {
+            job, proof_bytes, ..
+        } => {
+            assert_eq!(job, JobId(10));
+            proof_bytes
+        }
+        other => panic!("expected the combined proof, got {other:?}"),
+    };
+    let chain_output = verifier.chain_output(&outputs).expect("three outputs");
+    assert_eq!(verifier.verify_output(&combined, &chain_output), Ok(()));
+    // It is the proof of the ranges in that order, and of no other.
+    let reversed: Vec<Digest> = outputs.iter().rev().copied().collect();
+    let reversed_output = verifier.chain_output(&reversed).expect("three outputs");
+    assert_eq!(
+        verifier.verify_output(&combined, &reversed_output),
+        Err(VerifyError::Rejected)
+    );
+
+    // A proof given with another proof's output is not a proof of it: the worker says so and
+    // goes on to the next job.
+    write_message(
+        &mut prover,
+        &ProverMessage::Combine {
+            job: JobId(11),
+            first: proofs[0].clone(),
+            next: vec![ProofToCombine {
+                proof_bytes: proofs[1].proof_bytes.clone(),
+                output: proofs[2].output,
+            }],
+        },
+    )
+    .await
+    .expect("written");
+    assert_eq!(
+        next_message(&mut prover).await,
+        WorkerMessage::NotProven {
+            job: JobId(11),
+            reason: NotProvenReason::CannotBeProven
+        }
+    );
+    write_message(
+        &mut prover,
+        &ProverMessage::Combine {
+            job: JobId(12),
+            first: proofs[0].clone(),
+            next: vec![proofs[1].clone()],
+        },
+    )
+    .await
+    .expect("written");
+    match next_message(&mut prover).await {
+        WorkerMessage::Proven {
+            job, proof_bytes, ..
+        } => {
+            assert_eq!(job, JobId(12));
+            let two = verifier.chain_output(&outputs[..2]).expect("two outputs");
+            assert_eq!(verifier.verify_output(&proof_bytes, &two), Ok(()));
+        }
+        other => panic!("expected the proof of the first two, got {other:?}"),
     }
     worker.abort();
 }

@@ -592,9 +592,6 @@ fn the_dashboard_queries_only_metrics_a_process_exposes() {
         .collect();
     queried.sort_unstable();
     queried.dedup();
-    // The prover exposes the `spq_prover_` metrics, and its workspace checks those names:
-    // `test_the_dashboard_queries_only_metrics_the_prover_exposes` in `prover_node`.
-    queried.retain(|name| !name.starts_with("spq_prover_"));
     // The dashboard is about this network: it reads a good part of what is exposed.
     assert!(queried.len() >= 30, "{queried:?}");
     for name in queried {

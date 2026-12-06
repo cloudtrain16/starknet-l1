@@ -8,9 +8,7 @@ use fakes::FakeTxGenerator;
 use ledger_core::{SignatureScheme, Transaction};
 use tokio::net::TcpStream;
 
-use crate::proving_worker::FinishedProof;
-use crate::range_prover::NotProven;
-use crate::worker_pool::WorkerPool;
+use crate::worker_pool::{FinishedProof, WorkerPool};
 use crate::worker_protocol::{
     JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
@@ -119,10 +117,7 @@ async fn test_a_range_goes_to_a_worker_and_its_proof_comes_back() {
     write_message(&mut worker, &not_proven)
         .await
         .expect("written");
-    assert_eq!(
-        answer.await,
-        Ok(Err(NotProven::Worker(NotProvenReason::CannotBeProven)))
-    );
+    assert_eq!(answer.await, Ok(Err(NotProvenReason::CannotBeProven)));
 }
 
 #[tokio::test]
