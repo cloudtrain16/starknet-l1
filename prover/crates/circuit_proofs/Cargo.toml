@@ -16,6 +16,7 @@ circuit-verifier.workspace = true
 circuits.workspace = true
 circuits-stark-verifier.workspace = true
 ledger_core.workspace = true
+starknet-pq-p2p.workspace = true
 stwo.workspace = true
 stwo-constraint-framework.workspace = true
 

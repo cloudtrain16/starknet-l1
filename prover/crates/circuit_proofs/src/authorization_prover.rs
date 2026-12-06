@@ -1,11 +1,11 @@
-//! Proving that a list of transactions is authorized: a leaf proof per `leaf_signatures`
-//! transactions, folded two by two into one root proof (see the `authorization_tree` module),
-//! all at once or as the transactions arrive.
+//! Proving a list of signatures: a leaf proof per `leaf_signatures` of them, folded two by two
+//! into one root proof (see the `authorization_tree` module), all at once or as the signatures
+//! arrive.
 
 use core::fmt;
 
 use circuit_prover::prover::{BaseColumnPool, SimdBackend};
-use ledger_core::{AuthorizationError, Digest, SignatureScheme, Transaction};
+use ledger_core::{AuthorizationError, Digest, SignatureScheme};
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
 use crate::authorization_tree::{TreeBuilder, combined_output};
@@ -15,20 +15,22 @@ use crate::stwo_backend::{
     serialize_proof, verify_serialized,
 };
 use crate::tree_circuits::{SetupError, TreeCircuits, TreeKeys};
+use crate::tx_signature::TxSignature;
 
 /// Why no authorization proof was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProveError {
     /// The list is empty: there is nothing to prove.
     Empty,
-    /// The transaction at `tx_index` is signed with a scheme the circuit does not verify.
+    /// The signature at `signature_index` is of a scheme the circuit does not verify.
     UnsupportedScheme {
-        tx_index: usize,
+        signature_index: usize,
         scheme: SignatureScheme,
     },
-    /// The transaction at `tx_index` is not authorized by its sender, so the statement is false.
-    Unauthorized {
-        tx_index: usize,
+    /// The signature at `signature_index` does not verify on its transaction ID under its key,
+    /// so the statement is false.
+    InvalidSignature {
+        signature_index: usize,
         error: AuthorizationError,
     },
     /// A circuit did not hold, or the proving backend failed, on a true statement: a fault of
@@ -60,15 +62,21 @@ impl CombinedSide {
 impl fmt::Display for ProveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => write!(formatter, "no transactions to prove"),
-            Self::UnsupportedScheme { tx_index, scheme } => write!(
+            Self::Empty => write!(formatter, "no signatures to prove"),
+            Self::UnsupportedScheme {
+                signature_index,
+                scheme,
+            } => write!(
                 formatter,
-                "transaction {tx_index} is signed with {}, which the circuit does not verify",
+                "signature {signature_index} is of {}, which the circuit does not verify",
                 scheme.name()
             ),
-            Self::Unauthorized { tx_index, error } => write!(
+            Self::InvalidSignature {
+                signature_index,
+                error,
+            } => write!(
                 formatter,
-                "transaction {tx_index} is not authorized: {error}"
+                "signature {signature_index} does not verify: {error}"
             ),
             Self::ProvingFailed => write!(formatter, "the proving backend failed"),
             Self::MalformedProof { side } => {
@@ -109,42 +117,42 @@ impl AuthorizationProver {
         })
     }
 
-    /// Proves that every one of `transactions` is authorized by its sender under the default
-    /// definition, and returns the root proof's bytes. Its public output is the root output of
-    /// the tree over the transactions' `(tx_hash, sender)` pairs in this order; an
+    /// Proves of every one of `signatures` that its key signed its transaction, and returns
+    /// the root proof's bytes. Its public output is the root output of the tree over the
+    /// signatures' entries ([`TxSignature::entry`]) in this order; an
     /// [`crate::AuthorizationVerifier`] of the same config recomputes it.
     ///
-    /// Each authorization is first verified natively, so a false statement is reported with the
-    /// transaction it concerns rather than as a failed proof. Then the leaves are proven one by
+    /// Each signature is first verified natively, so a false statement is reported with the
+    /// signature it concerns rather than as a failed proof. Then the leaves are proven one by
     /// one, each folded in as soon as its partner exists: `⌈n / leaf_signatures⌉` leaf proofs
     /// and one fewer folds (one fold for a single leaf), each at the config's trace size. Beyond
-    /// `transactions`, the prover holds one leaf's witnesses, the circuit being proven, and at
+    /// `signatures`, the prover holds one leaf's witnesses, the circuit being proven, and at
     /// most ⌊log2(leaves)⌋ + 1 finished proofs.
     ///
     /// # Errors
     ///
-    /// [`ProveError::Empty`] for no transactions; [`ProveError::UnsupportedScheme`] for the first
-    /// transaction not signed with SLH-BLAKE2s-128s; [`ProveError::Unauthorized`] for the first
-    /// one its authorization does not authorize; [`ProveError::ProvingFailed`] if a circuit does
-    /// not hold or the backend fails.
-    pub fn prove(&self, transactions: &[Transaction]) -> Result<Vec<u8>, ProveError> {
-        check_authorizations(transactions)?;
+    /// [`ProveError::Empty`] for no signatures; [`ProveError::UnsupportedScheme`] for the first
+    /// one that is not SLH-BLAKE2s-128s; [`ProveError::InvalidSignature`] for the first one
+    /// that does not verify; [`ProveError::ProvingFailed`] if a circuit does not hold or the
+    /// backend fails.
+    pub fn prove(&self, signatures: &[TxSignature]) -> Result<Vec<u8>, ProveError> {
+        check_signatures(signatures)?;
         let mut proof = self.start();
-        for transaction in transactions {
-            proof.push_checked(transaction)?;
+        for signature in signatures {
+            proof.push_checked(signature)?;
         }
         proof.finish()
     }
 
-    /// A proof to which transactions are pushed as they arrive. Each leaf is proven, and folded
-    /// in, as soon as its transactions are pushed, so [`ProofInProgress::finish`] has only the
+    /// A proof to which signatures are pushed as they arrive. Each leaf is proven, and folded
+    /// in, as soon as its signatures are pushed, so [`ProofInProgress::finish`] has only the
     /// last leaf and the folds of the trailing subtrees left to prove.
     pub fn start(&self) -> ProofInProgress<'_> {
         ProofInProgress {
             prover: self,
             leaf_witnesses: Vec::with_capacity(self.circuits.config.leaf_signatures),
             tree: TreeBuilder::new(),
-            num_transactions: 0,
+            num_signatures: 0,
             failed: false,
         }
     }
@@ -154,7 +162,7 @@ impl AuthorizationProver {
     /// ([`Self::prove`]) or itself a combined proof, so a chain of lists is proven by one
     /// proof, extended one list at a time. The result's output is
     /// [`crate::AuthorizationVerifier::combined_output`] of the two, and it attests what both
-    /// attest: every transaction of every list under them is authorized by its sender.
+    /// attest: every entry of every list under them.
     ///
     /// Each proof is verified first, so one that is not what it is said to be is reported,
     /// with its side, and not as a failed proof. Then one fold is proven, at the config's
@@ -217,7 +225,7 @@ impl AuthorizationProver {
     }
 
     fn prove_leaf(&self, witnesses: &[AuthorizationWitness]) -> Result<ProvenNode, ProveError> {
-        // Every authorization verified natively, so the circuit holds; one that does not is a
+        // Every signature verified natively, so the circuit holds; one that does not is a
         // fault of this crate.
         let context = leaf_with_witness(witnesses);
         if !context.is_circuit_valid() {
@@ -253,50 +261,48 @@ impl AuthorizationProver {
     }
 }
 
-/// The proof of a list of transactions pushed one by one: [`AuthorizationProver::prove`] of the
-/// same transactions in the same order gives the same proof.
+/// The proof of a list of signatures pushed one by one: [`AuthorizationProver::prove`] of the
+/// same signatures in the same order gives the same proof.
 ///
 /// It holds the witnesses of the leaf being filled and at most ⌊log2(leaves)⌋ + 1 finished
-/// proofs, not the transactions.
+/// proofs, not the signatures.
 pub struct ProofInProgress<'prover> {
     prover: &'prover AuthorizationProver,
     /// The witnesses of the leaf not proven yet, fewer than `leaf_signatures`.
     leaf_witnesses: Vec<AuthorizationWitness>,
     tree: TreeBuilder<ProvenNode>,
-    num_transactions: usize,
+    num_signatures: usize,
     /// A leaf or a fold failed, so the tree lost a node: every later call fails.
     failed: bool,
 }
 
 impl ProofInProgress<'_> {
-    /// Adds `transaction` after those pushed before. Its authorization is verified natively
-    /// first; when it completes a leaf, the leaf and the folds it completes are proven before
-    /// this returns.
+    /// Adds `signature` after those pushed before. It is verified natively first; when it
+    /// completes a leaf, the leaf and the folds it completes are proven before this returns.
     ///
     /// # Errors
     ///
-    /// [`ProveError::UnsupportedScheme`] or [`ProveError::Unauthorized`], with `tx_index` the
-    /// transaction's position in the list, if the circuit cannot prove its authorization: it
-    /// is not added, and the proof can go on without it, as the proof of a list without it. A
-    /// caller that must prove a given list, such as the transactions of a range of blocks,
-    /// cannot use it then: the prover node's worker ends the range instead.
-    /// [`ProveError::ProvingFailed`] if a circuit does not hold or the backend fails, now or on
-    /// an earlier call: the proof is lost.
-    pub fn push(&mut self, transaction: &Transaction) -> Result<(), ProveError> {
+    /// [`ProveError::UnsupportedScheme`] or [`ProveError::InvalidSignature`], with
+    /// `signature_index` the signature's position in the list, if the circuit cannot prove it:
+    /// it is not added, and the proof can go on without it, as the proof of a list without it.
+    /// A caller that must prove a given list, such as the signatures of a range of blocks,
+    /// cannot use it then. [`ProveError::ProvingFailed`] if a circuit does not hold or the
+    /// backend fails, now or on an earlier call: the proof is lost.
+    pub fn push(&mut self, signature: &TxSignature) -> Result<(), ProveError> {
         if self.failed {
             return Err(ProveError::ProvingFailed);
         }
-        check_authorization(self.num_transactions, transaction)?;
-        self.push_checked(transaction)
+        check_signature(self.num_signatures, signature)?;
+        self.push_checked(signature)
     }
 
-    /// Transactions pushed so far.
-    pub const fn num_transactions(&self) -> usize {
-        self.num_transactions
+    /// Signatures pushed so far.
+    pub const fn num_signatures(&self) -> usize {
+        self.num_signatures
     }
 
-    /// The root proof's bytes over every transaction pushed. The last leaf, if not full, is
-    /// filled by repeating the last transaction, as [`AuthorizationProver::prove`] does.
+    /// The root proof's bytes over every signature pushed. The last leaf, if not full, is
+    /// filled by repeating the last signature, as [`AuthorizationProver::prove`] does.
     ///
     /// # Errors
     ///
@@ -306,7 +312,7 @@ impl ProofInProgress<'_> {
         if self.failed {
             return Err(ProveError::ProvingFailed);
         }
-        if self.num_transactions == 0 {
+        if self.num_signatures == 0 {
             return Err(ProveError::Empty);
         }
         if let Some(last) = self.leaf_witnesses.last().cloned() {
@@ -321,11 +327,11 @@ impl ProofInProgress<'_> {
         Ok(serialize_proof(&root.proof))
     }
 
-    /// [`Self::push`] of a transaction whose authorization was verified natively.
-    fn push_checked(&mut self, transaction: &Transaction) -> Result<(), ProveError> {
+    /// [`Self::push`] of a signature that was verified natively.
+    fn push_checked(&mut self, signature: &TxSignature) -> Result<(), ProveError> {
         self.leaf_witnesses
-            .push(AuthorizationWitness::of(transaction));
-        self.num_transactions += 1;
+            .push(AuthorizationWitness::of(signature));
+        self.num_signatures += 1;
         if self.leaf_witnesses.len() == self.prover.circuits.config.leaf_signatures {
             self.prove_full_leaf()?;
         }
@@ -345,39 +351,47 @@ impl ProofInProgress<'_> {
     }
 }
 
-/// Checks natively what the leaf circuit proves of `transactions`, so a list the prover cannot
+/// Checks natively what the leaf circuit proves of `signatures`, so a list the prover cannot
 /// prove is refused before any circuit is built.
 ///
 /// # Errors
 ///
-/// [`ProveError::Empty`] for no transactions; [`ProveError::UnsupportedScheme`] for the first
-/// transaction not signed with SLH-BLAKE2s-128s; [`ProveError::Unauthorized`] for the first one
-/// its authorization does not authorize.
-fn check_authorizations(transactions: &[Transaction]) -> Result<(), ProveError> {
-    if transactions.is_empty() {
+/// [`ProveError::Empty`] for no signatures; [`ProveError::UnsupportedScheme`] for the first one
+/// that is not SLH-BLAKE2s-128s; [`ProveError::InvalidSignature`] for the first one that does
+/// not verify.
+fn check_signatures(signatures: &[TxSignature]) -> Result<(), ProveError> {
+    if signatures.is_empty() {
         return Err(ProveError::Empty);
     }
-    for (tx_index, transaction) in transactions.iter().enumerate() {
-        check_authorization(tx_index, transaction)?;
+    for (signature_index, signature) in signatures.iter().enumerate() {
+        check_signature(signature_index, signature)?;
     }
     Ok(())
 }
 
-/// Checks natively what the leaf circuit proves of `transaction`, at `tx_index` in its list.
+/// Checks natively what the leaf circuit proves of `signature`, at `signature_index` in its
+/// list: that its key signed its transaction ID. The key's hash is the entry's by
+/// construction ([`TxSignature::entry`]).
 ///
 /// # Errors
 ///
-/// [`ProveError::UnsupportedScheme`] if it is not signed with SLH-BLAKE2s-128s;
-/// [`ProveError::Unauthorized`] if its authorization does not authorize it.
-fn check_authorization(tx_index: usize, transaction: &Transaction) -> Result<(), ProveError> {
-    let scheme = transaction.authorization.scheme();
+/// [`ProveError::UnsupportedScheme`] if it is not SLH-BLAKE2s-128s;
+/// [`ProveError::InvalidSignature`] if it does not verify.
+fn check_signature(signature_index: usize, signature: &TxSignature) -> Result<(), ProveError> {
+    let scheme = signature.authorization.scheme();
     if scheme != SignatureScheme::SlhBlake2s128s {
-        return Err(ProveError::UnsupportedScheme { tx_index, scheme });
+        return Err(ProveError::UnsupportedScheme {
+            signature_index,
+            scheme,
+        });
     }
-    transaction
+    signature
         .authorization
-        .verify_tx(&transaction.body.sender, &transaction.body.tx_hash())
-        .map_err(|error| ProveError::Unauthorized { tx_index, error })
+        .verify_tx_signature(&signature.tx_id)
+        .map_err(|error| ProveError::InvalidSignature {
+            signature_index,
+            error,
+        })
 }
 
 #[cfg(test)]

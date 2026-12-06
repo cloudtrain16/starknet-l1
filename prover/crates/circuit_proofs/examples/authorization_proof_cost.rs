@@ -13,10 +13,11 @@
 use std::time::Instant;
 
 use circuit_proofs::{
-    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, TxSender,
+    AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, TxSignature,
 };
 use fakes::FakeTxGenerator;
 use ledger_core::SignatureScheme;
+use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 
 /// Seed of the fake transactions both phases generate.
 const SEED: u64 = 0xa17;
@@ -41,14 +42,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn prove(num_signatures: usize, proof_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = AuthorizationProofConfig::STANDARD;
     let mut generator = FakeTxGenerator::with_scheme(SEED, SignatureScheme::SlhBlake2s128s);
-    let transactions = (0..num_signatures)
-        .map(|_| generator.transaction().map(|fake| fake.transaction))
+    let signatures = (0..num_signatures)
+        .map(|_| {
+            generator
+                .transaction()
+                .map(|fake| TxSignature::of_transaction(&fake.transaction))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let start = Instant::now();
     let prover = AuthorizationProver::new(&config)?;
     let setup_time = start.elapsed();
     let start = Instant::now();
-    let proof = prover.prove(&transactions)?;
+    let proof = prover.prove(&signatures)?;
     let prove_time = start.elapsed();
     std::fs::write(proof_path, &proof)?;
     let num_leaves = num_signatures.div_ceil(config.leaf_signatures);
@@ -67,12 +72,12 @@ fn prove(num_signatures: usize, proof_path: &str) -> Result<(), Box<dyn std::err
 fn verify(num_signatures: usize, proof_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut generator = FakeTxGenerator::with_scheme(SEED, SignatureScheme::SlhBlake2s128s);
     // The same stream as `prove`: signing draws nothing from it.
-    let tx_senders: Vec<TxSender> = (0..num_signatures)
+    let entries: Vec<AuthorizationEntry> = (0..num_signatures)
         .map(|_| {
-            let sender = generator.account().address();
-            TxSender {
-                tx_hash: generator.body(sender).tx_hash(),
-                sender,
+            let account = generator.account();
+            AuthorizationEntry {
+                tx_id: generator.body(account.address()).tx_hash(),
+                key_hash: account.signing_key().public_key().key_hash(),
             }
         })
         .collect();
@@ -81,7 +86,7 @@ fn verify(num_signatures: usize, proof_path: &str) -> Result<(), Box<dyn std::er
     let verifier = AuthorizationVerifier::new(&AuthorizationProofConfig::STANDARD)?;
     let setup_time = start.elapsed();
     let start = Instant::now();
-    verifier.verify(&proof, &tx_senders)?;
+    verifier.verify(&proof, &entries)?;
     let verify_time = start.elapsed();
     println!(
         "signatures={num_signatures} verifier_setup_ms={} verify_ms={}",

@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use circuit_proofs::{AuthorizationVerifier, TxSender, VerifyError};
+use circuit_proofs::{AuthorizationVerifier, TxSignature, VerifyError};
 use fakes::FakeTxGenerator;
-use ledger_core::{Digest, SignatureScheme, Transaction};
+use ledger_core::{Digest, SignatureScheme};
+use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::proof_format::ProofFormat;
@@ -26,10 +27,12 @@ use crate::worker_protocol::{
 const FORMAT: ProofFormat = ProofFormat::InsecureTest;
 const WAIT: Duration = Duration::from_secs(300);
 
-fn transactions(count: usize) -> Vec<Transaction> {
+fn signatures(count: usize) -> Vec<TxSignature> {
     let mut generator = FakeTxGenerator::with_scheme(31, SignatureScheme::SlhBlake2s128s);
     (0..count)
-        .map(|_| generator.transaction().expect("a fake signs").transaction)
+        .map(|_| {
+            TxSignature::of_transaction(&generator.transaction().expect("a fake signs").transaction)
+        })
         .collect()
 }
 
@@ -71,17 +74,11 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
         .await
         .expect("no panic")
         .expect("the format's config builds");
-    let range = transactions(2);
-    let pairs: Vec<TxSender> = range
-        .iter()
-        .map(|transaction| TxSender {
-            tx_hash: transaction.tx_hash(),
-            sender: transaction.body.sender,
-        })
-        .collect();
+    let range = signatures(2);
+    let entries: Vec<AuthorizationEntry> = range.iter().map(TxSignature::entry).collect();
     let prove = |job| ProverMessage::Prove {
         job,
-        transactions: range.clone(),
+        signatures: range.clone(),
     };
 
     // Job 0 on the first connection, which ends before the worker answers.
@@ -102,7 +99,7 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
             job, proof_bytes, ..
         } => {
             assert_eq!(job, JobId(0));
-            assert_eq!(verifier.verify(&proof_bytes, &pairs), Ok(()));
+            assert_eq!(verifier.verify(&proof_bytes, &entries), Ok(()));
         }
         other => panic!("expected the proof of job 0, got {other:?}"),
     }
@@ -133,7 +130,7 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
             job, proof_bytes, ..
         } => {
             assert_eq!(job, JobId(2));
-            assert_eq!(verifier.verify(&proof_bytes, &pairs), Ok(()));
+            assert_eq!(verifier.verify(&proof_bytes, &entries), Ok(()));
         }
         other => panic!("expected the proof of job 2, got {other:?}"),
     }
@@ -182,10 +179,10 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
         .expect("the format's config builds");
     let mut prover = accept(&listener).await;
 
-    // Three ranges of one transaction each, proven by the worker one after the other.
-    let ranges: Vec<Vec<Transaction>> = transactions(3)
+    // Three ranges of one signature each, proven by the worker one after the other.
+    let ranges: Vec<Vec<TxSignature>> = signatures(3)
         .into_iter()
-        .map(|transaction| vec![transaction])
+        .map(|signature| vec![signature])
         .collect();
     let mut proofs = Vec::new();
     for (index, range) in ranges.iter().enumerate() {
@@ -194,16 +191,14 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
             &mut prover,
             &ProverMessage::Prove {
                 job,
-                transactions: range.clone(),
+                signatures: range.clone(),
             },
         )
         .await
         .expect("written");
-        let pairs = [TxSender {
-            tx_hash: range[0].tx_hash(),
-            sender: range[0].body.sender,
-        }];
-        let output = verifier.list_output(&pairs).expect("one pair");
+        let output = verifier
+            .list_output(&[range[0].entry()])
+            .expect("one entry");
         match next_message(&mut prover).await {
             WorkerMessage::Proven {
                 job: answered,
@@ -322,19 +317,21 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
         serve(stream, FORMAT, &jobs).await
     });
     let mut prover = accept(&listener).await;
-    // Any transactions do: nothing proves them here.
+    // Any signatures do: nothing proves them here.
     let mut generator = FakeTxGenerator::with_scheme(32, SignatureScheme::MlDsa44);
-    let range = vec![generator.transaction().expect("a fake signs").transaction];
+    let range = vec![TxSignature::of_transaction(
+        &generator.transaction().expect("a fake signs").transaction,
+    )];
     let prove = ProverMessage::Prove {
         job: JobId(7),
-        transactions: range.clone(),
+        signatures: range.clone(),
     };
     write_message(&mut prover, &prove).await.expect("written");
     let job = handed_job(&queued).await;
-    let JobWork::Range(transactions) = &job.work else {
+    let JobWork::Range(signatures) = &job.work else {
         panic!("a range was given");
     };
-    assert_eq!((job.id, transactions), (JobId(7), &range));
+    assert_eq!((job.id, signatures), (JobId(7), &range));
     assert!(!job.is_cancelled.load(Ordering::Acquire));
 
     // The proving thread, which answers that a job is cancelled as soon as it sees so: at
@@ -350,7 +347,7 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
     });
 
     // The prover goes away while the job is being proven: the job is cancelled, so the
-    // proving thread stops at its next transaction and does not prove for nobody.
+    // proving thread stops at its next signature and does not prove for nobody.
     drop(prover);
     let ended = tokio::time::timeout(WAIT, serving)
         .await

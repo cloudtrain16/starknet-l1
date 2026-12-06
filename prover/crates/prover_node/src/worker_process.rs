@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use circuit_proofs::{AuthorizationProver, ProveError, SetupError};
-use ledger_core::{Digest, Transaction};
+use circuit_proofs::{AuthorizationProver, ProveError, SetupError, TxSignature};
+use ledger_core::Digest;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -55,8 +55,8 @@ impl std::error::Error for WorkerError {}
 
 /// What a job proves.
 enum JobWork {
-    /// The authorizations of a range's transactions.
-    Range(Vec<Transaction>),
+    /// The signatures of a range's transactions.
+    Range(Vec<TxSignature>),
     /// One proof out of two (design §8.4).
     Combine {
         first: ProofToCombine,
@@ -190,9 +190,7 @@ async fn serve(
         match read_message::<_, ProverMessage>(&mut reader, MAX_PROVER_MESSAGE_BYTES).await {
             Ok(message @ (ProverMessage::Prove { .. } | ProverMessage::Combine { .. })) => {
                 let (job, work) = match message {
-                    ProverMessage::Prove { job, transactions } => {
-                        (job, JobWork::Range(transactions))
-                    }
+                    ProverMessage::Prove { job, signatures } => (job, JobWork::Range(signatures)),
                     ProverMessage::Combine { job, first, next } => {
                         (job, JobWork::Combine { first, next })
                     }
@@ -279,7 +277,7 @@ fn combine_in_order(
     Ok(proof_bytes)
 }
 
-/// Does `job`'s work: proves a range's transactions, stopping between two of them if the job
+/// Does `job`'s work: proves a range's signatures, stopping between two of them if the job
 /// is cancelled, or combines two proofs.
 fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
     let started = Instant::now();
@@ -287,8 +285,8 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
         job: job.id,
         reason,
     };
-    let transactions = match &job.work {
-        JobWork::Range(transactions) => transactions,
+    let signatures = match &job.work {
+        JobWork::Range(signatures) => signatures,
         JobWork::Combine { first, next } => {
             if job.is_cancelled.load(Ordering::Acquire) {
                 return not_proven(NotProvenReason::Cancelled);
@@ -308,11 +306,11 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
         }
     };
     let mut proof = prover.start();
-    for transaction in transactions {
+    for signature in signatures {
         if job.is_cancelled.load(Ordering::Acquire) {
             return not_proven(NotProvenReason::Cancelled);
         }
-        if let Err(error) = proof.push(transaction) {
+        if let Err(error) = proof.push(signature) {
             warn!(target: "prover", job = job.id.0, ?error, "a range cannot be proven");
             return not_proven(reason_of(error));
         }
@@ -326,7 +324,7 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
             info!(
                 target: "prover",
                 job = job.id.0,
-                num_txs = transactions.len(),
+                num_signatures = signatures.len(),
                 proving_ms = u64::try_from(proving_time.as_millis()).unwrap_or(u64::MAX),
                 "range proven"
             );
@@ -346,10 +344,10 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
 /// What a worker tells its prover of a range it could not prove.
 const fn reason_of(error: ProveError) -> NotProvenReason {
     match error {
-        // The prover gave something no proof exists of: a transaction that is not authorized,
+        // The prover gave something no proof exists of: a signature that does not verify,
         // or a proof to combine that is not a proof of the output given for it.
         ProveError::UnsupportedScheme { .. }
-        | ProveError::Unauthorized { .. }
+        | ProveError::InvalidSignature { .. }
         | ProveError::MalformedProof { .. }
         | ProveError::RejectedProof { .. } => NotProvenReason::CannotBeProven,
         // A prover sends no empty range, so a worker that finds one is at fault.

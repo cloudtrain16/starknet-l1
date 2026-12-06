@@ -4,7 +4,7 @@
 //! minutes, so they are ignored there except in the merge queue.
 //!
 //! Three transactions make three leaves: the first two fold, and the third is carried up and
-//! folded with that fold. The proof verifies for exactly their `(tx_hash, sender)` list, in
+//! folded with that fold. The proof verifies for exactly their `(tx_id, key_hash)` entries, in
 //! order. A reordered, shortened, extended or changed list, a verifier of another config, and
 //! changed, truncated or extended proof bytes are each refused with their exact error.
 //!
@@ -13,18 +13,18 @@
 //!
 //! The proofs of three lists combine, one after the other, into one proof of the same size
 //! that verifies for those lists in that order, up to the repeats that fill a leaf or a fold
-//! (a list's last pair repeated gives the same tree, as within one list).
+//! (a list's last entry repeated gives the same tree, as within one list).
 
 use circuit_common::finalize::ComponentSizes;
 use circuit_proofs::{
     AuthorizationProofConfig, AuthorizationProver, AuthorizationVerifier, CombinedSide, ProveError,
-    TxSender, VerifyError,
+    TxSignature, VerifyError,
 };
 use fakes::FakeTxGenerator;
 use ledger_core::{
-    Address, Authorization, AuthorizationError, Digest, Signature, SignatureScheme, Transaction,
-    TxHash,
+    Authorization, AuthorizationError, Digest, KeyHash, Signature, SignatureScheme, TxHash,
 };
+use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 use stwo::core::fri::FriConfig;
 
 /// The first byte after the 16-byte channel salt, where the serializer writes the trace
@@ -38,32 +38,29 @@ fn test_a_proof_verifies_for_its_own_list_only() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
     let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
-    let transactions = signed(4);
-    let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| tx_sender(&transactions[index]));
+    let signatures = signed(4);
+    let [first, second, third, fourth] = [0, 1, 2, 3].map(|index| signatures[index].entry());
     let proof = prover
-        .prove(&transactions[..3])
+        .prove(&signatures[..3])
         .expect("all three are authorized");
     assert_eq!(verifier.verify(&proof, &[first, second, third]), Ok(()));
 
-    let other_sender = TxSender {
-        sender: Address(Digest([0x5e; 32])),
+    let other_key_hash = AuthorizationEntry {
+        key_hash: KeyHash(Digest([0x5e; 32])),
         ..second
     };
-    let other_tx_hash = TxSender {
-        tx_hash: TxHash(Digest([0x5f; 32])),
+    let other_tx_id = AuthorizationEntry {
+        tx_id: TxHash(Digest([0x5f; 32])),
         ..second
     };
-    let refused: [(&str, Vec<TxSender>); 7] = [
+    let refused: [(&str, Vec<AuthorizationEntry>); 7] = [
         ("first two swapped", vec![second, first, third]),
         ("last two swapped", vec![first, third, second]),
-        ("another sender", vec![first, other_sender, third]),
-        (
-            "another transaction hash",
-            vec![first, other_tx_hash, third],
-        ),
+        ("another key hash", vec![first, other_key_hash, third]),
+        ("another transaction ID", vec![first, other_tx_id, third]),
         ("another transaction", vec![first, second, fourth]),
-        ("the last pair dropped", vec![first, second]),
-        ("a pair added", vec![first, second, third, fourth]),
+        ("the last entry dropped", vec![first, second]),
+        ("an entry added", vec![first, second, third, fourth]),
     ];
     for (change, list) in refused {
         assert_eq!(
@@ -108,11 +105,11 @@ fn test_one_transaction_is_a_leaf_folded_with_itself() {
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
     let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
-    let transactions = signed(2);
-    let [first, second] = [0, 1].map(|index| tx_sender(&transactions[index]));
-    let proof = prover.prove(&transactions[..1]).expect("authorized");
+    let signatures = signed(2);
+    let [first, second] = [0, 1].map(|index| signatures[index].entry());
+    let proof = prover.prove(&signatures[..1]).expect("authorized");
     assert_eq!(verifier.verify(&proof, &[first]), Ok(()));
-    // The same pair twice is the same tree: every pair of the list is authorized.
+    // The same entry twice is the same tree: every entry of the list is proven.
     assert_eq!(verifier.verify(&proof, &[first, first]), Ok(()));
     assert_eq!(
         verifier.verify(&proof, &[second]),
@@ -128,14 +125,14 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
     let config = small_config(2, 1 << 20);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
     let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
-    let transactions = signed(3);
-    let list: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
+    let signatures = signed(3);
+    let list: Vec<AuthorizationEntry> = signatures.iter().map(TxSignature::entry).collect();
 
     assert_eq!(prover.start().finish(), Err(ProveError::Empty));
 
     let mut proof = prover.start();
     // Refused on their push, at the position they would have had, and not added.
-    let mut tampered = transactions[0].clone();
+    let mut tampered = signatures[0].clone();
     let mut signature_bytes = tampered.authorization.signature().as_bytes().to_vec();
     signature_bytes[100] ^= 1;
     tampered.authorization = Authorization::new(
@@ -145,33 +142,33 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
     .expect("same scheme");
     assert_eq!(
         proof.push(&tampered),
-        Err(ProveError::Unauthorized {
-            tx_index: 0,
+        Err(ProveError::InvalidSignature {
+            signature_index: 0,
             error: AuthorizationError::InvalidSignature,
         })
     );
-    proof.push(&transactions[0]).expect("authorized");
-    let ml_dsa = FakeTxGenerator::with_scheme(12, SignatureScheme::MlDsa44)
-        .transaction()
-        .expect("signs")
-        .transaction;
+    proof.push(&signatures[0]).expect("authorized");
+    let ml_dsa = TxSignature::of_transaction(
+        &FakeTxGenerator::with_scheme(12, SignatureScheme::MlDsa44)
+            .transaction()
+            .expect("signs")
+            .transaction,
+    );
     assert_eq!(
         proof.push(&ml_dsa),
         Err(ProveError::UnsupportedScheme {
-            tx_index: 1,
+            signature_index: 1,
             scheme: SignatureScheme::MlDsa44,
         })
     );
-    for transaction in &transactions[1..] {
-        proof.push(transaction).expect("authorized");
+    for signature in &signatures[1..] {
+        proof.push(signature).expect("authorized");
     }
-    assert_eq!(proof.num_transactions(), 3);
+    assert_eq!(proof.num_signatures(), 3);
     let pushed = proof.finish().expect("proves");
 
     assert_eq!(verifier.verify(&pushed, &list), Ok(()));
-    let at_once = prover
-        .prove(&transactions)
-        .expect("all three are authorized");
+    let at_once = prover.prove(&signatures).expect("all three are authorized");
     assert!(
         pushed == at_once,
         "the pushed proof differs from the one proven at once"
@@ -191,14 +188,14 @@ fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order
     let config = small_config(1, 1 << 19);
     let prover = AuthorizationProver::new(&config).expect("the config fits");
     let verifier = AuthorizationVerifier::new(&config).expect("the config fits");
-    let transactions = signed(4);
-    let pairs: Vec<TxSender> = transactions.iter().map(tx_sender).collect();
+    let signatures = signed(4);
+    let entries: Vec<AuthorizationEntry> = signatures.iter().map(TxSignature::entry).collect();
     // Three lists, as three ranges of blocks would give: one, two and one transactions.
-    let lists = [&pairs[..1], &pairs[1..3], &pairs[3..]];
+    let lists = [&entries[..1], &entries[1..3], &entries[3..]];
     let proofs = [
-        prover.prove(&transactions[..1]).expect("authorized"),
-        prover.prove(&transactions[1..3]).expect("authorized"),
-        prover.prove(&transactions[3..]).expect("authorized"),
+        prover.prove(&signatures[..1]).expect("authorized"),
+        prover.prove(&signatures[1..3]).expect("authorized"),
+        prover.prove(&signatures[3..]).expect("authorized"),
     ];
     let outputs = lists.map(|list| verifier.list_output(list).expect("not empty"));
     assert_eq!(verifier.list_output(&[]), None);
@@ -221,9 +218,9 @@ fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order
     assert_eq!(three.len(), proofs[0].len());
 
     // It is a proof of those lists in that order, and of no other up to the repeats that fill
-    // a leaf or a fold: the first list with its only pair twice has the same output.
+    // a leaf or a fold: the first list with its only entry twice has the same output.
     assert_eq!(
-        verifier.list_output(&[pairs[0], pairs[0]]),
+        verifier.list_output(&[entries[0], entries[0]]),
         Some(outputs[0])
     );
     let refused: [(&str, Vec<_>); 5] = [
@@ -250,9 +247,9 @@ fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order
             "{change}"
         );
     }
-    // The pairs cut into lists elsewhere are another statement: a transaction moved from the
+    // The entries cut into lists elsewhere are another statement: a transaction moved from the
     // second list to the first.
-    let moved = [&pairs[..2], &pairs[2..3], &pairs[3..]]
+    let moved = [&entries[..2], &entries[2..3], &entries[3..]]
         .map(|list| verifier.list_output(list).expect("not empty"));
     assert_eq!(
         verifier.verify_output(&three, &verifier.chain_output(&moved).expect("three lists")),
@@ -268,7 +265,10 @@ fn test_the_proofs_of_three_lists_combine_into_one_proof_of_those_lists_in_order
         Err(VerifyError::Rejected)
     );
     // The combined proof is not a proof of all four transactions as one list.
-    assert_eq!(verifier.verify(&three, &pairs), Err(VerifyError::Rejected));
+    assert_eq!(
+        verifier.verify(&three, &entries),
+        Err(VerifyError::Rejected)
+    );
 
     // The prover refuses a proof that is not what it is said to be, naming its side.
     assert_eq!(
@@ -326,17 +326,11 @@ fn small_config(leaf_signatures: usize, max_rows: usize) -> AuthorizationProofCo
     }
 }
 
-/// `count` transactions, each from a fresh account and signed by it with SLH-BLAKE2s-128s.
-fn signed(count: usize) -> Vec<Transaction> {
+/// The signatures of `count` transactions, each from a fresh account and signed by it with
+/// SLH-BLAKE2s-128s.
+fn signed(count: usize) -> Vec<TxSignature> {
     let mut generator = FakeTxGenerator::with_scheme(11, SignatureScheme::SlhBlake2s128s);
     (0..count)
-        .map(|_| generator.transaction().expect("signs").transaction)
+        .map(|_| TxSignature::of_transaction(&generator.transaction().expect("signs").transaction))
         .collect()
-}
-
-fn tx_sender(transaction: &Transaction) -> TxSender {
-    TxSender {
-        tx_hash: transaction.body.tx_hash(),
-        sender: transaction.body.sender,
-    }
 }

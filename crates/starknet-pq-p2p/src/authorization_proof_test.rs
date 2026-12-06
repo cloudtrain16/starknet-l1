@@ -2,10 +2,10 @@
 
 use blake2::{Blake2s256, Digest as _};
 use ledger_core::hash::domain_prefix;
-use ledger_core::{Address, Digest, TxHash};
+use ledger_core::{Digest, KeyHash, TxHash};
 
-use crate::authorization_list::{
-    AUTHORIZATION_LIST_TAG, TX_SENDER_BYTES, TxSender, authorization_list_hash,
+use crate::authorization_proof::{
+    AUTHORIZATION_ENTRY_BYTES, AUTHORIZATION_LIST_TAG, AuthorizationEntry, authorization_list_hash,
 };
 
 #[test]
@@ -16,16 +16,16 @@ fn test_list_tag_framing_is_the_tag_length_then_the_tag() {
 }
 
 #[test]
-fn test_entry_bytes_are_the_hash_then_the_sender() {
-    let entry = tx_sender(1, 2);
-    let mut expected = [1u8; TX_SENDER_BYTES];
+fn test_entry_bytes_are_the_transaction_id_then_the_key_hash() {
+    let first = entry(1, 2);
+    let mut expected = [1u8; AUTHORIZATION_ENTRY_BYTES];
     expected[32..].fill(2);
-    assert_eq!(entry.to_bytes(), expected);
+    assert_eq!(first.to_bytes(), expected);
 }
 
 #[test]
 fn test_list_hash_is_blake2s_of_the_framing_then_every_entry_in_order() {
-    let list = [tx_sender(1, 2), tx_sender(3, 4)];
+    let list = [entry(1, 2), entry(3, 4)];
     let preimage = [
         domain_prefix(AUTHORIZATION_LIST_TAG),
         vec![1; 32],
@@ -60,9 +60,9 @@ fn test_empty_list_hash_is_the_hash_of_the_framing_alone() {
     );
 }
 
-fn tx_sender(tx_hash_byte: u8, sender_byte: u8) -> TxSender {
-    TxSender {
-        tx_hash: TxHash(Digest([tx_hash_byte; 32])),
-        sender: Address(Digest([sender_byte; 32])),
+fn entry(tx_id_byte: u8, key_hash_byte: u8) -> AuthorizationEntry {
+    AuthorizationEntry {
+        tx_id: TxHash(Digest([tx_id_byte; 32])),
+        key_hash: KeyHash(Digest([key_hash_byte; 32])),
     }
 }

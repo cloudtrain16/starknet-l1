@@ -14,4 +14,5 @@ ledger_core = { path = "../ledger_core" }
 sha2.workspace = true
 
 [dev-dependencies]
+blake2.workspace = true
 proptest.workspace = true

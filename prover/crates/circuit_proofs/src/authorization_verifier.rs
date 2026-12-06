@@ -4,11 +4,11 @@ use core::fmt;
 
 use circuits_stark_verifier::order_hash_map::OrderedHashMap;
 use ledger_core::Digest;
+use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 
-use crate::authorization_list::TxSender;
 use crate::authorization_tree::{TreeHashes, combined_output, root_output};
 use crate::proof_config::AuthorizationProofConfig;
 use crate::stwo_backend::{BackendError, verify_serialized};
@@ -70,26 +70,30 @@ impl AuthorizationVerifier {
         })
     }
 
-    /// Accepts `proof_bytes` only if it proves that every transaction of `tx_senders` is
-    /// authorized by its sender under the default definition: it must be a proof of the fold
-    /// circuit whose public output is the root output of the tree over `tx_senders`, in this
-    /// order (see the `authorization_tree` module).
+    /// Accepts `proof_bytes` only if it proves of every one of `entries` that a key with its
+    /// key hash signed its transaction: it must be a proof of the fold circuit whose public
+    /// output is the root output of the tree over `entries`, in this order (see the
+    /// `authorization_tree` module).
     ///
     /// # Errors
     ///
-    /// [`VerifyError::Empty`] if `tx_senders` is empty; [`VerifyError::Malformed`] if
+    /// [`VerifyError::Empty`] if `entries` is empty; [`VerifyError::Malformed`] if
     /// `proof_bytes` is over [`MAX_AUTHORIZATION_PROOF_BYTES`], checked before any parsing, or
     /// not exactly one proof in the tree's layout; [`VerifyError::Rejected`] if
     /// the circuit verifier rejects it, which includes a proof of another list.
-    pub fn verify(&self, proof_bytes: &[u8], tx_senders: &[TxSender]) -> Result<(), VerifyError> {
-        let output = self.list_output(tx_senders).ok_or(VerifyError::Empty)?;
+    pub fn verify(
+        &self,
+        proof_bytes: &[u8],
+        entries: &[AuthorizationEntry],
+    ) -> Result<(), VerifyError> {
+        let output = self.list_output(entries).ok_or(VerifyError::Empty)?;
         self.verify_output(proof_bytes, &output)
     }
 
-    /// The public output of the proof of `tx_senders`, in this order: what
+    /// The public output of the proof of `entries`, in this order: what
     /// [`Self::verify`] checks a proof against. `None` for an empty list, which has no proof.
-    pub fn list_output(&self, tx_senders: &[TxSender]) -> Option<Digest> {
-        (!tx_senders.is_empty()).then(|| root_output(tx_senders, &self.hashes))
+    pub fn list_output(&self, entries: &[AuthorizationEntry]) -> Option<Digest> {
+        (!entries.is_empty()).then(|| root_output(entries, &self.hashes))
     }
 
     /// The public output of the proof that combines two proofs, in this order, whose outputs
@@ -112,8 +116,8 @@ impl AuthorizationVerifier {
 
     /// Accepts `proof_bytes` only if it is a proof of the tree's fold circuit with public
     /// output `output`. With the output of a list this is [`Self::verify`]; with a combined
-    /// output ([`Self::combined_output`], [`Self::chain_output`]) it attests that every
-    /// transaction of every list the output was computed from is authorized by its sender.
+    /// output ([`Self::combined_output`], [`Self::chain_output`]) it attests every entry of
+    /// every list the output was computed from.
     ///
     /// # Errors
     ///

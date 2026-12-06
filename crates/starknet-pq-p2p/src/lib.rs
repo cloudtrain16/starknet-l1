@@ -18,6 +18,7 @@
 //! crate's (`ledger_core`).
 
 pub mod authorization_proof;
+pub mod authorization_record;
 pub mod bitcoin_job;
 pub mod block;
 mod block_state;

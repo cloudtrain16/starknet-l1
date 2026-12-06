@@ -1,7 +1,8 @@
 //! The messages' exact bytes, their round trips, and what a reader refuses.
 
+use circuit_proofs::TxSignature;
 use fakes::FakeTxGenerator;
-use ledger_core::{DecodeError, Encode, SignatureScheme, Transaction, decode_exact};
+use ledger_core::{DecodeError, Encode, SignatureScheme, decode_exact};
 
 use starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 
@@ -11,11 +12,13 @@ use crate::worker_protocol::{
     write_message,
 };
 
-fn transactions(count: usize) -> Vec<Transaction> {
-    // The fastest scheme to sign with; the protocol carries any transaction.
+fn signatures(count: usize) -> Vec<TxSignature> {
+    // The fastest scheme to sign with; the protocol carries any signature.
     let mut generator = FakeTxGenerator::with_scheme(7, SignatureScheme::MlDsa44);
     (0..count)
-        .map(|_| generator.transaction().expect("a fake signs").transaction)
+        .map(|_| {
+            TxSignature::of_transaction(&generator.transaction().expect("a fake signs").transaction)
+        })
         .collect()
 }
 
@@ -30,7 +33,7 @@ fn test_every_message_round_trips() {
     let prover_messages = [
         ProverMessage::Prove {
             job: JobId(u64::MAX),
-            transactions: transactions(3),
+            signatures: signatures(3),
         },
         ProverMessage::Cancel { job: JobId(7) },
         ProverMessage::Combine {
@@ -126,20 +129,20 @@ fn test_malformed_messages_are_refused() {
             tag: 3
         })
     );
-    // A range without transactions, which a prover never sends.
+    // A range without signatures, which a prover never sends.
     assert_eq!(
         decode_exact::<ProverMessage>(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         Err(DecodeError::Empty {
-            type_name: "ProverMessage.transactions"
+            type_name: "ProverMessage.signatures"
         })
     );
-    // More transactions than a proof covers, refused at the count.
+    // More signatures than a proof covers, refused at the count.
     assert_eq!(
         decode_exact::<ProverMessage>(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
         Err(DecodeError::LengthOverCap {
-            type_name: "ProverMessage.transactions",
+            type_name: "ProverMessage.signatures",
             len: u64::from(u32::MAX),
-            cap: crate::range_policy::MAX_RANGE_TXS,
+            cap: crate::range_policy::MAX_RANGE_SIGNATURES,
         })
     );
     // A proof of no bytes, and one cut short.

@@ -739,6 +739,7 @@ dependencies = [
  "circuits-stark-verifier",
  "fakes",
  "ledger_core",
+ "starknet-pq-p2p",
  "stwo",
  "stwo-constraint-framework",
 ]

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ledger_core::Transaction;
+use circuit_proofs::TxSignature;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -27,10 +27,10 @@ use crate::worker_protocol::{
 /// What a connection gets to greet as a worker before the prover closes it.
 const GREETING_DEADLINE: Duration = Duration::from_secs(30);
 /// What a worker gets to prove a range before the prover gives the range to another: this, and
-/// [`JOB_DEADLINE_PER_TX`] for each of its transactions.
+/// [`JOB_DEADLINE_PER_SIGNATURE`] for each of its signatures.
 const JOB_DEADLINE_BASE: Duration = Duration::from_secs(600);
-/// See [`JOB_DEADLINE_BASE`]. A transaction took about 2 seconds on 32 cores (2026-11-22).
-const JOB_DEADLINE_PER_TX: Duration = Duration::from_secs(30);
+/// See [`JOB_DEADLINE_BASE`]. A signature took about 2 seconds on 32 cores (2026-11-22).
+const JOB_DEADLINE_PER_SIGNATURE: Duration = Duration::from_secs(30);
 
 /// The first number of the jobs that combine proofs. They are numbered apart from the ranges,
 /// far above them, so that abandoning ranges, which is by number, never abandons one: a
@@ -49,7 +49,7 @@ pub struct FinishedProof {
 
 /// What a job proves.
 enum JobWork {
-    Range(Vec<Transaction>),
+    Range(Vec<TxSignature>),
     Combine {
         first: ProofToCombine,
         next: Vec<ProofToCombine>,
@@ -203,14 +203,14 @@ impl WorkerPool {
 
     /// Queues the range numbered `job` for the next free worker. The receiver gets its proof,
     /// or why no proof of it exists; it gets nothing, and reports the sender gone, if the
-    /// range is abandoned first. `transactions` must not be empty, and jobs are submitted in
+    /// range is abandoned first. `signatures` must not be empty, and jobs are submitted in
     /// rising order of their number.
     pub fn submit(
         &self,
         job: JobId,
-        transactions: Vec<Transaction>,
+        signatures: Vec<TxSignature>,
     ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
-        self.shared.submit(job, JobWork::Range(transactions))
+        self.shared.submit(job, JobWork::Range(signatures))
     }
 
     /// A handle that queues proofs to combine on this pool's workers, for a task other than
@@ -251,10 +251,11 @@ impl PoolCombiner {
     }
 }
 
-/// The time a worker gets for `num_txs` transactions.
-fn job_deadline(num_txs: usize) -> Duration {
+/// The time a worker gets for `num_signatures` signatures.
+fn job_deadline(num_signatures: usize) -> Duration {
     JOB_DEADLINE_BASE
-        + JOB_DEADLINE_PER_TX.saturating_mul(u32::try_from(num_txs).unwrap_or(u32::MAX))
+        + JOB_DEADLINE_PER_SIGNATURE
+            .saturating_mul(u32::try_from(num_signatures).unwrap_or(u32::MAX))
 }
 
 /// Serves one worker's connection until it fails; then its range, if it had one that is still
@@ -321,12 +322,12 @@ async fn give_jobs(
         }
         // A few folds, for proofs to combine: the base alone.
         let (prove, time_given) = match job.work.as_ref() {
-            JobWork::Range(transactions) => (
+            JobWork::Range(signatures) => (
                 ProverMessage::Prove {
                     job: job.id,
-                    transactions: transactions.clone(),
+                    signatures: signatures.clone(),
                 },
-                job_deadline(transactions.len()),
+                job_deadline(signatures.len()),
             ),
             JobWork::Combine { first, next } => (
                 ProverMessage::Combine {

@@ -29,7 +29,7 @@ use std::convert::Infallible;
 use blake2::{Blake2s256, Digest as _};
 use ledger_core::{DIGEST_LEN, Digest};
 
-use crate::authorization_list::{TxSender, authorization_list_hash};
+use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, authorization_list_hash};
 
 /// `items` cut, in order, into leaves of `leaf_size`, the last one filled by repeating the last
 /// item. Lazy, so a caller builds one leaf at a time; none if `items` is empty.
@@ -153,13 +153,13 @@ pub(crate) fn fold_output(left: &NodeOutput, right: &NodeOutput) -> [u8; DIGEST_
     hasher.finalize().into()
 }
 
-/// The output of the root of the tree over `tx_senders`, which must not be empty.
-pub(crate) fn root_output(tx_senders: &[TxSender], hashes: &TreeHashes) -> Digest {
-    let leaf_outputs = leaves(tx_senders, hashes.leaf_signatures).map(|leaf| {
-        let pairs: Vec<TxSender> = leaf.into_iter().copied().collect();
+/// The output of the root of the tree over `entries`, which must not be empty.
+pub(crate) fn root_output(entries: &[AuthorizationEntry], hashes: &TreeHashes) -> Digest {
+    let leaf_outputs = leaves(entries, hashes.leaf_signatures).map(|leaf| {
+        let leaf_entries: Vec<AuthorizationEntry> = leaf.into_iter().copied().collect();
         Ok(NodeOutput {
             circuit_hash: hashes.leaf_circuit_hash,
-            output: authorization_list_hash(&pairs).0,
+            output: authorization_list_hash(&leaf_entries).0,
         })
     });
     let root = reduce(leaf_outputs, |left, right| {

@@ -10,17 +10,20 @@
 
 use core::fmt;
 
-use ledger_core::{Decode, DecodeError, Encode, Reader, Transaction, decode_exact, decode_list};
-use ledger_core::{MAX_TRANSACTION_BYTES, encode_len, encode_list};
+use circuit_proofs::TxSignature;
+use ledger_core::{DIGEST_LEN, MAX_AUTHORIZATION_BYTES, encode_len, encode_list};
+use ledger_core::{Decode, DecodeError, Encode, Reader, decode_exact, decode_list};
 use starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::range_policy::MAX_RANGE_TXS;
+use crate::range_policy::MAX_RANGE_SIGNATURES;
 
 /// Bytes of a frame's length prefix.
 const FRAME_LEN_BYTES: usize = 4;
-/// The longest message a worker reads: a range of the most transactions a proof covers.
-pub const MAX_PROVER_MESSAGE_BYTES: usize = 16 + MAX_RANGE_TXS * MAX_TRANSACTION_BYTES;
+/// The longest message a worker reads: a range of the most signatures, each a transaction ID
+/// and an authorization at its longest.
+pub const MAX_PROVER_MESSAGE_BYTES: usize =
+    16 + MAX_RANGE_SIGNATURES * (DIGEST_LEN + MAX_AUTHORIZATION_BYTES);
 const _: () = assert!(MAX_PROVER_MESSAGE_BYTES <= u32::MAX as usize);
 /// Most proofs one [`ProverMessage::Combine`] folds onto its first: a prover that is behind
 /// extends its chain proof by this many ranges per job.
@@ -41,11 +44,11 @@ pub struct JobId(pub u64);
 /// What a prover sends a worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProverMessage {
-    /// Prove the authorizations of `transactions`, in this order: the transactions of a range's
+    /// Prove `signatures`, in this order: the signatures on the transactions of a range's
     /// blocks, at least one. Sent only once the job before is answered.
     Prove {
         job: JobId,
-        transactions: Vec<Transaction>,
+        signatures: Vec<TxSignature>,
     },
     /// The proof of `job` is no longer wanted. The worker still answers the job, with
     /// [`NotProvenReason::Cancelled`] if it stopped in time.
@@ -100,8 +103,8 @@ impl Decode for ProofToCombine {
 pub enum NotProvenReason {
     /// The prover cancelled the job.
     Cancelled,
-    /// A transaction of the range is not signed with the scheme the circuit verifies, or is not
-    /// authorized: no proof of this list exists. For proofs to combine: one of them is not a
+    /// A signature of the range is not of the scheme the circuit verifies, or does not verify:
+    /// no proof of this list exists. For proofs to combine: one of them is not a
     /// proof of the output given for it.
     CannotBeProven,
     /// A circuit did not hold or the proving backend failed: a fault of the worker's build.
@@ -116,7 +119,7 @@ pub enum WorkerMessage {
     Hello {
         format: u8,
     },
-    /// The root proof of `job`'s transactions, and the milliseconds the worker spent on it.
+    /// The root proof of `job`'s signatures, and the milliseconds the worker spent on it.
     Proven {
         job: JobId,
         proof_bytes: Vec<u8>,
@@ -131,10 +134,10 @@ pub enum WorkerMessage {
 impl Encode for ProverMessage {
     fn encode_to(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Prove { job, transactions } => {
+            Self::Prove { job, signatures } => {
                 out.push(Self::PROVE_TAG);
                 job.0.encode_to(out);
-                encode_list(transactions, out);
+                encode_list(signatures, out);
             }
             Self::Cancel { job } => {
                 out.push(Self::CANCEL_TAG);
@@ -161,14 +164,14 @@ impl Decode for ProverMessage {
         match reader.read_u8()? {
             Self::PROVE_TAG => {
                 let job = JobId(reader.read_u64()?);
-                let transactions =
-                    decode_list(reader, "ProverMessage.transactions", MAX_RANGE_TXS)?;
-                if transactions.is_empty() {
+                let signatures =
+                    decode_list(reader, "ProverMessage.signatures", MAX_RANGE_SIGNATURES)?;
+                if signatures.is_empty() {
                     return Err(DecodeError::Empty {
-                        type_name: "ProverMessage.transactions",
+                        type_name: "ProverMessage.signatures",
                     });
                 }
-                Ok(Self::Prove { job, transactions })
+                Ok(Self::Prove { job, signatures })
             }
             Self::CANCEL_TAG => Ok(Self::Cancel {
                 job: JobId(reader.read_u64()?),

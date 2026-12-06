@@ -3,12 +3,12 @@
 use std::cell::{Cell, RefCell};
 
 use blake2::{Blake2s256, Digest as _};
-use ledger_core::{Address, Digest, TxHash};
+use ledger_core::{Digest, KeyHash, TxHash};
 
-use crate::authorization_list::{TxSender, authorization_list_hash};
 use crate::authorization_tree::{
     NodeOutput, TreeBuilder, TreeHashes, fold_output, leaves, reduce, root_output,
 };
+use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, authorization_list_hash};
 
 #[test]
 fn test_leaves_cut_in_order_and_fill_the_last_with_the_last_item() {
@@ -175,7 +175,7 @@ fn test_root_output_folds_leaf_list_hashes_under_the_circuit_hashes() {
         leaf_circuit_hash: [0x1e; 32],
         fold_circuit_hash: [0xf0; 32],
     };
-    let [a, b, c] = [1, 2, 3].map(tx_sender);
+    let [a, b, c] = [1, 2, 3].map(entry);
     // Two leaves, [a, b] and [c, c], under one fold.
     let first_leaf = node(0x1e, 0);
     let first_leaf = NodeOutput {
@@ -204,14 +204,14 @@ fn test_root_output_folds_leaf_list_hashes_under_the_circuit_hashes() {
         root_output(&[a], &hashes),
         Digest(fold_output(&only_leaf, &only_leaf))
     );
-    // Three leaves of one pair: the third is carried up and folded with the first fold.
+    // Three leaves of one entry: the third is carried up and folded with the first fold.
     let one_per_leaf = TreeHashes {
         leaf_signatures: 1,
         ..hashes
     };
-    let leaf = |pair: TxSender| NodeOutput {
+    let leaf = |entry: AuthorizationEntry| NodeOutput {
         circuit_hash: [0x1e; 32],
-        output: authorization_list_hash(&[pair]).0,
+        output: authorization_list_hash(&[entry]).0,
     };
     let first_fold = NodeOutput {
         circuit_hash: [0xf0; 32],
@@ -267,9 +267,9 @@ fn node(circuit_hash_byte: u8, output_byte: u8) -> NodeOutput {
     }
 }
 
-fn tx_sender(byte: u8) -> TxSender {
-    TxSender {
-        tx_hash: TxHash(Digest([byte; 32])),
-        sender: Address(Digest([byte + 0x80; 32])),
+fn entry(byte: u8) -> AuthorizationEntry {
+    AuthorizationEntry {
+        tx_id: TxHash(Digest([byte; 32])),
+        key_hash: KeyHash(Digest([byte + 0x80; 32])),
     }
 }
