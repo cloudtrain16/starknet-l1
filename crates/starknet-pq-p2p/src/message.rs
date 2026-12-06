@@ -3,11 +3,6 @@
 //! `NotFound` travels inside the `Txs` and `BlockTxIds` replies. Each message is a tag byte
 //! followed by its fields.
 
-use crate::authorization_proof::{
-    AuthorizationProof, ChainProof, MAX_AUTHORIZATION_PROOF_BLOCKS, MAX_AUTHORIZATION_PROOF_BYTES,
-    MAX_AUTHORIZATION_PROOF_ENCODED_BYTES, MAX_AUTHORIZATION_PROOF_TXS,
-    MAX_AUTHORIZATION_PROOFS_PER_REPLY, MAX_PROVEN_RANGES_PER_REPLY, ProvenRangesReply,
-};
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock, SealedHeader};
 use crate::hash::{BlockHash, TxHash};
 use crate::seal::Seal;
@@ -140,7 +135,7 @@ impl Decode for TxsReply {
 }
 
 /// The reply to `GetBodies`: the bodies of the requested transactions the sender holds, without
-/// their authorizations, and the IDs it does not hold (design §8.8). A body is checked by its
+/// their authorizations, and the IDs it does not hold (design §8.7). A body is checked by its
 /// hash, which is the transaction's ID.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BodiesReply {
@@ -277,31 +272,15 @@ pub enum Message {
     /// At most [`MAX_BLOCKS_PER_TX_IDS_REQUEST`] block hashes.
     GetBlockTxIds(Vec<BlockHash>),
     BlockTxIds(BlockTxIdsReply),
-    /// The chained proofs of the replier's chain from the one whose `after` is this hash on
-    /// (design §8.3).
-    GetAuthorizationProofs(BlockHash),
-    /// At most [`MAX_AUTHORIZATION_PROOFS_PER_REPLY`] proofs, in chain order; empty from a node
-    /// without a proof verifier.
-    AuthorizationProofs(Vec<AuthorizationProof>),
     /// The header of the block a producer wants sealed, sent to its miner peers only and
     /// never relayed: it carries no work.
     Candidate(BlockHeader),
     /// Sent by a miner to the peer whose candidate it sealed, and to nobody else.
     CandidateSeal(CandidateSeal),
-    /// The bodies of these transactions, without their authorizations (design §8.8). At most
+    /// The bodies of these transactions, without their authorizations (design §8.7). At most
     /// [`MAX_TX_IDS_PER_REQUEST`] IDs.
     GetBodies(Vec<TxHash>),
     Bodies(BodiesReply),
-    /// The ranges the replier's chain proof covers from the block after this one on, and the
-    /// chain proof once they reach its end (design §8.4).
-    GetProvenRanges(BlockHash),
-    ProvenRanges(ProvenRangesReply),
-    /// The replier's chain proof, if it ends past the range that ends at this block: asked by
-    /// a node that holds the ranges already, each with its own proof, to hold one proof in
-    /// their place (design §8.4 step 8).
-    GetChainProof(BlockHash),
-    /// The chain proof, or none.
-    ChainProof(Option<ChainProof>),
 }
 
 impl Message {
@@ -314,32 +293,21 @@ impl Message {
     const HEADERS_TAG: u8 = 6;
     const GET_BLOCK_TX_IDS_TAG: u8 = 7;
     const BLOCK_TX_IDS_TAG: u8 = 8;
-    const GET_AUTHORIZATION_PROOFS_TAG: u8 = 9;
-    const AUTHORIZATION_PROOFS_TAG: u8 = 10;
-    const CANDIDATE_TAG: u8 = 11;
-    const CANDIDATE_SEAL_TAG: u8 = 12;
-    const GET_BODIES_TAG: u8 = 13;
-    const BODIES_TAG: u8 = 14;
-    const GET_PROVEN_RANGES_TAG: u8 = 15;
-    const PROVEN_RANGES_TAG: u8 = 16;
-    const GET_CHAIN_PROOF_TAG: u8 = 17;
-    const CHAIN_PROOF_TAG: u8 = 18;
+    const CANDIDATE_TAG: u8 = 9;
+    const CANDIDATE_SEAL_TAG: u8 = 10;
+    const GET_BODIES_TAG: u8 = 11;
+    const BODIES_TAG: u8 = 12;
 
     /// The connection this message travels on.
     pub const fn channel(&self) -> Channel {
         match self {
-            Self::Txs(_)
-            | Self::BlockTxIds(_)
-            | Self::AuthorizationProofs(_)
-            | Self::Bodies(_)
-            | Self::ProvenRanges(_)
-            | Self::ChainProof(_) => Channel::Bulk,
+            Self::Txs(_) | Self::BlockTxIds(_) | Self::Bodies(_) => Channel::Bulk,
             _ => Channel::Control,
         }
     }
 
     /// The names of the kinds of message, at each kind's [`Self::kind`].
-    pub const KIND_NAMES: [&'static str; 19] = [
+    pub const KIND_NAMES: [&'static str; 13] = [
         "Handshake",
         "TxAnnounce",
         "GetTxs",
@@ -349,16 +317,10 @@ impl Message {
         "Headers",
         "GetBlockTxIds",
         "BlockTxIds",
-        "GetAuthorizationProofs",
-        "AuthorizationProofs",
         "Candidate",
         "CandidateSeal",
         "GetBodies",
         "Bodies",
-        "GetProvenRanges",
-        "ProvenRanges",
-        "GetChainProof",
-        "ChainProof",
     ];
 
     /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
@@ -373,16 +335,10 @@ impl Message {
             Self::Headers(_) => Self::HEADERS_TAG,
             Self::GetBlockTxIds(_) => Self::GET_BLOCK_TX_IDS_TAG,
             Self::BlockTxIds(_) => Self::BLOCK_TX_IDS_TAG,
-            Self::GetAuthorizationProofs(_) => Self::GET_AUTHORIZATION_PROOFS_TAG,
-            Self::AuthorizationProofs(_) => Self::AUTHORIZATION_PROOFS_TAG,
             Self::Candidate(_) => Self::CANDIDATE_TAG,
             Self::CandidateSeal(_) => Self::CANDIDATE_SEAL_TAG,
             Self::GetBodies(_) => Self::GET_BODIES_TAG,
             Self::Bodies(_) => Self::BODIES_TAG,
-            Self::GetProvenRanges(_) => Self::GET_PROVEN_RANGES_TAG,
-            Self::ProvenRanges(_) => Self::PROVEN_RANGES_TAG,
-            Self::GetChainProof(_) => Self::GET_CHAIN_PROOF_TAG,
-            Self::ChainProof(_) => Self::CHAIN_PROOF_TAG,
         }) as usize
     }
 
@@ -431,14 +387,6 @@ impl Encode for Message {
                 out.push(Self::BLOCK_TX_IDS_TAG);
                 reply.encode_to(out);
             }
-            Self::GetAuthorizationProofs(after) => {
-                out.push(Self::GET_AUTHORIZATION_PROOFS_TAG);
-                after.encode_to(out);
-            }
-            Self::AuthorizationProofs(proofs) => {
-                out.push(Self::AUTHORIZATION_PROOFS_TAG);
-                encode_list(proofs, out);
-            }
             Self::Candidate(header) => {
                 out.push(Self::CANDIDATE_TAG);
                 header.encode_to(out);
@@ -454,28 +402,6 @@ impl Encode for Message {
             Self::Bodies(reply) => {
                 out.push(Self::BODIES_TAG);
                 reply.encode_to(out);
-            }
-            Self::GetProvenRanges(after) => {
-                out.push(Self::GET_PROVEN_RANGES_TAG);
-                after.encode_to(out);
-            }
-            Self::ProvenRanges(reply) => {
-                out.push(Self::PROVEN_RANGES_TAG);
-                reply.encode_to(out);
-            }
-            Self::GetChainProof(after) => {
-                out.push(Self::GET_CHAIN_PROOF_TAG);
-                after.encode_to(out);
-            }
-            Self::ChainProof(chain_proof) => {
-                out.push(Self::CHAIN_PROOF_TAG);
-                match chain_proof {
-                    None => out.push(0),
-                    Some(chain_proof) => {
-                        out.push(1);
-                        chain_proof.encode_to(out);
-                    }
-                }
             }
         }
     }
@@ -503,33 +429,12 @@ impl Decode for Message {
                 MAX_BLOCKS_PER_TX_IDS_REQUEST,
             )?),
             Self::BLOCK_TX_IDS_TAG => Self::BlockTxIds(BlockTxIdsReply::decode_from(reader)?),
-            Self::GET_AUTHORIZATION_PROOFS_TAG => {
-                Self::GetAuthorizationProofs(BlockHash::decode_from(reader)?)
-            }
-            Self::AUTHORIZATION_PROOFS_TAG => Self::AuthorizationProofs(decode_list(
-                reader,
-                "AuthorizationProofs",
-                MAX_AUTHORIZATION_PROOFS_PER_REPLY,
-            )?),
             Self::CANDIDATE_TAG => Self::Candidate(BlockHeader::decode_from(reader)?),
             Self::CANDIDATE_SEAL_TAG => Self::CandidateSeal(CandidateSeal::decode_from(reader)?),
             Self::GET_BODIES_TAG => {
                 Self::GetBodies(decode_list(reader, "GetBodies", MAX_TX_IDS_PER_REQUEST)?)
             }
             Self::BODIES_TAG => Self::Bodies(BodiesReply::decode_from(reader)?),
-            Self::GET_PROVEN_RANGES_TAG => Self::GetProvenRanges(BlockHash::decode_from(reader)?),
-            Self::PROVEN_RANGES_TAG => Self::ProvenRanges(ProvenRangesReply::decode_from(reader)?),
-            Self::GET_CHAIN_PROOF_TAG => Self::GetChainProof(BlockHash::decode_from(reader)?),
-            Self::CHAIN_PROOF_TAG => Self::ChainProof(match reader.read_u8()? {
-                0 => None,
-                1 => Some(ChainProof::decode_from(reader)?),
-                tag => {
-                    return Err(DecodeError::UnknownTag {
-                        type_name: "ChainProof.present",
-                        tag,
-                    });
-                }
-            }),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Message",
@@ -564,25 +469,9 @@ pub const CANDIDATE_BYTES: usize = 1 + BlockHeader::ENCODED_BYTES;
 /// Longest encoded `CandidateSeal`, in bytes.
 pub const MAX_CANDIDATE_SEAL_BYTES: usize = 1 + 32 + Seal::MAX_ENCODED_BYTES;
 
-/// Longest encoded `AuthorizationProofs` reply, in bytes.
-pub const MAX_AUTHORIZATION_PROOFS_REPLY_BYTES: usize =
-    1 + 4 + MAX_AUTHORIZATION_PROOFS_PER_REPLY * MAX_AUTHORIZATION_PROOF_ENCODED_BYTES;
-
 /// Longest encoded `Bodies` reply, in bytes.
 pub const MAX_BODIES_REPLY_BYTES: usize =
     1 + 4 + MAX_TX_IDS_PER_REQUEST * MAX_TX_BODY_BYTES + 4 + MAX_TX_IDS_PER_REQUEST * 32;
-
-/// Longest encoded `ProvenRanges` reply, in bytes: every range at the most blocks, the most
-/// pairs over all of them, and a chain proof at the most bytes.
-pub const MAX_PROVEN_RANGES_REPLY_BYTES: usize = 1
-    + 4
-    + MAX_PROVEN_RANGES_PER_REPLY * (32 + 32 + 4 + MAX_AUTHORIZATION_PROOF_BLOCKS * 4)
-    + MAX_AUTHORIZATION_PROOF_TXS * 64
-    + 1
-    + (1 + 32 + 4 + MAX_AUTHORIZATION_PROOF_BYTES);
-
-/// Longest encoded `ChainProof` reply, in bytes.
-pub const MAX_CHAIN_PROOF_REPLY_BYTES: usize = 1 + 1 + (1 + 32 + 4 + MAX_AUTHORIZATION_PROOF_BYTES);
 
 // Every message's worst case fits one frame.
 const _: () = assert!(CANDIDATE_BYTES <= MAX_MESSAGE_BYTES);
@@ -591,10 +480,7 @@ const _: () = assert!(MAX_TXS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_HEADERS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_TX_IDS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_ANNOUNCE_BYTES <= MAX_MESSAGE_BYTES);
-const _: () = assert!(MAX_AUTHORIZATION_PROOFS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BODIES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
-const _: () = assert!(MAX_PROVEN_RANGES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
-const _: () = assert!(MAX_CHAIN_PROOF_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 
 #[cfg(test)]
 #[path = "message_test.rs"]

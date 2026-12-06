@@ -5,9 +5,6 @@ use ledger_core::{
     Action, ActionBody, AlertDelays, AlertLevel, Amount, BLOCK_GAS_LIMIT, DelayParams, Digest,
     KIND_GAS_MAX, KeyHash, NetworkId, Nonce, SigningKey, TransactionBody, TransactionVersion,
 };
-use starknet_pq_p2p::authorization_proof::{
-    AuthorizationProof, ChainProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
-};
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::executor::{Executor, SignedBody, StateFailure};
@@ -96,28 +93,9 @@ fn request_hash(byte: u8) -> TxHash {
     TxHash::from([byte; 32])
 }
 
-/// A proof of the range `(after, last)` holding `tx_id`, sent by `sender`.
-fn proof(after: BlockHash, last: BlockHash, tx_id: TxHash, sender: Address) -> AuthorizationProof {
-    AuthorizationProof {
-        format: STANDARD_PROOF_FORMAT,
-        after,
-        last,
-        blocks: vec![vec![TxSender { tx_id, sender }], vec![]],
-        proof: ProofBytes::new(vec![0x5a; 64]).unwrap(),
-    }
-}
-
 /// Writes that between them use every op: a chain of two blocks with transactions and their
 /// undo records, a side block marked invalid, a reorg of one block, pool changes, accounts and
-/// bans, then authorization proofs and the transactions they authorized.
-fn chain_proof(last: BlockHash, byte: u8) -> ChainProof {
-    ChainProof {
-        format: STANDARD_PROOF_FORMAT,
-        last,
-        proof: ProofBytes::new(vec![byte; 5]).expect("under the cap"),
-    }
-}
-
+/// bans, then rows that hold a transaction's body alone.
 fn writes() -> Vec<Vec<WriteOp>> {
     let (tx_a, tx_b, tx_c) = (transaction(1, 0), transaction(2, 0), transaction(3, 0));
     let (id_a, id_b, id_c) = (tx_a.tx_hash(), tx_b.tx_hash(), tx_c.tx_hash());
@@ -283,15 +261,9 @@ fn writes() -> Vec<Vec<WriteOp>> {
             },
             WriteOp::DeleteTx { tx_id: id_c },
         ],
-        // Authorization proofs, and transactions a proof authorized: one stays proven, one is
-        // verified by its signature afterwards, one is deleted.
+        // Rows that hold a body alone: one stays so, one gains a copy with its authorization
+        // afterwards, one is deleted.
         vec![
-            WriteOp::PutAuthorizationProof {
-                proof: proof(genesis_hash, first_hash, id_a, address_a),
-            },
-            WriteOp::PutAuthorizationProof {
-                proof: proof(first_hash, second_hash, id_b, address_b),
-            },
             WriteOp::PutProvenBody {
                 body: transaction(1, 0).body,
                 after: genesis_hash,
@@ -310,19 +282,7 @@ fn writes() -> Vec<Vec<WriteOp>> {
                 transaction: transaction(2, 0),
             },
             WriteOp::DeleteTx { tx_id: id_c },
-            WriteOp::DeleteAuthorizationProof { after: first_hash },
         ],
-        // The chain proof: stored, replaced, deleted, and stored again.
-        vec![WriteOp::PutChainProof {
-            chain_proof: chain_proof(first_hash, 1),
-        }],
-        vec![WriteOp::PutChainProof {
-            chain_proof: chain_proof(second_hash, 2),
-        }],
-        vec![WriteOp::DeleteChainProof, WriteOp::DeleteChainProof],
-        vec![WriteOp::PutChainProof {
-            chain_proof: chain_proof(first_hash, 3),
-        }],
     ]
 }
 
@@ -366,9 +326,6 @@ struct Contents {
     /// The slots of each account the script uses.
     delayed_slots: Vec<DelayedSlots>,
     bans: Vec<(IpAddr, u64)>,
-    /// Every stored proof by its `after`, each also read by key.
-    authorization_proofs: Vec<AuthorizationProof>,
-    chain_proof: Option<ChainProof>,
 }
 
 fn contents(storage: &impl Storage) -> Contents {
@@ -417,14 +374,6 @@ fn contents(storage: &impl Storage) -> Contents {
         .collect();
     let mut bans = storage.bans();
     bans.sort();
-    let mut authorization_proofs = storage.authorization_proofs();
-    authorization_proofs.sort_by_key(|proof| proof.after);
-    for proof in &authorization_proofs {
-        assert_eq!(
-            storage.authorization_proof(proof.after).as_ref(),
-            Some(proof)
-        );
-    }
     let one_by_one: Vec<Option<TxBody>> =
         txs.iter().map(|tx: &TxContents| tx.body.clone()).collect();
     assert_eq!(bodies_read_together, one_by_one);
@@ -454,52 +403,11 @@ fn contents(storage: &impl Storage) -> Contents {
             .map(|transaction| storage.delayed_by_account(transaction.body.sender))
             .collect(),
         bans,
-        authorization_proofs,
-        chain_proof: storage.chain_proof(),
     }
 }
 
 fn open(directory: &TempDir) -> RedbStorage {
     RedbStorage::open(directory.path().join("chain.redb")).unwrap()
-}
-
-#[test]
-fn a_whole_transaction_an_earlier_build_stored_on_a_proof_becomes_its_body_at_open() {
-    let directory = TempDir::new().unwrap();
-    let (proven, verified) = (transaction(1, 0), transaction(2, 0));
-    let after = BlockHash::from([7; 32]);
-    let mut storage = open(&directory);
-    storage.write(vec![WriteOp::PutTx {
-        transaction: verified.clone(),
-    }]);
-    drop(storage);
-    // What a build before `tx_bodies` wrote for a transaction taken on a proof: the whole
-    // transaction in `txs`, and its mark.
-    {
-        let database = Database::create(directory.path().join("chain.redb")).unwrap();
-        let write = database.begin_write().unwrap();
-        write
-            .open_table(TXS)
-            .unwrap()
-            .insert(proven.tx_hash().as_bytes(), proven.encode().as_slice())
-            .unwrap();
-        write
-            .open_table(PROVEN_TXS)
-            .unwrap()
-            .insert(proven.tx_hash().as_bytes(), after.as_bytes())
-            .unwrap();
-        write.commit().unwrap();
-    }
-
-    let storage = open(&directory);
-    assert_eq!(storage.tx(proven.tx_hash()), None);
-    assert_eq!(storage.tx_body(proven.tx_hash()), Some(proven.body.clone()));
-    assert_eq!(storage.proven_by(proven.tx_hash()), Some(after));
-    assert!(storage.has_tx(proven.tx_hash()));
-    // A transaction verified by its signature is left whole.
-    assert_eq!(storage.tx(verified.tx_hash()), Some(verified.clone()));
-    assert_eq!(storage.proven_by(verified.tx_hash()), None);
-    assert!(!storage.has_tx(transaction(3, 0).tx_hash()));
 }
 
 #[test]
@@ -524,17 +432,11 @@ fn every_write_reads_back_as_from_the_memory_storage() {
     assert_eq!(end.main_chain.iter().flatten().count(), 2);
     assert_eq!(end.blocks.len(), 4);
     assert_eq!(end.bans.len(), 2);
-    // The first transaction stays proven, the second was verified by its signature, the third
-    // is deleted; one proof is left.
+    // The first transaction stays held as its body alone, the second was verified by its
+    // signature, the third is deleted.
     let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
     let proven: Vec<Option<BlockHash>> = end.txs.iter().map(|tx| tx.proven_by).collect();
     assert_eq!(proven, vec![Some(genesis_hash), None, None]);
-    let afters: Vec<BlockHash> = end
-        .authorization_proofs
-        .iter()
-        .map(|proof| proof.after)
-        .collect();
-    assert_eq!(afters, vec![genesis_hash]);
 }
 
 #[test]
@@ -603,32 +505,94 @@ fn a_write_is_applied_in_order() {
 }
 
 #[test]
-fn a_deleted_proof_is_synced_and_an_added_one_is_not() {
-    // A deleted proof is one the node judged wrong or gave up on: a crash must not bring it
-    // back to be served (design §8.5). An added one lost to a crash is fetched again.
-    let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
-    let (first_hash, _) = block(genesis_hash, 1, 0);
-    let transaction = transaction(1, 0);
-    let added = proof(
-        genesis_hash,
-        first_hash,
-        transaction.tx_hash(),
-        transaction.body.sender,
-    );
-    assert!(!must_survive_a_crash(&WriteOp::PutAuthorizationProof {
-        proof: added
-    }));
-    assert!(must_survive_a_crash(&WriteOp::DeleteAuthorizationProof {
-        after: genesis_hash
-    }));
-}
-
-#[test]
 fn a_file_another_process_holds_open_is_refused() {
     let directory = TempDir::new().unwrap();
     let _held = open(&directory);
     let error = RedbStorage::open(directory.path().join("chain.redb")).unwrap_err();
     assert!(matches!(error, OpenError::Database(_)), "{error}");
+}
+
+#[test]
+fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
+    // A file of version 3 with what its build stored: a transaction marked as taken on a
+    // proof and held whole, a proof of a range, and the chain proof. This build refuses the
+    // file, so it must not migrate the transaction or retire the proofs on the way.
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("chain.redb");
+    let whole = transaction(1, 0);
+    let tx_id = *whole.tx_hash().as_bytes();
+    {
+        let database = Database::create(&path).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut chain_meta = write.open_table(CHAIN_META).unwrap();
+            chain_meta
+                .insert(FORMAT_VERSION_KEY, 3_u64.to_be_bytes().as_slice())
+                .unwrap();
+            chain_meta
+                .insert(RETIRED_CHAIN_PROOF_KEY, [4, 5].as_slice())
+                .unwrap();
+            write
+                .open_table(RETIRED_AUTHORIZATION_PROOFS)
+                .unwrap()
+                .insert(&[7; 32], [1, 2, 3].as_slice())
+                .unwrap();
+            write
+                .open_table(TXS)
+                .unwrap()
+                .insert(&tx_id, whole.encode().as_slice())
+                .unwrap();
+            write
+                .open_table(PROVEN_TXS)
+                .unwrap()
+                .insert(&tx_id, &[9; 32])
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let error = RedbStorage::open(&path).unwrap_err();
+    assert!(
+        matches!(&error, OpenError::FormatVersion { found } if *found == 3_u64.to_be_bytes()),
+        "{error}"
+    );
+
+    let database = Database::create(&path).unwrap();
+    let read = database.begin_read().unwrap();
+    let proofs = read.open_table(RETIRED_AUTHORIZATION_PROOFS).unwrap();
+    assert_eq!(
+        proofs.get(&[7; 32]).unwrap().unwrap().value(),
+        [1, 2, 3].as_slice()
+    );
+    let chain_meta = read.open_table(CHAIN_META).unwrap();
+    assert_eq!(
+        chain_meta
+            .get(RETIRED_CHAIN_PROOF_KEY)
+            .unwrap()
+            .unwrap()
+            .value(),
+        [4, 5].as_slice()
+    );
+    // The transaction is still whole in `txs`, and no table of this build was created.
+    let txs = read.open_table(TXS).unwrap();
+    assert_eq!(
+        txs.get(&tx_id).unwrap().unwrap().value(),
+        whole.encode().as_slice()
+    );
+    assert_eq!(
+        read.open_table(PROVEN_TXS)
+            .unwrap()
+            .get(&tx_id)
+            .unwrap()
+            .unwrap()
+            .value(),
+        &[9; 32]
+    );
+    assert_eq!(
+        chain_meta.get(FORMAT_VERSION_KEY).unwrap().unwrap().value(),
+        3_u64.to_be_bytes().as_slice()
+    );
+    assert!(read.open_table(TX_BODIES).is_err());
+    assert!(read.open_table(HEADERS).is_err());
 }
 
 #[test]
@@ -728,12 +692,11 @@ fn a_file_that_is_not_a_database_is_refused() {
 }
 
 #[test]
-fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_kept() {
+fn a_file_written_before_the_body_tables_opens_with_them_empty_and_its_state_kept() {
     let directory = TempDir::new().unwrap();
     let mut all_writes = writes();
-    // The last six writes are the ones about proofs: two of range proofs, four of the chain
-    // proof.
-    let proof_writes = all_writes.split_off(all_writes.len() - 6);
+    // The last two writes are the ones about rows that hold a body alone.
+    let body_writes = all_writes.split_off(all_writes.len() - 2);
     let mut in_memory = MemoryStorage::new();
     {
         let mut on_disk = open(&directory);
@@ -741,23 +704,69 @@ fn a_file_written_before_the_proof_tables_opens_with_them_empty_and_its_state_ke
             on_disk.write(ops.clone());
             in_memory.write(ops.clone());
         }
-        // A file of this format version from before the proof tables has neither of them.
+        // A file of this format version from before these tables has neither of them.
         let transaction = on_disk.database.begin_write().unwrap();
-        assert!(transaction.delete_table(AUTHORIZATION_PROOFS).unwrap());
         assert!(transaction.delete_table(PROVEN_TXS).unwrap());
         assert!(transaction.delete_table(TX_BODIES).unwrap());
         transaction.commit().unwrap();
     }
     let mut reopened = open(&directory);
     assert_eq!(contents(&reopened), contents(&in_memory));
-    assert_eq!(reopened.authorization_proofs(), vec![]);
-    // The tables it gained take the proof writes.
-    for ops in proof_writes {
+    // The tables it gained take the body writes.
+    for ops in body_writes {
         reopened.write(ops.clone());
         in_memory.write(ops);
     }
     assert_eq!(contents(&reopened), contents(&in_memory));
-    assert_eq!(reopened.authorization_proofs().len(), 1);
+    assert_eq!(
+        reopened.proven_by(transaction(1, 0).tx_hash()),
+        in_memory.proven_by(transaction(1, 0).tx_hash())
+    );
+    assert!(reopened.proven_by(transaction(1, 0).tx_hash()).is_some());
+}
+
+#[test]
+fn a_file_that_holds_an_earlier_build_s_proofs_loses_them_at_open_and_keeps_its_state() {
+    let directory = TempDir::new().unwrap();
+    let mut in_memory = MemoryStorage::new();
+    {
+        let mut on_disk = open(&directory);
+        for ops in writes() {
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+        }
+        // What the proof sync of an earlier build left in a file of this format version: a
+        // range's proof under its `after`, and the chain proof in `chain_meta`.
+        let transaction = on_disk.database.begin_write().unwrap();
+        {
+            let mut proofs = transaction
+                .open_table(RETIRED_AUTHORIZATION_PROOFS)
+                .unwrap();
+            proofs.insert(&[7; 32], [1, 2, 3].as_slice()).unwrap();
+            let mut chain_meta = transaction.open_table(CHAIN_META).unwrap();
+            chain_meta
+                .insert(RETIRED_CHAIN_PROOF_KEY, [4, 5].as_slice())
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    let reopened = open(&directory);
+    assert_eq!(contents(&reopened), contents(&in_memory));
+    let transaction = reopened.database.begin_write().unwrap();
+    assert!(
+        !transaction
+            .delete_table(RETIRED_AUTHORIZATION_PROOFS)
+            .unwrap(),
+        "the table is gone"
+    );
+    assert!(
+        transaction
+            .open_table(CHAIN_META)
+            .unwrap()
+            .get(RETIRED_CHAIN_PROOF_KEY)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

@@ -21,7 +21,6 @@ use std::net::IpAddr;
 
 pub use ledger_core::{AccountDefinition, AccountRecord, AlertLevel, DelayedAction, DelayedSlots};
 
-use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::seal::Seal;
@@ -132,9 +131,10 @@ pub enum WriteOp {
     PutTx {
         transaction: Transaction,
     },
-    /// `txs[body.tx_hash()] = body`, without an authorization, authorized by the proof keyed by
-    /// `after` (design §8.6, §8.8). It replaces a row with an authorization, which is then
-    /// discarded.
+    /// `txs[body.tx_hash()] = body`, without an authorization, marked with the block hash
+    /// `after` (design §8.7). It replaces a row with an authorization, which is then
+    /// discarded. Nothing in the node writes it yet: fast sync will, for a transaction a
+    /// checkpoint's proof covers, and what the mark names is settled then.
     PutProvenBody {
         body: TxBody,
         after: BlockHash,
@@ -192,20 +192,6 @@ pub enum WriteOp {
         ip: IpAddr,
         banned_at: u64,
     },
-    /// `authorization_proofs[proof.after] = proof` (design §8.6, E11).
-    PutAuthorizationProof {
-        proof: AuthorizationProof,
-    },
-    /// Stores the node's one chain proof, in place of the one before (design §8.6).
-    PutChainProof {
-        chain_proof: ChainProof,
-    },
-    /// Deletes the node's chain proof, if it holds one.
-    DeleteChainProof,
-    /// Deletes `authorization_proofs[after]` (design §8.6, E12).
-    DeleteAuthorizationProof {
-        after: BlockHash,
-    },
 }
 
 /// The reads of the execution state: what the rules read when a block is applied. The
@@ -235,7 +221,7 @@ pub trait Storage: StateStorage {
     fn write(&mut self, ops: Vec<WriteOp>);
 
     /// The transaction with its authorization; `None` for no row, or a row whose authorization
-    /// a proof replaced (design §8.8).
+    /// a proof replaced (design §8.7).
     fn tx(&self, tx_id: TxHash) -> Option<Transaction>;
 
     /// [`Self::tx`] of each of `tx_ids`, in their order, for a caller that reads many at once:
@@ -260,8 +246,8 @@ pub trait Storage: StateStorage {
     /// authorization bytes that failed.
     fn has_tx(&self, tx_id: TxHash) -> bool;
 
-    /// The `after` of the proof that authorized the `txs` row of `tx_id`, which holds no
-    /// authorization; `None` for a row authorized by its signature, or no row (design §8.6).
+    /// The block hash the `txs` row of `tx_id` is marked with, for a row that holds no
+    /// authorization; `None` for a row authorized by its signature, or no row (design §8.7).
     fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash>;
 
     /// Every `pool_members` entry with its `first_seen`.
@@ -295,15 +281,6 @@ pub trait Storage: StateStorage {
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo>;
 
     fn bans(&self) -> Vec<(IpAddr, u64)>;
-
-    /// The proof keyed by `after` (design §8.6).
-    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof>;
-
-    /// Every stored proof, in no particular order.
-    fn authorization_proofs(&self) -> Vec<AuthorizationProof>;
-
-    /// The node's chain proof, if it holds one (design §8.6).
-    fn chain_proof(&self) -> Option<ChainProof>;
 }
 
 /// The tables in process memory. Lost on exit.
@@ -311,13 +288,11 @@ pub trait Storage: StateStorage {
 pub struct MemoryStorage {
     /// The `txs` rows with their authorization.
     txs: HashMap<TxHash, Transaction>,
-    /// The `txs` rows without one: bodies a proof authorized (design §8.8).
+    /// The `txs` rows without one: bodies a proof authorized (design §8.7).
     tx_bodies: HashMap<TxHash, TxBody>,
-    /// `tx_id` → the `after` of the proof that authorized it; absent for a row authorized by
-    /// its signature.
+    /// `tx_id` → the block hash its row without an authorization is marked with; absent for
+    /// a row authorized by its signature.
     proven_txs: HashMap<TxHash, BlockHash>,
-    authorization_proofs: HashMap<BlockHash, AuthorizationProof>,
-    chain_proof: Option<ChainProof>,
     pool_members: HashMap<TxHash, u64>,
     headers: HashMap<BlockHash, StoredHeader>,
     seals: HashMap<BlockHash, Seal>,
@@ -494,18 +469,6 @@ impl Storage for MemoryStorage {
                 WriteOp::PutBan { ip, banned_at } => {
                     self.bans.insert(ip, banned_at);
                 }
-                WriteOp::PutAuthorizationProof { proof } => {
-                    self.authorization_proofs.insert(proof.after, proof);
-                }
-                WriteOp::PutChainProof { chain_proof } => {
-                    self.chain_proof = Some(chain_proof);
-                }
-                WriteOp::DeleteChainProof => {
-                    self.chain_proof = None;
-                }
-                WriteOp::DeleteAuthorizationProof { after } => {
-                    self.authorization_proofs.remove(&after);
-                }
             }
         }
     }
@@ -587,18 +550,6 @@ impl Storage for MemoryStorage {
             .iter()
             .map(|(ip, banned_at)| (*ip, *banned_at))
             .collect()
-    }
-
-    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
-        self.authorization_proofs.get(&after).cloned()
-    }
-
-    fn chain_proof(&self) -> Option<ChainProof> {
-        self.chain_proof.clone()
-    }
-
-    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
-        self.authorization_proofs.values().cloned().collect()
     }
 }
 

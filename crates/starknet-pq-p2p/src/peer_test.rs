@@ -82,7 +82,7 @@ fn syncing_covers_every_phase() {
 
 #[test]
 fn fallbacks_exclude_the_asked_peer_and_duplicates() {
-    let mut request = InFlightRequest::new(PeerId(1), 100, false);
+    let mut request = InFlightRequest::new(PeerId(1), 100);
     request.add_fallback(PeerId(1));
     request.add_fallback(PeerId(2));
     request.add_fallback(PeerId(2));

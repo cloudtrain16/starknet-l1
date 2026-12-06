@@ -1,8 +1,4 @@
-use starknet_pq_p2p::authorization_proof::{
-    MAX_AUTHORIZATION_PROOF_BLOCKS, MAX_AUTHORIZATION_PROOF_TXS,
-};
-
-use crate::range_policy::{NextBlock, RangePolicy};
+use crate::range_policy::{MAX_RANGE_BLOCKS, MAX_RANGE_TXS, NextBlock, RangePolicy};
 
 const POLICY: RangePolicy = RangePolicy {
     max_txs: 10,
@@ -28,46 +24,46 @@ fn test_a_range_closes_at_its_kth_block_even_without_transactions() {
 #[test]
 fn test_a_block_that_would_pass_the_transaction_cap_starts_the_next_range() {
     let policy = RangePolicy {
-        max_txs: MAX_AUTHORIZATION_PROOF_TXS,
-        max_blocks: MAX_AUTHORIZATION_PROOF_BLOCKS,
+        max_txs: MAX_RANGE_TXS,
+        max_blocks: MAX_RANGE_BLOCKS,
         depth: 0,
     };
     assert_eq!(
-        policy.next_block(3, MAX_AUTHORIZATION_PROOF_TXS - 10, 11),
+        policy.next_block(3, MAX_RANGE_TXS - 10, 11),
         NextBlock::CloseBefore
     );
     assert_eq!(
-        policy.next_block(3, MAX_AUTHORIZATION_PROOF_TXS - 10, 10),
+        policy.next_block(3, MAX_RANGE_TXS - 10, 10),
         NextBlock::Add { close: true }
     );
     // A block alone always fits, at the most transactions one block holds on the wire.
     assert_eq!(
-        policy.next_block(0, 0, MAX_AUTHORIZATION_PROOF_TXS),
+        policy.next_block(0, 0, MAX_RANGE_TXS),
         NextBlock::Add { close: true }
     );
 }
 
 #[test]
-fn test_a_range_never_spans_more_blocks_than_the_wire_cap() {
+fn test_a_range_never_spans_more_blocks_than_the_cap() {
     let policy = RangePolicy {
-        max_txs: MAX_AUTHORIZATION_PROOF_TXS,
-        max_blocks: MAX_AUTHORIZATION_PROOF_BLOCKS,
+        max_txs: MAX_RANGE_TXS,
+        max_blocks: MAX_RANGE_BLOCKS,
         depth: 0,
     };
     assert_eq!(
-        policy.next_block(MAX_AUTHORIZATION_PROOF_BLOCKS - 1, 0, 0),
+        policy.next_block(MAX_RANGE_BLOCKS - 1, 0, 0),
         NextBlock::Add { close: true }
     );
     // Only reachable with a range the caller kept open past K: it still never passes the cap.
     assert_eq!(
-        policy.next_block(MAX_AUTHORIZATION_PROOF_BLOCKS, 0, 0),
+        policy.next_block(MAX_RANGE_BLOCKS, 0, 0),
         NextBlock::CloseBefore
     );
 }
 
 #[test]
-fn test_the_default_policy_fits_the_wire_caps() {
+fn test_the_default_policy_fits_the_caps() {
     let policy = RangePolicy::DEFAULT;
-    assert!((1..=MAX_AUTHORIZATION_PROOF_TXS).contains(&policy.max_txs));
-    assert!((1..=MAX_AUTHORIZATION_PROOF_BLOCKS).contains(&policy.max_blocks));
+    assert!((1..=MAX_RANGE_TXS).contains(&policy.max_txs));
+    assert!((1..=MAX_RANGE_BLOCKS).contains(&policy.max_blocks));
 }

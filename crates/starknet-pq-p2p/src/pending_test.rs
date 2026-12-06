@@ -202,101 +202,16 @@ fn a_transaction_is_held_only_while_a_pending_block_lists_it() {
     // The first block goes: `own` is released, `shared` stays held for the second.
     let removed = pending.remove(first).unwrap();
     assert_eq!(removed.block.tx_ids, vec![shared.tx_hash(), own.tx_hash()]);
-    assert_eq!(removed.released, vec![HeldTx::Verified(own.clone())]);
+    assert_eq!(removed.released, vec![own.clone()]);
     assert!(pending.holds(shared.tx_hash()));
     assert!(!pending.holds(own.tx_hash()));
     assert_eq!(pending.held_bytes(), size_bytes(&shared));
 
     // Taken by the tables: no longer held, and nothing left to release.
-    assert_eq!(
-        pending.unhold(shared.tx_hash()),
-        Some(HeldTx::Verified(shared.clone()))
-    );
+    assert_eq!(pending.unhold(shared.tx_hash()), Some(shared.clone()));
     assert_eq!(pending.unhold(shared.tx_hash()), None);
     assert_eq!(pending.held_bytes(), 0);
     assert_eq!(pending.remove(second).unwrap().released, vec![]);
-}
-
-#[test]
-fn a_body_held_on_a_proof_has_no_authorization_and_gives_way_to_a_verified_copy() {
-    use crate::transaction::test_support::transaction;
-
-    let (proven, verified) = (transaction(1, 0, 2, 2, 5), transaction(2, 0, 2, 3, 5));
-    let after = block_hash(9);
-    let mut pending = PendingBlocks::new();
-    let listing = block_hash(1);
-    pending.insert(
-        listing,
-        block(
-            block_hash(0),
-            &[proven.tx_hash(), verified.tx_hash()],
-            10,
-            1,
-        ),
-        false,
-    );
-    assert!(
-        !pending.hold_proven(transaction(3, 0, 2, 1, 5).body, after),
-        "no pending block lists it"
-    );
-
-    // Held as its body alone: it counts for the body's bytes, and is no transaction to serve.
-    assert!(pending.hold_proven(proven.body.clone(), after));
-    assert!(pending.holds(proven.tx_hash()));
-    assert_eq!(pending.held(proven.tx_hash()), None);
-    assert_eq!(pending.held_body(proven.tx_hash()), Some(&proven.body));
-    assert_eq!(pending.held_proven_by(proven.tx_hash()), Some(after));
-    assert_eq!(pending.held_bytes(), proven.body.encoded_len());
-
-    // A verified copy held already stays when a proof names it.
-    assert!(pending.hold(verified.clone()));
-    assert!(pending.hold_proven(verified.body.clone(), after));
-    assert_eq!(pending.held(verified.tx_hash()), Some(&verified));
-    assert_eq!(pending.held_proven_by(verified.tx_hash()), None);
-
-    // A verified copy replaces the body held on a proof, and the bytes follow.
-    assert!(pending.hold(proven.clone()));
-    assert_eq!(pending.held(proven.tx_hash()), Some(&proven));
-    assert_eq!(pending.held_proven_by(proven.tx_hash()), None);
-    assert_eq!(
-        pending.held_bytes(),
-        size_bytes(&proven) + size_bytes(&verified)
-    );
-
-    // Each is written as it is held (E3).
-    assert!(pending.hold_proven(proven.body.clone(), after));
-    assert_eq!(
-        pending.unhold(verified.tx_hash()).map(HeldTx::into_write),
-        Some(WriteOp::PutTx {
-            transaction: verified
-        })
-    );
-    let mut other = PendingBlocks::new();
-    other.insert(
-        listing,
-        block(block_hash(0), &[proven.tx_hash()], 10, 1),
-        false,
-    );
-    assert!(other.hold_proven(proven.body.clone(), after));
-    assert_eq!(
-        other.remove(listing).unwrap().released,
-        vec![HeldTx::Proven {
-            body: proven.body.clone(),
-            after
-        }]
-    );
-    assert_eq!(other.held_bytes(), 0);
-    assert_eq!(
-        HeldTx::Proven {
-            body: proven.body.clone(),
-            after
-        }
-        .into_write(),
-        WriteOp::PutProvenBody {
-            body: proven.body,
-            after
-        }
-    );
 }
 
 #[test]

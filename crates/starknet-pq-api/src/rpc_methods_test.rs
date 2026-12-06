@@ -50,7 +50,6 @@ fn every_other_refusal_maps_to_its_own_error() {
         (Refusal::BalanceNotCovered, ApiError::BalanceNotCovered),
         (Refusal::PoolFull, ApiError::PoolFull),
         (Refusal::WaitingFull, ApiError::WaitingFull),
-        (Refusal::UnverifiedAuthorization, ApiError::InvalidSignature),
     ] {
         assert_eq!(refusal_error(refusal, &account), error, "{refusal:?}");
     }

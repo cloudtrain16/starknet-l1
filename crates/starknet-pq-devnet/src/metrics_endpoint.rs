@@ -44,7 +44,8 @@ pub enum Role {
     Relay,
     /// Follows the chain and sends payments.
     Wallet,
-    /// Follows the chain and proves its authorizations (design §8.7).
+    /// Follows the chain and proves its authorizations (design §8.9). No process of this
+    /// repository sets it yet.
     Prover,
 }
 
@@ -388,36 +389,6 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "spq_signatures_invalid_total",
         "Transaction signatures that did not verify.",
         node.invalid_signatures,
-    );
-    out.counter(
-        "spq_txs_authorized_by_proof_total",
-        "Transactions accepted on an authorization proof, with no signature verified.",
-        node.txs_authorized_by_proof,
-    );
-    out.counter(
-        "spq_authorization_proofs_verified_total",
-        "Ranges held proven: by their own proof, checked, or under a verified chain proof.",
-        node.authorization_proofs_verified,
-    );
-    out.counter(
-        "spq_authorization_proofs_dropped_total",
-        "Authorization proofs dropped by a reorg, a body of another sender, or abandoned headers.",
-        node.authorization_proofs_dropped,
-    );
-    out.counter(
-        "spq_authorizations_discarded_total",
-        "Authorizations of transactions of proven blocks discarded, their bodies kept.",
-        node.authorizations_discarded,
-    );
-    out.counter(
-        "spq_chain_proofs_verified_total",
-        "Chain proofs a peer served that were verified and kept: one proof for every range up to its end.",
-        node.chain_proofs_verified,
-    );
-    out.counter(
-        "spq_range_proofs_dropped_under_chain_proof_total",
-        "Ranges' own proofs deleted once the chain proof came to cover them.",
-        node.range_proofs_dropped_under_chain_proof,
     );
     out.open(
         "spq_blocks_invalid_total",

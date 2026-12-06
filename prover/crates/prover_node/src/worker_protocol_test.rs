@@ -139,7 +139,7 @@ fn test_malformed_messages_are_refused() {
         Err(DecodeError::LengthOverCap {
             type_name: "ProverMessage.transactions",
             len: u64::from(u32::MAX),
-            cap: starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_TXS,
+            cap: crate::range_policy::MAX_RANGE_TXS,
         })
     );
     // A proof of no bytes, and one cut short.

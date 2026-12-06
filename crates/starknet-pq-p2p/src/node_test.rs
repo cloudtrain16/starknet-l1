@@ -3,7 +3,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
-use crate::authorization_proof::{AuthorizationProof, ChainProof};
 use crate::bitcoin_job::BitcoinJob;
 use crate::block::test_support::{header, relayed, seal, seal_with_extra_nonce, sealed};
 use crate::config::ProducerConfig;
@@ -78,7 +77,7 @@ fn ip(id: u64) -> IpAddr {
 
 fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
-        version: ProtocolVersion::V4,
+        version: ProtocolVersion::V7,
         network: node.config().network,
         relay_txs,
         seals_candidates: false,
@@ -254,13 +253,11 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
     let mut node = new_node();
     node.peer_connected(PeerId(1), ip(1), Direction::Inbound, NOW);
     let sent = messages_to(&node.drain_actions(), PeerId(1));
-    // The node says the highest version it speaks. The peers of these tests speak version 4,
-    // so that a sync with proofs asks them for each range's proof; the tests of a peer that
-    // lists ranges for a chain proof connect one of version 5.
+    // The node says the one version it speaks.
     let Message::Handshake(mut expected) = handshake(&node, true, Work(1)) else {
         unreachable!("a handshake");
     };
-    expected.version = ProtocolVersion::V6;
+    expected.version = ProtocolVersion::V7;
     assert_eq!(sent, vec![Message::Handshake(expected)]);
 
     // A message before the handshake.
@@ -272,7 +269,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
 
     node.peer_connected(PeerId(2), ip(2), Direction::Inbound, NOW);
     let wrong_network = Message::Handshake(Handshake {
-        version: ProtocolVersion::V3,
+        version: ProtocolVersion::V7,
         network: NetworkId(99),
         relay_txs: true,
         seals_candidates: false,
@@ -297,6 +294,43 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
         vec![(peer, DisconnectReason::DuplicateHandshake)]
     );
     assert_eq!(node.num_peers(), 0);
+}
+
+#[test]
+fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
+    let mut node = new_node();
+    let says = |node: &TestNode, version: u16| {
+        Message::Handshake(Handshake {
+            version: ProtocolVersion(version),
+            network: node.config().network,
+            relay_txs: true,
+            seals_candidates: false,
+            tip: node.tip().hash,
+            work: Work(1),
+        })
+    };
+    // Version 6 had the proof messages this build cannot decode, under tags it gave away.
+    let earlier = PeerId(1);
+    node.peer_connected(earlier, ip(1), Direction::Inbound, NOW);
+    node.drain_actions();
+    node.handle_message(earlier, says(&node, 6), NOW);
+    assert_eq!(
+        disconnects(&node.drain_actions()),
+        vec![(
+            earlier,
+            DisconnectReason::NoCommonVersion {
+                theirs: ProtocolVersion(6)
+            }
+        )]
+    );
+    assert_eq!(node.num_peers(), 0);
+
+    let later = PeerId(2);
+    node.peer_connected(later, ip(2), Direction::Inbound, NOW);
+    node.drain_actions();
+    node.handle_message(later, says(&node, 8), NOW);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+    assert_eq!(node.num_peers(), 1);
 }
 
 // -------------------------------------------------------------------------------------------
@@ -329,6 +363,97 @@ fn a_transaction_is_fetched_verified_pooled_and_announced_to_pool_peers() {
     // A second announcement of a held transaction asks for nothing.
     node.handle_message(second, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
     assert!(node.drain_actions().is_empty());
+}
+
+#[test]
+fn any_node_serves_the_bodies_it_holds_and_ignores_a_bodies_reply() {
+    let mut node = new_node();
+    let peer = pool_peer(&mut node, 1);
+    let held = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &held);
+    let unknown = transaction(2, 0, 3, 2, 100);
+
+    // The body of what it holds, in the order asked, and the rest as not found.
+    node.handle_message(
+        peer,
+        Message::GetBodies(vec![unknown.tx_hash(), held.tx_hash()]),
+        NOW,
+    );
+    assert_eq!(
+        messages_to(&node.drain_actions(), peer),
+        vec![Message::Bodies(BodiesReply {
+            bodies: vec![held.body.clone()],
+            not_found: vec![unknown.tx_hash()],
+        })]
+    );
+
+    // The node asks nobody for bodies, so a reply is one it did not ask for: nothing is
+    // taken from it, and its sender is not penalized.
+    let before = node.metrics();
+    node.handle_message(
+        peer,
+        Message::Bodies(BodiesReply {
+            bodies: vec![unknown.body.clone()],
+            not_found: vec![held.tx_hash()],
+        }),
+        NOW,
+    );
+    assert!(node.drain_actions().is_empty());
+    assert!(!node.storage().has_tx(unknown.tx_hash()));
+    assert!(node.pool().contains(held.tx_hash()));
+    assert_eq!(node.metrics(), before);
+}
+
+#[test]
+fn a_row_held_as_its_body_alone_is_served_as_a_body_until_a_verified_copy_replaces_it() {
+    let tx = transaction(1, 0, 2, 2, 100);
+    let tx_id = tx.tx_hash();
+    let mut storage = MemoryStorage::new();
+    storage.write(vec![WriteOp::PutProvenBody {
+        body: tx.body.clone(),
+        after: BlockHash::from([9; 32]),
+    }]);
+    let mut node = Node::new(funded(&[(1, FUNDS), (2, FUNDS)]), storage, rules(), NOW);
+    node.drain_actions();
+    let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+
+    // No signature of it was verified: it is not served as a transaction, and is as a body.
+    node.handle_message(first, Message::GetTxs(vec![tx_id]), NOW);
+    node.handle_message(first, Message::GetBodies(vec![tx_id]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), first),
+        vec![
+            Message::Txs(TxsReply {
+                txs: vec![],
+                not_found: vec![tx_id],
+            }),
+            Message::Bodies(BodiesReply {
+                bodies: vec![tx.body.clone()],
+                not_found: vec![],
+            }),
+        ]
+    );
+    assert!(!node.pool().contains(tx_id));
+
+    // In no block and listed by no pending block, it counts as not held: an announced copy
+    // is fetched, and once its signature verifies it replaces the row and is pooled.
+    let actions = deliver(&mut node, first, &tx);
+    assert_eq!(node.storage().proven_by(tx_id), None);
+    assert_eq!(node.storage().tx(tx_id), Some(tx.clone()));
+    assert!(node.pool().contains(tx_id));
+    assert_eq!(node.metrics().signatures_verified, 1);
+    assert_eq!(
+        messages_to(&actions, second),
+        vec![Message::TxAnnounce(vec![tx_id])]
+    );
+    node.handle_message(second, Message::GetTxs(vec![tx_id]), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), second),
+        vec![Message::Txs(TxsReply {
+            txs: vec![tx],
+            not_found: vec![],
+        })]
+    );
 }
 
 #[test]
@@ -1206,22 +1331,6 @@ fn consecutive_announcements_and_requests_to_a_peer_join_up_to_their_limits_in_o
         ]
     );
 
-    // Body requests join among themselves in the same way, and not with transaction requests.
-    for tx_id in &tx_ids[..33] {
-        node.send(first, Message::GetBodies(vec![*tx_id]));
-    }
-    node.send(first, Message::GetTxs(vec![tx_ids[33]]));
-    node.send(first, Message::GetBodies(vec![tx_ids[34]]));
-    assert_eq!(
-        messages_to(&node.drain_actions(), first),
-        vec![
-            Message::GetBodies(tx_ids[..MAX_TX_IDS_PER_REQUEST].to_vec()),
-            Message::GetBodies(vec![tx_ids[32]]),
-            Message::GetTxs(vec![tx_ids[33]]),
-            Message::GetBodies(vec![tx_ids[34]]),
-        ]
-    );
-
     // Draining ends every join: an announcement after it starts a message of its own, even
     // where the drained one stood first.
     node.send(first, Message::TxAnnounce(vec![tx_ids[36]]));
@@ -1884,15 +1993,6 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn bans(&self) -> Vec<(IpAddr, u64)> {
             self.0.bans()
         }
-        fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
-            self.0.authorization_proof(after)
-        }
-        fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
-            self.0.authorization_proofs()
-        }
-        fn chain_proof(&self) -> Option<ChainProof> {
-            self.0.chain_proof()
-        }
     }
 
     let mut node = Node::new(
@@ -1999,15 +2099,6 @@ impl Storage for CountingStorage {
     fn bans(&self) -> Vec<(IpAddr, u64)> {
         self.inner.bans()
     }
-    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
-        self.inner.authorization_proof(after)
-    }
-    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
-        self.inner.authorization_proofs()
-    }
-    fn chain_proof(&self) -> Option<ChainProof> {
-        self.inner.chain_proof()
-    }
 }
 
 /// The storage reads an announcement of `tx` by `peer` costs, and what the node sends to
@@ -2073,7 +2164,7 @@ fn an_announcement_reads_storage_only_for_what_memory_does_not_account_for() {
     );
 
     // Held only for a pending block, and ahead of its account's nonce so the pool refused
-    // it: held in memory, with its proof mark, so offering it again reads no storage.
+    // it: held in memory, so offering it again reads no storage.
     let (ahead, missing) = (transaction(3, 1, 2, 2, 5), transaction(3, 0, 2, 2, 5));
     let pending = block_on(node.tip().hash, &[&ahead, &missing], 2);
     announce(&mut node, first, &pending);
@@ -4636,15 +4727,6 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
             self.inner.proven_by(tx_id)
-        }
-        fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
-            self.inner.authorization_proof(after)
-        }
-        fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
-            self.inner.authorization_proofs()
-        }
-        fn chain_proof(&self) -> Option<ChainProof> {
-            self.inner.chain_proof()
         }
         fn seal(&self, block_hash: BlockHash) -> Option<Seal> {
             self.inner.seal(block_hash)

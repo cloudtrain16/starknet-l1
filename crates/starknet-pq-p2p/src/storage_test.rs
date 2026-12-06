@@ -5,7 +5,6 @@ use std::num::NonZeroU64;
 use ledger_core::{Action, DelayedSlot, Digest, KeyHash};
 
 use super::*;
-use crate::authorization_proof::AuthorizationProof;
 use crate::block::test_support::{header, seal};
 use crate::transaction::test_support::{address, transaction};
 use crate::transaction::{Amount, Nonce};
@@ -274,21 +273,8 @@ fn a_state_row_with_the_absent_value_is_no_row_and_the_rows_read_in_key_order() 
     }
 }
 
-fn sample_proof(after: u8, last: u8) -> AuthorizationProof {
-    AuthorizationProof {
-        format: crate::authorization_proof::STANDARD_PROOF_FORMAT,
-        after: BlockHash::from([after; 32]),
-        last: BlockHash::from([last; 32]),
-        blocks: vec![vec![crate::authorization_proof::TxSender {
-            tx_id: TxHash::from([after ^ last; 32]),
-            sender: address(1),
-        }]],
-        proof: crate::authorization_proof::ProofBytes::new(vec![after; 10]).expect("under the cap"),
-    }
-}
-
 #[test]
-fn a_txs_row_a_proof_authorized_holds_the_body_alone() {
+fn a_txs_row_without_an_authorization_holds_the_body_alone() {
     let mut storage = MemoryStorage::new();
     let tx = transaction(1, 0, 5, 2, 10);
     let tx_id = tx.tx_hash();
@@ -311,7 +297,7 @@ fn a_txs_row_a_proof_authorized_holds_the_body_alone() {
     assert_eq!(storage.tx_body(tx_id), Some(tx.body.clone()));
     assert_eq!(storage.proven_by(tx_id), None);
     assert_eq!(storage.num_txs(), 1);
-    // A proof covers its block: the authorization is discarded, the body kept.
+    // Written as its body alone again: the authorization is discarded, the body kept.
     storage.write(vec![WriteOp::PutProvenBody {
         body: tx.body.clone(),
         after,
@@ -326,36 +312,6 @@ fn a_txs_row_a_proof_authorized_holds_the_body_alone() {
     assert_eq!(storage.tx_body(tx_id), None);
     assert_eq!(storage.proven_by(tx_id), None);
     assert_eq!(storage.tx_ids(), vec![]);
-}
-
-#[test]
-fn authorization_proofs_are_kept_by_their_after() {
-    let mut storage = MemoryStorage::new();
-    let (first, second) = (sample_proof(1, 2), sample_proof(2, 3));
-    storage.write(vec![
-        WriteOp::PutAuthorizationProof {
-            proof: first.clone(),
-        },
-        WriteOp::PutAuthorizationProof {
-            proof: second.clone(),
-        },
-    ]);
-    assert_eq!(
-        storage.authorization_proof(first.after),
-        Some(first.clone())
-    );
-    assert_eq!(
-        storage.authorization_proof(second.after),
-        Some(second.clone())
-    );
-    assert_eq!(storage.authorization_proof(BlockHash::from([3; 32])), None);
-    let mut all = storage.authorization_proofs();
-    all.sort_by_key(|proof| proof.after);
-    assert_eq!(all, vec![first.clone(), second]);
-    storage.write(vec![WriteOp::DeleteAuthorizationProof {
-        after: BlockHash::from([2; 32]),
-    }]);
-    assert_eq!(storage.authorization_proofs(), vec![first]);
 }
 
 #[test]

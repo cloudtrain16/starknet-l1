@@ -121,8 +121,6 @@ fn refusal_error(refusal: Refusal, sender_account: &AccountAtTip) -> ApiError {
         Refusal::BalanceNotCovered => ApiError::BalanceNotCovered,
         Refusal::PoolFull => ApiError::PoolFull,
         Refusal::WaitingFull => ApiError::WaitingFull,
-        // The node pools only what its own check of the signature accepts.
-        Refusal::UnverifiedAuthorization => ApiError::InvalidSignature,
     }
 }
 

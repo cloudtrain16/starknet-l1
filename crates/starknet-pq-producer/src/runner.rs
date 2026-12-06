@@ -11,9 +11,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_net::service::{NodeEvent, NodeHandle, ServiceConfig, ServiceStopped, start};
 use starknet_pq_net::transport::NoSessionAuth;
-use starknet_pq_p2p::authorization_proof::{
-    AuthorizationProofSettings, AuthorizationProofVerifier,
-};
 use starknet_pq_p2p::config::NodeConfig;
 use starknet_pq_p2p::hash::{Address, BlockHash};
 use starknet_pq_p2p::node::Node;
@@ -145,13 +142,6 @@ where
     launch_on_storage(config, MemoryStorage::new(), rules, run).await
 }
 
-/// An authorization proof verifier for the node, and its settings (design §8). The block
-/// producer library supplies none: the caller does, as it supplies the consensus rules.
-pub struct ProofVerification {
-    pub verifier: Box<dyn AuthorizationProofVerifier + Send>,
-    pub settings: AuthorizationProofSettings,
-}
-
 /// Starts the service on `run.listen` with a producer of `config` on `storage`, dials
 /// `run.peers`, and starts the chain watch. A `storage` that already holds a chain is continued
 /// from its tip and state.
@@ -170,32 +160,9 @@ where
     S: Storage + Send + 'static,
     R: ConsensusRules + Clone + Send + 'static,
 {
-    launch_on_storage_with(config, storage, rules, run, None).await
-}
-
-/// [`launch_on_storage`] for a node that verifies, stores and serves authorization proofs with
-/// `proofs`' verifier when it is given (design §8).
-///
-/// # Errors
-///
-/// See [`launch_on_storage`].
-pub async fn launch_on_storage_with<S, R>(
-    config: NodeConfig,
-    storage: S,
-    rules: R,
-    run: &RunConfig,
-    proofs: Option<ProofVerification>,
-) -> Result<RunningProducer, RunError>
-where
-    S: Storage + Send + 'static,
-    R: ConsensusRules + Clone + Send + 'static,
-{
     let reward_address = config.producer.map(|producer| producer.reward_address);
     let network = config.network;
-    let mut node = Node::new(config, storage, rules, now_secs());
-    if let Some(proofs) = proofs {
-        node = node.with_authorization_proofs(proofs.verifier, proofs.settings);
-    }
+    let node = Node::new(config, storage, rules, now_secs());
     // Read before the service starts: where the storage left the chain, nothing synced yet.
     // The watch starts on that chain, so the status is right before the first new block.
     let start_tip = node.tip();

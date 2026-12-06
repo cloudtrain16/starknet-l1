@@ -1,30 +1,11 @@
 use super::*;
-use crate::authorization_proof::{
-    ChainProof, ProofBytes, ProvenRange, STANDARD_PROOF_FORMAT, TxSender,
-};
 use crate::block::test_support::{header, relayed, sealed};
 use crate::transaction::test_support::transaction;
 use ledger_core::decode_exact;
 
-fn sample_proof() -> AuthorizationProof {
-    AuthorizationProof {
-        format: STANDARD_PROOF_FORMAT,
-        after: BlockHash::from([10; 32]),
-        last: BlockHash::from([11; 32]),
-        blocks: vec![
-            vec![TxSender {
-                tx_id: TxHash::from([12; 32]),
-                sender: crate::hash::Address::from([13; 32]),
-            }],
-            vec![],
-        ],
-        proof: ProofBytes::new(vec![14; 100]).expect("under the cap"),
-    }
-}
-
 fn sample_handshake() -> Handshake {
     Handshake {
-        version: ProtocolVersion::V3,
+        version: ProtocolVersion::V7,
         network: NetworkId(7),
         relay_txs: true,
         seals_candidates: false,
@@ -72,9 +53,6 @@ fn every_message_round_trips() {
             }],
             not_found: vec![BlockHash::from([9; 32])],
         }),
-        Message::GetAuthorizationProofs(BlockHash::from([10; 32])),
-        Message::AuthorizationProofs(vec![]),
-        Message::AuthorizationProofs(vec![sample_proof(), sample_proof()]),
         Message::Candidate(block.header),
         Message::CandidateSeal(CandidateSeal {
             block_hash: block.hash(),
@@ -90,42 +68,8 @@ fn every_message_round_trips() {
             not_found: vec![TxHash::from([17; 32])],
         }),
         Message::Bodies(BodiesReply::default()),
-        Message::GetChainProof(BlockHash::from([24; 32])),
-        Message::ChainProof(None),
-        Message::ChainProof(Some(ChainProof {
-            format: 0,
-            last: BlockHash::from([25; 32]),
-            proof: ProofBytes::new(vec![4, 5]).expect("under the cap"),
-        })),
-        Message::GetProvenRanges(BlockHash::from([18; 32])),
-        Message::ProvenRanges(ProvenRangesReply::default()),
-        Message::ProvenRanges(ProvenRangesReply {
-            ranges: vec![
-                ProvenRange {
-                    after: BlockHash::from([19; 32]),
-                    last: BlockHash::from([20; 32]),
-                    blocks: vec![
-                        vec![TxSender {
-                            tx_id: TxHash::from([21; 32]),
-                            sender: crate::hash::Address::from([22; 32]),
-                        }],
-                        vec![],
-                    ],
-                },
-                ProvenRange {
-                    after: BlockHash::from([20; 32]),
-                    last: BlockHash::from([23; 32]),
-                    blocks: vec![vec![]],
-                },
-            ],
-            chain_proof: Some(ChainProof {
-                format: 0,
-                last: BlockHash::from([23; 32]),
-                proof: ProofBytes::new(vec![1, 2, 3]).expect("under the cap"),
-            }),
-        }),
     ];
-    let mut kinds_seen = [false; 19];
+    let mut kinds_seen = [false; 13];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -139,7 +83,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 19]);
+    assert_eq!(kinds_seen, [true; 13]);
 }
 
 #[test]
@@ -156,35 +100,35 @@ fn kinds_are_named_in_tag_order() {
             "Headers",
             "GetBlockTxIds",
             "BlockTxIds",
-            "GetAuthorizationProofs",
-            "AuthorizationProofs",
             "Candidate",
             "CandidateSeal",
             "GetBodies",
             "Bodies",
-            "GetProvenRanges",
-            "ProvenRanges",
-            "GetChainProof",
-            "ChainProof",
         ]
     );
     assert_eq!(
         Message::Candidate(header(BlockHash::from([1; 32]), 5)).kind(),
-        11
+        9
     );
+    // The tags the proof messages of earlier versions had went to the messages after them.
+    assert_eq!(Message::GetBodies(vec![]).kind(), 11);
+    assert_eq!(Message::Bodies(BodiesReply::default()).kind(), 12);
     assert_eq!(Message::Txs(TxsReply::default()).name(), "Txs");
     assert_eq!(Message::Txs(TxsReply::default()).kind(), 3);
 }
 
 #[test]
 fn unknown_tags_are_rejected() {
-    assert_eq!(
-        decode_exact::<Message>(&[19]),
-        Err(DecodeError::UnknownTag {
-            type_name: "Message",
-            tag: 19
-        })
-    );
+    // 13 is the first tag with no message; 13 to 18 were messages of earlier versions.
+    for tag in 13..=19 {
+        assert_eq!(
+            decode_exact::<Message>(&[tag]),
+            Err(DecodeError::UnknownTag {
+                type_name: "Message",
+                tag
+            })
+        );
+    }
     let mut bytes = vec![Message::GET_HEADERS_TAG];
     encode_list::<BlockHash>(&[], &mut bytes);
     bytes.push(2);
@@ -269,7 +213,7 @@ fn empty_input_and_truncated_handshake_fail() {
 
 #[test]
 fn list_caps_are_enforced() {
-    let cases: [(u8, &'static str, usize); 8] = [
+    let cases: [(u8, &'static str, usize); 7] = [
         (
             Message::TX_ANNOUNCE_TAG,
             "TxAnnounce",
@@ -286,11 +230,6 @@ fn list_caps_are_enforced() {
             Message::GET_BLOCK_TX_IDS_TAG,
             "GetBlockTxIds",
             MAX_BLOCKS_PER_TX_IDS_REQUEST,
-        ),
-        (
-            Message::AUTHORIZATION_PROOFS_TAG,
-            "AuthorizationProofs",
-            MAX_AUTHORIZATION_PROOFS_PER_REPLY,
         ),
         (Message::GET_BODIES_TAG, "GetBodies", MAX_TX_IDS_PER_REQUEST),
         (
@@ -337,10 +276,6 @@ fn only_payloads_use_the_bulk_channel() {
         Channel::Bulk
     );
     assert_eq!(
-        Message::AuthorizationProofs(vec![]).channel(),
-        Channel::Bulk
-    );
-    assert_eq!(
         Message::Bodies(BodiesReply::default()).channel(),
         Channel::Bulk
     );
@@ -350,7 +285,6 @@ fn only_payloads_use_the_bulk_channel() {
         Message::GetTxs(vec![]),
         Message::Headers(vec![]),
         Message::GetBlockTxIds(vec![]),
-        Message::GetAuthorizationProofs(BlockHash::from([1; 32])),
         Message::Candidate(header(BlockHash::from([1; 32]), 5)),
         Message::GetBodies(vec![]),
     ] {
@@ -385,51 +319,6 @@ fn a_headers_reply_cut_inside_a_seal_is_rejected() {
     let encoded = Message::Headers(vec![sealed(header(BlockHash::from([1; 32]), 5))]).encode();
     assert!(matches!(
         decode_exact::<Message>(&encoded[..encoded.len() - 1]),
-        Err(DecodeError::UnexpectedEnd { .. })
-    ));
-}
-
-#[test]
-fn a_chain_proof_reply_is_none_or_one_proof_and_nothing_else() {
-    let chain_proof = ChainProof {
-        format: 0,
-        last: BlockHash::from([7; 32]),
-        proof: ProofBytes::new(vec![1, 2, 3]).expect("under the cap"),
-    };
-    let encoded = Message::ChainProof(Some(chain_proof)).encode();
-    assert!(encoded.len() <= MAX_CHAIN_PROOF_REPLY_BYTES);
-    assert_eq!(&encoded[..2], &[18, 1]);
-    assert_eq!(Message::ChainProof(None).encode(), vec![18, 0]);
-    // The mark that says whether a proof follows is 0 or 1.
-    let mut other_mark = encoded.clone();
-    other_mark[1] = 2;
-    assert_eq!(
-        decode_exact::<Message>(&other_mark),
-        Err(DecodeError::UnknownTag {
-            type_name: "ChainProof.present",
-            tag: 2
-        })
-    );
-    // Every strict prefix is refused, and so are bytes after the proof or after "none".
-    for len in 0..encoded.len() {
-        assert!(
-            matches!(
-                decode_exact::<Message>(&encoded[..len]),
-                Err(DecodeError::UnexpectedEnd { .. })
-            ),
-            "a prefix of {len} bytes"
-        );
-    }
-    assert_eq!(
-        decode_exact::<Message>(&[18, 0, 0]),
-        Err(DecodeError::TrailingBytes { num_bytes: 1 })
-    );
-    // A request is the tag and a block hash.
-    let request = Message::GetChainProof(BlockHash::from([7; 32])).encode();
-    assert_eq!(request.len(), 33);
-    assert_eq!(request[0], 17);
-    assert!(matches!(
-        decode_exact::<Message>(&request[..32]),
         Err(DecodeError::UnexpectedEnd { .. })
     ));
 }

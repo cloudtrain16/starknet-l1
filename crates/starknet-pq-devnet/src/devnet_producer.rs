@@ -19,7 +19,7 @@ use starknet_pq_p2p::storage::{MemoryStorage, Storage};
 use starknet_pq_p2p::units::Height;
 use starknet_pq_producer::chain_watch::ChainWatch;
 use starknet_pq_producer::runner::{
-    ProofVerification, RunConfig, RunError, RunningProducer, Status, launch_on_storage_with,
+    RunConfig, RunError, RunningProducer, Status, launch_on_storage,
 };
 use starknet_pq_storage::redb_storage::RedbStorage;
 use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
@@ -178,25 +178,12 @@ impl fmt::Display for DevnetStatus {
 ///
 /// # Errors
 ///
-/// See [`launch_on_storage_with`]. A wallet limited to fewer than two accounts
+/// See [`launch_on_storage`]. A wallet limited to fewer than two accounts
 /// (`config.wallet_accounts`) has nobody to pay. With a data directory also: the directory or its database file
 /// could not be created or opened, another process holds the file, or the file holds the chain
 /// of a network with another genesis block, signature scheme, funded accounts or difficulty
 /// adjustment.
 pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
-    launch_with(config, None).await
-}
-
-/// [`launch`] with a node that verifies, stores and serves authorization proofs with
-/// `proofs`' verifier when it is given (design §8).
-///
-/// # Errors
-///
-/// See [`launch`].
-pub async fn launch_with(
-    config: &DevnetConfig,
-    proofs: Option<ProofVerification>,
-) -> Result<DevnetProducer, RunError> {
     let params = config.params;
     let with_wallet = config.payment_interval.is_some();
     // Deriving the keys takes a moment under the hash-based schemes.
@@ -241,16 +228,14 @@ pub async fn launch_with(
         peer_names: config.peer_names.clone(),
     };
     let producer = match &config.data_dir {
-        None => {
-            launch_on_storage_with(node_config, MemoryStorage::new(), rules, &run, proofs).await?
-        }
+        None => launch_on_storage(node_config, MemoryStorage::new(), rules, &run).await?,
         Some(data_dir) => {
             let storage = open_storage(
                 data_dir,
                 &node_config,
                 config.params.difficulty_adjustment(),
             )?;
-            launch_on_storage_with(node_config, storage, rules, &run, proofs).await?
+            launch_on_storage(node_config, storage, rules, &run).await?
         }
     };
     let wallet = payers
@@ -490,8 +475,6 @@ pub type OnLaunch = Box<dyn FnOnce(NodeHandle) -> JoinHandle<TaskStopped> + Send
 /// What a process built on the devnet, such as a prover, adds to [`run`].
 #[derive(Default)]
 pub struct RunExtras {
-    /// A verifier for the node's authorization proofs (design §8).
-    pub proofs: Option<ProofVerification>,
     /// The role the metrics name, in place of the one `config` implies.
     pub role: Option<Role>,
     pub extra_metrics: Option<ExtraMetrics>,
@@ -561,7 +544,7 @@ pub async fn run(
     run_with(config, out, RunExtras::default()).await
 }
 
-/// [`run`] with what `extras` adds: a proof verifier for the node, another role and more lines
+/// [`run`] with what `extras` adds: another role and more lines
 /// in the metrics, and a task started with the node's handle and stopped with the node. The
 /// task and the node are stopped however the run ends, an error included.
 ///
@@ -588,7 +571,7 @@ pub async fn run_with(
         info.role = role;
     }
     let scrape_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES));
-    let producer = launch_with(config, extras.proofs).await?;
+    let producer = launch(config).await?;
     let mut extra_task = extras
         .on_launch
         .map(|on_launch| on_launch(producer.handle().clone()));

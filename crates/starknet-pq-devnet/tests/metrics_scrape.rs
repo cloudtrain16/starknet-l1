@@ -281,7 +281,6 @@ async fn a_process_built_on_the_devnet_adds_its_role_its_lines_and_its_task() {
     let task_alive = Arc::clone(&alive);
     let (tip_sender, tip_receiver) = tokio::sync::oneshot::channel();
     let extras = RunExtras {
-        proofs: None,
         role: Some(Role::Prover),
         extra_metrics: Some(Arc::new(|| {
             "# HELP spq_extra_total An added line.\n# TYPE spq_extra_total counter\nspq_extra_total 7\n"

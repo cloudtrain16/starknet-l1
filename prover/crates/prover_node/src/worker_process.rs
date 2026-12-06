@@ -1,4 +1,4 @@
-//! The `spq-prover work` process: a proving worker (design §8.7, "proving on several
+//! The `spq-prover work` process: a proving worker (design §8.9, "proving on several
 //! machines"). It has no node and no chain. It connects to a prover, proves the ranges the
 //! prover gives it, one at a time, and sends each proof back.
 
@@ -57,7 +57,7 @@ impl std::error::Error for WorkerError {}
 enum JobWork {
     /// The authorizations of a range's transactions.
     Range(Vec<Transaction>),
-    /// One proof out of two (design §8.2).
+    /// One proof out of two (design §8.4).
     Combine {
         first: ProofToCombine,
         next: Vec<ProofToCombine>,

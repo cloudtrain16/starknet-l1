@@ -14,16 +14,13 @@ use starknet_pq_net::service::{
     SyncState, TipWithHeader, TxStatus, start,
 };
 use starknet_pq_net::transport::{NoSessionAuth, dial};
-use starknet_pq_p2p::authorization_proof::{
-    AuthorizationProof, ProofBytes, STANDARD_PROOF_FORMAT, TxSender,
-};
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::message::{Handshake, MAX_TX_IDS_PER_REQUEST, Message, TxsReply};
-use starknet_pq_p2p::node::{Node, OwnProofRefused, Placement, Refusal, SubmitOutcome};
+use starknet_pq_p2p::node::{Node, Placement, Refusal, SubmitOutcome};
 use starknet_pq_p2p::pool::PoolLimits;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::seal::ChainId;
@@ -65,8 +62,8 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs,
-        min_version: ProtocolVersion::V3,
-        max_version: ProtocolVersion::V3,
+        min_version: ProtocolVersion::V7,
+        max_version: ProtocolVersion::V7,
         genesis: genesis(),
         genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
         signature_scheme: SignatureScheme::MlDsa44,
@@ -250,7 +247,7 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
     let stored = producer.header(block_hash).await.unwrap().unwrap();
     assert_eq!(stored.height, Height(1));
     assert_eq!(stored.header, mined);
-    // What a prover reads of the chain, and a node without a proof verifier keeps no proof.
+    // What a process built on the node reads of the chain.
     assert_eq!(
         producer.main_chain_at(Height(1)).await.unwrap(),
         Some(block_hash)
@@ -266,21 +263,6 @@ async fn transactions_and_blocks_relay_and_a_late_joiner_syncs() {
             .await
             .unwrap(),
         None
-    );
-    assert_eq!(producer.authorization_proofs_end().await.unwrap(), None);
-    let own_proof = AuthorizationProof {
-        format: STANDARD_PROOF_FORMAT,
-        after: genesis().hash(),
-        last: block_hash,
-        blocks: vec![vec![TxSender {
-            tx_id,
-            sender: PAYER.address(),
-        }]],
-        proof: ProofBytes::new(vec![1]).unwrap(),
-    };
-    assert_eq!(
-        producer.add_authorization_proof(own_proof).await.unwrap(),
-        Err(OwnProofRefused::NoVerifier)
     );
     assert_eq!(
         producer.header(BlockHash(Digest([9; 32]))).await.unwrap(),
@@ -435,7 +417,7 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
     let (mut control, mut bulk) = (link.control, link.bulk);
     let genesis_hash = genesis().hash();
     let handshake = Message::Handshake(Handshake {
-        version: ProtocolVersion::V3,
+        version: ProtocolVersion::V7,
         network: NETWORK,
         relay_txs: false,
         seals_candidates: false,

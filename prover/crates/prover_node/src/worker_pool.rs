@@ -1,4 +1,4 @@
-//! The prover's side of proving on several machines (design §8.7): it listens for proving
+//! The prover's side of proving on several machines (design §8.9): it listens for proving
 //! workers, gives each one range at a time, and answers each range with its proof, whichever
 //! worker made it.
 //!
@@ -231,7 +231,7 @@ impl WorkerPool {
     }
 }
 
-/// Queues proofs to combine on a pool's workers (design §8.2).
+/// Queues proofs to combine on a pool's workers (design §8.4).
 #[derive(Clone)]
 pub struct PoolCombiner {
     shared: Arc<Shared>,

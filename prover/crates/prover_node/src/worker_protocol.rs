@@ -1,4 +1,4 @@
-//! What a prover and its proving workers say to each other (design §8.7, "proving on several
+//! What a prover and its proving workers say to each other (design §8.9, "proving on several
 //! machines"): one TCP connection per worker, which the worker opens, carrying frames of a
 //! `u32` little-endian length and one message.
 //!
@@ -12,16 +12,15 @@ use core::fmt;
 
 use ledger_core::{Decode, DecodeError, Encode, Reader, Transaction, decode_exact, decode_list};
 use ledger_core::{MAX_TRANSACTION_BYTES, encode_len, encode_list};
-use starknet_pq_p2p::authorization_proof::{
-    MAX_AUTHORIZATION_PROOF_BYTES, MAX_AUTHORIZATION_PROOF_TXS,
-};
+use starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::range_policy::MAX_RANGE_TXS;
 
 /// Bytes of a frame's length prefix.
 const FRAME_LEN_BYTES: usize = 4;
 /// The longest message a worker reads: a range of the most transactions a proof covers.
-pub const MAX_PROVER_MESSAGE_BYTES: usize =
-    16 + MAX_AUTHORIZATION_PROOF_TXS * MAX_TRANSACTION_BYTES;
+pub const MAX_PROVER_MESSAGE_BYTES: usize = 16 + MAX_RANGE_TXS * MAX_TRANSACTION_BYTES;
 const _: () = assert!(MAX_PROVER_MESSAGE_BYTES <= u32::MAX as usize);
 /// Most proofs one [`ProverMessage::Combine`] folds onto its first: a prover that is behind
 /// extends its chain proof by this many ranges per job.
@@ -51,7 +50,7 @@ pub enum ProverMessage {
     /// The proof of `job` is no longer wanted. The worker still answers the job, with
     /// [`NotProvenReason::Cancelled`] if it stopped in time.
     Cancel { job: JobId },
-    /// Combine proofs into one (design §8.2): `first`, then each of `next` onto the result, in
+    /// Combine proofs into one (design §8.4): `first`, then each of `next` onto the result, in
     /// order, one fold each. `next` holds 1 to [`MAX_PROOFS_PER_COMBINE`] proofs. Sent only
     /// once the job before is answered, as [`Self::Prove`] is.
     Combine {
@@ -162,11 +161,8 @@ impl Decode for ProverMessage {
         match reader.read_u8()? {
             Self::PROVE_TAG => {
                 let job = JobId(reader.read_u64()?);
-                let transactions = decode_list(
-                    reader,
-                    "ProverMessage.transactions",
-                    MAX_AUTHORIZATION_PROOF_TXS,
-                )?;
+                let transactions =
+                    decode_list(reader, "ProverMessage.transactions", MAX_RANGE_TXS)?;
                 if transactions.is_empty() {
                     return Err(DecodeError::Empty {
                         type_name: "ProverMessage.transactions",

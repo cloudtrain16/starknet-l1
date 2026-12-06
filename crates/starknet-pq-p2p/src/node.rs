@@ -8,7 +8,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
-use crate::authorization_proof::ProofDefect;
 use crate::block::{BlockHeader, RelayedBlock, SealedHeader};
 use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
@@ -16,12 +15,12 @@ use crate::executor::{Executor, GasLimits, StateFailure, TxStateCheck};
 use crate::hash::{Address, AuthorizationDigest, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
 use crate::message::{
-    BlockTxIds, BlockTxIdsReply, CandidateSeal, Channel, GetHeaders, Handshake,
+    BlockTxIds, BlockTxIdsReply, BodiesReply, CandidateSeal, Channel, GetHeaders, Handshake,
     MAX_BLOCKS_PER_TX_IDS_REQUEST, MAX_TX_IDS_PER_ANNOUNCE, MAX_TX_IDS_PER_REQUEST, Message,
     TxsReply,
 };
 use crate::peer::{Direction, InFlightRequest, Peer};
-use crate::pending::{BlockOrigin, HeldTx, PendingBlock, PendingBlocks};
+use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
 use crate::pool::{PoolEntry, TxPool, priority_fee};
 use crate::producer::{
     BlockContent, Template, TemplateCandidate, TemplateInputs, build_template_with,
@@ -39,11 +38,6 @@ use crate::transaction::{
 use crate::tx_placement::TxPlacement;
 use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
 use crate::waiting::Waiting;
-
-#[path = "proof_sync.rs"]
-mod proof_sync;
-
-pub use proof_sync::{ChainProofRange, ChainProofRefused, ChainProofStep, OwnProofRefused};
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
@@ -100,10 +94,6 @@ pub enum DisconnectReason {
     WorkClaimUnmet {
         claimed: Work,
         best: Work,
-    },
-    /// An authorization proof an honest node never serves (design §4.8, §8.4).
-    InvalidAuthorizationProof {
-        defect: ProofDefect,
     },
 }
 
@@ -162,23 +152,6 @@ pub struct NodeMetrics {
     /// Bytes of the transactions held for pending blocks alone, as encoded: a level, not a
     /// count.
     pub held_bytes: u64,
-    /// Ranges the node came to hold proven: by a proof of their own that passed every check of
-    /// design §8.4 step 2, the node's own prover's included, or as one of the ranges a chain
-    /// proof it verified covers (step 7), which have no proof of their own.
-    pub authorization_proofs_verified: u64,
-    /// Authorization proofs dropped by a reorg, a body of another sender, or headers the node
-    /// gave up on (design §8.5).
-    pub authorization_proofs_dropped: u64,
-    /// Transactions accepted on a proof, with no signature verified (design §4.4 step 3).
-    pub txs_authorized_by_proof: u64,
-    /// Authorizations of proven blocks' transactions discarded, their bodies kept (design §8.8).
-    pub authorizations_discarded: u64,
-    /// Chain proofs a peer served that the node verified and kept: each stands for the proofs
-    /// of every range up to its end (design §8.4).
-    pub chain_proofs_verified: u64,
-    /// Ranges' own proofs deleted because the node's chain proof came to cover them (design
-    /// §8.4 step 8).
-    pub range_proofs_dropped_under_chain_proof: u64,
     /// Times fork choice looked at every stored block. It does so only in the first fork
     /// choice after a start: once to begin with, and once more for each block that fails state
     /// validation in it.
@@ -204,9 +177,6 @@ pub enum Refusal {
     MarginNotMet,
     /// A verified transaction that is not the pool's had no room left in `waiting`.
     WaitingFull,
-    /// A transaction a proof authorized, whose own signature does not verify: the node pools
-    /// only transactions whose signature it verified (design §8.5).
-    UnverifiedAuthorization,
 }
 
 /// Where a verified transaction ended up.
@@ -368,8 +338,6 @@ pub struct Node<S, R> {
     /// may have risen, so the whole pool is checked again (design §5.3 E6).
     undone_since_tip_change: bool,
     producer: Option<ProducerState>,
-    /// Sync with authorization proofs (design §8); `None` without a verifier.
-    proofs: Option<proof_sync::ProofSync>,
     /// Whether the tip is known to be the best stored block (design §4.5 step 10). It is
     /// after every fork choice; it is not at a start, since a stop between storing a block and
     /// connecting it leaves a better block behind.
@@ -464,7 +432,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             touched: BTreeSet::new(),
             undone_since_tip_change: false,
             producer,
-            proofs: None,
             tip_is_best_stored_block: false,
             tip_was_best_stored_block_at_start,
             metrics: NodeMetrics::default(),
@@ -712,21 +679,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             Message::Headers(headers) => self.on_headers(peer, headers, now),
             Message::GetBlockTxIds(block_hashes) => self.on_get_block_tx_ids(peer, &block_hashes),
             Message::BlockTxIds(reply) => self.on_block_tx_ids(peer, reply, now),
-            Message::GetAuthorizationProofs(after) => self.on_get_authorization_proofs(peer, after),
-            Message::AuthorizationProofs(proofs) => self.on_authorization_proofs(peer, proofs, now),
             Message::Candidate(header) => self.on_candidate(peer, header, now),
             Message::CandidateSeal(candidate_seal) => {
                 self.on_candidate_seal(peer, candidate_seal, now);
             }
             Message::GetBodies(tx_ids) => self.on_get_bodies(peer, &tx_ids),
-            Message::Bodies(reply) => self.on_bodies(peer, reply, now),
-            Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
-            Message::ProvenRanges(reply) => self.on_proven_ranges(peer, reply, now),
-            Message::GetChainProof(after) => self.on_get_chain_proof(peer, after),
-            Message::ChainProof(chain_proof) => self.on_chain_proof(peer, chain_proof),
+            // The node asks no peer for bodies yet, so no reply is one it asked for (design
+            // §8.7): ignored.
+            Message::Bodies(_) => {}
         }
         self.forget_past_held_cap(now);
-        self.ask_again_after_dropped_proofs();
     }
 
     /// The clock: request timeouts, forgetting pending blocks, the pool's and the waiting
@@ -744,9 +706,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         for peer in overdue_peers {
             self.disconnect(peer, DisconnectReason::SyncRequestTimedOut, now);
         }
-        // A wait for proofs that lasted its time stops holding the syncs back (proofs first):
-        // every sync is looked at below.
-        self.note_proof_waits(now);
 
         let timed_out: Vec<TxHash> = self
             .in_flight
@@ -798,7 +757,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         {
             self.rebuild_template(now, true);
         }
-        self.ask_again_after_dropped_proofs();
         // Last: aging the pool can move transactions a pending block lists into `held`.
         self.forget_past_held_cap(now);
     }
@@ -806,9 +764,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// A transaction handed to the node locally (a wallet's entry point, a test): verified and
     /// placed like one fetched from a peer, and announced if it enters the pool.
     pub fn submit_transaction(&mut self, transaction: Transaction, now: u64) -> SubmitOutcome {
-        let outcome = self.submit(transaction, true, now);
-        self.ask_again_after_dropped_proofs();
-        outcome
+        self.submit(transaction, true, now)
     }
 
     /// [`Self::submit_transaction`] for an originator that chooses who hears of the
@@ -823,7 +779,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     ) -> SubmitOutcome {
         let tx_id = transaction.tx_hash();
         let outcome = self.submit(transaction, false, now);
-        self.ask_again_after_dropped_proofs();
         if outcome == SubmitOutcome::Placed(Placement::Pool)
             && self
                 .peers
@@ -872,13 +827,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             seen: now,
         };
         // A copy held on a proof alone, outside the current chain, is replaced by this one if
-        // its signature verifies, below (design §8.5): its own bytes may verify nothing.
+        // its signature verifies, below (design §8.7): its own bytes may verify nothing.
         if self.is_stored_or_held(tx_id) {
             if self.is_included(tx_id) {
                 return SubmitOutcome::AlreadyIncluded;
             }
             // Held with its authorization: placed as held. Held on a proof alone, which keeps
-            // the body only (design §8.8): this copy replaces it below if its signature verifies.
+            // the body only (design §8.7): this copy replaces it below if its signature verifies.
             // Not in the pool (checked above) nor in a block of the current chain.
             if let Some(held) = self.held_only(tx_id) {
                 return SubmitOutcome::Placed(self.place(held, offer, now));
@@ -982,8 +937,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 continue;
             }
             if self.pending.holds(*tx_id) {
-                let held = self.pending.unhold(*tx_id).expect("checked above");
-                ops.push(held.into_write());
+                let transaction = self.pending.unhold(*tx_id).expect("checked above");
+                ops.push(WriteOp::PutTx { transaction });
             } else if let Some(transaction) = self.waiting.get(*tx_id) {
                 ops.push(WriteOp::PutTx {
                     transaction: transaction.clone(),
@@ -1237,7 +1192,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 };
                 self.place(held_transaction, offer, now);
             } else if !self.pending.lists(tx_id) {
-                // Held as its body alone, on a proof (design §8.8). Listed by no pending block
+                // Held as its body alone, on a proof (design §8.7). Listed by no pending block
                 // and in no block of the current chain, it counts as not held: a copy whose
                 // signature verifies is fetched to replace it and be pooled
                 // ([`Self::awaits_signature`]).
@@ -1254,7 +1209,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         for tx_id in tx_ids {
             // A transaction a proof authorized is not served: its signature was never verified
             // (design §2.3). Checked first, so such a body is never cloned.
-            let served = match self.proven_by(*tx_id) {
+            let served = match self.storage.proven_by(*tx_id) {
                 Some(_) => None,
                 None => self.held_tx(*tx_id),
             };
@@ -1266,101 +1221,73 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.send(peer, Message::Txs(reply));
     }
 
+    /// Design §8.7, serving `GetBodies`: the body of every requested transaction the node
+    /// holds, with or without its authorization, in `txs`, held for pending blocks, or in
+    /// `waiting`. Any node serves bodies: a body is public, and the requester checks it by its
+    /// hash.
+    fn on_get_bodies(&mut self, peer: PeerId, tx_ids: &[TxHash]) {
+        let mut reply = BodiesReply::default();
+        for tx_id in tx_ids {
+            match self.held_body(*tx_id) {
+                Some(body) => reply.bodies.push(body),
+                None => reply.not_found.push(*tx_id),
+            }
+        }
+        self.send(peer, Message::Bodies(reply));
+    }
+
+    /// A transaction held as its body alone that no pending block lists and no block of the
+    /// current chain includes: a copy of it whose signature verifies is still wanted, to
+    /// replace that row and pool it (design §8.7).
+    fn awaits_signature(&self, tx_id: TxHash) -> bool {
+        self.storage.proven_by(tx_id).is_some()
+            && !self.pending.lists(tx_id)
+            && !self.is_included(tx_id)
+    }
+
     fn on_txs(&mut self, peer: PeerId, reply: TxsReply, now: u64) {
         // If a transaction gets the peer banned or disconnected, its other requests move to
         // their fallbacks, and the rest of the reply no longer matches a request to this peer.
-        // A peer that served a proof of other pairs is disconnected only after the whole reply,
-        // so that its bodies, which may be valid, are handled first (design §8.4 step 4).
-        let mut proof_servers = Vec::new();
         for transaction in reply.txs {
-            proof_servers.extend(self.on_tx_received(peer, transaction, now));
+            self.on_tx_received(peer, transaction, now);
         }
         for tx_id in reply.not_found {
-            if !self
+            if self
                 .in_flight
                 .get(&tx_id)
-                .is_some_and(|request| request.asked == peer && !request.body_only)
+                .is_some_and(|request| request.asked == peer)
             {
-                continue;
+                self.retry_from_fallback(tx_id, now);
             }
-            // A verified proof names it now: the peer may hold its body alone, having discarded
-            // the authorization (design §8.8), so the same request asks it for that first. The
-            // deadline stays: a peer cannot keep a request from its fallbacks by answering.
-            if self.wants_body_only(tx_id)
-                && self.takes_body_requests(peer)
-                && let Some(request) = self.in_flight.get_mut(&tx_id)
-            {
-                request.body_only = true;
-                self.send(peer, Message::GetBodies(vec![tx_id]));
-                continue;
-            }
-            self.retry_from_fallback(tx_id, now);
-        }
-        for server in proof_servers {
-            self.disconnect_proof_server(server, now);
         }
     }
 
     /// Design §4.4 steps 1–5, up to the authorization; the rest is [`Self::accept_verified`].
-    /// Returns the peer that served a proof this body showed to be of other pairs, which the
-    /// caller disconnects once the reply is handled.
-    fn on_tx_received(
-        &mut self,
-        peer: PeerId,
-        transaction: Transaction,
-        now: u64,
-    ) -> Option<PeerId> {
+    fn on_tx_received(&mut self, peer: PeerId, transaction: Transaction, now: u64) {
         let tx_id = transaction.tx_hash();
         if !self
             .in_flight
             .get(&tx_id)
-            .is_some_and(|request| request.asked == peer && !request.body_only)
+            .is_some_and(|request| request.asked == peer)
         {
-            return None;
+            return;
         }
         self.known(peer, tx_id.0);
         if self.holds_usable_copy(tx_id) {
             self.in_flight.remove(&tx_id);
-            return None;
-        }
-        // Step 3 with a proof (design §8.4), before anything else is judged of the body. The
-        // body alone shows whether its proven pair names its sender, since `tx_id` is its hash.
-        // Another sender: the proof is of other pairs and goes now, whatever path the body came
-        // by and whatever else is wrong with it, and the body is checked as usual below.
-        let mut proof_server = None;
-        let mut proven_for_pending = None;
-        if let Some((proven_sender, after)) = self.proven_sender(tx_id) {
-            if transaction.body.sender != proven_sender {
-                proof_server = self.drop_mismatched_proof(after);
-            } else if self.pending.lists(tx_id) && self.discards_proven_authorizations() {
-                // A node that keeps authorizations verifies the one it is given: it keeps
-                // them to use them (a prover proves from them).
-                proven_for_pending = Some(after);
-            }
-        }
-        // The proven sender, for a pending block: held for its blocks, its signature not
-        // verified. An honest node never forwards one that can never be included.
-        if let Some(after) = proven_for_pending {
-            self.in_flight.remove(&tx_id);
-            if !self.is_includable(&transaction) {
-                self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
-                return None;
-            }
-            // Its authorization bytes were not verified and are not kept (design §8.8).
-            self.accept_proven(transaction.body, after, now);
-            return None;
+            return;
         }
         match self.check_offered_tx(&transaction) {
             // An honest node never forwards such a transaction.
             Err(NotAdmitted::NeverIncludable) => {
                 self.in_flight.remove(&tx_id);
                 self.disconnect(peer, DisconnectReason::NeverIncludableTx, now);
-                return proof_server;
+                return;
             }
             // A refusal is no violation, and nothing is cached.
             Err(NotAdmitted::Refused(_)) => {
                 self.in_flight.remove(&tx_id);
-                return proof_server;
+                return;
             }
             // E2. The ban is this node's policy (design §4.8). Banning forgets the peer, which
             // moves its requests to their fallbacks. An invalid authorization is never held:
@@ -1368,7 +1295,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // every block that lists the ID.
             Err(NotAdmitted::InvalidSignature) => {
                 self.ban(peer, now);
-                return proof_server;
+                return;
             }
             Ok(()) => {}
         }
@@ -1379,7 +1306,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             seen: now,
         };
         self.accept_verified(transaction, offer, now);
-        proof_server
     }
 
     /// The stateless limits a transaction must be within to ever be in a block (design §4.4
@@ -1391,7 +1317,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             && self.is_body_includable(&transaction.body)
     }
 
-    /// [`Self::is_includable`] of a body without its authorization (design §8.8): everything
+    /// [`Self::is_includable`] of a body without its authorization (design §8.7): everything
     /// but the scheme, which the authorization names.
     fn is_body_includable(&self, body: &TxBody) -> bool {
         body.definition.is_none()
@@ -1497,13 +1423,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// list it, those blocks' validation, and its place against the state.
     fn accept_verified(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
         let tx_id = transaction.tx_hash();
-        // A local submission of a proven transaction settles its pair here; one from a peer was
-        // settled on arrival.
-        if let Some(server) = self.settle_proven_sender(&transaction) {
-            self.disconnect_proof_server(server, now);
-        }
-        // A copy held on a proof's authorization alone gives way to this one, whose signature
-        // verified (design §8.5): it is then pooled and served like any verified transaction.
+        // A copy held as its body alone gives way to this one, whose signature verified
+        // (design §8.7): it is then pooled and served like any verified transaction.
         if self.storage.proven_by(tx_id).is_some() {
             self.storage.write(vec![WriteOp::PutTx {
                 transaction: transaction.clone(),
@@ -1534,21 +1455,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// were verified for another reason.
     fn place(&mut self, transaction: Transaction, offer: Offer, now: u64) -> Placement {
         let tx_id = transaction.tx_hash();
-        // A transaction a proof authorized is pooled only once its own signature verifies
-        // (design §8.5, E6); it is then authorized by its signature.
-        if self.proven_by(tx_id).is_some() {
-            if !self.authorization_verifies(&transaction) {
-                self.metrics.txs_refused += 1;
-                return Placement::Refused(Refusal::UnverifiedAuthorization);
-            }
-            if self.storage.proven_by(tx_id).is_some() {
-                self.storage.write(vec![WriteOp::PutTx {
-                    transaction: transaction.clone(),
-                }]);
-            } else {
-                self.pending.hold(transaction.clone());
-            }
-        }
         if self.pool.contains(tx_id) {
             return Placement::Pool;
         }
@@ -1671,11 +1577,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The body of a transaction the node holds, with or without its authorization (design
-    /// §8.8): what the stateless block rules and execution read.
+    /// §8.7): what the stateless block rules and execution read.
     pub(crate) fn held_body(&self, tx_id: TxHash) -> Option<TxBody> {
         self.pending
-            .held_body(tx_id)
-            .cloned()
+            .held(tx_id)
+            .map(|transaction| transaction.body.clone())
             .or_else(|| self.storage.tx_body(tx_id))
             .or_else(|| {
                 self.waiting
@@ -1688,16 +1594,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         self.is_stored_or_held(tx_id) || self.waiting.contains(tx_id)
     }
 
-    /// The `after` of the authorization proof the node's copy of the transaction was taken on,
-    /// its own signature never verified (design §8.5): held for a pending block or in `txs`.
-    fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
-        if self.pending.holds(tx_id) {
-            self.pending.held_proven_by(tx_id)
-        } else {
-            self.storage.proven_by(tx_id)
-        }
-    }
-
     /// Whether the node holds the transaction outside `waiting`: in `txs`, or for pending
     /// blocks.
     fn is_stored_or_held(&self, tx_id: TxHash) -> bool {
@@ -1706,7 +1602,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Whether the node holds a copy of the transaction that needs no other: any copy, except
     /// one held on a proof alone that awaits a body whose signature verifies
-    /// ([`Self::awaits_signature`], design §8.5).
+    /// ([`Self::awaits_signature`], design §8.7).
     fn holds_usable_copy(&self, tx_id: TxHash) -> bool {
         self.is_held(tx_id) && !self.awaits_signature(tx_id)
     }
@@ -1714,7 +1610,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// A transaction held with its authorization only for a pending block or with a side-chain
     /// block: verified, but neither in the pool nor in a block of the current chain. Offered to
     /// the pool when it is submitted locally or announced by a peer. `None` for one held as its
-    /// body alone, on a proof (design §8.8).
+    /// body alone, on a proof (design §8.7).
     fn held_only(&self, tx_id: TxHash) -> Option<Transaction> {
         if let Some(held) = self.pending.held(tx_id) {
             return Some(held.clone());
@@ -1774,9 +1670,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Asks `peer` for those of `tx_ids` the node holds no usable copy of
-    /// ([`Self::holds_usable_copy`]), registering each in `in_flight`: with `GetBodies` those a
-    /// verified proof names for a pending block (design §8.8), with `GetTxs` the others. A
-    /// transaction already in flight gets `peer` as a fallback instead.
+    /// ([`Self::holds_usable_copy`]), registering each in `in_flight`. A transaction already
+    /// in flight gets `peer` as a fallback instead.
     fn request_txs(&mut self, peer: PeerId, tx_ids: Vec<TxHash>, now: u64) {
         let not_held_tx_ids: Vec<TxHash> = tx_ids
             .into_iter()
@@ -1800,24 +1695,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             fresh.push(tx_id);
         }
-        let takes_body_requests = self.takes_body_requests(peer);
-        let (bodies, full): (Vec<TxHash>, Vec<TxHash>) = fresh
-            .into_iter()
-            .partition(|tx_id| takes_body_requests && self.wants_body_only(*tx_id));
         let deadline = now.saturating_add(self.config.request_timeout_secs);
-        for (tx_ids, body_only) in [(bodies, true), (full, false)] {
-            for chunk in tx_ids.chunks(MAX_TX_IDS_PER_REQUEST) {
-                for tx_id in chunk {
-                    self.in_flight
-                        .insert(*tx_id, InFlightRequest::new(peer, deadline, body_only));
-                }
-                let request = if body_only {
-                    Message::GetBodies(chunk.to_vec())
-                } else {
-                    Message::GetTxs(chunk.to_vec())
-                };
-                self.send(peer, request);
+        for chunk in fresh.chunks(MAX_TX_IDS_PER_REQUEST) {
+            for tx_id in chunk {
+                self.in_flight
+                    .insert(*tx_id, InFlightRequest::new(peer, deadline));
             }
+            self.send(peer, Message::GetTxs(chunk.to_vec()));
         }
     }
 
@@ -1937,37 +1821,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// Whether `peer` can be asked for bodies alone: the two agreed on a protocol version
-    /// that has `GetBodies` (design §8.8). A peer of an earlier version cannot decode it.
-    pub(crate) fn takes_body_requests(&self, peer: PeerId) -> bool {
-        self.peers
-            .get(&peer)
-            .and_then(|state| state.version)
-            .is_some_and(|version| version >= ProtocolVersion::V4)
-    }
-
     /// Moves a request to its next connected fallback announcer, or drops it (design §5.3
     /// E10).
     fn retry_from_fallback(&mut self, tx_id: TxHash, now: u64) {
-        let wants_body_only = self.wants_body_only(tx_id);
         let Some(request) = self.in_flight.get_mut(&tx_id) else {
             return;
         };
         while let Some(next) = request.fallbacks.pop_front() {
-            if let Some(state) = self.peers.get(&next) {
-                let body_only = wants_body_only
-                    && state
-                        .version
-                        .is_some_and(|version| version >= ProtocolVersion::V4);
+            if self.peers.contains_key(&next) {
                 request.asked = next;
                 request.deadline = now.saturating_add(self.config.request_timeout_secs);
-                request.body_only = body_only;
-                let retry = if body_only {
-                    Message::GetBodies(vec![tx_id])
-                } else {
-                    Message::GetTxs(vec![tx_id])
-                };
-                self.send(next, retry);
+                self.send(next, Message::GetTxs(vec![tx_id]));
                 return;
             }
         }
@@ -2140,8 +2004,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
         }
         if origin == BlockOrigin::Announce && !missing.is_empty() {
-            // Just found missing: nothing to look up again. Asked once the block is pending, so
-            // that one a verified proof names is asked for as its body alone (design §8.8).
+            // Just found missing: nothing to look up again.
             self.request_txs_not_held(peer, missing.clone(), now);
         }
         if origin == BlockOrigin::Sync
@@ -2200,7 +2063,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut ops: Vec<WriteOp> = tx_ids
             .iter()
             .filter_map(|tx_id| self.pending.unhold(*tx_id))
-            .map(HeldTx::into_write)
+            .map(|transaction| WriteOp::PutTx { transaction })
             .collect();
         let removed = self.pending.remove(block_hash).expect("present");
         debug_assert!(
@@ -2280,7 +2143,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// to be held for the block too (step 7), and the IDs of the transactions not held, in the
     /// block's order. A listed transaction held for pending blocks costs no storage read; any
     /// other costs one, or two for one held without its authorization or not held at all, which
-    /// `txs` does not have (design §8.8).
+    /// `txs` does not have (design §8.7).
     fn check_held_and_find_missing(
         &self,
         header: &BlockHeader,
@@ -2292,9 +2155,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut from_waiting = Vec::new();
         let mut missing = Vec::new();
         for tx_id in tx_ids {
-            // A body held without its authorization is held (design §8.8).
-            if let Some(held) = self.pending.held_body(*tx_id) {
-                check_tx_rules(header, held)?;
+            // A row that holds the body alone is held (design §8.7).
+            if let Some(held) = self.pending.held(*tx_id) {
+                check_tx_rules(header, &held.body)?;
             } else if let Some(body) = self.storage.tx_body(*tx_id) {
                 check_tx_rules(header, &body)?;
             } else if let Some(waiting) = self.waiting.get(*tx_id) {
@@ -2344,22 +2207,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         // Design §4.5 step 8: a transaction the dropped blocks alone held is offered to the
         // pool once; refused, it is dropped. It was only in memory.
-        released.sort_by_cached_key(HeldTx::tx_hash);
-        for held in released {
+        released.sort_by_cached_key(Transaction::tx_hash);
+        for transaction in released {
             let offer = Offer {
                 from: None,
                 announce: true,
                 seen: now,
-            };
-            let transaction = match held {
-                HeldTx::Verified(transaction) => transaction,
-                // Taken on a proof, so held without its authorization and never pooled (design
-                // §8.8): it goes, and its proof, while held, names its pair again, so a body
-                // that arrives again for a block that lists it is taken on that proof.
-                HeldTx::Proven { body, after } => {
-                    self.restore_proven_sender(body.tx_hash(), body.sender, after);
-                    continue;
-                }
             };
             self.place(transaction, offer, now);
         }
@@ -2535,7 +2388,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// The bodies of `tx_ids`, a stored block's transactions, in the same order: what
-    /// executing the block reads. Some are held without their authorization (design §8.8).
+    /// executing the block reads. Some are held without their authorization (design §8.7).
     fn block_bodies(&self, tx_ids: &[TxHash]) -> Vec<TxBody> {
         // Read in one go: a block holds up to thousands.
         self.storage
@@ -2566,15 +2419,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut ops = self.executor.revert(&header, undo);
         self.undone_since_tip_change = true;
         self.chain.disconnect_tip();
-        // The proofs the revert drops go in the same write as the tip move (E5, E12).
-        ops.extend(self.drop_proofs_holding(block_hash, tip.height));
         ops.push(WriteOp::DisconnectTip {
             new_tip: self.chain.tip(),
         });
         self.storage.write(ops);
-        // No proof request goes out here, in the middle of a switch whose branch is not yet the
-        // current chain: a request first drops proofs of abandoned headers, which that branch's
-        // would seem to be. Peers are asked once the event is handled (design §8.4 step 1).
         self.metrics.blocks_disconnected += 1;
         self.metrics.txs_disconnected += tx_ids.len() as u64;
         self.returning.extend(tx_ids);
@@ -2615,8 +2463,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             self.waiting.remove(tx_id);
         }
-        // A block a held proof covers keeps its bodies only (design §8.8).
-        ops.extend(self.discard_proven_authorizations(block_hash, stored.height, &tx_ids));
         self.storage.write(ops);
         self.metrics.blocks_connected += 1;
         self.metrics.txs_connected += tx_ids.len() as u64;
@@ -3079,8 +2925,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // No further page is asked for, and the work the peer claimed is not held against
             // it: the claim counts headers this node does not accept yet. They are listed
             // again when the peer next announces a block this node cannot link. The peer is
-            // not `headers_synced`: it holds headers past the ones taken here, so a proof it
-            // sends may be of a range this node does not know (`on_authorization_proofs`).
+            // not `headers_synced`: it holds headers past the ones taken here.
         } else if full && let Some(last) = last_received {
             if self.sync_backlog(peer) < cap {
                 let locator = self.chain.locator_from(last.header.hash());
@@ -3116,9 +2961,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 return;
             }
         }
-        // Ask for the proofs of what the headers reach before their bodies are requested, so
-        // the bodies of a proven range arrive with its proof checked (design §8.4).
-        self.request_proofs(peer);
         self.schedule_sync(peer, now);
     }
 
@@ -3221,22 +3063,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// [`Self::schedule_sync`] of every peer, in ID order: for an event that lets every sync
-    /// go on, such as the end of a wait for proofs.
-    pub(crate) fn schedule_all_syncs(&mut self, now: u64) {
-        // Only the peers in a sync: `schedule_sync` takes an idle peer to have just finished one.
-        let mut peers: Vec<PeerId> = self
-            .peers
-            .iter()
-            .filter(|(_, state)| state.is_syncing())
-            .map(|(peer, _)| *peer)
-            .collect();
-        peers.sort();
-        for peer in peers {
-            self.schedule_sync(peer, now);
-        }
-    }
-
     /// Drives a peer's sync: requests the ID lists of queued headers, then transactions block
     /// by block (design §3.5 step 4), and resumes a paused header sync once the backlog
     /// drained. Every caller is a step of the peer's sync, so a peer found idle here has just
@@ -3246,18 +3072,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return;
         };
         let cap = self.config.max_pending_headers_per_peer;
-        // Proofs first (design §8.4): while a peer may still serve proofs, only the blocks the
-        // node's proofs cover are fetched.
-        let proofs_first_height = self.proofs_first_height(now);
-        let is_held_back =
-            |height: Height| proofs_first_height.is_some_and(|covered| height > covered);
 
         // Transaction-ID lists, one request at a time.
         let count = state
             .header_queue
             .iter()
             .take(MAX_BLOCKS_PER_TX_IDS_REQUEST)
-            .take_while(|queued| !is_held_back(queued.height))
             .count();
         if state.tx_ids_in_flight.is_empty() && count > 0 && self.pending.count_from(peer) < cap {
             let deadline = self.sync_reply_deadline(now);
@@ -3274,10 +3094,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // either; the blocks left are asked for as those in flight are stored. The first
         // block of a pass is asked for whatever it lacks: a block is never split.
         let mut num_requested = 0;
-        // Blocks past the proofs, in the queue's order. The queue is not in height order (an
-        // abandoned header queue leaves its blocks ahead of the next listing's), so the pass
-        // goes on to the blocks behind them.
-        let mut held_back = Vec::new();
         loop {
             let state = self.peers.get_mut(&peer).expect("checked above");
             if state.sync_in_flight.len() >= self.config.max_blocks_in_flight_per_peer {
@@ -3289,10 +3105,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             let Some(pending) = self.pending.get(block_hash) else {
                 continue;
             };
-            if is_held_back(pending.height) {
-                held_back.push(block_hash);
-                continue;
-            }
             let missing: Vec<TxHash> = pending.missing.iter().copied().collect();
             if missing.is_empty() {
                 continue;
@@ -3307,13 +3119,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             num_requested += missing.len();
             self.request_txs(peer, missing, now);
         }
-        // They keep their places at the head of the queue.
-        if let Some(state) = self.peers.get_mut(&peer) {
-            for block_hash in held_back.into_iter().rev() {
-                state.sync_queue.push_front(block_hash);
-            }
-        }
-
         if self
             .peers
             .get(&peer)
@@ -3563,8 +3368,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // reply of a block's transactions puts each in the pool, and a peer that goes away
             // hands each of its requests to a fallback. One message per transaction fills the
             // peer's send queue, and the service drops a peer whose queue is full. Only
-            // consecutive messages join, so the order stays as sent: proofs are asked for
-            // before bodies (§8.4).
+            // consecutive messages join, so the order stays as sent.
             if let Some(&index) = self.last_control_send.get(&peer)
                 && let Some(Action::Send {
                     message: queued, ..
@@ -3660,9 +3464,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if removed.candidate.is_some() {
             self.emit_candidates();
         }
-        self.proofs_forget_peer(peer);
-        // The peer may have been the last one awaited for proofs.
-        self.schedule_all_syncs(now);
         let mut to_retry = Vec::new();
         for (tx_id, request) in &mut self.in_flight {
             request.forget(peer);
@@ -3679,8 +3480,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 }
 
-/// Appends the IDs of `message` to `queued` when both are transaction announcements, both
-/// transaction requests, or both body requests, and the IDs fit under the kind's limit ([`MAX_TX_IDS_PER_ANNOUNCE`],
+/// Appends the IDs of `message` to `queued` when both are transaction announcements or both
+/// transaction requests, and the IDs fit under the kind's limit ([`MAX_TX_IDS_PER_ANNOUNCE`],
 /// [`MAX_TX_IDS_PER_REQUEST`]). Returns whether they were appended; `queued` is unchanged
 /// otherwise.
 fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
@@ -3688,8 +3489,7 @@ fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
         (Message::TxAnnounce(queued_ids), Message::TxAnnounce(tx_ids)) => {
             (queued_ids, tx_ids, MAX_TX_IDS_PER_ANNOUNCE)
         }
-        (Message::GetTxs(queued_ids), Message::GetTxs(tx_ids))
-        | (Message::GetBodies(queued_ids), Message::GetBodies(tx_ids)) => {
+        (Message::GetTxs(queued_ids), Message::GetTxs(tx_ids)) => {
             (queued_ids, tx_ids, MAX_TX_IDS_PER_REQUEST)
         }
         _ => return false,

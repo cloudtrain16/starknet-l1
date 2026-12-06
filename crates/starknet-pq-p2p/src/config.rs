@@ -245,8 +245,8 @@ pub(crate) mod test_support {
         NodeConfig {
             network: NetworkId(1),
             relay_txs: true,
-            min_version: ProtocolVersion::V3,
-            max_version: ProtocolVersion::V6,
+            min_version: ProtocolVersion::V7,
+            max_version: ProtocolVersion::V7,
             // Stamped before the clock of the tests, so that a block stamped at it is valid.
             genesis: BlockHeader {
                 timestamp: 1_600_000_000,

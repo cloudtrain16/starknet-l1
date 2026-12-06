@@ -1,15 +1,12 @@
 //! [`Storage`] in a redb database file.
 //!
 //! One [`Storage::write`] call is one redb write transaction, so it is applied whole or not at
-//! all, also across a crash. A write that changes the chain or the execution state, or deletes an
-//! authorization proof, is synced to disk before the call returns. A write that only changes the
-//! transaction pool or the bans, adds an authorization proof, or holds a transaction taken on
-//! one, is not: it reaches the disk with the next synced write, and a crash before that loses
-//! it, which costs a pooled transaction its place, or a proof or a proven body a fetch again
-//! (the restart rebuilds the pairs of the proofs it holds), and nothing else. Any block written
-//! later is synced, and with it the rows its transactions were held in. A deleted proof is one
-//! the node judged wrong or gave up on (design §8.5); back after a crash, it would be served
-//! again.
+//! all, also across a crash. A write that changes the chain or the execution state is synced to
+//! disk before the call returns. A write that only changes the transaction pool or the bans, or
+//! holds a transaction, is not: it reaches the disk with the next synced write, and a crash
+//! before that loses it, which costs a pooled transaction its place or a transaction a fetch
+//! again, and nothing else. Any block written later is synced, and with it the rows its
+//! transactions were held in.
 //!
 //! redb is enough for the demo's load: one writer, tens of writes a second, few deletes. A
 //! production network may want another engine (for example RocksDB, for its write throughput
@@ -29,7 +26,6 @@ use ledger_core::{
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
-use starknet_pq_p2p::authorization_proof::{AuthorizationProof, ChainProof};
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{
@@ -70,21 +66,25 @@ const DELAYED_BY_ACCOUNT: TableDefinition<HashKey, &[u8]> =
 const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
-/// `after` → the encoded proof (design §8.6). A file written before it gains it empty.
-const AUTHORIZATION_PROOFS: TableDefinition<HashKey, &[u8]> =
+/// A table of the proof sync this build no longer has: `after` → the encoded proof of a range.
+/// A file of this build's format version that holds it loses it at open; a file of another
+/// version is refused as it is.
+const RETIRED_AUTHORIZATION_PROOFS: TableDefinition<HashKey, &[u8]> =
     TableDefinition::new("authorization_proofs");
-/// `tx_id` → the `after` of the proof that authorized the `txs` row; no row for one authorized
-/// by its signature (design §8.6). A file written before it gains it empty.
+/// `tx_id` → the block hash a `txs` row without an authorization is marked with; no row for one
+/// authorized by its signature (design §8.7).
 const PROVEN_TXS: TableDefinition<HashKey, HashKey> = TableDefinition::new("proven_txs");
-/// `tx_id` → the encoded body of a `txs` row without an authorization, which a proof
-/// authorized (design §8.8): `txs` holds the rows with one. A file written before it gains it
-/// empty.
+/// `tx_id` → the encoded body of a `txs` row without an authorization (design §8.7): `txs`
+/// holds the rows with one. Every file of this build's format version has the table: the
+/// builds before it wrote earlier versions, which are refused as they are.
 const TX_BODIES: TableDefinition<HashKey, &[u8]> = TableDefinition::new("tx_bodies");
 
 const TIP_KEY: &str = "tip";
 const NETWORK_PARAMS_KEY: &str = "network_params";
-/// The `chain_meta` row of the node's chain proof (design §8.6); absent while it holds none.
-const CHAIN_PROOF_KEY: &str = "chain_proof";
+/// A `chain_meta` row of the proof sync this build no longer has: the node's chain proof. A
+/// file of this build's format version that holds it loses it at open; a file of another
+/// version is refused as it is.
+const RETIRED_CHAIN_PROOF_KEY: &str = "chain_proof";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
 pub const FORMAT_VERSION: u64 = 5;
@@ -177,10 +177,22 @@ impl RedbStorage {
     }
 
     /// Creates the tables a new file lacks, so that reads never meet a missing table, and
-    /// returns the file's format version, which a new file gets from this build.
+    /// returns the file's format version, which a new file gets from this build. A file of
+    /// another format version is returned as it is: nothing is created, migrated or deleted in
+    /// a file this build refuses.
     fn create_tables(database: &Database) -> Result<Vec<u8>, redb::Error> {
         let transaction = database.begin_write()?;
-        let found = {
+        let stored_version = transaction
+            .open_table(CHAIN_META)?
+            .get(FORMAT_VERSION_KEY)?
+            .map(|row| row.value().to_vec());
+        if let Some(found) = &stored_version
+            && found != &FORMAT_VERSION.to_be_bytes()
+        {
+            // Dropped without a commit: the file stays as it was found.
+            return Ok(found.clone());
+        }
+        let version = {
             transaction.open_table(TXS)?;
             transaction.open_table(POOL_MEMBERS)?;
             transaction.open_table(HEADERS)?;
@@ -194,30 +206,15 @@ impl RedbStorage {
             transaction.open_table(DELAYED_BY_ACCOUNT)?;
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
-            transaction.open_table(AUTHORIZATION_PROOFS)?;
-            // A file written before `tx_bodies` kept a transaction a proof authorized whole in
-            // `txs`, with authorization bytes nothing verified. Such a row becomes its body
-            // alone, as a row a proof authorizes now is (design §8.8).
-            {
-                let proven_txs = transaction.open_table(PROVEN_TXS)?;
-                let mut txs = transaction.open_table(TXS)?;
-                let mut tx_bodies = transaction.open_table(TX_BODIES)?;
-                for mark in proven_txs.iter()? {
-                    let tx_id: [u8; 32] = *mark?.0.value();
-                    let Some(row) = txs.remove(&tx_id)? else {
-                        continue;
-                    };
-                    let whole: Transaction = or_abort("txs", decode_exact(row.value()));
-                    drop(row);
-                    tx_bodies.insert(&tx_id, whole.body.encode().as_slice())?;
-                }
-            }
+            // What an earlier build's proof sync stored, which nothing reads any more.
+            transaction.delete_table(RETIRED_AUTHORIZATION_PROOFS)?;
+            transaction.open_table(PROVEN_TXS)?;
+            transaction.open_table(TX_BODIES)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
-            let stored = chain_meta
-                .get(FORMAT_VERSION_KEY)?
-                .map(|row| row.value().to_vec());
-            match stored {
-                Some(found) => found,
+            chain_meta.remove(RETIRED_CHAIN_PROOF_KEY)?;
+            // The version read above: this build's, or none in a file that is new.
+            match stored_version {
+                Some(stored) => stored,
                 None => {
                     let version = FORMAT_VERSION.to_be_bytes();
                     chain_meta.insert(FORMAT_VERSION_KEY, version.as_slice())?;
@@ -226,7 +223,7 @@ impl RedbStorage {
             }
         };
         transaction.commit()?;
-        Ok(found)
+        Ok(version)
     }
 
     fn try_write(&self, ops: Vec<WriteOp>) -> Result<(), redb::Error> {
@@ -252,7 +249,6 @@ impl RedbStorage {
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
             let mut bans = transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
-            let mut authorization_proofs = transaction.open_table(AUTHORIZATION_PROOFS)?;
             let mut proven_txs = transaction.open_table(PROVEN_TXS)?;
             let mut tx_bodies = transaction.open_table(TX_BODIES)?;
             for op in ops {
@@ -366,19 +362,6 @@ impl RedbStorage {
                     WriteOp::PutBan { ip, banned_at } => {
                         bans.insert(ban_key(ip).as_str(), banned_at)?;
                     }
-                    WriteOp::PutAuthorizationProof { proof } => {
-                        authorization_proofs
-                            .insert(proof.after.as_bytes(), proof.encode().as_slice())?;
-                    }
-                    WriteOp::DeleteAuthorizationProof { after } => {
-                        authorization_proofs.remove(after.as_bytes())?;
-                    }
-                    WriteOp::PutChainProof { chain_proof } => {
-                        chain_meta.insert(CHAIN_PROOF_KEY, chain_proof.encode().as_slice())?;
-                    }
-                    WriteOp::DeleteChainProof => {
-                        chain_meta.remove(CHAIN_PROOF_KEY)?;
-                    }
                 }
             }
         }
@@ -488,11 +471,6 @@ impl RedbStorage {
         Ok(blocks)
     }
 
-    fn try_chain_meta(&self, key: &str) -> Result<Option<Vec<u8>>, redb::Error> {
-        let table = self.database.begin_read()?.open_table(CHAIN_META)?;
-        Ok(table.get(key)?.map(|row| row.value().to_vec()))
-    }
-
     fn try_main_chain_at(&self, height: Height) -> Result<Option<BlockHash>, redb::Error> {
         let table = self.database.begin_read()?.open_table(MAIN_CHAIN)?;
         Ok(table
@@ -512,18 +490,6 @@ impl RedbStorage {
             .map(|after| BlockHash::from(*after.value())))
     }
 
-    fn try_authorization_proofs(&self) -> Result<Vec<Vec<u8>>, redb::Error> {
-        let table = self
-            .database
-            .begin_read()?
-            .open_table(AUTHORIZATION_PROOFS)?;
-        let mut proofs = Vec::new();
-        for row in table.iter()? {
-            proofs.push(row?.1.value().to_vec());
-        }
-        Ok(proofs)
-    }
-
     fn try_bans(&self) -> Result<Vec<(String, u64)>, redb::Error> {
         let table = self.database.begin_read()?.open_table(BANS)?;
         let mut bans = Vec::new();
@@ -536,9 +502,8 @@ impl RedbStorage {
 }
 
 /// Whether a write holding the op is synced to disk before it returns: one that changes the
-/// chain or the execution state, or deletes an authorization proof, which a crash must not bring
-/// back to be served again. The pool, the bans, an added proof and a body taken on one cost only
-/// a fetch when lost.
+/// chain or the execution state. The pool, the bans and a held transaction cost only a fetch
+/// when lost.
 const fn must_survive_a_crash(op: &WriteOp) -> bool {
     match op {
         WriteOp::PutTx { .. }
@@ -546,18 +511,14 @@ const fn must_survive_a_crash(op: &WriteOp) -> bool {
         | WriteOp::DeleteTx { .. }
         | WriteOp::PutPoolMember { .. }
         | WriteOp::DeletePoolMember { .. }
-        | WriteOp::PutBan { .. }
-        | WriteOp::PutAuthorizationProof { .. }
-        | WriteOp::PutChainProof { .. } => false,
+        | WriteOp::PutBan { .. } => false,
         WriteOp::PutBlock { .. }
         | WriteOp::SetBlockStatus { .. }
         | WriteOp::ConnectTip { .. }
         | WriteOp::DisconnectTip { .. }
         | WriteOp::PutStateRow(_)
         | WriteOp::PutBlockUndo { .. }
-        | WriteOp::DeleteBlockUndo { .. }
-        | WriteOp::DeleteAuthorizationProof { .. }
-        | WriteOp::DeleteChainProof => true,
+        | WriteOp::DeleteBlockUndo { .. } => true,
     }
 }
 
@@ -721,26 +682,6 @@ impl Storage for RedbStorage {
         or_abort("bans", self.try_bans())
             .into_iter()
             .map(|(ip, banned_at)| (or_abort("bans", ip.parse()), banned_at))
-            .collect()
-    }
-
-    fn authorization_proof(&self, after: BlockHash) -> Option<AuthorizationProof> {
-        or_abort(
-            "authorization_proofs",
-            self.try_row(AUTHORIZATION_PROOFS, after.as_bytes()),
-        )
-        .map(|bytes| or_abort("authorization_proofs", decode_exact(&bytes)))
-    }
-
-    fn chain_proof(&self) -> Option<ChainProof> {
-        or_abort("chain_meta", self.try_chain_meta(CHAIN_PROOF_KEY))
-            .map(|bytes| or_abort("chain_meta", decode_exact(&bytes)))
-    }
-
-    fn authorization_proofs(&self) -> Vec<AuthorizationProof> {
-        or_abort("authorization_proofs", self.try_authorization_proofs())
-            .iter()
-            .map(|bytes| or_abort("authorization_proofs", decode_exact(bytes)))
             .collect()
     }
 }

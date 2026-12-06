@@ -136,20 +136,11 @@ pub use ledger_core::NetworkId;
 pub struct ProtocolVersion(pub u16);
 
 impl ProtocolVersion {
-    /// Block candidates sent to miner peers, which answer with seals; a `Handshake` says
-    /// whether its sender is a miner. Version 2 had the seal beside the header and no miner
-    /// peers; version 1 had the proof of work in the header, as a nonce.
-    pub const V3: Self = Self(3);
-    /// `GetBodies` and `Bodies` (design §8.8): a node asks a peer for bodies alone only where
-    /// the two agreed on this version or a later one, since an earlier peer cannot decode
-    /// the request.
-    pub const V4: Self = Self(4);
-    /// `GetProvenRanges` and `ProvenRanges` (design §8.4): a node asks a peer for its ranges
-    /// and their one chain proof only where the two agreed on this version or a later one.
-    pub const V5: Self = Self(5);
-    /// `GetChainProof` and `ChainProof` (design §8.4 step 8): a node asks a peer for its chain
-    /// proof alone only where the two agreed on this version or a later one.
-    pub const V6: Self = Self(6);
+    /// The only version this build speaks. It has `GetBodies` and `Bodies` (design §8.7) and
+    /// none of the proof messages of versions 3 to 6 (`GetAuthorizationProofs`,
+    /// `GetProvenRanges`, `GetChainProof` and their replies), whose tags it gave to the
+    /// messages after them.
+    pub const V7: Self = Self(7);
 }
 
 impl Encode for ProtocolVersion {
