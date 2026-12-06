@@ -35,6 +35,7 @@ pub mod pending;
 pub mod pool;
 pub mod producer;
 pub mod proven_range;
+pub mod proven_ranges_reply;
 pub mod recent;
 pub mod rules;
 pub mod seal;

@@ -1,5 +1,8 @@
 use super::*;
+use crate::authorization_proof::ProofBytes;
+use crate::authorization_record::{AuthorizationRecord, KeyBits};
 use crate::block::test_support::{header, relayed, sealed};
+use crate::proven_ranges_reply::{ListedRange, RangeListing};
 use crate::transaction::test_support::transaction;
 use ledger_core::decode_exact;
 
@@ -68,8 +71,33 @@ fn every_message_round_trips() {
             not_found: vec![TxHash::from([17; 32])],
         }),
         Message::Bodies(BodiesReply::default()),
+        Message::GetProvenRanges(BlockHash::from([18; 32])),
+        Message::ProvenRanges(ProvenRangesReply::Nothing),
+        Message::ProvenRanges(ProvenRangesReply::Ranges(
+            RangeListing::new(
+                vec![
+                    ListedRange {
+                        last: BlockHash::from([19; 32]),
+                        records: vec![
+                            AuthorizationRecord::NotCovered,
+                            AuthorizationRecord::Covered {
+                                owner_keys: KeyBits::from_byte(0b11),
+                                custody_keys: KeyBits::from_byte(0b1),
+                            },
+                        ],
+                    },
+                    ListedRange {
+                        last: BlockHash::from([20; 32]),
+                        records: vec![],
+                    },
+                ],
+                255,
+                ProofBytes::new(vec![1, 2, 3]).expect("under the cap"),
+            )
+            .expect("a listing"),
+        )),
     ];
-    let mut kinds_seen = [false; 13];
+    let mut kinds_seen = [false; 15];
     for message in messages {
         let encoded = message.encode();
         assert_eq!(
@@ -83,7 +111,7 @@ fn every_message_round_trips() {
         assert_eq!(message.name(), Message::KIND_NAMES[message.kind()]);
         kinds_seen[message.kind()] = true;
     }
-    assert_eq!(kinds_seen, [true; 13]);
+    assert_eq!(kinds_seen, [true; 15]);
 }
 
 #[test]
@@ -104,6 +132,8 @@ fn kinds_are_named_in_tag_order() {
             "CandidateSeal",
             "GetBodies",
             "Bodies",
+            "GetProvenRanges",
+            "ProvenRanges",
         ]
     );
     assert_eq!(
@@ -113,14 +143,19 @@ fn kinds_are_named_in_tag_order() {
     // The tags the proof messages of earlier versions had went to the messages after them.
     assert_eq!(Message::GetBodies(vec![]).kind(), 11);
     assert_eq!(Message::Bodies(BodiesReply::default()).kind(), 12);
+    assert_eq!(
+        Message::GetProvenRanges(BlockHash::from([1; 32])).kind(),
+        13
+    );
+    assert_eq!(Message::ProvenRanges(ProvenRangesReply::Nothing).kind(), 14);
     assert_eq!(Message::Txs(TxsReply::default()).name(), "Txs");
     assert_eq!(Message::Txs(TxsReply::default()).kind(), 3);
 }
 
 #[test]
 fn unknown_tags_are_rejected() {
-    // 13 is the first tag with no message; 13 to 18 were messages of earlier versions.
-    for tag in 13..=19 {
+    // 15 is the first tag with no message.
+    for tag in 15..=19 {
         assert_eq!(
             decode_exact::<Message>(&[tag]),
             Err(DecodeError::UnknownTag {
@@ -279,6 +314,10 @@ fn only_payloads_use_the_bulk_channel() {
         Message::Bodies(BodiesReply::default()).channel(),
         Channel::Bulk
     );
+    assert_eq!(
+        Message::ProvenRanges(ProvenRangesReply::Nothing).channel(),
+        Channel::Bulk
+    );
     for message in [
         Message::Handshake(sample_handshake()),
         Message::TxAnnounce(vec![]),
@@ -287,6 +326,7 @@ fn only_payloads_use_the_bulk_channel() {
         Message::GetBlockTxIds(vec![]),
         Message::Candidate(header(BlockHash::from([1; 32]), 5)),
         Message::GetBodies(vec![]),
+        Message::GetProvenRanges(BlockHash::from([1; 32])),
     ] {
         assert_eq!(message.channel(), Channel::Control, "{}", message.name());
     }
@@ -321,4 +361,23 @@ fn a_headers_reply_cut_inside_a_seal_is_rejected() {
         decode_exact::<Message>(&encoded[..encoded.len() - 1]),
         Err(DecodeError::UnexpectedEnd { .. })
     ));
+}
+
+#[test]
+fn a_proven_ranges_request_is_its_tag_and_a_block_hash_and_the_reply_fits_a_frame() {
+    let request = Message::GetProvenRanges(BlockHash::from([7; 32])).encode();
+    assert_eq!(request.len(), 33);
+    assert_eq!(request[0], 13);
+    assert!(matches!(
+        decode_exact::<Message>(&request[..32]),
+        Err(DecodeError::UnexpectedEnd { .. })
+    ));
+    assert_eq!(
+        Message::ProvenRanges(ProvenRangesReply::Nothing).encode(),
+        vec![14, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        MAX_PROVEN_RANGES_REPLY_BYTES,
+        1 + 4 + 8_192 * 36 + 524_288 * 3 + 1 + 4 + 262_144
+    );
 }

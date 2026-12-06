@@ -39,6 +39,9 @@ use crate::tx_placement::TxPlacement;
 use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
 use crate::waiting::Waiting;
 
+#[path = "fast_sync.rs"]
+mod fast_sync;
+
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
 const FIRST_SEEN_RETENTION: u64 = 64;
@@ -687,6 +690,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // The node asks no peer for bodies yet, so no reply is one it asked for (design
             // §8.7): ignored.
             Message::Bodies(_) => {}
+            Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
+            // Nor does it ask for ranges yet (design §8.5): ignored.
+            Message::ProvenRanges(_) => {}
         }
         self.forget_past_held_cap(now);
     }

@@ -3,8 +3,12 @@
 //! `NotFound` travels inside the `Txs` and `BlockTxIds` replies. Each message is a tag byte
 //! followed by its fields.
 
+use crate::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE, RelayedBlock, SealedHeader};
 use crate::hash::{BlockHash, TxHash};
+use crate::proven_ranges_reply::{
+    MAX_PROVEN_RANGES_PER_REPLY, MAX_RECORDS_PER_REPLY, ProvenRangesReply,
+};
 use crate::seal::Seal;
 use crate::transaction::{MAX_TX_BODY_BYTES, Transaction, TxBody};
 use crate::units::{NetworkId, ProtocolVersion, Work};
@@ -281,6 +285,10 @@ pub enum Message {
     /// [`MAX_TX_IDS_PER_REQUEST`] IDs.
     GetBodies(Vec<TxHash>),
     Bodies(BodiesReply),
+    /// The ranges of the replier's proven chain that start after this block, up to its next
+    /// checkpoint or its latest chain proof, with that proof (design §8.5).
+    GetProvenRanges(BlockHash),
+    ProvenRanges(ProvenRangesReply),
 }
 
 impl Message {
@@ -297,17 +305,21 @@ impl Message {
     const CANDIDATE_SEAL_TAG: u8 = 10;
     const GET_BODIES_TAG: u8 = 11;
     const BODIES_TAG: u8 = 12;
+    const GET_PROVEN_RANGES_TAG: u8 = 13;
+    const PROVEN_RANGES_TAG: u8 = 14;
 
     /// The connection this message travels on.
     pub const fn channel(&self) -> Channel {
         match self {
-            Self::Txs(_) | Self::BlockTxIds(_) | Self::Bodies(_) => Channel::Bulk,
+            Self::Txs(_) | Self::BlockTxIds(_) | Self::Bodies(_) | Self::ProvenRanges(_) => {
+                Channel::Bulk
+            }
             _ => Channel::Control,
         }
     }
 
     /// The names of the kinds of message, at each kind's [`Self::kind`].
-    pub const KIND_NAMES: [&'static str; 13] = [
+    pub const KIND_NAMES: [&'static str; 15] = [
         "Handshake",
         "TxAnnounce",
         "GetTxs",
@@ -321,6 +333,8 @@ impl Message {
         "CandidateSeal",
         "GetBodies",
         "Bodies",
+        "GetProvenRanges",
+        "ProvenRanges",
     ];
 
     /// The message's kind as an index into [`Self::KIND_NAMES`]: its tag on the wire.
@@ -339,6 +353,8 @@ impl Message {
             Self::CandidateSeal(_) => Self::CANDIDATE_SEAL_TAG,
             Self::GetBodies(_) => Self::GET_BODIES_TAG,
             Self::Bodies(_) => Self::BODIES_TAG,
+            Self::GetProvenRanges(_) => Self::GET_PROVEN_RANGES_TAG,
+            Self::ProvenRanges(_) => Self::PROVEN_RANGES_TAG,
         }) as usize
     }
 
@@ -403,6 +419,14 @@ impl Encode for Message {
                 out.push(Self::BODIES_TAG);
                 reply.encode_to(out);
             }
+            Self::GetProvenRanges(after) => {
+                out.push(Self::GET_PROVEN_RANGES_TAG);
+                after.encode_to(out);
+            }
+            Self::ProvenRanges(reply) => {
+                out.push(Self::PROVEN_RANGES_TAG);
+                reply.encode_to(out);
+            }
         }
     }
 }
@@ -435,6 +459,8 @@ impl Decode for Message {
                 Self::GetBodies(decode_list(reader, "GetBodies", MAX_TX_IDS_PER_REQUEST)?)
             }
             Self::BODIES_TAG => Self::Bodies(BodiesReply::decode_from(reader)?),
+            Self::GET_PROVEN_RANGES_TAG => Self::GetProvenRanges(BlockHash::decode_from(reader)?),
+            Self::PROVEN_RANGES_TAG => Self::ProvenRanges(ProvenRangesReply::decode_from(reader)?),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Message",
@@ -473,6 +499,16 @@ pub const MAX_CANDIDATE_SEAL_BYTES: usize = 1 + 32 + Seal::MAX_ENCODED_BYTES;
 pub const MAX_BODIES_REPLY_BYTES: usize =
     1 + 4 + MAX_TX_IDS_PER_REQUEST * MAX_TX_BODY_BYTES + 4 + MAX_TX_IDS_PER_REQUEST * 32;
 
+/// Longest encoded `ProvenRanges` reply, in bytes: every range with its hash and its count,
+/// every record at its three bytes, and a proof at the most bytes.
+pub const MAX_PROVEN_RANGES_REPLY_BYTES: usize = 1
+    + 4
+    + MAX_PROVEN_RANGES_PER_REPLY * (32 + 4)
+    + MAX_RECORDS_PER_REPLY * 3
+    + 1
+    + 4
+    + MAX_AUTHORIZATION_PROOF_BYTES;
+
 // Every message's worst case fits one frame.
 const _: () = assert!(CANDIDATE_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_CANDIDATE_SEAL_BYTES <= MAX_MESSAGE_BYTES);
@@ -481,6 +517,7 @@ const _: () = assert!(MAX_HEADERS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_TX_IDS_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BLOCK_ANNOUNCE_BYTES <= MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_BODIES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
+const _: () = assert!(MAX_PROVEN_RANGES_REPLY_BYTES <= MAX_MESSAGE_BYTES);
 
 #[cfg(test)]
 #[path = "message_test.rs"]
