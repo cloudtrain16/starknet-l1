@@ -1,8 +1,7 @@
 # The network's parameters. Every process must run with the same values, so they live in one
 # place. PRODUCERS must equal the `replicas` of the producer StatefulSet (producers.yaml).
 #
-# Two of them are what to tune: BLOCK_INTERVAL_SECS and TXS_PER_BLOCK. A devnet deployed
-# before the difficulty was adjusted cannot continue under this file: start over. A change to
+# Two of them are what to tune: BLOCK_INTERVAL_SECS and TXS_PER_BLOCK. A change to
 # BLOCK_INTERVAL_SECS, DIFFICULTY, SCHEME, NETWORK or FUNDED_ACCOUNTS makes another chain: the
 # volumes of the old one refuse it (README, "Start over"). TXS_PER_BLOCK and SPLIT_ACCOUNTS
 # need only a restart of the wallet, and so does WALLET_ACCOUNTS.

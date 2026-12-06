@@ -80,10 +80,17 @@ spec:
               memory: 512Mi
             limits:
               memory: 2Gi
+          # The port opens once the node has read its chain back from its volume, which takes
+          # longer as the chain grows (producers.yaml has the figures). Until then the pod is
+          # not ready and the liveness probe waits; after 15 minutes the kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
           livenessProbe:
             tcpSocket:
               port: p2p
-            initialDelaySeconds: 60
             periodSeconds: 30
           volumeMounts:
             - name: data

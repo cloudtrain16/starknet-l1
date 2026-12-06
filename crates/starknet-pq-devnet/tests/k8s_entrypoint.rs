@@ -252,6 +252,32 @@ fn the_manifests_agree_on_the_metrics_port() {
     assert!(manifest("pod-monitoring.yaml").contains("    - port: metrics\n"));
 }
 
+/// Each pod (producers, miner, wallet, API node) keeps its chain on a persistent volume and
+/// reads it back before it opens its port, so each has the same startup probe: 15 minutes
+/// before the kubelet restarts it. A liveness probe alone would restart a pod that is still
+/// reading a long chain.
+#[test]
+fn every_pod_has_fifteen_minutes_to_open_its_port() {
+    let manifest = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/k8s")
+            .join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let startup_probe = "          startupProbe:\n            tcpSocket:\n              port: p2p\n            periodSeconds: 10\n            failureThreshold: 90\n";
+    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml", "api.yaml"] {
+        let text = manifest(pods);
+        assert!(
+            text.contains(startup_probe),
+            "{pods} lacks the 15-minute startup probe on the p2p port, exactly as the others have it"
+        );
+        assert!(
+            !text.contains("initialDelaySeconds"),
+            "{pods} delays a probe where the startup probe should wait"
+        );
+    }
+}
+
 /// The API port is named in the shared configuration, which the entrypoint reads, and in the
 /// manifests, which do not read it: the container port, and the load balancer's health check.
 /// Each Service sends to the container port by its name.
