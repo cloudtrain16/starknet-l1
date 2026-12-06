@@ -3266,7 +3266,6 @@ version = "0.1.0"
 dependencies = [
  "ledger_core",
  "rand 0.10.3",
- "starknet-pq-discv5",
  "starknet-pq-p2p",
  "tokio",
  "tracing",

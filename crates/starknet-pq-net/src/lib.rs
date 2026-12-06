@@ -8,14 +8,16 @@
 //! - [`message_stats`]: what the connections carried and what handling it cost, per kind of
 //!   message.
 //! - [`service`]: the loop that runs a node on its peers, and the handle to it.
-//! - [`discovery`]: feeding discovered peers from `starknet-pq-discv5` to the manager.
 //!
-//! Not here yet: TLS with the hybrid `X25519MLKEM768` key exchange and the post-quantum
-//! session signature (design §1.2–1.3), whose scheme is still open. Connections are plain
-//! TCP, which the design accepts for safety (everything relayed is self-verifying) but not
-//! for liveness against an on-path attacker.
+//! Not here yet:
+//! - Discovery (design §1). The `starknet-pq-discv5` crate is vendored in
+//!   `third_party/reth-discv5` and nothing links it, so the peers a node dials are the ones its
+//!   caller names.
+//! - TLS with the hybrid `X25519MLKEM768` key exchange and the post-quantum session signature
+//!   (design §1.2–1.3), whose scheme is still open. Connections are plain TCP, which the design
+//!   accepts for safety (everything relayed is self-verifying) but not for liveness against an
+//!   on-path attacker.
 
-pub mod discovery;
 pub mod framing;
 pub mod message_stats;
 pub mod peer_manager;

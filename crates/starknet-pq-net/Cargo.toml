@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 ledger_core = { path = "../ledger_core" }
 starknet-pq-p2p = { path = "../starknet-pq-p2p" }
-starknet-pq-discv5 = { path = "../../third_party/reth-discv5" }
 tokio = { version = "1.52.3", default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 rand = "0.10"
 tracing = { version = "0.1.0", default-features = false, features = ["attributes"] }
