@@ -160,7 +160,7 @@ fn test_funded_record_is_none_when_the_cost_overflows() {
 }
 
 // The tests below are the ones above for the builders of the account design's transactions.
-// They take the names of the ones above when the original design's transaction is removed.
+// They take the names of the ones above when the original transaction is removed.
 
 #[test]
 fn test_generated_transactions_are_authorized_and_funded_exactly_kinds() {

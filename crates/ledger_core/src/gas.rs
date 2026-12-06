@@ -6,7 +6,7 @@
 //! which schemes signed.
 //!
 //! The running node charges [`tx_gas`] for a [`TxBody`]. Each transaction requires one
-//! signature and pays for any account records it creates (original design §3).
+//! signature and pays for any account records it creates.
 //!
 //! The account design, pending integration into the node, uses [`action_gas`], [`cancel_gas`] and
 //! [`release_gas`]. Account thresholds determine the signature charge. An action may
@@ -14,7 +14,7 @@
 //! (`docs/P2P_DESIGN.md`, item 30). Without the state, [`least_gas`] and [`action_max_gas`]
 //! bound that gas from below and above.
 //!
-//! Gas costs and limits are provisional (original design §8).
+//! Gas costs and limits are provisional.
 
 use crate::account_definition::{AccountDefinition, MAX_ACCOUNT_DEFINITION_BYTES, MAX_KEYS};
 use crate::fee::{fee_in_block, max_fee};
@@ -28,16 +28,15 @@ use crate::transaction_kinds::{
 };
 
 /// Authorization gas per signature the sender's definition requires: one under the default
-/// definition (original design §3.1). The size of the authorization is not charged for separately.
+/// definition. The size of the authorization is not charged for separately.
 pub const SIGNATURE_VERIFICATION_GAS: u64 = 50_000;
-/// Execution gas per balance change: the sender's debit and each recipient's credit (original design
-/// §3.1).
+/// Execution gas per balance change: the sender's debit and each recipient's credit.
 pub const BALANCE_CHANGE_GAS: u64 = 500;
-/// Transaction-data gas per byte of the encoded body (original design §3.1).
+/// Transaction-data gas per byte of the encoded body.
 pub const BODY_BYTE_GAS: u64 = 16;
-/// State-diff gas per account record the transaction creates (original design §3.1).
+/// State-diff gas per account record the transaction creates.
 pub const RECORD_CREATE_GAS: u64 = 20_000;
-/// State-diff gas per byte of a new definition (original design §3.1).
+/// State-diff gas per byte of a new definition.
 pub const DEFINITION_BYTE_GAS: u64 = 64;
 
 /// The largest gas a transaction can have, `gas_max`: the gas of a body with
@@ -49,7 +48,7 @@ pub const GAS_MAX: u64 = SIGNATURE_VERIFICATION_GAS
     + MAX_RECIPIENTS as u64 * RECORD_CREATE_GAS
     + MAX_DEFINITION_BYTES as u64 * DEFINITION_BYTE_GAS;
 
-/// The most gas one block holds, `block_gas_limit` (original design §4.1).
+/// The most gas one block holds, `block_gas_limit`.
 pub const BLOCK_GAS_LIMIT: u64 = 30_000_000;
 const _: () = assert!(
     GAS_MAX <= BLOCK_GAS_LIMIT,
@@ -61,7 +60,7 @@ pub fn num_created_records(body: &TxBody, record_exists: impl FnMut(&Address) ->
     num_new_recipients(body.transfers.as_slice(), record_exists)
 }
 
-/// Gas for `body` when it creates `num_created_records` account records (original design §3.1).
+/// Gas for `body` when it creates `num_created_records` account records.
 /// Pass the count from [`num_created_records`], which keeps the result within [`GAS_MAX`].
 pub fn tx_gas(body: &TxBody, num_created_records: usize) -> u64 {
     // Lengths are capped far below u64::MAX, so these casts and sums cannot overflow.
@@ -93,7 +92,7 @@ pub fn tx_max_gas(body: &TxBody) -> u64 {
 }
 
 /// The most the transaction with `body` can cost its sender where its gas is `gas`: the
-/// transfers, plus the gas at `price` (original design §2.4). A producer admits it only if the sender's
+/// transfers, plus the gas at `price`. A producer admits it only if the sender's
 /// balance covers this. `None` if that overflows a `u128`, which no balance covers.
 pub fn tx_max_cost(body: &TxBody, gas: u64) -> Option<Amount> {
     let fees = max_fee(gas, body.price)?;
@@ -101,8 +100,8 @@ pub fn tx_max_cost(body: &TxBody, gas: u64) -> Option<Amount> {
 }
 
 /// What the transaction with `body` takes from its sender in a block at `base_price`, where
-/// its gas is `gas`: the transfers, plus the gas at the base price and at its priority fee
-/// (original design §5.2). `None` if `price` is below `base_price`, or on overflow.
+/// its gas is `gas`: the transfers, plus the gas at the base price and at its priority fee.
+/// `None` if `price` is below `base_price`, or on overflow.
 pub fn tx_debit(body: &TxBody, gas: u64, base_price: u128) -> Option<Amount> {
     let fees = fee_in_block(gas, body.price, body.priority, base_price)?;
     body.total_transferred()?.checked_add(*fees).map(Amount)
@@ -434,8 +433,8 @@ pub fn action_max_gas(body: &ActionBody, num_signatures: NumRequiredSignatures) 
 }
 
 /// The most a block that includes `body` takes from its sender at `gas` units: its transfers,
-/// which leave the balance whether they pay now or wait, plus `gas` at its `price` (original design
-/// §2.4). A change or an alert transfers nothing, and a later release is its own transaction.
+/// which leave the balance whether they pay now or wait, plus `gas` at its `price`. A change or
+/// an alert transfers nothing, and a later release is its own transaction.
 /// `None` if the sum overflows a `u128`, which no balance covers. Replaces [`tx_max_cost`]
 /// once the node runs the account design.
 pub fn action_max_cost(body: &ActionBody, gas: u64) -> Option<Amount> {

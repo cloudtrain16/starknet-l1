@@ -152,8 +152,8 @@ fn any_balance_amount() -> impl Strategy<Value = u128> {
 }
 
 proptest! {
-    /// What admission holds a transaction to still holds in every block that includes it
-    /// (original design §2.4): the fee is at most the gas at `price`.
+    /// What admission holds a transaction to still holds in every block that includes it: the
+    /// fee is at most the gas at `price`.
     #[test]
     fn the_fee_never_exceeds_the_gas_at_the_price(
         gas in any::<u64>(),

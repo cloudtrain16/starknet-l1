@@ -2,9 +2,9 @@
 //!
 //! An authorization proof covers an ordered list of transactions, each named by its hash and its
 //! sender. It attests that every one is authorized by its sender under the default definition:
-//! an SLH-BLAKE2s-128s key that hashes to the sender signed the transaction hash. This is the
-//! authorization half of the original design's settlement proof (§6.1), without the state root or
-//! execution, and it is sound only while the default definition is the only one.
+//! an SLH-BLAKE2s-128s key that hashes to the sender signed the transaction hash. It proves no
+//! execution and carries no state root, and it is sound only while the default definition is the
+//! only one.
 //!
 //! The proof is recursive: a leaf proof verifies the signatures of a few transactions, and folds
 //! verify two proofs each, up to one root proof. The root proof has the same size whatever the

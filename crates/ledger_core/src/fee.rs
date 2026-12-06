@@ -1,4 +1,4 @@
-//! What a transaction pays for its gas (original design §2.4, §5.2), and the Balance rule on the account
+//! What a transaction pays for its gas, and the Balance rule on the account
 //! that pays it.
 //!
 //! A transaction names two prices per unit of gas: `price`, the most it pays, and `priority`,

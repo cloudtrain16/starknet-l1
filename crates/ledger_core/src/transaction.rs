@@ -2,7 +2,7 @@
 //! what a wallet sends to the network and a block holds. Also the values a body is made of:
 //! addresses, amounts, nonces, transfers and account definitions.
 //!
-//! A body names what it pays for block space as two values per unit of gas (original design §2.4): `price`,
+//! A body names what it pays for block space as two values per unit of gas: `price`,
 //! the most it pays in all, and `priority`, the most of that which goes to the block's producer.
 //! The block's base price is burned; the producer gets what `price` leaves above it, up to
 //! `priority`.
@@ -18,13 +18,12 @@ use crate::hash::{DIGEST_LEN, Digest, DomainTag, LedgerHash};
 use crate::transaction_kinds::{SignerKeyHashes, VerifyError};
 
 /// Most transfers in one transaction: a body holds 0 to 16, and longer lists are rejected when
-/// built or decoded. The original design gives the list no bound (Definition 1) and leaves the bound on a
-/// transaction's size open (Section 8, Transaction size), so the cap is this implementation's and
-/// its value a placeholder. `docs/P2P_DESIGN.md` records it among the differences from the original design.
+/// built or decoded. The value is a placeholder (`docs/P2P_DESIGN.md`, item 20,
+/// "Bounds on a transaction").
 pub const MAX_RECIPIENTS: usize = 16;
 /// Longest account definition, in bytes. Room for a multisig definition holding several ML-DSA
 /// public keys (1,312 to 2,592 bytes each). Placeholder: the definition language and its bound
-/// are open (Section 8).
+/// are open.
 pub const MAX_DEFINITION_BYTES: usize = 16_384;
 /// Bytes of an encoded [`Amount`].
 pub const AMOUNT_BYTES: usize = 16;
@@ -152,7 +151,7 @@ impl Decode for Amount {
     }
 }
 
-/// An account's sequence number (Section 2.2). It starts at zero and advances by one with every
+/// An account's sequence number. It starts at zero and advances by one with every
 /// transaction of the account that executes; a transaction carries the nonce it expects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Nonce(pub u64);
@@ -217,7 +216,7 @@ pub fn have_positive_amounts(transfers: &[Transfer]) -> bool {
 }
 
 /// The sum of the amounts of `transfers`, or `None` if it overflows a `u128`: what they take
-/// from the sender's balance, in the original design's transaction and in the transaction kinds alike.
+/// from the sender's balance, in the original transaction and in the transaction kinds alike.
 pub fn total_amount(transfers: &[Transfer]) -> Option<Amount> {
     transfers
         .iter()
@@ -225,8 +224,8 @@ pub fn total_amount(transfers: &[Transfer]) -> Option<Amount> {
         .map(Amount)
 }
 
-/// An account definition: an authorization program with its parameters (Section 2.1), 1 to
-/// [`MAX_DEFINITION_BYTES`] bytes. Opaque here, since the definition language is open (Section 8).
+/// An account definition: an authorization program with its parameters, 1 to
+/// [`MAX_DEFINITION_BYTES`] bytes. Opaque here, since the definition language is open.
 /// Never empty, so a body's empty definition field always means "no change".
 ///
 /// Reserved: block producers do not support definitions yet and refuse every transaction that
@@ -346,7 +345,7 @@ impl TxBody {
         have_positive_amounts(self.transfers.as_slice())
     }
 
-    /// The priority fee per unit of gas in a block at `base_price` (original design §2.4): what `price`
+    /// The priority fee per unit of gas in a block at `base_price`: what `price`
     /// leaves above the base price, up to `priority`. `None` if `price` is below `base_price`:
     /// such a block cannot include the transaction.
     pub fn priority_fee(&self, base_price: u128) -> Option<Amount> {

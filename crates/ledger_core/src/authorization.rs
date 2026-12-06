@@ -1,4 +1,4 @@
-//! Authorization under the default account definition (Sections 2.1 and 7.3).
+//! Authorization under the default account definition.
 //!
 //! An address is the hash of a public key with its scheme's tag,
 //! addr = H(`ADDRESS_TAG`, scheme tag || pk), and the default definition accepts a transaction
@@ -19,7 +19,7 @@
 //!   NIST parameter set: the algorithms pass the FIPS 205 vectors under SHAKE, and only the
 //!   BLAKE2s instantiation is this repository's own.
 //!
-//! Which scheme the ledger settles on is open (Section 8); another one is another variant here.
+//! Which scheme the ledger settles on is open; another one is another variant here.
 //! Signing is deterministic in all three, so a key signs a message the same way every time and
 //! needs no randomness: ML-DSA's deterministic variant (FIPS 204 Algorithm 2 with a zero `rnd`),
 //! and SLH-DSA's (FIPS 205 Algorithm 22 with `opt_rand` set to `PK.seed`) for both SLH schemes.

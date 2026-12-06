@@ -6,10 +6,9 @@
 //! it gets here; the pool keeps the one-per-sender rule, the order by priority fee and the size
 //! limits.
 //!
-//! The order is by the priority fee per unit of gas a transaction would pay in the next block
-//! (original design §4.2), which is what the producer earns by including it. It depends on the next
-//! block's base price, so the node gives the pool that price whenever the tip changes
-//! ([`TxPool::set_base_price`]).
+//! The order is by the priority fee per unit of gas a transaction would pay in the next block,
+//! which is what the producer earns by including it. It depends on the next block's base price,
+//! so the node gives the pool that price whenever the tip changes ([`TxPool::set_base_price`]).
 
 use std::collections::{BTreeSet, HashMap};
 

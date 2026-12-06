@@ -1,6 +1,5 @@
-//! Executing one transaction of the account design against the state (design §4.2; item 30 of
-//! the list of differences from the original design): the checks that make it valid at its point, and
-//! the rows it writes.
+//! Executing one transaction of the account design against the state (design §4.2 and item
+//! 30): the checks that make it valid at its point, and the rows it writes.
 //!
 //! One function serves a block being applied ([`Executor::apply_kinds`]) and a transaction
 //! being checked against the tip ([`Executor::check_kind_at_tip`]), so the two cannot come to
@@ -85,7 +84,7 @@ pub enum Pricing {
     /// In a block at `base_price`: the gas at the base price and at the priority fee.
     InBlock { base_price: u128 },
     /// Before any block: the most the transaction can pay, its gas at its `price`. What
-    /// admission holds a transaction to (original design §2.4).
+    /// admission holds a transaction to.
     AtMost,
 }
 
@@ -349,7 +348,7 @@ fn alert_delay_seconds(
     )
 }
 
-/// The sum of the amounts of `transfers` ([`total_amount`], as the original design's transaction has it):
+/// The sum of the amounts of `transfers` ([`total_amount`], as the original transaction has it):
 /// a sum that overflows is invalid.
 fn total_of(transfers: &Transfers) -> Result<Amount, TxFailure> {
     total_amount(transfers.as_slice()).ok_or(TxFailure::Overflow)

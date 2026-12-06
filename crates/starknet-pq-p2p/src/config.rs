@@ -49,8 +49,7 @@ pub struct NodeConfig {
     pub block_gas_limit: u64,
     /// The most gas one transaction may have (the Gas rule); at most `block_gas_limit`.
     pub gas_max: u64,
-    /// What the network sets for delayed actions (item 30 of the list of differences from
-    /// the original design): the slots an account has for delayed transfers, the shortest delay an
+    /// What the network sets for delayed actions (design item 30): the slots an account has for delayed transfers, the shortest delay an
     /// account may set, and the delay of each alert level. Rules of the network, the same on
     /// every node. The executor's rules for the transaction kinds read them; the node does not
     /// call those rules yet.

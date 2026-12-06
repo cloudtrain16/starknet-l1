@@ -29,14 +29,14 @@
 //! Why this is accepted, for now:
 //!
 //! - **Safety does not depend on discovery.** Everything nodes relay to each other is
-//!   self-verifying: block headers by proof of work, batches by STARK proofs (original design §7.1, §7.2).
-//!   A peer found through forged records still can't make a node accept an invalid block or batch.
-//!   The original design's post-quantum requirements (§7) do not cover the network layer.
+//!   self-verifying: block headers by proof of work, transactions by their signatures, and
+//!   nonces and balances by the node's own execution. A peer found through forged records still
+//!   can't make a node accept an invalid block or transaction.
 //! - **Discovery carries only public data**: IP addresses, ports, public keys and the network id.
 //!   Recording it now and decrypting it later reveals nothing.
 //! - **The worst case is liveness.** By forging records, a quantum attacker can try to eclipse a
 //!   node (surround it with attacker-controlled peers) to delay or hide blocks from it. It can't
-//!   forge blocks or batches, steal funds, or break transaction privacy.
+//!   forge blocks or transactions, steal funds, or break transaction privacy.
 //! - **It can't be fixed inside standard discv5.** An ENR is at most 300 bytes (EIP-778), while an
 //!   ML-DSA-44 public key is 1,312 bytes and its signature 2,420 bytes. Post-quantum node records
 //!   would mean leaving the standard protocol, against the decision to reuse established

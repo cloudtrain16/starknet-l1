@@ -363,7 +363,7 @@ pub struct AuthorizationProofSettings {
     pub max_proven_senders: usize,
     /// Whether the node discards the authorizations of the transactions of every block a proof
     /// it holds covers, once the block is on its current chain, keeping their bodies (design
-    /// §8.8, original design §6.2). A prover keeps them, so that it can prove a range again after a reorg
+    /// §8.8). A prover keeps them, so that it can prove a range again after a reorg
     /// drops its proof.
     pub discard_proven_authorizations: bool,
     /// Most pairs, with a block counting as one, that the node holds of ranges a peer listed

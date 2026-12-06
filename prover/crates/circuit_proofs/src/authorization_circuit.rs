@@ -4,7 +4,7 @@
 //! the 32-byte sender, and an SLH-BLAKE2s-128s public key and signature. It proves that for every
 //! pair:
 //!
-//! 1. the sender is the key's address under the default definition (original design §2.1):
+//! 1. the sender is the key's address under the default definition:
 //!    H(`ADDRESS_TAG`, scheme tag || key), with the SLH-BLAKE2s-128s tag a constant of the
 //!    preimage, so a key of another scheme never matches;
 //! 2. the signature verifies on the transaction hash under the transaction context: on

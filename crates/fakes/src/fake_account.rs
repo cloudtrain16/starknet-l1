@@ -12,8 +12,8 @@ use ledger_core::{
 /// Domain tag of a fake account's salt: the salt is `H(FAKE_SALT_TAG, seed)`.
 pub const FAKE_SALT_TAG: DomainTag = DomainTag::new("SNPQ/FAKE-SALT/v0");
 
-/// A signing key and the two accounts it controls: the original design's, under the default definition,
-/// at [`Self::address`], and the account design's, at the address of [`Self::declaration`].
+/// A signing key and the two accounts it controls: the one under the default definition, at
+/// [`Self::address`], and the account design's, at the address of [`Self::declaration`].
 /// Its seed comes from fake, non-secret randomness, so the key protects nothing.
 pub struct FakeAccount {
     signing_key: SigningKey,

@@ -1,7 +1,6 @@
 //! What the design leaves out of scope, as a trait the node is given: the difficulty adjustment
-//! and the chain ID of the merge-mined proof of work (design §6.1), the base-price rule (original design
-//! §3.3) and the block reward (design §6.4). A transaction's signature and gas are the ledger
-//! crate's.
+//! and the chain ID of the merge-mined proof of work (design §6.1), the base-price rule and the
+//! block reward (design §6.4). A transaction's signature and gas are the ledger crate's.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -40,27 +39,27 @@ pub trait ConsensusRules {
     fn block_reward(&self, header: &BlockHeader) -> u128;
 }
 
-/// The base-price update of original design §3.3: the price follows the gas of the parent block, up by at
+/// The base-price update (design §6.1): the price follows the gas of the parent block, up by at
 /// most `step_up` when it exceeded `gas_target` and down by at most `step_down` when it fell
 /// short, both in [`PRICE_STEP_PER_MILLE`]-ths and scaled by how far the gas went into the room
 /// on each side of the target; never below `min_base_price`.
 ///
-/// The original design's formula is over the reals and a price is an integer, so the change is rounded
+/// The formula is over the reals and a price is an integer, so the change is rounded
 /// down, and is at least one unit whenever the gas is off the target and the step on that side
 /// is not zero (design item 19). Without that unit a price below `1000 / step` would never move.
 ///
-/// Built by [`BasePriceRule::new`], which refuses parameters the original design excludes, so
+/// Built by [`BasePriceRule::new`], which refuses the parameters design item 19 lists, so
 /// [`BasePriceRule::next`] is exact for every gas and every price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BasePriceRule {
     block_gas_limit: u64,
-    /// The gas a block is expected to use; a fraction of the limit around 80% in the original design.
+    /// The gas a block is expected to use, a fraction of the limit.
     gas_target: u64,
     /// `c↑`, at least `c↓`, so that a surge is priced out faster than a lull is discounted.
     step_up_per_mille: u64,
     /// `c↓`, at most [`PRICE_STEP_PER_MILLE`].
     step_down_per_mille: u64,
-    /// `base_price_min`, positive: a producer that fills its own block must lose by it (§3.3).
+    /// `base_price_min`, positive: a producer that fills its own block must lose by it.
     min_base_price: NonZeroU64,
 }
 
@@ -75,7 +74,7 @@ pub enum BasePriceRuleError {
     /// `step_down_per_mille` is above [`PRICE_STEP_PER_MILLE`]: an empty block would take the
     /// price below zero.
     StepDownAboveWhole { step_down_per_mille: u64 },
-    /// `step_up_per_mille` is below `step_down_per_mille`; the original design requires `c↑ ≥ c↓`.
+    /// `step_up_per_mille` is below `step_down_per_mille`; the rule requires `c↑ ≥ c↓`.
     StepUpBelowStepDown {
         step_up_per_mille: u64,
         step_down_per_mille: u64,
@@ -119,7 +118,7 @@ impl fmt::Display for BasePriceRuleError {
 impl std::error::Error for BasePriceRuleError {}
 
 impl BasePriceRule {
-    /// The rule with the original design's parameters (§3.3): the block gas limit, the gas target within
+    /// The rule with its parameters: the block gas limit, the gas target within
     /// it, the steps `c↑` and `c↓` in [`PRICE_STEP_PER_MILLE`]-ths, and the minimum base price.
     ///
     /// # Errors
@@ -216,7 +215,7 @@ impl BasePriceRule {
     }
 }
 
-/// A fixed difficulty target with the original design's base-price rule and a constant block reward:
+/// A fixed difficulty target with the base-price rule and a constant block reward:
 /// enough for a testnet whose difficulty adjustment is not decided yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedTargetRules {

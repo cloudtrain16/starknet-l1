@@ -1,4 +1,4 @@
-//! Account records: what the state holds for an address (Section 2.1).
+//! Account records: what the state holds for an address.
 
 use crate::transaction::{Amount, Nonce};
 use crate::transaction_kinds::AlertLevel;

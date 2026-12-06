@@ -200,7 +200,7 @@ pub enum Refusal {
     /// The pool is full and the transaction would not pay more than its lowest-paying one.
     PoolFull,
     /// The pool holds a transaction of this sender, and this one does not have both `price`
-    /// and `priority` higher by the replacement margin (original design §4.2).
+    /// and `priority` higher by the replacement margin.
     MarginNotMet,
     /// A verified transaction that is not the pool's had no room left in `waiting`.
     WaitingFull,
@@ -1447,7 +1447,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         Ok(())
     }
 
-    /// What admission checks before the authorization (design §4.4 step 4, original design §4.2): the
+    /// What admission checks before the authorization (design §4.4 step 4): the
     /// state checks, then the replacement margin. A transaction with the nonce of its sender's
     /// pool transaction goes on only if it would replace that one; any other is refused here,
     /// with its authorization not looked at.
@@ -1460,7 +1460,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Whether `body` would replace its sender's pool transaction: both `price` and `priority`
-    /// higher by the margin (original design §4.2), the fields themselves and not what the two
+    /// higher by the margin, the fields themselves and not what the two
     /// transactions would pay. `None` when the pool holds no transaction of the sender.
     fn replaces_pool_tx(&self, body: &TxBody) -> Option<bool> {
         let pooled = self.pool.get(self.pool.of_sender(body.sender)?)?;
@@ -2476,7 +2476,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 // The switch was to the branch of `stored_block`. The failed block is marked
                 // invalid with its descendants, `stored_block` among them. What is left of
                 // the branch was stored before and did not beat `start` then, and a tie goes
-                // to `start` (original design §4.6).
+                // to `start`.
                 debug_assert_eq!(
                     start,
                     self.chain.best_block(Some(start)),
@@ -2766,7 +2766,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             ));
         }
         // Within a nonce the pool's own goes first: a tip change is no new offer, so another of
-        // the sender's takes the slot only by the replacement margin (original design §4.2), as on arrival.
+        // the sender's takes the slot only by the replacement margin, as on arrival.
         offers.sort_by_key(|(transaction, _)| {
             let body = &transaction.body;
             let tx_id = transaction.tx_hash();

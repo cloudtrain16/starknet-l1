@@ -2863,7 +2863,7 @@ fn the_gas_rule_is_a_state_rule_and_a_block_failing_it_is_marked_invalid() {
 
 #[test]
 fn a_block_may_hold_two_transactions_of_one_account() {
-    // One transaction per account is a rule of the pool, not of a block (original design §2.2).
+    // One transaction per account is a rule of the pool, not of a block.
     let mut node = new_node();
     let peer = pool_peer(&mut node, 1);
     let (first, second) = (transaction(1, 0, 2, 2, 100), transaction(1, 1, 2, 2, 100));
@@ -3304,7 +3304,7 @@ fn a_failed_switch_returns_to_the_first_seen_block_when_the_rest_of_the_branch_t
     assert!(node.chain().is_invalid(invalid.hash()));
     assert!(!node.chain().is_invalid(competitor.hash()));
     // What is left of the branch ties with the block the node stood on: it goes back to it,
-    // since only strictly more work moves it (original design §4.6).
+    // since only strictly more work moves it.
     assert_eq!(node.tip().hash, first_seen.hash());
     assert!(node.chain().is_on_main_chain(first_seen.hash()));
     assert!(!node.chain().is_on_main_chain(competitor.hash()));

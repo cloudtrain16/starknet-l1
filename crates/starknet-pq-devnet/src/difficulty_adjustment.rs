@@ -1,7 +1,5 @@
 //! The devnet's difficulty adjustment: the target is set again once per period of blocks, from
-//! the time the period took, so as to hold a set block interval, as in Bitcoin (original design §4,
-//! "The difficulty adjustment sets the difficulty target from the timestamps of the preceding
-//! headers").
+//! the time the period took, so as to hold a set block interval, as in Bitcoin.
 //!
 //! It reads header timestamps, which a producer sets within the timestamp rules (P2P design
 //! §6.3): the last block of a period is stamped after its parent and at most the rules' bound

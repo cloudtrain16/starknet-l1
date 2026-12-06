@@ -1,5 +1,5 @@
 //! SLH-BLAKE2s-128s: SLH-DSA (FIPS 205) at the 128s parameters, with its six hash functions
-//! instantiated with BLAKE2s-256, the ledger's hash, as design Section 7.3 suggests: verifying a
+//! instantiated with BLAKE2s-256, the ledger's hash: verifying a
 //! signature is then about four thousand BLAKE2s compressions, which a circuit proves
 //! with its native BLAKE2s gate.
 //!

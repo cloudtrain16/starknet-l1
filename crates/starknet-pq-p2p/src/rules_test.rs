@@ -11,7 +11,7 @@ fn price(value: u64) -> NonZeroU64 {
 
 /// A limit of 1000 with the target at 800, up by a quarter, down by an eighth, never below 1.
 fn rule() -> BasePriceRule {
-    BasePriceRule::new(1_000, 800, 250, 125, price(1)).expect("the original design's shape of parameters")
+    BasePriceRule::new(1_000, 800, 250, 125, price(1)).expect("parameters the rule accepts")
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn the_largest_steps_and_prices_are_computed_exactly() {
 }
 
 #[test]
-fn parameters_the_design_excludes_are_refused() {
+fn parameters_the_rule_excludes_are_refused() {
     assert_eq!(
         BasePriceRule::new(1_000, 1_001, 250, 125, price(1)),
         Err(BasePriceRuleError::TargetAboveLimit {

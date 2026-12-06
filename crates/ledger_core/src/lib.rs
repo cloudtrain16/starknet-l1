@@ -3,8 +3,6 @@
 //! records, the actions that wait out a delay and how long each waits, authorization under the
 //! default definition with a configurable signature scheme, gas, and the fee a transaction pays
 //! for it.
-//!
-//! Section numbers in the docs refer to the StarknetPQ design (November 2026 draft).
 
 pub mod account;
 pub mod account_definition;

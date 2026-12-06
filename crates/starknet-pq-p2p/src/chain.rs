@@ -161,7 +161,7 @@ impl ChainIndex {
     /// first fork choice after a start. Among equals: `prefer` if it is one of them, else the
     /// tip if it is one of them, else the lowest hash. `prefer` is the block the node stood
     /// on when fork choice began: a switch that failed part of the way has moved the tip, and
-    /// only strictly more work keeps the node off the block it stood on (original design §4.6).
+    /// only strictly more work keeps the node off the block it stood on.
     pub fn best_block(&self, prefer: Option<BlockHash>) -> BlockHash {
         let rank = |hash: BlockHash| {
             if Some(hash) == prefer {
