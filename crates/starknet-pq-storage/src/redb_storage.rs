@@ -26,7 +26,10 @@ use ledger_core::{
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
+use starknet_pq_p2p::authorization_record::AuthorizationRecord;
+use starknet_pq_p2p::chain_proof::ChainProof;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
+use starknet_pq_p2p::proven_range::ProvenRange;
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{
     BlockUndo, ChainTip, StateRow, StateStorage, Storage, StoredHeader, WriteOp,
@@ -35,9 +38,9 @@ use starknet_pq_p2p::units::Height;
 use tracing::error;
 
 use crate::table_rows::{
-    ban_key, decode_account, decode_block_undo, decode_chain_tip, decode_stored_header,
-    decode_tx_ids, encode_account, encode_block_undo, encode_chain_tip, encode_stored_header,
-    encode_tx_ids,
+    ban_key, decode_account, decode_block_records, decode_block_undo, decode_chain_tip,
+    decode_stored_header, decode_tx_ids, encode_account, encode_block_records, encode_block_undo,
+    encode_chain_tip, encode_stored_header, encode_tx_ids,
 };
 
 type HashKey = &'static [u8; 32];
@@ -79,7 +82,20 @@ const PROVEN_TXS: TableDefinition<HashKey, HashKey> = TableDefinition::new("prov
 /// builds before it wrote earlier versions, which are refused as they are.
 const TX_BODIES: TableDefinition<HashKey, &[u8]> = TableDefinition::new("tx_bodies");
 
+/// `after` → the encoded range of the proven chain that starts after that block (design
+/// §8.4). A file written before it gains it empty.
+const PROVEN_RANGES: TableDefinition<HashKey, &[u8]> = TableDefinition::new("proven_ranges");
+/// Block hash → the records of the block's transactions, in block order (design §8.2). A file
+/// written before it gains it empty.
+const BLOCK_RECORDS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_records");
+/// The height a checkpoint ends at → the encoded chain proof (design §8.4). A file written
+/// before it gains it empty.
+const CHECKPOINTS: TableDefinition<u64, &[u8]> = TableDefinition::new("checkpoints");
+
 const TIP_KEY: &str = "tip";
+/// The `chain_meta` row of the node's latest chain proof (design §8.4); absent while it holds
+/// none. Not the retired `chain_proof` row, whose proofs had another statement.
+const LATEST_CHAIN_PROOF_KEY: &str = "latest_chain_proof";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 /// A `chain_meta` row of the proof sync this build no longer has: the node's chain proof. A
 /// file of this build's format version that holds it loses it at open; a file of another
@@ -206,6 +222,9 @@ impl RedbStorage {
             transaction.open_table(DELAYED_BY_ACCOUNT)?;
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
+            transaction.open_table(PROVEN_RANGES)?;
+            transaction.open_table(BLOCK_RECORDS)?;
+            transaction.open_table(CHECKPOINTS)?;
             // What an earlier build's proof sync stored, which nothing reads any more.
             transaction.delete_table(RETIRED_AUTHORIZATION_PROOFS)?;
             transaction.open_table(PROVEN_TXS)?;
@@ -251,6 +270,9 @@ impl RedbStorage {
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
             let mut proven_txs = transaction.open_table(PROVEN_TXS)?;
             let mut tx_bodies = transaction.open_table(TX_BODIES)?;
+            let mut proven_ranges = transaction.open_table(PROVEN_RANGES)?;
+            let mut block_records = transaction.open_table(BLOCK_RECORDS)?;
+            let mut checkpoints = transaction.open_table(CHECKPOINTS)?;
             for op in ops {
                 match op {
                     WriteOp::PutTx { transaction } => {
@@ -361,6 +383,38 @@ impl RedbStorage {
                     }
                     WriteOp::PutBan { ip, banned_at } => {
                         bans.insert(ban_key(ip).as_str(), banned_at)?;
+                    }
+                    WriteOp::PutProvenRange { range } => {
+                        proven_ranges.insert(range.after.as_bytes(), range.encode().as_slice())?;
+                    }
+                    WriteOp::DeleteProvenRange { after } => {
+                        proven_ranges.remove(after.as_bytes())?;
+                    }
+                    WriteOp::PutBlockRecords {
+                        block_hash,
+                        records,
+                    } => {
+                        block_records.insert(
+                            block_hash.as_bytes(),
+                            encode_block_records(&records).as_slice(),
+                        )?;
+                    }
+                    WriteOp::DeleteBlockRecords { block_hash } => {
+                        block_records.remove(block_hash.as_bytes())?;
+                    }
+                    WriteOp::PutCheckpoint { chain_proof } => {
+                        checkpoints
+                            .insert(chain_proof.last_height.0, chain_proof.encode().as_slice())?;
+                    }
+                    WriteOp::DeleteCheckpoint { last_height } => {
+                        checkpoints.remove(last_height.0)?;
+                    }
+                    WriteOp::PutChainProof { chain_proof } => {
+                        chain_meta
+                            .insert(LATEST_CHAIN_PROOF_KEY, chain_proof.encode().as_slice())?;
+                    }
+                    WriteOp::DeleteChainProof => {
+                        chain_meta.remove(LATEST_CHAIN_PROOF_KEY)?;
                     }
                 }
             }
@@ -490,6 +544,28 @@ impl RedbStorage {
             .map(|after| BlockHash::from(*after.value())))
     }
 
+    fn try_checkpoint(&self, last_height: Height) -> Result<Option<Vec<u8>>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(CHECKPOINTS)?;
+        Ok(table.get(last_height.0)?.map(|row| row.value().to_vec()))
+    }
+
+    fn try_checkpoint_heights(&self) -> Result<Vec<Height>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(CHECKPOINTS)?;
+        let mut heights = Vec::new();
+        // The table is ordered by its key, the height.
+        for row in table.iter()? {
+            heights.push(Height(row?.0.value()));
+        }
+        Ok(heights)
+    }
+
+    fn try_latest_chain_proof(&self) -> Result<Option<Vec<u8>>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(CHAIN_META)?;
+        Ok(table
+            .get(LATEST_CHAIN_PROOF_KEY)?
+            .map(|row| row.value().to_vec()))
+    }
+
     fn try_bans(&self) -> Result<Vec<(String, u64)>, redb::Error> {
         let table = self.database.begin_read()?.open_table(BANS)?;
         let mut bans = Vec::new();
@@ -502,8 +578,9 @@ impl RedbStorage {
 }
 
 /// Whether a write holding the op is synced to disk before it returns: one that changes the
-/// chain or the execution state. The pool, the bans and a held transaction cost only a fetch
-/// when lost.
+/// chain or the execution state, or what the node holds of the proven chain, which is written
+/// with the state it authorizes (design §8.5 step 6) and dropped with the blocks it covers. The
+/// pool, the bans and a held transaction cost only a fetch when lost.
 const fn must_survive_a_crash(op: &WriteOp) -> bool {
     match op {
         WriteOp::PutTx { .. }
@@ -518,7 +595,15 @@ const fn must_survive_a_crash(op: &WriteOp) -> bool {
         | WriteOp::DisconnectTip { .. }
         | WriteOp::PutStateRow(_)
         | WriteOp::PutBlockUndo { .. }
-        | WriteOp::DeleteBlockUndo { .. } => true,
+        | WriteOp::DeleteBlockUndo { .. }
+        | WriteOp::PutProvenRange { .. }
+        | WriteOp::DeleteProvenRange { .. }
+        | WriteOp::PutBlockRecords { .. }
+        | WriteOp::DeleteBlockRecords { .. }
+        | WriteOp::PutCheckpoint { .. }
+        | WriteOp::DeleteCheckpoint { .. }
+        | WriteOp::PutChainProof { .. }
+        | WriteOp::DeleteChainProof => true,
     }
 }
 
@@ -683,6 +768,38 @@ impl Storage for RedbStorage {
             .into_iter()
             .map(|(ip, banned_at)| (or_abort("bans", ip.parse()), banned_at))
             .collect()
+    }
+
+    fn proven_range(&self, after: BlockHash) -> Option<ProvenRange> {
+        self.row(
+            PROVEN_RANGES,
+            "proven_ranges",
+            after.as_bytes(),
+            ProvenRange::decode_from,
+        )
+    }
+
+    fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>> {
+        self.row(
+            BLOCK_RECORDS,
+            "block_records",
+            block_hash.as_bytes(),
+            decode_block_records,
+        )
+    }
+
+    fn checkpoint(&self, last_height: Height) -> Option<ChainProof> {
+        or_abort("checkpoints", self.try_checkpoint(last_height))
+            .map(|bytes| or_abort("checkpoints", decode_exact(&bytes)))
+    }
+
+    fn checkpoint_heights(&self) -> Vec<Height> {
+        or_abort("checkpoints", self.try_checkpoint_heights())
+    }
+
+    fn chain_proof(&self) -> Option<ChainProof> {
+        or_abort("chain_meta", self.try_latest_chain_proof())
+            .map(|bytes| or_abort("chain_meta", decode_exact(&bytes)))
     }
 }
 

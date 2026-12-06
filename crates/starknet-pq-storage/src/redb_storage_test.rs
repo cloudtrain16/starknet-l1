@@ -5,9 +5,13 @@ use ledger_core::{
     Action, ActionBody, AlertDelays, AlertLevel, Amount, BLOCK_GAS_LIMIT, DelayParams, Digest,
     KIND_GAS_MAX, KeyHash, NetworkId, Nonce, SigningKey, TransactionBody, TransactionVersion,
 };
+use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
+use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::chain_proof::ChainProof;
 use starknet_pq_p2p::executor::{Executor, SignedBody, StateFailure};
+use starknet_pq_p2p::proven_range::ProvenRange;
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::{BlockStatus, MemoryStorage};
@@ -404,6 +408,250 @@ fn contents(storage: &impl Storage) -> Contents {
             .collect(),
         bans,
     }
+}
+
+fn output(byte: u8) -> ProofOutput {
+    ProofOutput([byte; 32])
+}
+
+fn chain_proof(last: BlockHash, last_height: u64, byte: u8) -> ChainProof {
+    ChainProof {
+        format: 255,
+        last,
+        last_height: Height(last_height),
+        output: output(byte),
+        proof: ProofBytes::new(vec![byte; 40]).expect("under the cap"),
+    }
+}
+
+fn covered(owner_byte: u8, custody_byte: u8) -> AuthorizationRecord {
+    AuthorizationRecord::Covered {
+        owner_keys: KeyBits::from_byte(owner_byte),
+        custody_keys: KeyBits::from_byte(custody_byte),
+    }
+}
+
+/// The block hashes the proven-chain script uses, in chain order.
+fn proven_blocks() -> [BlockHash; 3] {
+    let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
+    let (first_hash, _) = block(genesis_hash, 1, 0);
+    let (second_hash, _) = block(first_hash, 2, 0);
+    [genesis_hash, first_hash, second_hash]
+}
+
+/// Writes that between them use every op of the proven chain (design §8.4): two ranges with
+/// their blocks' records, a checkpoint at each end, the latest chain proof stored, replaced,
+/// deleted and stored again, and the second range dropped as a reorg drops it.
+fn proven_chain_writes() -> Vec<Vec<WriteOp>> {
+    let [genesis_hash, first_hash, second_hash] = proven_blocks();
+    let first_range = ProvenRange {
+        after: genesis_hash,
+        last: first_hash,
+        last_height: Height(1),
+        num_entries: 3,
+        digest: Some(output(1)),
+    };
+    let second_range = ProvenRange {
+        after: first_hash,
+        last: second_hash,
+        last_height: Height(2),
+        num_entries: 0,
+        digest: Some(output(2)),
+    };
+    vec![
+        // An interval commits in one write: its ranges, records and proofs.
+        vec![
+            WriteOp::PutProvenRange { range: first_range },
+            WriteOp::PutBlockRecords {
+                block_hash: first_hash,
+                records: vec![
+                    covered(0b1, 0),
+                    AuthorizationRecord::NotCovered,
+                    covered(0b11, 0b1),
+                ],
+            },
+            WriteOp::PutCheckpoint {
+                chain_proof: chain_proof(first_hash, 1, 11),
+            },
+            WriteOp::PutChainProof {
+                chain_proof: chain_proof(first_hash, 1, 11),
+            },
+        ],
+        vec![
+            WriteOp::PutProvenRange {
+                range: second_range,
+            },
+            // A block without transactions has records all the same: none.
+            WriteOp::PutBlockRecords {
+                block_hash: second_hash,
+                records: vec![],
+            },
+            WriteOp::PutCheckpoint {
+                chain_proof: chain_proof(second_hash, 2, 12),
+            },
+            WriteOp::PutChainProof {
+                chain_proof: chain_proof(second_hash, 2, 12),
+            },
+        ],
+        // A range written again replaces the row under its `after`: here without its digest,
+        // as one whose digest the node no longer keeps.
+        vec![WriteOp::PutProvenRange {
+            range: ProvenRange {
+                digest: None,
+                ..first_range
+            },
+        }],
+        // A reorg below the second range's end drops it, with what was kept at its end; the
+        // chain proof falls back to the checkpoint before.
+        vec![
+            WriteOp::DeleteProvenRange { after: first_hash },
+            WriteOp::DeleteBlockRecords {
+                block_hash: second_hash,
+            },
+            WriteOp::DeleteCheckpoint {
+                last_height: Height(2),
+            },
+            WriteOp::DeleteChainProof,
+            WriteOp::DeleteChainProof,
+        ],
+        vec![WriteOp::PutChainProof {
+            chain_proof: chain_proof(first_hash, 1, 11),
+        }],
+        // Deleting what is not there changes nothing.
+        vec![
+            WriteOp::DeleteProvenRange { after: second_hash },
+            WriteOp::DeleteBlockRecords {
+                block_hash: genesis_hash,
+            },
+            WriteOp::DeleteCheckpoint {
+                last_height: Height(9),
+            },
+        ],
+    ]
+}
+
+/// Everything the trait reads of the proven chain, for the script's blocks.
+#[derive(Debug, PartialEq, Eq)]
+struct ProvenContents {
+    ranges: Vec<Option<ProvenRange>>,
+    block_records: Vec<Option<Vec<AuthorizationRecord>>>,
+    checkpoint_heights: Vec<Height>,
+    checkpoints: Vec<Option<ChainProof>>,
+    chain_proof: Option<ChainProof>,
+}
+
+fn proven_contents(storage: &impl Storage) -> ProvenContents {
+    let blocks = proven_blocks();
+    ProvenContents {
+        ranges: blocks
+            .iter()
+            .map(|after| storage.proven_range(*after))
+            .collect(),
+        block_records: blocks
+            .iter()
+            .map(|block_hash| storage.block_records(*block_hash))
+            .collect(),
+        checkpoint_heights: storage.checkpoint_heights(),
+        checkpoints: (0..4)
+            .map(|height| storage.checkpoint(Height(height)))
+            .collect(),
+        chain_proof: storage.chain_proof(),
+    }
+}
+
+#[test]
+fn the_proven_chain_reads_back_as_from_the_memory_storage_and_outlives_a_reopen() {
+    let directory = TempDir::new().unwrap();
+    let mut in_memory = MemoryStorage::new();
+    {
+        let mut on_disk = open(&directory);
+        assert_eq!(proven_contents(&on_disk), proven_contents(&in_memory));
+        assert_eq!(on_disk.checkpoint_heights(), vec![]);
+        for (index, ops) in proven_chain_writes().into_iter().enumerate() {
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+            assert_eq!(
+                proven_contents(&on_disk),
+                proven_contents(&in_memory),
+                "after write {index}"
+            );
+            if index == 1 {
+                // Both ranges, their records and a checkpoint at each end, in height order.
+                assert_eq!(on_disk.checkpoint_heights(), vec![Height(1), Height(2)]);
+                assert_eq!(on_disk.chain_proof().unwrap().last_height, Height(2));
+                assert_eq!(on_disk.block_records(proven_blocks()[2]), Some(vec![]));
+            }
+        }
+    }
+    // What the script leaves: the first range as written the second time, without its digest, its block's records,
+    // its checkpoint, and the chain proof at it.
+    let [genesis_hash, first_hash, second_hash] = proven_blocks();
+    let reopened = open(&directory);
+    assert_eq!(proven_contents(&reopened), proven_contents(&in_memory));
+    let kept = reopened.proven_range(genesis_hash).unwrap();
+    assert_eq!(
+        (kept.last, kept.num_entries, kept.digest),
+        (first_hash, 3, None)
+    );
+    assert_eq!(reopened.proven_range(first_hash), None);
+    assert_eq!(
+        reopened.block_records(first_hash),
+        Some(vec![
+            covered(0b1, 0),
+            AuthorizationRecord::NotCovered,
+            covered(0b11, 0b1)
+        ])
+    );
+    assert_eq!(reopened.block_records(second_hash), None);
+    assert_eq!(reopened.checkpoint_heights(), vec![Height(1)]);
+    assert_eq!(
+        reopened.checkpoint(Height(1)),
+        Some(chain_proof(first_hash, 1, 11))
+    );
+    // The latest chain proof is not the retired row of an earlier build, which a reopen deletes.
+    assert_eq!(reopened.chain_proof(), Some(chain_proof(first_hash, 1, 11)));
+}
+
+#[test]
+fn every_write_of_the_proven_chain_is_synced() {
+    // They are written with the state they authorize and dropped with the blocks they cover:
+    // a crash must not leave a state without the proof it was committed on, or bring back a
+    // range a reorg dropped.
+    for ops in proven_chain_writes() {
+        for op in ops {
+            assert!(must_survive_a_crash(&op), "{op:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_written_before_the_proven_chain_tables_opens_with_them_empty_and_its_state_kept() {
+    let directory = TempDir::new().unwrap();
+    let mut in_memory = MemoryStorage::new();
+    {
+        let mut on_disk = open(&directory);
+        for ops in writes() {
+            on_disk.write(ops.clone());
+            in_memory.write(ops);
+        }
+        // A file of this format version from before these tables has none of them.
+        let transaction = on_disk.database.begin_write().unwrap();
+        assert!(transaction.delete_table(PROVEN_RANGES).unwrap());
+        assert!(transaction.delete_table(BLOCK_RECORDS).unwrap());
+        assert!(transaction.delete_table(CHECKPOINTS).unwrap());
+        transaction.commit().unwrap();
+    }
+    let mut reopened = open(&directory);
+    assert_eq!(contents(&reopened), contents(&in_memory));
+    assert_eq!(proven_contents(&reopened), proven_contents(&in_memory));
+    assert_eq!(reopened.chain_proof(), None);
+    // The tables it gained take the writes.
+    for ops in proven_chain_writes() {
+        reopened.write(ops.clone());
+        in_memory.write(ops);
+    }
+    assert_eq!(proven_contents(&reopened), proven_contents(&in_memory));
+    assert_eq!(contents(&reopened), contents(&in_memory));
 }
 
 fn open(directory: &TempDir) -> RedbStorage {

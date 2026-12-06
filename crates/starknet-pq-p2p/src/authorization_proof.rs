@@ -1,14 +1,122 @@
 //! The values of an authorization proof that the peer protocol fixes (design §8): the tag
-//! that names a proof's format, the most bytes a proof takes, and the entries a proof is of,
-//! with the digest of a list of them.
+//! that names a proof's format, the most bytes a proof takes, the entries a proof is of with
+//! the digest of a list of them, the output of a proof, and how many entries lie between two
+//! checkpoints.
 //!
 //! The protocol crate does not know how a proof is made or checked. The prover workspace makes
 //! proofs of these formats; the node's side of fast sync is not built yet.
 
-use ledger_core::{DIGEST_LEN, Digest, DomainTag, KeyHash, LedgerHash, LedgerHasher, TxHash};
+use core::fmt;
+
+use ledger_core::{
+    BoundedBytes, DIGEST_LEN, Decode, DecodeError, Digest, DomainTag, Encode, KeyHash, LedgerHash,
+    LedgerHasher, Reader, TxHash,
+};
 
 /// Longest proof, in bytes. The standard format's proof is 173,300 bytes (design §8.1).
 pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 256 * 1024;
+
+/// The bytes of a proof: at least one, and at most [`MAX_AUTHORIZATION_PROOF_BYTES`]. No proof
+/// is empty, so no value of this type is: what holds one can be written and read back.
+///
+/// Encoded as a `u32` length, then the bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProofBytes(BoundedBytes<MAX_AUTHORIZATION_PROOF_BYTES>);
+
+/// Bytes that are not a proof's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofBytesError {
+    /// No bytes.
+    Empty,
+    /// More than [`MAX_AUTHORIZATION_PROOF_BYTES`] bytes: `num_bytes` of them.
+    TooLong { num_bytes: usize },
+}
+
+impl fmt::Display for ProofBytesError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "a proof has at least one byte"),
+            Self::TooLong { num_bytes } => write!(
+                formatter,
+                "{num_bytes} bytes, over the {MAX_AUTHORIZATION_PROOF_BYTES} of a proof"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProofBytesError {}
+
+impl ProofBytes {
+    /// Wraps `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProofBytesError`] for no bytes, or more than [`MAX_AUTHORIZATION_PROOF_BYTES`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self, ProofBytesError> {
+        if bytes.is_empty() {
+            return Err(ProofBytesError::Empty);
+        }
+        let num_bytes = bytes.len();
+        BoundedBytes::new(bytes)
+            .map(Self)
+            .map_err(|_| ProofBytesError::TooLong { num_bytes })
+    }
+
+    /// The bytes; never empty.
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// Reads length-prefixed proof bytes named `type_name` for error messages. The length is
+    /// checked against the cap before any byte is read.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::LengthOverCap`] for a length over the cap, [`DecodeError::Empty`] for a
+    /// length of zero, [`DecodeError::UnexpectedEnd`] for fewer bytes than the length.
+    pub fn decode_named(
+        reader: &mut Reader<'_>,
+        type_name: &'static str,
+    ) -> Result<Self, DecodeError> {
+        let bytes = BoundedBytes::decode_named(reader, type_name)?;
+        if bytes.is_empty() {
+            return Err(DecodeError::Empty { type_name });
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl Encode for ProofBytes {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        self.0.encode_to(out);
+    }
+}
+
+/// Most entries between two checkpoints, and so in one reply of proven ranges (design §8.4,
+/// §8.10): how many signatures a node executes in memory before it knows they were there. A
+/// protocol value: a node refuses a reply with more. Provisional, to be tuned once execution
+/// speed is measured.
+pub const CHECKPOINT_ENTRIES: u64 = 262_144;
+
+/// The public output of a proof (design §8.1, §8.4): of a range's entries, which is the
+/// range's digest, or of a chain proof, which is the fold of the chain proof before it with
+/// the next range's digest. The verifier computes it; the protocol crate carries and stores it.
+///
+/// Encoded as its 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProofOutput(pub [u8; DIGEST_LEN]);
+
+impl Encode for ProofOutput {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0);
+    }
+}
+
+impl Decode for ProofOutput {
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(reader.take_array::<DIGEST_LEN>()?))
+    }
+}
 
 /// The format tag of the standard proof (design §8.1): `AuthorizationProofConfig::STANDARD` of
 /// the prover workspace.

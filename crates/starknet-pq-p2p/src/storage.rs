@@ -21,8 +21,11 @@ use std::net::IpAddr;
 
 pub use ledger_core::{AccountDefinition, AccountRecord, AlertLevel, DelayedAction, DelayedSlots};
 
+use crate::authorization_record::AuthorizationRecord;
 use crate::block::BlockHeader;
+use crate::chain_proof::ChainProof;
 use crate::hash::{Address, BlockHash, TxHash};
+use crate::proven_range::ProvenRange;
 use crate::seal::Seal;
 use crate::transaction::{Transaction, TxBody};
 use crate::units::{Height, Work};
@@ -192,6 +195,40 @@ pub enum WriteOp {
         ip: IpAddr,
         banned_at: u64,
     },
+    /// `proven_ranges[range.after] = range` (design §8.4): a range of the proven chain, keyed
+    /// by the block before it.
+    PutProvenRange {
+        range: ProvenRange,
+    },
+    /// Deletes `proven_ranges[after]`.
+    DeleteProvenRange {
+        after: BlockHash,
+    },
+    /// `block_records[block_hash] = records` (design §8.2): one record per transaction of the
+    /// block, in block order.
+    PutBlockRecords {
+        block_hash: BlockHash,
+        records: Vec<AuthorizationRecord>,
+    },
+    /// Deletes `block_records[block_hash]`.
+    DeleteBlockRecords {
+        block_hash: BlockHash,
+    },
+    /// `checkpoints[chain_proof.last_height] = chain_proof` (design §8.4): a chain proof that
+    /// is kept. One a height: checkpoints end on the current chain.
+    PutCheckpoint {
+        chain_proof: ChainProof,
+    },
+    /// Deletes `checkpoints[last_height]`.
+    DeleteCheckpoint {
+        last_height: Height,
+    },
+    /// Stores the node's latest chain proof, in place of the one before (design §8.4).
+    PutChainProof {
+        chain_proof: ChainProof,
+    },
+    /// Deletes the node's latest chain proof, if it holds one.
+    DeleteChainProof,
 }
 
 /// The reads of the execution state: what the rules read when a block is applied. The
@@ -281,6 +318,22 @@ pub trait Storage: StateStorage {
     fn block_undo(&self, block_hash: BlockHash) -> Option<BlockUndo>;
 
     fn bans(&self) -> Vec<(IpAddr, u64)>;
+
+    /// The range of the proven chain that starts after the block `after` (design §8.4).
+    fn proven_range(&self, after: BlockHash) -> Option<ProvenRange>;
+
+    /// The records of a block's transactions, in block order (design §8.2); `None` for a block
+    /// the node holds no records of.
+    fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>>;
+
+    /// The checkpoint that ends at height `last_height` (design §8.4).
+    fn checkpoint(&self, last_height: Height) -> Option<ChainProof>;
+
+    /// The heights every checkpoint ends at, increasing.
+    fn checkpoint_heights(&self) -> Vec<Height>;
+
+    /// The node's latest chain proof, if it holds one (design §8.4).
+    fn chain_proof(&self) -> Option<ChainProof>;
 }
 
 /// The tables in process memory. Lost on exit.
@@ -293,6 +346,10 @@ pub struct MemoryStorage {
     /// `tx_id` → the block hash its row without an authorization is marked with; absent for
     /// a row authorized by its signature.
     proven_txs: HashMap<TxHash, BlockHash>,
+    proven_ranges: HashMap<BlockHash, ProvenRange>,
+    block_records: HashMap<BlockHash, Vec<AuthorizationRecord>>,
+    checkpoints: BTreeMap<Height, ChainProof>,
+    chain_proof: Option<ChainProof>,
     pool_members: HashMap<TxHash, u64>,
     headers: HashMap<BlockHash, StoredHeader>,
     seals: HashMap<BlockHash, Seal>,
@@ -469,6 +526,34 @@ impl Storage for MemoryStorage {
                 WriteOp::PutBan { ip, banned_at } => {
                     self.bans.insert(ip, banned_at);
                 }
+                WriteOp::PutProvenRange { range } => {
+                    self.proven_ranges.insert(range.after, range);
+                }
+                WriteOp::DeleteProvenRange { after } => {
+                    self.proven_ranges.remove(&after);
+                }
+                WriteOp::PutBlockRecords {
+                    block_hash,
+                    records,
+                } => {
+                    self.block_records.insert(block_hash, records);
+                }
+                WriteOp::DeleteBlockRecords { block_hash } => {
+                    self.block_records.remove(&block_hash);
+                }
+                WriteOp::PutCheckpoint { chain_proof } => {
+                    self.checkpoints
+                        .insert(chain_proof.last_height, chain_proof);
+                }
+                WriteOp::DeleteCheckpoint { last_height } => {
+                    self.checkpoints.remove(&last_height);
+                }
+                WriteOp::PutChainProof { chain_proof } => {
+                    self.chain_proof = Some(chain_proof);
+                }
+                WriteOp::DeleteChainProof => {
+                    self.chain_proof = None;
+                }
             }
         }
     }
@@ -550,6 +635,26 @@ impl Storage for MemoryStorage {
             .iter()
             .map(|(ip, banned_at)| (*ip, *banned_at))
             .collect()
+    }
+
+    fn proven_range(&self, after: BlockHash) -> Option<ProvenRange> {
+        self.proven_ranges.get(&after).copied()
+    }
+
+    fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>> {
+        self.block_records.get(&block_hash).cloned()
+    }
+
+    fn checkpoint(&self, last_height: Height) -> Option<ChainProof> {
+        self.checkpoints.get(&last_height).cloned()
+    }
+
+    fn checkpoint_heights(&self) -> Vec<Height> {
+        self.checkpoints.keys().copied().collect()
+    }
+
+    fn chain_proof(&self) -> Option<ChainProof> {
+        self.chain_proof.clone()
     }
 }
 

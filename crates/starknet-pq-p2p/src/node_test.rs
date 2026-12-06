@@ -3,10 +3,13 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::*;
+use crate::authorization_record::AuthorizationRecord;
 use crate::bitcoin_job::BitcoinJob;
 use crate::block::test_support::{header, relayed, seal, seal_with_extra_nonce, sealed};
+use crate::chain_proof::ChainProof;
 use crate::config::ProducerConfig;
 use crate::config::test_support::config;
+use crate::proven_range::ProvenRange;
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
 use crate::storage::{
@@ -1993,6 +1996,21 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn bans(&self) -> Vec<(IpAddr, u64)> {
             self.0.bans()
         }
+        fn proven_range(&self, after: BlockHash) -> Option<ProvenRange> {
+            self.0.proven_range(after)
+        }
+        fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>> {
+            self.0.block_records(block_hash)
+        }
+        fn checkpoint(&self, last_height: Height) -> Option<ChainProof> {
+            self.0.checkpoint(last_height)
+        }
+        fn checkpoint_heights(&self) -> Vec<Height> {
+            self.0.checkpoint_heights()
+        }
+        fn chain_proof(&self) -> Option<ChainProof> {
+            self.0.chain_proof()
+        }
     }
 
     let mut node = Node::new(
@@ -2098,6 +2116,21 @@ impl Storage for CountingStorage {
     }
     fn bans(&self) -> Vec<(IpAddr, u64)> {
         self.inner.bans()
+    }
+    fn proven_range(&self, after: BlockHash) -> Option<ProvenRange> {
+        self.inner.proven_range(after)
+    }
+    fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>> {
+        self.inner.block_records(block_hash)
+    }
+    fn checkpoint(&self, last_height: Height) -> Option<ChainProof> {
+        self.inner.checkpoint(last_height)
+    }
+    fn checkpoint_heights(&self) -> Vec<Height> {
+        self.inner.checkpoint_heights()
+    }
+    fn chain_proof(&self) -> Option<ChainProof> {
+        self.inner.chain_proof()
     }
 }
 
@@ -4724,6 +4757,21 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn bans(&self) -> Vec<(IpAddr, u64)> {
             self.inner.bans()
+        }
+        fn proven_range(&self, after: BlockHash) -> Option<ProvenRange> {
+            self.inner.proven_range(after)
+        }
+        fn block_records(&self, block_hash: BlockHash) -> Option<Vec<AuthorizationRecord>> {
+            self.inner.block_records(block_hash)
+        }
+        fn checkpoint(&self, last_height: Height) -> Option<ChainProof> {
+            self.inner.checkpoint(last_height)
+        }
+        fn checkpoint_heights(&self) -> Vec<Height> {
+            self.inner.checkpoint_heights()
+        }
+        fn chain_proof(&self) -> Option<ChainProof> {
+            self.inner.chain_proof()
         }
         fn proven_by(&self, tx_id: TxHash) -> Option<BlockHash> {
             self.inner.proven_by(tx_id)

@@ -11,6 +11,7 @@ use ledger_core::encoding::{
 use ledger_core::{
     AccountDefinition, AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce,
 };
+use starknet_pq_p2p::authorization_record::AuthorizationRecord;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::storage::{BlockStatus, BlockUndo, ChainTip, StateRow, StoredHeader};
@@ -89,6 +90,20 @@ pub fn encode_tx_ids(tx_ids: &[TxHash]) -> Vec<u8> {
 pub fn decode_tx_ids(reader: &mut Reader<'_>) -> Result<Vec<TxHash>, DecodeError> {
     // The row was written by this process from a validated block: the input bounds the count.
     decode_list(reader, "block transaction IDs", usize::MAX)
+}
+
+/// A `block_records` row: a `u32` count, then each record of the block, in block order.
+pub fn encode_block_records(records: &[AuthorizationRecord]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + records.len() * 2);
+    encode_list(records, &mut out);
+    out
+}
+
+pub fn decode_block_records(
+    reader: &mut Reader<'_>,
+) -> Result<Vec<AuthorizationRecord>, DecodeError> {
+    // The row was written by this process for a validated block: the input bounds the count.
+    decode_list(reader, "block records", usize::MAX)
 }
 
 /// An `accounts` row: the balance, the nonce and the alert level, 25 bytes.

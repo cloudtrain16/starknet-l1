@@ -66,3 +66,47 @@ fn entry(tx_id_byte: u8, key_hash_byte: u8) -> AuthorizationEntry {
         key_hash: KeyHash(Digest([key_hash_byte; 32])),
     }
 }
+
+#[test]
+fn test_proof_bytes_are_at_least_one_byte_and_at_most_the_cap() {
+    use ledger_core::{DecodeError, Encode, Reader};
+
+    use crate::authorization_proof::{MAX_AUTHORIZATION_PROOF_BYTES, ProofBytes, ProofBytesError};
+
+    assert_eq!(ProofBytes::new(vec![]), Err(ProofBytesError::Empty));
+    assert_eq!(
+        ProofBytes::new(vec![0; MAX_AUTHORIZATION_PROOF_BYTES + 1]),
+        Err(ProofBytesError::TooLong {
+            num_bytes: MAX_AUTHORIZATION_PROOF_BYTES + 1
+        })
+    );
+    let one = ProofBytes::new(vec![7]).expect("one byte");
+    assert_eq!(one.as_slice(), [7]);
+    assert_eq!(one.encode(), vec![1, 0, 0, 0, 7]);
+    let at_the_cap = ProofBytes::new(vec![1; MAX_AUTHORIZATION_PROOF_BYTES]).expect("at the cap");
+    assert_eq!(at_the_cap.as_slice().len(), MAX_AUTHORIZATION_PROOF_BYTES);
+
+    // What is refused at construction is refused at decode, so every value that can be written
+    // reads back.
+    let decode = |bytes: &[u8]| ProofBytes::decode_named(&mut Reader::new(bytes), "a proof");
+    assert_eq!(decode(&one.encode()), Ok(one));
+    assert_eq!(
+        decode(&[0, 0, 0, 0]),
+        Err(DecodeError::Empty {
+            type_name: "a proof"
+        })
+    );
+    let over = u32::try_from(MAX_AUTHORIZATION_PROOF_BYTES + 1).expect("fits a u32");
+    assert_eq!(
+        decode(&over.encode()),
+        Err(DecodeError::LengthOverCap {
+            type_name: "a proof",
+            len: u64::from(over),
+            cap: MAX_AUTHORIZATION_PROOF_BYTES,
+        })
+    );
+    assert!(matches!(
+        decode(&[2, 0, 0, 0, 7]),
+        Err(DecodeError::UnexpectedEnd { .. })
+    ));
+}
