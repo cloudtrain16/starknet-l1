@@ -1,4 +1,4 @@
-/* Wallet mode tokens, from the Tokens artboard of the Demo wallet UI design. */
+/* Design tokens. */
 :root {
   --bg: #f5f6f8;
   --panel: #ffffff;
@@ -353,10 +353,6 @@ input:focus-visible {
   background: var(--panel);
   color: var(--fg);
   box-shadow: var(--shadow);
-}
-.seg button:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
 }
 
 /* The chain panel */

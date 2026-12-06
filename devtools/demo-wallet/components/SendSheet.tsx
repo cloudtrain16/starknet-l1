@@ -58,7 +58,7 @@ type Step =
 
 const EMPTY_ROW: TransferDraft = { to: "", amount: "" };
 
-/** The send flow of wallet mode: who and how much, one row per transfer, then a review, then sign. */
+/** The send flow: who and how much, one row per transfer, then a review, then sign. */
 export function SendSheet(props: SendSheetProps) {
   const [rows, setRows] = useState<TransferDraft[]>([EMPTY_ROW]);
   const [pasting, setPasting] = useState(false);

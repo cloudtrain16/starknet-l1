@@ -12,9 +12,11 @@ use crate::seed_key::key_from_seed_hex;
 use crate::transaction_view::view_transaction;
 use crate::transfer::{TransferRequest, preview_transfer, sign_transfer, transfer_body};
 
-/// A devnet account's signing key, held in the browser's memory. JavaScript sees its address
-/// and public key, never the key. The signer worker keeps every key it loads until the worker
-/// ends, so it never calls `free()`; a caller that drops a key early frees it with `free()`.
+/// A devnet account's signing key, held in the browser's memory. This type gives JavaScript the
+/// address and the public key and not the signing key, but JavaScript made the key from a seed
+/// it holds (or from a funded account's public seed), so the key is no secret from the page.
+/// The signer worker keeps every key it loads until the worker ends, so it never calls
+/// `free()`; a caller that drops a key early frees it with `free()`.
 #[wasm_bindgen]
 pub struct WalletKey {
     signing_key: SigningKey,
@@ -113,15 +115,6 @@ pub fn seed_length(scheme_name: &str) -> Result<usize, JsError> {
 #[wasm_bindgen(js_name = blockGasLimit)]
 pub fn block_gas_limit() -> u64 {
     ledger_core::BLOCK_GAS_LIMIT
-}
-
-/// The names of the signature schemes this build signs with, in tag order.
-#[wasm_bindgen(js_name = schemeNames)]
-pub fn scheme_names() -> Vec<String> {
-    SignatureScheme::ALL
-        .iter()
-        .map(|scheme| scheme.name().to_owned())
-        .collect()
 }
 
 fn scheme_named(name: &str) -> Result<SignatureScheme, JsError> {

@@ -1,7 +1,11 @@
 /// <reference lib="webworker" />
 /**
  * The signer worker: loads the signer's WebAssembly, holds the keys it loaded, and answers the
- * page's requests one at a time. Keys never leave the worker.
+ * page's requests one at a time, so a signature never blocks the page.
+ *
+ * The worker does not keep a key from the page. The page holds the seed of every account made
+ * in the browser (in memory, and unencrypted in `localStorage`) and sends it with each request;
+ * the worker derives the signing key from it once and keeps that. These are devnet keys.
  */
 
 import init, {

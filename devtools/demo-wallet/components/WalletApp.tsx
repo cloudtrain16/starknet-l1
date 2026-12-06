@@ -549,12 +549,6 @@ export function WalletApp() {
             onToggle={() => setChainOpen((open) => !open)}
           />
           <span className="spacer" />
-          <span className="seg" role="group" aria-label="Mode">
-            <button aria-pressed="true">Wallet</button>
-            <button aria-pressed="false" disabled title="The bench is not built yet">
-              Bench
-            </button>
-          </span>
           <span className="seg" role="group" aria-label="Theme">
             {(["auto", "light", "dark"] as const).map((option) => (
               <button key={option} aria-pressed={theme === option} onClick={() => setTheme(option)}>
@@ -856,7 +850,7 @@ function AccountChooser(props: {
             {options}
           </select>
           <span className="hint">
-            Pick one nobody else on the team uses: two people on one account race each other&apos;s nonces.
+            Pick one nobody else uses: two people on one account race each other&apos;s nonces.
           </span>
         </div>
       </div>

@@ -1,5 +1,5 @@
 //! A transaction decoded for people to read: its fields, the sizes of its parts, and whether
-//! its signature verifies. The tracker and the Lab's raw inspector show it.
+//! its signature verifies. The wallet's tests read a signed transaction back through it.
 
 use ledger_core::{DecodeError, Transaction, decode_exact};
 use serde::Serialize;

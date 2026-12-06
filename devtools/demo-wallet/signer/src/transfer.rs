@@ -203,7 +203,7 @@ pub struct SignedTransfer {
 }
 
 /// `body` signed with `signing_key`, which must be the key of `body.sender` for the node to take
-/// it. It signs any body, so the Lab can build mismatched transactions.
+/// it. It does not check that: it signs any body.
 ///
 /// # Errors
 ///
