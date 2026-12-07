@@ -1,8 +1,15 @@
 use std::ffi::OsString;
 
-use crate::cli::{ProverCliError, ProverCommand, parse_args};
-use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
+use starknet_pq_devnet::cli::{CliError, default_config};
+use starknet_pq_p2p::transaction::SignatureScheme;
+use starknet_pq_p2p::units::NetworkId;
 use starknet_pq_proof_verifier::ProofFormat;
+
+use crate::chain_prover::DEFAULT_RANGES_IN_FLIGHT;
+use crate::cli::{ProverCliError, ProverCommand, parse_args};
+use crate::prover_process::ProveConfig;
+use crate::range_policy::RangePolicy;
+use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
 
 fn parse(args: &[&str]) -> Result<ProverCommand, ProverCliError> {
     parse_args(args.iter().map(OsString::from))
@@ -11,8 +18,8 @@ fn parse(args: &[&str]) -> Result<ProverCommand, ProverCliError> {
 #[test]
 fn test_commands_and_help() {
     assert_eq!(parse(&[]), Err(ProverCliError::MissingCommand));
-    // A prover's node and a node that syncs with proofs are no longer commands.
-    for command in ["run", "prove", "sync"] {
+    // A node that is not a prover is `spq-devnet`'s to run.
+    for command in ["run", "sync"] {
         assert_eq!(
             parse(&[command]),
             Err(ProverCliError::UnknownCommand(command.to_string()))
@@ -82,4 +89,116 @@ fn test_a_prover_address_that_is_not_utf8_is_refused() {
             lossy: "f\u{fffd}".to_string()
         })
     );
+}
+
+/// The config `prove` gives with `--workers-listen 127.0.0.1:9100` and nothing else.
+fn default_prove_config() -> ProveConfig {
+    let mut devnet = default_config();
+    // A prover keeps no pool.
+    devnet.relay_txs = false;
+    ProveConfig {
+        format: ProofFormat::Standard,
+        policy: RangePolicy::DEFAULT,
+        workers_listen: "127.0.0.1:9100".parse().unwrap(),
+        max_ranges_in_flight: DEFAULT_RANGES_IN_FLIGHT,
+        devnet,
+    }
+}
+
+#[test]
+fn test_a_prover_takes_its_own_flags_and_gives_the_rest_to_its_node() {
+    assert_eq!(
+        parse(&["prove", "--workers-listen", "127.0.0.1:9100"]),
+        Ok(ProverCommand::Prove(Box::new(default_prove_config())))
+    );
+    let mut expected = default_prove_config();
+    expected.format = ProofFormat::InsecureTest;
+    expected.policy = RangePolicy {
+        max_signatures: 16_384,
+        max_blocks: 1_024,
+        depth: 0,
+    };
+    expected.max_ranges_in_flight = 1;
+    expected.devnet.params.network = NetworkId(7);
+    expected.devnet.peers = vec!["127.0.0.1:9000".parse().unwrap()];
+    assert_eq!(
+        parse(&[
+            "prove",
+            "--network",
+            "7",
+            "--range-signatures",
+            "16384",
+            "--insecure-test-proofs",
+            "--range-blocks",
+            "1024",
+            "--peer",
+            "127.0.0.1:9000",
+            "--range-depth",
+            "0",
+            "--ranges-in-flight",
+            "1",
+            "--workers-listen",
+            "127.0.0.1:9100",
+        ]),
+        Ok(ProverCommand::Prove(Box::new(expected)))
+    );
+    assert_eq!(parse(&["prove", "--help"]), Ok(ProverCommand::Help));
+}
+
+#[test]
+fn test_a_prover_s_flags_are_held_to_their_ranges() {
+    let listen = ["--workers-listen", "127.0.0.1:9100"];
+    let out_of_range = |flag: &str, value: &str, min: u64, max: u64| {
+        let args = [&["prove"][..], &listen, &[flag, value]].concat();
+        assert_eq!(
+            parse(&args),
+            Err(ProverCliError::Flag(CliError::OutOfRange {
+                flag: flag.to_string(),
+                value: value.to_string(),
+                min,
+                max,
+            })),
+            "{flag} {value}"
+        );
+    };
+    out_of_range("--range-signatures", "0", 1, 16_384);
+    out_of_range("--range-signatures", "16385", 1, 16_384);
+    out_of_range("--range-blocks", "0", 1, 1_024);
+    out_of_range("--range-blocks", "1025", 1, 1_024);
+    out_of_range("--range-depth", "10001", 0, 10_000);
+    out_of_range("--ranges-in-flight", "0", 1, 1_024);
+    out_of_range("--ranges-in-flight", "1025", 1, 1_024);
+
+    assert_eq!(
+        parse(&["prove", "--workers-listen"]),
+        Err(ProverCliError::Flag(CliError::MissingValue {
+            flag: "--workers-listen".to_string()
+        }))
+    );
+    assert_eq!(
+        parse(&["prove", "--workers-listen", "nowhere"]),
+        Err(ProverCliError::Flag(CliError::NotAnAddress {
+            flag: "--workers-listen".to_string(),
+            value: "nowhere".to_string()
+        }))
+    );
+    assert_eq!(parse(&["prove"]), Err(ProverCliError::MissingWorkersListen));
+}
+
+#[test]
+fn test_a_prover_does_not_mine_and_needs_the_scheme_the_proofs_cover() {
+    let listen = ["--workers-listen", "127.0.0.1:9100"];
+    assert_eq!(
+        parse(&[&["prove"][..], &listen, &["--producer", "1"]].concat()),
+        Err(ProverCliError::ProverMines)
+    );
+    assert_eq!(
+        parse(&[&["prove"][..], &listen, &["--scheme", "ml-dsa-44"]].concat()),
+        Err(ProverCliError::SchemeNotProven(SignatureScheme::MlDsa44))
+    );
+    // A flag the node does not know is the node's parser's to refuse.
+    assert!(matches!(
+        parse(&[&["prove"][..], &listen, &["--no-such-flag"]].concat()),
+        Err(ProverCliError::Flag(_))
+    ));
 }

@@ -16,7 +16,7 @@ use std::time::Duration;
 use circuit_proofs::TxSignature;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::worker_protocol::{
@@ -31,6 +31,18 @@ const GREETING_DEADLINE: Duration = Duration::from_secs(30);
 const JOB_DEADLINE_BASE: Duration = Duration::from_secs(600);
 /// See [`JOB_DEADLINE_BASE`]. A signature took about 2 seconds on 32 cores (2026-11-22).
 const JOB_DEADLINE_PER_SIGNATURE: Duration = Duration::from_secs(30);
+
+/// What a worker gets to take a job off the wire before the prover closes its connection and
+/// gives the job to another: a worker that stops reading must not hold a job it never took.
+const JOB_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a worker may wait for a job with nothing said before the prover closes its
+/// connection. A worker dials again ([`crate::worker_process`]), so an honest one that sat
+/// through a quiet stretch loses nothing; a connection that greeted and went away is not kept.
+const IDLE_DEADLINE: Duration = Duration::from_secs(600);
+/// Most connections the pool holds at once, greeted or not. One past it is closed as it is
+/// accepted, so that a flood of connections to the workers' address cannot take the file
+/// descriptors of the node the prover runs beside.
+pub const MAX_WORKER_CONNECTIONS: usize = 64;
 
 /// The first number of the jobs that combine proofs. They are numbered apart from the ranges,
 /// far above them, so that abandoning ranges, which is by number, never abandons one: a
@@ -170,11 +182,22 @@ impl WorkerPool {
             next_combine_job: AtomicU64::new(FIRST_COMBINE_JOB),
         });
         let accepting = Arc::clone(&shared);
+        let connection_slots = Arc::new(Semaphore::new(MAX_WORKER_CONNECTIONS));
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, addr)) => {
-                        tokio::spawn(serve_worker(Arc::clone(&accepting), stream, addr));
+                        // Past the cap the connection is dropped at once: a worker dials
+                        // again later.
+                        let Ok(slot) = Arc::clone(&connection_slots).try_acquire_owned() else {
+                            warn!(target: "prover", %addr, "too many worker connections; closing");
+                            continue;
+                        };
+                        let shared = Arc::clone(&accepting);
+                        tokio::spawn(async move {
+                            serve_worker(shared, stream, addr).await;
+                            drop(slot);
+                        });
                     }
                     Err(error) => {
                         warn!(target: "prover", %error, "a proving worker could not connect");
@@ -316,6 +339,7 @@ async fn give_jobs(
         let job = tokio::select! {
             job = shared.next_job() => job,
             _ = received.recv() => return None,
+            () = tokio::time::sleep(IDLE_DEADLINE) => return None,
         };
         if job.id.0 < *first_live_job.borrow_and_update() {
             continue;
@@ -338,7 +362,10 @@ async fn give_jobs(
                 JOB_DEADLINE_BASE,
             ),
         };
-        if write_message(writer, &prove).await.is_err() {
+        // The write has a deadline of its own: a worker that does not read would otherwise
+        // hold the job before its deadline even started.
+        let written = tokio::time::timeout(JOB_WRITE_DEADLINE, write_message(writer, &prove)).await;
+        if !matches!(written, Ok(Ok(()))) {
             return Some(job);
         }
         let deadline = tokio::time::sleep(time_given);

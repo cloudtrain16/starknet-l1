@@ -10,11 +10,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::chain_proof::ChainProof;
 use starknet_pq_p2p::hash::{Address, BlockHash, TxHash};
 use starknet_pq_p2p::message::{Channel, Message};
-use starknet_pq_p2p::node::{Action, Node, NodeMetrics, OwnBlockError, SubmitOutcome};
+use starknet_pq_p2p::node::{
+    Action, ExtendProvenChainError, Node, NodeMetrics, OwnBlockError, ProvenTip, SubmitOutcome,
+};
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
+use starknet_pq_p2p::proof_verifier::ProofVerifier;
+use starknet_pq_p2p::proven_ranges_reply::RangeListing;
 use starknet_pq_p2p::rules::ConsensusRules;
 use starknet_pq_p2p::seal::Seal;
 use starknet_pq_p2p::storage::{AccountRecord, ChainTip, Storage, StoredHeader};
@@ -210,6 +215,14 @@ enum Command {
     WaitingSize(oneshot::Sender<usize>),
     MainChainAt(Height, oneshot::Sender<Option<BlockHash>>),
     BlockTransactions(BlockHash, oneshot::Sender<Option<Vec<Transaction>>>),
+    SetProofVerifier(Box<dyn ProofVerifier + Send>),
+    ProvenTip(oneshot::Sender<ProvenTip>),
+    ChainProof(oneshot::Sender<Option<ChainProof>>),
+    ExtendProvenChain(
+        BlockHash,
+        Box<RangeListing>,
+        oneshot::Sender<Result<(), ExtendProvenChainError>>,
+    ),
     Shutdown,
 }
 
@@ -454,6 +467,39 @@ impl NodeHandle {
         block_hash: BlockHash,
     ) -> Result<Option<Vec<Transaction>>, ServiceStopped> {
         self.ask(|reply| Command::BlockTransactions(block_hash, reply))
+            .await
+    }
+
+    /// Gives the node the verifier of its network's proof format (design §8.8). Until then it
+    /// extends its proven chain by no listing.
+    pub async fn set_proof_verifier(
+        &self,
+        verifier: Box<dyn ProofVerifier + Send>,
+    ) -> Result<(), ServiceStopped> {
+        self.tell(Command::SetProofVerifier(verifier)).await
+    }
+
+    /// Where the node's proven chain ends, and how much of it lies past its last checkpoint
+    /// (design §8.4).
+    pub async fn proven_tip(&self) -> Result<ProvenTip, ServiceStopped> {
+        self.ask(Command::ProvenTip).await
+    }
+
+    /// The node's latest chain proof, if it holds one (design §8.4): its bytes included,
+    /// about 173 KB under the standard format, so not for a caller that polls.
+    pub async fn chain_proof(&self) -> Result<Option<ChainProof>, ServiceStopped> {
+        self.ask(Command::ChainProof).await
+    }
+
+    /// Extends the node's proven chain by `listing`, whose first range starts after the block
+    /// `after` (design §8.4): a prover's entry point. The node verifies the listing as it
+    /// would a peer's ([`Node::extend_proven_chain`]).
+    pub async fn extend_proven_chain(
+        &self,
+        after: BlockHash,
+        listing: RangeListing,
+    ) -> Result<Result<(), ExtendProvenChainError>, ServiceStopped> {
+        self.ask(|reply| Command::ExtendProvenChain(after, Box::new(listing), reply))
             .await
     }
 
@@ -787,6 +833,18 @@ where
                     storage.txs(&tx_ids).into_iter().collect::<Option<Vec<_>>>()
                 });
                 let _ = reply.send(transactions);
+            }
+            Command::SetProofVerifier(verifier) => self.node.set_proof_verifier(verifier),
+            Command::ProvenTip(reply) => {
+                let _ = reply.send(self.node.proven_tip());
+            }
+            Command::ChainProof(reply) => {
+                let _ = reply.send(self.node.storage().chain_proof());
+            }
+            Command::ExtendProvenChain(after, listing, reply) => {
+                // Verifying a proof takes tens of milliseconds, on the service task: a prover
+                // gives its node one listing per range.
+                let _ = reply.send(self.node.extend_proven_chain(after, &listing));
             }
             Command::Shutdown => return false,
         }

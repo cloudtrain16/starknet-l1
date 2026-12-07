@@ -14,14 +14,20 @@ use starknet_pq_net::service::{
     SyncState, TipWithHeader, TxStatus, start,
 };
 use starknet_pq_net::transport::{NoSessionAuth, dial};
+use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, ProofBytes, ProofOutput};
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
+use starknet_pq_p2p::interval_size::IntervalSize;
 use starknet_pq_p2p::merkle::tx_list_root;
 use starknet_pq_p2p::message::{Handshake, MAX_TX_IDS_PER_REQUEST, Message, TxsReply};
-use starknet_pq_p2p::node::{Node, Placement, Refusal, SubmitOutcome};
+use starknet_pq_p2p::node::{
+    ExtendProvenChainError, Node, Placement, ProvenTip, Refusal, SubmitOutcome,
+};
 use starknet_pq_p2p::pool::PoolLimits;
+use starknet_pq_p2p::proof_verifier::ProofVerifier;
+use starknet_pq_p2p::proven_ranges_reply::{ListedRange, RangeListing};
 use starknet_pq_p2p::rules::{BasePriceRule, FixedTargetRules};
 use starknet_pq_p2p::seal::ChainId;
 use starknet_pq_p2p::storage::{AccountRecord, MemoryStorage};
@@ -596,4 +602,87 @@ async fn a_local_submission_reports_the_senders_account_of_its_own_turn() {
             "{selector:?}"
         );
     }
+}
+
+/// A verifier of format 9 that accepts no proof: enough to tell a node that has a verifier
+/// from one that has none.
+struct RefusingVerifier;
+
+impl ProofVerifier for RefusingVerifier {
+    fn format(&self) -> u8 {
+        9
+    }
+
+    fn range_digest(&self, _entries: &[AuthorizationEntry]) -> Option<ProofOutput> {
+        None
+    }
+
+    fn fold_output(&self, chain_output: &ProofOutput, _range_digest: &ProofOutput) -> ProofOutput {
+        *chain_output
+    }
+
+    fn verifies(&self, _proof: &ProofBytes, _output: &ProofOutput) -> bool {
+        false
+    }
+}
+
+/// A prover's entry points on the handle (design §8.4): the proven chain's end, the latest
+/// chain proof, and a listing, which reaches the node's own check once it has a verifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_given_to_the_handle_is_the_node_s_to_check_once_it_has_a_verifier() {
+    let node = spawn_node(false, false).await;
+    let genesis_hash = genesis().hash();
+    let at_genesis = ProvenTip {
+        end: genesis_hash,
+        end_height: Height(0),
+        since_checkpoint: IntervalSize::EMPTY,
+    };
+    assert_eq!(node.proven_tip().await.unwrap(), at_genesis);
+    assert_eq!(node.chain_proof().await.unwrap(), None);
+
+    let unknown_block = BlockHash::from([9; 32]);
+    let listing = |format: u8| {
+        RangeListing::new(
+            vec![ListedRange {
+                last: unknown_block,
+                records: vec![],
+            }],
+            format,
+            ProofBytes::new(vec![1; 8]).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        node.extend_proven_chain(genesis_hash, listing(9))
+            .await
+            .unwrap(),
+        Err(ExtendProvenChainError::NoVerifier)
+    );
+    node.set_proof_verifier(Box::new(RefusingVerifier))
+        .await
+        .unwrap();
+    // Now each refusal is the node's own: of the format, of where the listing starts, and
+    // of the block its range ends at.
+    assert_eq!(
+        node.extend_proven_chain(genesis_hash, listing(0))
+            .await
+            .unwrap(),
+        Err(ExtendProvenChainError::WrongFormat { found: 0 })
+    );
+    assert_eq!(
+        node.extend_proven_chain(unknown_block, listing(9))
+            .await
+            .unwrap(),
+        Err(ExtendProvenChainError::NotAtProvenEnd {
+            proven_end: genesis_hash
+        })
+    );
+    assert_eq!(
+        node.extend_proven_chain(genesis_hash, listing(9))
+            .await
+            .unwrap(),
+        Err(ExtendProvenChainError::RangeNotOnChain { index: 0 })
+    );
+    assert_eq!(node.proven_tip().await.unwrap(), at_genesis);
+    assert_eq!(node.chain_proof().await.unwrap(), None);
 }

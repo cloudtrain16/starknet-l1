@@ -7,9 +7,10 @@ use std::time::Duration;
 use circuit_proofs::TxSignature;
 use fakes::FakeTxGenerator;
 use ledger_core::SignatureScheme;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use crate::worker_pool::{FinishedProof, WorkerPool};
+use crate::worker_pool::{FinishedProof, MAX_WORKER_CONNECTIONS, WorkerPool};
 use crate::worker_protocol::{
     JobId, MAX_PROVER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
@@ -405,4 +406,28 @@ async fn test_a_worker_of_another_format_and_a_stranger_get_no_range() {
         .await
         .expect("written");
     assert_eq!(answer.await, Ok(Ok(finished(&[6]))));
+}
+
+#[tokio::test]
+async fn test_a_connection_past_the_cap_is_closed_and_one_that_leaves_frees_its_place() {
+    let pool = pool().await;
+    let mut workers = Vec::new();
+    for _ in 0..MAX_WORKER_CONNECTIONS {
+        workers.push(connect(&pool, FORMAT).await);
+    }
+    wait_for_workers(&pool, MAX_WORKER_CONNECTIONS).await;
+    // One more: the pool closes it without reading its greeting, so it reads the end.
+    let mut one_too_many = connect(&pool, FORMAT).await;
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(WAIT, one_too_many.read(&mut byte))
+        .await
+        .expect("closed within the wait");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    assert_eq!(pool.num_workers(), MAX_WORKER_CONNECTIONS);
+
+    // A worker leaves, and the next connection is a worker again.
+    drop(workers.pop());
+    wait_for_workers(&pool, MAX_WORKER_CONNECTIONS - 1).await;
+    workers.push(connect(&pool, FORMAT).await);
+    wait_for_workers(&pool, MAX_WORKER_CONNECTIONS).await;
 }

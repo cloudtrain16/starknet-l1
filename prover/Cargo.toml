@@ -19,8 +19,12 @@ circuit_proofs = { path = "crates/circuit_proofs" }
 # Deterministic fake accounts and signed transactions: only ever a dev-dependency.
 fakes = { path = "../crates/fakes" }
 ledger_core = { path = "../crates/ledger_core" }
+# A prover is a devnet node that does not mine: the stable workspace's node, by path.
+starknet-pq-devnet = { path = "../crates/starknet-pq-devnet" }
+starknet-pq-net = { path = "../crates/starknet-pq-net" }
 # The peer protocol's constants for proofs: the stable workspace's crate, by path.
 starknet-pq-p2p = { path = "../crates/starknet-pq-p2p" }
+starknet-pq-producer = { path = "../crates/starknet-pq-producer" }
 # The verifier every node has, with the proof formats and the tree's shape: the prover proves
 # what it checks.
 starknet-pq-proof-verifier = { path = "../crates/starknet-pq-proof-verifier" }
@@ -55,6 +59,14 @@ opt-level = 3
 [profile.dev.package.fakes]
 debug = true
 [profile.dev.package.starknet-pq-p2p]
+debug = true
+[profile.dev.package.starknet-pq-net]
+debug = true
+[profile.dev.package.starknet-pq-producer]
+debug = true
+[profile.dev.package.starknet-pq-devnet]
+debug = true
+[profile.dev.package.starknet-pq-storage]
 debug = true
 
 # The leaf circuit is built gate by gate here, about 4,000 BLAKE2s compressions per signature:
