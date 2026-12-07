@@ -1,23 +1,39 @@
-//! Serving `GetProvenRanges` (design §8.5). The rows of the proven chain are written straight
-//! into the node's storage, since nothing in the node writes them yet. The blocks hold no
-//! transactions; the handler serves the records as they are stored and reads no transaction, so
-//! the records here are made up to tell the blocks apart.
+//! Serving `GetProvenRanges` (design §8.5), and extending the proven chain from a listing
+//! (design §8.4).
+//!
+//! The serving tests write the rows of the proven chain straight into the node's storage. Their
+//! blocks hold no transactions; the handler serves the records as they are stored and reads no
+//! transaction, so the records there are made up to tell the blocks apart. The tests of
+//! extending run on blocks with transactions, with a verifier of their own.
 
-use crate::authorization_proof::{ProofBytes, ProofOutput};
-use crate::authorization_record::{AuthorizationRecord, KeyBits};
+use ledger_core::KeyHash;
+
+use crate::authorization_proof::{
+    AuthorizationEntry, CHECKPOINT_ENTRIES, ProofBytes, ProofOutput, authorization_list_hash,
+};
+use crate::authorization_record::{
+    AuthorizationRecord, DefaultRecordError, KeyBitOutOfRange, KeyBits, RecordError,
+};
 use crate::block::RelayedBlock;
 use crate::chain_proof::ChainProof;
-use crate::hash::BlockHash;
+use crate::hash::{BlockHash, DomainTag, ledger_hash};
+use crate::interval_size::IntervalSize;
 use crate::message::Message;
+use crate::node::fast_sync::listed_with_range;
 use crate::node::tests::{
-    FUNDS, NOW, TestNode, announce, block_on, disconnects, funded, messages_to, node_with,
+    FUNDS, NOW, TestNode, announce, block_on, deliver, disconnects, funded, messages_to, node_with,
     pool_peer,
 };
+use crate::node::{ExtendProvenChainError, Node, ProvenTip};
+use crate::proof_verifier::ProofVerifier;
 use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{
     ListedRange, MAX_RECORDS_PER_REPLY, ProvenRangesReply, RangeListing,
 };
+use crate::rules::test_support::rules;
 use crate::storage::{Storage, WriteOp};
+use crate::transaction::Transaction;
+use crate::transaction::test_support::transaction;
 use crate::units::{Height, PeerId};
 
 const FORMAT: u8 = 255;
@@ -287,4 +303,668 @@ fn a_proven_ranges_reply_nobody_asked_for_is_ignored() {
     assert_eq!(node.metrics(), before);
     assert_eq!(node.storage.proven_range(hashes[0]), None);
     assert_eq!(node.storage.chain_proof(), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extending the proven chain
+// ---------------------------------------------------------------------------------------------
+
+/// A verifier that hashes where the real one proves: a range's digest is the hash of its
+/// entries, a fold the hash of its two inputs, and the only proof with an output is the
+/// output's own bytes.
+struct HashingVerifier;
+
+const FOLD_TAG: DomainTag = DomainTag::new("TEST/FOLD");
+
+impl ProofVerifier for HashingVerifier {
+    fn format(&self) -> u8 {
+        FORMAT
+    }
+
+    fn range_digest(&self, entries: &[AuthorizationEntry]) -> Option<ProofOutput> {
+        (!entries.is_empty()).then(|| ProofOutput(authorization_list_hash(entries).0))
+    }
+
+    fn fold_output(&self, chain_output: &ProofOutput, range_digest: &ProofOutput) -> ProofOutput {
+        ProofOutput(ledger_hash(FOLD_TAG, &[&chain_output.0, &range_digest.0]).0)
+    }
+
+    fn verifies(&self, proof: &ProofBytes, output: &ProofOutput) -> bool {
+        proof.as_slice() == output.0
+    }
+}
+
+/// The entry of `transaction`: its ID with the hash of its sender's one key.
+fn entry(transaction: &Transaction) -> AuthorizationEntry {
+    AuthorizationEntry {
+        tx_id: transaction.tx_hash(),
+        key_hash: KeyHash(transaction.body.sender.0),
+    }
+}
+
+fn digest(transactions: &[&Transaction]) -> ProofOutput {
+    let entries: Vec<AuthorizationEntry> = transactions.iter().map(|tx| entry(tx)).collect();
+    HashingVerifier.range_digest(&entries).expect("entries")
+}
+
+fn fold(chain_output: ProofOutput, range_digest: ProofOutput) -> ProofOutput {
+    HashingVerifier.fold_output(&chain_output, &range_digest)
+}
+
+/// The record of a transaction its sender's key signed.
+const SIGNED: AuthorizationRecord = AuthorizationRecord::Covered {
+    owner_keys: KeyBits::from_byte(1),
+    custody_keys: KeyBits::NONE,
+};
+
+/// A listing of `ranges`, each the height it ends at with its records, whose proof is the one
+/// the hashing verifier accepts for `output`.
+fn listing(
+    hashes: &[BlockHash],
+    ranges: &[(u64, &[AuthorizationRecord])],
+    output: ProofOutput,
+) -> RangeListing {
+    let listed_ranges = ranges
+        .iter()
+        .map(|(last_height, records)| ListedRange {
+            last: hashes[usize::try_from(*last_height).unwrap()],
+            records: records.to_vec(),
+        })
+        .collect();
+    RangeListing::new(
+        listed_ranges,
+        FORMAT,
+        ProofBytes::new(output.0.to_vec()).expect("under the cap"),
+    )
+    .expect("a listing")
+}
+
+/// A node with the hashing verifier on a chain of six blocks after genesis, and the hashes by
+/// height. Blocks 1, 3, 4 and 6 hold the transactions returned, in this order: one, two, one
+/// and one; blocks 2 and 5 hold none.
+fn node_on_blocks_with_transactions() -> (TestNode, Vec<BlockHash>, Vec<Transaction>) {
+    let mut node = node_with(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]));
+    node.set_proof_verifier(Box::new(HashingVerifier));
+    let peer = pool_peer(&mut node, 1);
+    let txs = vec![
+        transaction(1, 0, 1, 2, 10),
+        transaction(1, 1, 1, 2, 10),
+        transaction(3, 0, 1, 2, 10),
+        transaction(3, 1, 1, 2, 10),
+        transaction(1, 2, 1, 2, 10),
+    ];
+    let blocks: [&[usize]; 6] = [&[0], &[], &[1, 2], &[3], &[], &[4]];
+    let mut hashes = vec![node.tip().hash];
+    for (salt, indexes) in (1..).zip(blocks) {
+        let block_txs: Vec<&Transaction> = indexes.iter().map(|index| &txs[*index]).collect();
+        for tx in &block_txs {
+            deliver(&mut node, peer, tx);
+        }
+        let block = block_on(*hashes.last().unwrap(), &block_txs, salt);
+        announce(&mut node, peer, &block);
+        hashes.push(block.hash());
+    }
+    assert_eq!(node.tip().hash, hashes[6]);
+    (node, hashes, txs)
+}
+
+fn stored_range(node: &TestNode, hashes: &[BlockHash], after_height: u64) -> Option<ProvenRange> {
+    node.storage
+        .proven_range(hashes[usize::try_from(after_height).unwrap()])
+}
+
+#[test]
+fn a_listing_over_held_blocks_extends_the_proven_chain_and_is_then_served() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[0],
+            end_height: Height(0),
+            since_checkpoint: IntervalSize::EMPTY,
+        }
+    );
+    // Two ranges: blocks 1 to 3, with three transactions, and block 4, with one.
+    let first_digest = digest(&[&txs[0], &txs[1], &txs[2]]);
+    let second_digest = digest(&[&txs[3]]);
+    let output = fold(first_digest, second_digest);
+    let listed = listing(&hashes, &[(3, &[SIGNED; 3]), (4, &[SIGNED])], output);
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+
+    assert_eq!(
+        stored_range(&node, &hashes, 0),
+        Some(ProvenRange {
+            after: hashes[0],
+            last: hashes[3],
+            last_height: Height(3),
+            num_entries: 3,
+            digest: Some(first_digest),
+        })
+    );
+    assert_eq!(
+        stored_range(&node, &hashes, 3),
+        Some(ProvenRange {
+            after: hashes[3],
+            last: hashes[4],
+            last_height: Height(4),
+            num_entries: 1,
+            digest: Some(second_digest),
+        })
+    );
+    // One row of records per block, the blocks without transactions included.
+    let records_of = |height: usize| node.storage.block_records(hashes[height]);
+    assert_eq!(records_of(1), Some(vec![SIGNED]));
+    assert_eq!(records_of(2), Some(vec![]));
+    assert_eq!(records_of(3), Some(vec![SIGNED; 2]));
+    assert_eq!(records_of(4), Some(vec![SIGNED]));
+    assert_eq!(records_of(5), None);
+    assert_eq!(
+        node.storage.chain_proof(),
+        Some(ChainProof {
+            format: FORMAT,
+            last: hashes[4],
+            last_height: Height(4),
+            output,
+            proof: listed.proof().clone(),
+        })
+    );
+    assert_eq!(node.storage.checkpoint_heights(), vec![]);
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[4],
+            end_height: Height(4),
+            since_checkpoint: IntervalSize {
+                num_ranges: 2,
+                num_records: 4,
+                num_entries: 4,
+            },
+        }
+    );
+    // The signatures stay: the node verified them itself.
+    for tx in &txs[..4] {
+        assert_eq!(node.storage.tx(tx.tx_hash()), Some(tx.clone()));
+    }
+
+    // A peer that asks from genesis is sent the listing back.
+    let peer = pool_peer(&mut node, 2);
+    assert_eq!(
+        reply_from(&mut node, peer, hashes[0]),
+        ProvenRangesReply::Ranges(listed)
+    );
+
+    // The next range folds onto the output the chain proof ended with.
+    let third_digest = digest(&[&txs[4]]);
+    let next_output = fold(output, third_digest);
+    let next = listing(&hashes, &[(6, &[SIGNED])], next_output);
+    assert_eq!(node.extend_proven_chain(hashes[4], &next), Ok(()));
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.output),
+        Some(next_output)
+    );
+    assert_eq!(node.proven_tip().end, hashes[6]);
+    assert_eq!(node.proven_tip().since_checkpoint.num_ranges, 3);
+    // A node that restarts finds the same proven tip in its rows.
+    let proven_tip = node.proven_tip();
+    let restarted: TestNode = Node::new(node.config().clone(), node.into_storage(), rules(), NOW);
+    assert_eq!(restarted.proven_tip(), proven_tip);
+}
+
+#[test]
+fn a_listing_that_does_not_hold_is_refused_and_nothing_is_written() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let first_digest = digest(&[&txs[0], &txs[1], &txs[2]]);
+    let owner_bit_1 = AuthorizationRecord::Covered {
+        owner_keys: KeyBits::from_byte(0b10),
+        custody_keys: KeyBits::NONE,
+    };
+    let unsigned = AuthorizationRecord::Covered {
+        owner_keys: KeyBits::NONE,
+        custody_keys: KeyBits::NONE,
+    };
+    let co_signed = AuthorizationRecord::Covered {
+        owner_keys: KeyBits::from_byte(1),
+        custody_keys: KeyBits::from_byte(1),
+    };
+    let record_error = |tx: &Transaction, error| ExtendProvenChainError::Record {
+        tx_id: tx.tx_hash(),
+        error,
+    };
+    let side: RelayedBlock = block_on(hashes[2], &[], 77);
+    let peer = pool_peer(&mut node, 2);
+    announce(&mut node, peer, &side);
+    let mut with_side = hashes.clone();
+    with_side[3] = side.hash();
+    let mut unknown = hashes.clone();
+    unknown[3] = BlockHash::from([9; 32]);
+
+    let cases: Vec<(&str, BlockHash, RangeListing, ExtendProvenChainError)> = vec![
+        (
+            "it starts past where the proven chain ends",
+            hashes[2],
+            listing(&hashes, &[(3, &[SIGNED; 2])], first_digest),
+            ExtendProvenChainError::NotAtProvenEnd {
+                proven_end: hashes[0],
+            },
+        ),
+        (
+            "a range ends at a block the node does not hold",
+            hashes[0],
+            listing(&unknown, &[(3, &[SIGNED; 3])], first_digest),
+            ExtendProvenChainError::RangeNotOnChain { index: 0 },
+        ),
+        (
+            "a range ends at a block of a side chain",
+            hashes[0],
+            listing(&with_side, &[(3, &[SIGNED; 3])], first_digest),
+            ExtendProvenChainError::RangeNotOnChain { index: 0 },
+        ),
+        (
+            "a range ends where the one before it does",
+            hashes[0],
+            listing(&hashes, &[(3, &[SIGNED; 3]), (3, &[])], first_digest),
+            ExtendProvenChainError::RangeNotOnChain { index: 1 },
+        ),
+        (
+            "a record is missing: the count is of the whole range, not up to the block short",
+            hashes[0],
+            listing(&hashes, &[(4, &[SIGNED; 2])], first_digest),
+            ExtendProvenChainError::RecordCount {
+                index: 0,
+                num_txs: 4,
+            },
+        ),
+        (
+            "there is a record too many",
+            hashes[0],
+            listing(&hashes, &[(3, &[SIGNED; 4])], first_digest),
+            ExtendProvenChainError::RecordCount {
+                index: 0,
+                num_txs: 3,
+            },
+        ),
+        (
+            "a record names a key the account does not have",
+            hashes[0],
+            listing(
+                &hashes,
+                &[(3, &[SIGNED, owner_bit_1, SIGNED])],
+                first_digest,
+            ),
+            record_error(
+                &txs[1],
+                DefaultRecordError::Record(RecordError::Owner(KeyBitOutOfRange {
+                    index: 1,
+                    num_keys: 1,
+                })),
+            ),
+        ),
+        (
+            "a covered record names no key",
+            hashes[0],
+            listing(&hashes, &[(3, &[unsigned, SIGNED, SIGNED])], first_digest),
+            record_error(&txs[0], DefaultRecordError::NoKey),
+        ),
+        (
+            "a record names a custodian's key",
+            hashes[0],
+            listing(&hashes, &[(3, &[SIGNED, SIGNED, co_signed])], first_digest),
+            record_error(
+                &txs[2],
+                DefaultRecordError::Record(RecordError::UnexpectedCustodianKeys),
+            ),
+        ),
+        (
+            "a range has no entry: its blocks hold no transaction",
+            hashes[0],
+            listing(&hashes, &[(1, &[SIGNED]), (2, &[])], digest(&[&txs[0]])),
+            ExtendProvenChainError::EmptyRange { index: 1 },
+        ),
+        (
+            "a range has no entry: no transaction of it is covered",
+            hashes[0],
+            listing(
+                &hashes,
+                &[(1, &[AuthorizationRecord::NotCovered])],
+                digest(&[&txs[0]]),
+            ),
+            ExtendProvenChainError::EmptyRange { index: 0 },
+        ),
+        (
+            "the proof is of other entries",
+            hashes[0],
+            listing(&hashes, &[(3, &[SIGNED; 3])], digest(&[&txs[0], &txs[1]])),
+            ExtendProvenChainError::ProofRejected,
+        ),
+    ];
+    for (name, after, listed, refusal) in cases {
+        assert_eq!(
+            node.extend_proven_chain(after, &listed),
+            Err(refusal),
+            "{name}"
+        );
+        assert_eq!(node.proven_tip().end, hashes[0], "{name}");
+        assert_eq!(node.storage.chain_proof(), None, "{name}");
+        assert_eq!(stored_range(&node, &hashes, 0), None, "{name}");
+        assert_eq!(node.storage.block_records(hashes[1]), None, "{name}");
+    }
+
+    // A proof of another format, and a node with no verifier.
+    let good = listing(&hashes, &[(3, &[SIGNED; 3])], first_digest);
+    let other_format = RangeListing::new(good.ranges().to_vec(), 0, good.proof().clone()).unwrap();
+    assert_eq!(
+        node.extend_proven_chain(hashes[0], &other_format),
+        Err(ExtendProvenChainError::WrongFormat { found: 0 })
+    );
+    node.proof_verifier = None;
+    assert_eq!(
+        node.extend_proven_chain(hashes[0], &good),
+        Err(ExtendProvenChainError::NoVerifier)
+    );
+}
+
+#[test]
+fn a_transaction_the_proof_does_not_cover_needs_the_signature_the_node_holds() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    // Of block 3's two transactions the proof covers the second alone.
+    let records = [SIGNED, AuthorizationRecord::NotCovered, SIGNED];
+    let output = digest(&[&txs[0], &txs[2]]);
+    let listed = listing(&hashes, &[(3, &records)], output);
+
+    // Held as its body alone, the first has no signature to stand on.
+    let mut without_signature = node_on_blocks_with_transactions().0;
+    without_signature
+        .storage
+        .write(vec![WriteOp::PutProvenBody {
+            body: txs[1].body.clone(),
+            after: hashes[0],
+        }]);
+    assert_eq!(
+        without_signature.extend_proven_chain(hashes[0], &listed),
+        Err(ExtendProvenChainError::NotCoveredWithoutSignature {
+            tx_id: txs[1].tx_hash()
+        })
+    );
+
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+    assert_eq!(
+        stored_range(&node, &hashes, 0).map(|range| range.num_entries),
+        Some(2)
+    );
+    assert_eq!(
+        node.storage.block_records(hashes[3]),
+        Some(records[1..].to_vec())
+    );
+    assert_eq!(
+        node.proven_tip().since_checkpoint,
+        IntervalSize {
+            num_ranges: 1,
+            num_records: 3,
+            num_entries: 2,
+        }
+    );
+}
+
+#[test]
+fn the_cap_on_entries_counts_the_listing_alone() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let listed = listing(&hashes, &[(1, &[SIGNED])], digest(&[&txs[0]]));
+    // The count is of the listing alone, whatever the node's interval holds.
+    node.proven_tip.since_checkpoint.num_entries = CHECKPOINT_ENTRIES;
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+}
+
+#[test]
+fn a_listing_holds_at_most_the_entries_of_an_interval() {
+    let range = |num_entries: u64| IntervalSize {
+        num_ranges: 1,
+        num_records: num_entries,
+        num_entries,
+    };
+    // Exactly the number, over two ranges.
+    let listed = listed_with_range(IntervalSize::EMPTY, range(CHECKPOINT_ENTRIES - 96));
+    assert_eq!(listed, Ok(range(CHECKPOINT_ENTRIES - 96)));
+    assert_eq!(
+        listed_with_range(range(CHECKPOINT_ENTRIES - 96), range(96)),
+        Ok(IntervalSize {
+            num_ranges: 2,
+            num_records: CHECKPOINT_ENTRIES,
+            num_entries: CHECKPOINT_ENTRIES,
+        })
+    );
+    // One entry more, in a second range or in the first.
+    assert_eq!(
+        listed_with_range(range(CHECKPOINT_ENTRIES - 96), range(97)),
+        Err(ExtendProvenChainError::TooManyEntries {
+            num_entries: CHECKPOINT_ENTRIES + 1
+        })
+    );
+    assert_eq!(
+        listed_with_range(IntervalSize::EMPTY, range(CHECKPOINT_ENTRIES + 1)),
+        Err(ExtendProvenChainError::TooManyEntries {
+            num_entries: CHECKPOINT_ENTRIES + 1
+        })
+    );
+}
+
+#[test]
+fn no_listing_extends_a_proven_chain_whose_end_a_reorg_reverted() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let at_1 = digest(&[&txs[0]]);
+    let at_3 = fold(at_1, digest(&[&txs[1], &txs[2]]));
+    let listed = listing(&hashes, &[(1, &[SIGNED]), (3, &[SIGNED; 2])], at_3);
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+
+    // A branch from block 2 with more work than the chain: blocks 3 to 6 are reverted, and
+    // with them the end of the proven chain.
+    let peer = pool_peer(&mut node, 2);
+    let mut branch = vec![hashes[2]];
+    for salt in 50..55 {
+        let block: RelayedBlock = block_on(*branch.last().unwrap(), &[], salt);
+        announce(&mut node, peer, &block);
+        branch.push(block.hash());
+    }
+    assert_eq!(node.tip().hash, branch[5]);
+    assert_eq!(node.proven_tip().end, hashes[3]);
+
+    // A listing that starts at that end and goes on over the new branch is not taken: the
+    // range it would store starts at a block that is not below it on the chain.
+    let over_the_branch = RangeListing::new(
+        vec![ListedRange {
+            last: branch[5],
+            records: vec![],
+        }],
+        FORMAT,
+        ProofBytes::new(at_3.0.to_vec()).unwrap(),
+    )
+    .unwrap();
+    let rows_before = (
+        node.storage.chain_proof(),
+        stored_range(&node, &hashes, 3),
+        node.storage.block_records(branch[5]),
+    );
+    assert_eq!(
+        node.extend_proven_chain(hashes[3], &over_the_branch),
+        Err(ExtendProvenChainError::ProvenEndNotOnChain {
+            proven_end: hashes[3]
+        })
+    );
+    assert_eq!(
+        (
+            node.storage.chain_proof(),
+            stored_range(&node, &hashes, 3),
+            node.storage.block_records(branch[5]),
+        ),
+        rows_before
+    );
+    assert_eq!(rows_before.1, None);
+}
+
+/// A full interval of `num_ranges` ranges: one entry more does not fit.
+const fn full(num_ranges: u64) -> IntervalSize {
+    IntervalSize {
+        num_ranges,
+        num_records: CHECKPOINT_ENTRIES,
+        num_entries: CHECKPOINT_ENTRIES,
+    }
+}
+
+#[test]
+fn the_replaced_chain_proof_is_kept_as_a_checkpoint_when_its_interval_is_full() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = [
+        digest(&[&txs[0]]),
+        digest(&[&txs[1], &txs[2]]),
+        digest(&[&txs[3]]),
+        digest(&[&txs[4]]),
+    ];
+    let outputs = [
+        digests[0],
+        fold(digests[0], digests[1]),
+        fold(fold(digests[0], digests[1]), digests[2]),
+        fold(fold(fold(digests[0], digests[1]), digests[2]), digests[3]),
+    ];
+    let digest_after = |node: &TestNode, after_height: u64| {
+        stored_range(node, &hashes, after_height).map(|range| range.digest)
+    };
+
+    // The first range, then a second that fits the interval: the chain proof is replaced.
+    let first = listing(&hashes, &[(1, &[SIGNED])], outputs[0]);
+    assert_eq!(node.extend_proven_chain(hashes[0], &first), Ok(()));
+    node.proven_tip.since_checkpoint = IntervalSize {
+        num_ranges: 1,
+        num_records: CHECKPOINT_ENTRIES - 2,
+        num_entries: CHECKPOINT_ENTRIES - 2,
+    };
+    let second = listing(&hashes, &[(3, &[SIGNED; 2])], outputs[1]);
+    assert_eq!(node.extend_proven_chain(hashes[1], &second), Ok(()));
+    assert_eq!(node.storage.checkpoint_heights(), vec![]);
+    assert_eq!(
+        node.proven_tip().since_checkpoint.num_entries,
+        CHECKPOINT_ENTRIES
+    );
+
+    // The third would carry the interval past the number: the chain proof at height 3 is
+    // kept, and the third range starts the next interval.
+    let third = listing(&hashes, &[(4, &[SIGNED])], outputs[2]);
+    assert_eq!(node.extend_proven_chain(hashes[3], &third), Ok(()));
+    assert_eq!(node.storage.checkpoint_heights(), vec![Height(3)]);
+    assert_eq!(
+        node.storage.checkpoint(Height(3)),
+        Some(ChainProof {
+            format: FORMAT,
+            last: hashes[3],
+            last_height: Height(3),
+            output: outputs[1],
+            proof: second.proof().clone(),
+        })
+    );
+    assert_eq!(
+        node.proven_tip().since_checkpoint,
+        IntervalSize {
+            num_ranges: 1,
+            num_records: 1,
+            num_entries: 1,
+        }
+    );
+    // With one checkpoint every range still has its digest.
+    assert_eq!(digest_after(&node, 0), Some(Some(digests[0])));
+    assert_eq!(digest_after(&node, 1), Some(Some(digests[1])));
+
+    // A second checkpoint, at height 4: the ranges up to the first lose their digests, and
+    // the ranges since keep theirs.
+    node.proven_tip.since_checkpoint = full(1);
+    let fourth = listing(&hashes, &[(6, &[SIGNED])], outputs[3]);
+    assert_eq!(node.extend_proven_chain(hashes[4], &fourth), Ok(()));
+    assert_eq!(
+        node.storage.checkpoint_heights(),
+        vec![Height(3), Height(4)]
+    );
+    assert_eq!(digest_after(&node, 0), Some(None));
+    assert_eq!(digest_after(&node, 1), Some(None));
+    assert_eq!(digest_after(&node, 3), Some(Some(digests[2])));
+    assert_eq!(digest_after(&node, 4), Some(Some(digests[3])));
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.last_height),
+        Some(Height(6))
+    );
+
+    // A node that restarts counts its interval from its last checkpoint.
+    let restarted: TestNode = Node::new(node.config().clone(), node.into_storage(), rules(), NOW);
+    assert_eq!(
+        restarted.proven_tip(),
+        ProvenTip {
+            end: hashes[6],
+            end_height: Height(6),
+            since_checkpoint: IntervalSize {
+                num_ranges: 1,
+                num_records: 1,
+                num_entries: 1,
+            },
+        }
+    );
+}
+
+#[test]
+fn without_its_latest_chain_proof_a_node_folds_the_digests_onto_its_checkpoint() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = [
+        digest(&[&txs[0]]),
+        digest(&[&txs[1], &txs[2]]),
+        digest(&[&txs[3]]),
+        digest(&[&txs[4]]),
+    ];
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    let at_6 = fold(at_4, digests[3]);
+    assert_eq!(
+        node.extend_proven_chain(hashes[0], &listing(&hashes, &[(1, &[SIGNED])], at_1)),
+        Ok(())
+    );
+    node.proven_tip.since_checkpoint = full(1);
+    // A checkpoint at height 1, then ranges to heights 3 and 4.
+    let two_ranges = listing(&hashes, &[(3, &[SIGNED; 2]), (4, &[SIGNED])], at_4);
+    assert_eq!(node.extend_proven_chain(hashes[1], &two_ranges), Ok(()));
+    assert_eq!(node.storage.checkpoint_heights(), vec![Height(1)]);
+
+    // The chain proof at height 4 is gone, as after a reorg that reverted what came after:
+    // the output there is the checkpoint's with the two digests folded on.
+    node.storage.write(vec![WriteOp::DeleteChainProof]);
+    let last = listing(&hashes, &[(6, &[SIGNED])], at_6);
+    let mut without_digest = Node::new(node.config().clone(), node.into_storage(), rules(), NOW);
+    without_digest.set_proof_verifier(Box::new(HashingVerifier));
+    assert_eq!(without_digest.proven_tip().end, hashes[4]);
+    assert_eq!(without_digest.extend_proven_chain(hashes[4], &last), Ok(()));
+    assert_eq!(
+        without_digest
+            .storage
+            .chain_proof()
+            .map(|proof| proof.output),
+        Some(at_6)
+    );
+    // No chain proof ended the interval, so none became a checkpoint.
+    assert_eq!(without_digest.storage.checkpoint_heights(), vec![Height(1)]);
+
+    // With a digest missing there is no output to fold onto.
+    // Back at height 4 with the digest of the range before it missing: there is no output to
+    // fold onto.
+    let mut node = without_digest;
+    let range_to_3 = node.storage.proven_range(hashes[1]).unwrap();
+    node.storage.write(vec![
+        WriteOp::DeleteChainProof,
+        WriteOp::DeleteProvenRange { after: hashes[4] },
+        WriteOp::PutProvenRange {
+            range: ProvenRange {
+                digest: None,
+                ..range_to_3
+            },
+        },
+    ]);
+    node.proven_tip = ProvenTip::from_storage(&node.storage, &node.chain);
+    assert_eq!(node.proven_tip().end, hashes[4]);
+    assert_eq!(
+        node.extend_proven_chain(hashes[4], &last),
+        Err(ExtendProvenChainError::NoOutputToFoldOnto)
+    );
 }

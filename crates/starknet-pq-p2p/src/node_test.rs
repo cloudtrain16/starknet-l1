@@ -172,7 +172,7 @@ pub(super) fn txs_reply(txs: &[&Transaction]) -> Message {
 }
 
 /// `peer` announces `tx` and serves it when asked. Returns the actions of the delivery.
-fn deliver<S: Storage>(
+pub(super) fn deliver<S: Storage>(
     node: &mut Node<S, FixedTargetRules>,
     peer: PeerId,
     tx: &Transaction,

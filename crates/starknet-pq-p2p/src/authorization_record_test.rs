@@ -3,8 +3,11 @@ use proptest::prelude::*;
 
 use crate::authorization_proof::AuthorizationEntry;
 use crate::authorization_record::{
-    AuthorizationRecord, KeyBitOutOfRange, KeyBits, RecordError, RecordSigners,
+    AuthorizationRecord, DefaultRecordError, KeyBitOutOfRange, KeyBits, RecordError, RecordSigners,
+    default_definition_entries, default_definition_record,
 };
+use crate::transaction::SignatureScheme;
+use crate::transaction::test_support::{TEST_SCHEME, transaction};
 use crate::tx_execution::Signers;
 
 fn key_hash(byte: u8) -> KeyHash {
@@ -233,5 +236,64 @@ proptest! {
                 prop_assert!(byte >> num_keys != 0);
             }
         }
+    }
+}
+
+#[test]
+fn a_default_definition_transaction_is_covered_by_its_one_key_when_its_scheme_is_proven() {
+    let transaction = transaction(1, 0, 1, 2, 10);
+    let record = default_definition_record(&transaction, |scheme| scheme == TEST_SCHEME);
+    assert_eq!(record, covered(0b1, 0));
+    assert_eq!(
+        default_definition_record(&transaction, |scheme| {
+            scheme == SignatureScheme::SlhBlake2s128s
+        }),
+        AuthorizationRecord::NotCovered
+    );
+
+    // The entry names the account's one key, whose hash is the sender's address.
+    assert_eq!(
+        default_definition_entries(&transaction.body, record),
+        Ok(vec![AuthorizationEntry {
+            tx_id: transaction.tx_hash(),
+            key_hash: transaction.authorization.public_key().key_hash(),
+        }])
+    );
+    assert_eq!(
+        default_definition_entries(&transaction.body, AuthorizationRecord::NotCovered),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn a_covered_record_no_default_definition_account_can_have_gives_no_entries() {
+    let body = transaction(1, 0, 1, 2, 10).body;
+    let cases = [
+        (covered(0, 0), DefaultRecordError::NoKey),
+        (
+            covered(0b10, 0),
+            DefaultRecordError::Record(RecordError::Owner(KeyBitOutOfRange {
+                index: 1,
+                num_keys: 1,
+            })),
+        ),
+        (
+            covered(0b11, 0),
+            DefaultRecordError::Record(RecordError::Owner(KeyBitOutOfRange {
+                index: 1,
+                num_keys: 1,
+            })),
+        ),
+        (
+            covered(0b1, 0b1),
+            DefaultRecordError::Record(RecordError::UnexpectedCustodianKeys),
+        ),
+    ];
+    for (record, error) in cases {
+        assert_eq!(
+            default_definition_entries(&body, record),
+            Err(error),
+            "{record:?}"
+        );
     }
 }

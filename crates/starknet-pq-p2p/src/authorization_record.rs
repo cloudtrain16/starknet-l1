@@ -13,6 +13,7 @@ use ledger_core::{
 };
 
 use crate::authorization_proof::AuthorizationEntry;
+use crate::transaction::{SignatureScheme, Transaction, TxBody};
 use crate::tx_execution::Signers;
 
 // One byte holds a bit per key of any definition.
@@ -280,6 +281,73 @@ impl RecordSigners {
                 key_hash: *key_hash,
             })
     }
+}
+
+/// Why a record is not one of a transaction of the default definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultRecordError {
+    /// The record's bits name a key the definition does not have, or a custodian's.
+    Record(RecordError),
+    /// The record names no key: the definition's one key must sign.
+    NoKey,
+}
+
+impl fmt::Display for DefaultRecordError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Record(error) => write!(formatter, "{error}"),
+            Self::NoKey => write!(formatter, "no key signed, and the account's one key must"),
+        }
+    }
+}
+
+impl std::error::Error for DefaultRecordError {}
+
+/// The record of `transaction`, a transaction of the default definition, whose signature the
+/// node verified: covered, by the account's one key, if `is_proven_scheme` says that a proof
+/// covers signatures of its scheme, and not covered otherwise (design §8.2).
+pub fn default_definition_record(
+    transaction: &Transaction,
+    is_proven_scheme: impl Fn(SignatureScheme) -> bool,
+) -> AuthorizationRecord {
+    if is_proven_scheme(transaction.authorization.scheme()) {
+        AuthorizationRecord::Covered {
+            owner_keys: KeyBits::from_byte(1),
+            custody_keys: KeyBits::NONE,
+        }
+    } else {
+        AuthorizationRecord::NotCovered
+    }
+}
+
+/// The entries a proof must cover for the transaction with `body`, a transaction of the
+/// default definition, whose record is `record` (design §8.3): none for a record that is not
+/// covered, and for a covered one the transaction's ID with the hash of the account's one
+/// key, which is the sender's address. The default definition reads no state: every account
+/// of the node has it, until the node executes transactions of the account design.
+///
+/// # Errors
+///
+/// [`DefaultRecordError`] for a covered record that names no key, a key the definition does
+/// not have, or a custodian's key.
+pub fn default_definition_entries(
+    body: &TxBody,
+    record: AuthorizationRecord,
+) -> Result<Vec<AuthorizationEntry>, DefaultRecordError> {
+    let AuthorizationRecord::Covered {
+        owner_keys,
+        custody_keys,
+    } = record
+    else {
+        return Ok(Vec::new());
+    };
+    let definition = AccountDefinition::single_key(KeyHash(body.sender.0));
+    let signers = RecordSigners::of_covered(owner_keys, custody_keys, &definition, None)
+        .map_err(DefaultRecordError::Record)?;
+    if signers.owner.is_empty() {
+        return Err(DefaultRecordError::NoKey);
+    }
+    Ok(signers.entries(body.tx_hash()).collect())
 }
 
 #[cfg(test)]

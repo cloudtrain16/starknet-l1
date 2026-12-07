@@ -24,13 +24,13 @@ pub struct ProvenRange {
     pub last: BlockHash,
     /// The height of `last`.
     pub last_height: Height,
-    /// Entries of the range's blocks, one per signature the proof covers. A range may hold
-    /// none.
+    /// Entries of the range's blocks, one per signature the proof covers: at least one, since
+    /// a prover closes no range without a signature.
     pub num_entries: u64,
     /// The output of the range's proof: the root output of the tree over its entries, in
     /// block order (design §8.1). A node needs it to verify a chain proof that ends past the
     /// range from a checkpoint that ends before it; `None` once the node no longer keeps it.
-    /// Which ranges keep theirs is the sync's rule, not written yet.
+    /// A node keeps the digests of the ranges since the checkpoint before its last.
     pub digest: Option<ProofOutput>,
 }
 

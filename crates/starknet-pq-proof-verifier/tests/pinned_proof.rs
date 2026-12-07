@@ -9,8 +9,9 @@
 
 use fakes::FakeTxGenerator;
 use ledger_core::{Digest, KeyHash, SignatureScheme};
-use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
-use starknet_pq_proof_verifier::{AuthorizationVerifier, ProofFormat, VerifyError};
+use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, ProofBytes, ProofOutput};
+use starknet_pq_p2p::proof_verifier::ProofVerifier;
+use starknet_pq_proof_verifier::{AuthorizationVerifier, FormatVerifier, ProofFormat, VerifyError};
 
 /// The seed of the vector's signatures in the prover workspace's test.
 const VECTOR_SEED: u64 = 41;
@@ -95,4 +96,51 @@ fn a_verifier_of_another_format_refuses_the_proof() {
         verifier.verify(VECTOR, &vector_entries()),
         Err(VerifyError::Malformed)
     );
+}
+
+#[test]
+fn the_verifier_a_node_is_given_answers_as_the_format_s_own() {
+    let verifier = FormatVerifier::new(ProofFormat::InsecureTest);
+    let direct = AuthorizationVerifier::of_format(ProofFormat::InsecureTest);
+    let entries = vector_entries();
+    let proof = ProofBytes::new(VECTOR.to_vec()).expect("under the cap");
+    assert_eq!(verifier.format(), 255);
+
+    // A range's digest is the output of its proof, and none for no entries.
+    let digest = verifier.range_digest(&entries).expect("two entries");
+    assert_eq!(
+        digest.0,
+        direct.list_output(&entries).expect("two entries").0
+    );
+    assert_eq!(verifier.range_digest(&[]), None);
+    assert!(verifier.verifies(&proof, &digest));
+
+    // Folding is the prover's combination, in this order: onto the chain's output.
+    let other = verifier.range_digest(&entries[..1]).expect("one entry");
+    let folded = verifier.fold_output(&digest, &other);
+    assert_eq!(
+        Some(folded.0),
+        direct
+            .chain_output(&[
+                direct.list_output(&entries).expect("two entries"),
+                direct.list_output(&entries[..1]).expect("one entry"),
+            ])
+            .map(|output| output.0)
+    );
+    // The order matters: the other way round it is the other combination.
+    assert_eq!(
+        Some(verifier.fold_output(&other, &digest).0),
+        direct
+            .chain_output(&[
+                direct.list_output(&entries[..1]).expect("one entry"),
+                direct.list_output(&entries).expect("two entries"),
+            ])
+            .map(|output| output.0)
+    );
+
+    // Another output, and bytes that are no proof.
+    assert!(!verifier.verifies(&proof, &other));
+    assert!(!verifier.verifies(&proof, &ProofOutput([0; 32])));
+    let not_a_proof = ProofBytes::new(vec![7; 64]).expect("under the cap");
+    assert!(!verifier.verifies(&not_a_proof, &digest));
 }

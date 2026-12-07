@@ -26,6 +26,7 @@ use crate::producer::{
     BlockContent, Template, TemplateCandidate, TemplateInputs, build_template_with,
     select_transactions,
 };
+use crate::proof_verifier::ProofVerifier;
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
@@ -40,7 +41,9 @@ use crate::units::{Height, NetworkId, PeerId, ProtocolVersion, Work};
 use crate::waiting::Waiting;
 
 #[path = "fast_sync.rs"]
-mod fast_sync;
+pub(crate) mod fast_sync;
+
+pub use fast_sync::{ExtendProvenChainError, ProvenTip};
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
@@ -355,6 +358,11 @@ pub struct Node<S, R> {
     /// connection since the actions were last drained: an announcement or a request of
     /// transactions joins it when it is of the same kind ([`Self::send`]).
     last_control_send: HashMap<PeerId, usize>,
+    /// The verifier of the network's proof format (design §8.8); `None` for a node that was
+    /// given none, which accepts no proof.
+    proof_verifier: Option<Box<dyn ProofVerifier + Send>>,
+    /// Where the node's proven chain ends (design §8.4).
+    proven_tip: ProvenTip,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -412,6 +420,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .into_iter()
             .filter(|(_, banned_at)| Self::ban_end(&config, *banned_at) > now)
             .collect();
+        let proven_tip = ProvenTip::from_storage(&storage, &chain);
         let start_tip = chain.tip().hash;
         let tip_was_best_stored_block_at_start = chain.best_block(Some(start_tip)) == start_tip;
         let mut node = Self {
@@ -440,6 +449,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             metrics: NodeMetrics::default(),
             actions: Vec::new(),
             last_control_send: HashMap::new(),
+            proof_verifier: None,
+            proven_tip,
         };
         // The pool: its members are checked against the state again; no authorization is
         // verified.
