@@ -97,14 +97,6 @@ fn side_chain_blocks_are_known_but_not_on_main_chain() {
     assert!(index.contains(side[0]));
     assert!(!index.is_on_main_chain(side[0]));
     assert_eq!(index.fork_point(&[side[0], fork_parent]), Some(Height(3)));
-    assert_eq!(index.ancestor_at(side[0], Height(3)), Some(fork_parent));
-    assert_eq!(
-        index.ancestor_at(side[0], Height(1)),
-        index.main_chain_at(Height(1))
-    );
-    assert_eq!(index.ancestor_at(side[0], Height(4)), Some(side[0]));
-    assert_eq!(index.ancestor_at(side[0], Height(5)), None);
-    assert_eq!(index.ancestor_at(BlockHash::from([9; 32]), Height(0)), None);
 }
 
 #[test]

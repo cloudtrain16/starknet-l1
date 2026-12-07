@@ -44,10 +44,6 @@ pub const MD_BYTES: usize = (FORS_TREES * FORS_HEIGHT).div_ceil(8);
 pub const TREE_INDEX_BYTES: usize = (FULL_HEIGHT - TREE_HEIGHT).div_ceil(8);
 /// Bytes of the digest that select the leaf in that tree: ceil(h / 8d).
 pub const LEAF_INDEX_BYTES: usize = FULL_HEIGHT.div_ceil(8 * LAYERS);
-/// Bytes of a public key: PK.seed || PK.root.
-pub const PUBLIC_KEY_BYTES: usize = 2 * N;
-/// Bytes of a key-generation seed: SK.seed || SK.prf || PK.seed.
-pub const SEED_BYTES: usize = 3 * N;
 /// Bytes of one FORS signature: k secret values and k authentication paths of a nodes.
 pub const FORS_SIGNATURE_BYTES: usize = FORS_TREES * (1 + FORS_HEIGHT) * N;
 /// Bytes of one XMSS signature: len WOTS+ values and an authentication path of h' nodes.

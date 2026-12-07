@@ -114,7 +114,7 @@ fn a_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions
 }
 
 #[test]
-fn same_block_and_produced_ignore_timestamp_and_nonce() {
+fn same_block_ignores_the_timestamp() {
     let template = build_template(inputs(), ids(&[1]), 30);
     let later = build_template(
         TemplateInputs {
@@ -127,10 +127,4 @@ fn same_block_and_produced_ignore_timestamp_and_nonce() {
     assert!(template.same_block(&later));
     let other = build_template(inputs(), ids(&[2]), 30);
     assert!(!template.same_block(&other));
-    let mined = BlockHeader {
-        timestamp: 5,
-        ..template.header
-    };
-    assert!(template.produced(&mined));
-    assert!(!template.produced(&BlockHeader { gas: 1, ..mined }));
 }

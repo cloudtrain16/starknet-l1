@@ -38,8 +38,6 @@ pub enum DecodeError {
     },
     /// A `type_name` that must be non-empty had length zero.
     Empty { type_name: &'static str },
-    /// The encoding of a `type_name` would be longer than its cap of `cap` bytes.
-    TooLong { type_name: &'static str, cap: usize },
     /// The bytes decoded to fields that are not a `type_name`, for `reason`: a value the type
     /// cannot hold, such as a threshold above the number of keys. Rejected rather than
     /// normalized, so every value has one encoding.
@@ -72,9 +70,6 @@ impl fmt::Display for DecodeError {
             Self::Empty { type_name } => write!(formatter, "{type_name} must not be empty"),
             Self::Invalid { type_name, reason } => {
                 write!(formatter, "invalid {type_name}: {reason}")
-            }
-            Self::TooLong { type_name, cap } => {
-                write!(formatter, "{type_name} encoding is longer than {cap} bytes")
             }
         }
     }
@@ -180,31 +175,6 @@ impl<'a> Reader<'a> {
     /// Reads a little-endian `u128`.
     pub fn read_u128(&mut self) -> Result<u128, DecodeError> {
         Ok(u128::from_le_bytes(self.take_array()?))
-    }
-
-    /// Decodes a value from at most `cap` bytes of the input, so nothing past the cap is ever read
-    /// or allocated. A value that needs more than `cap` bytes is rejected as
-    /// [`DecodeError::TooLong`], even when the input ends exactly at the cap; a value cut short
-    /// by input shorter than `cap` is [`DecodeError::UnexpectedEnd`].
-    pub fn decode_within<T>(
-        &mut self,
-        type_name: &'static str,
-        cap: usize,
-        decode: impl FnOnce(&mut Reader<'a>) -> Result<T, DecodeError>,
-    ) -> Result<T, DecodeError> {
-        let window_len = self.remaining.len().min(cap);
-        let mut window = Reader::new(&self.remaining[..window_len]);
-        match decode(&mut window) {
-            Ok(value) => {
-                let consumed = window_len - window.remaining_len();
-                self.remaining = &self.remaining[consumed..];
-                Ok(value)
-            }
-            Err(DecodeError::UnexpectedEnd { .. }) if self.remaining.len() >= cap => {
-                Err(DecodeError::TooLong { type_name, cap })
-            }
-            Err(error) => Err(error),
-        }
     }
 
     /// Reads a `u32` length prefix and checks it against `cap` before anything else is read.
@@ -404,11 +374,6 @@ impl<T, const MAX: usize> BoundedVec<T, MAX> {
     /// Whether there are no items.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    /// The items, by value.
-    pub fn into_vec(self) -> Vec<T> {
-        self.0
     }
 }
 

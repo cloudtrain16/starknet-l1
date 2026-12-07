@@ -7,7 +7,7 @@ use ledger_core::DelayParams;
 
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE};
 use crate::hash::Address;
-use crate::message::{MAX_HEADERS_PER_MESSAGE, MAX_LOCATOR_HASHES};
+use crate::message::MAX_HEADERS_PER_MESSAGE;
 use crate::pool::PoolLimits;
 use crate::transaction::SignatureScheme;
 use crate::tx_execution::ExecutionParams;
@@ -124,8 +124,6 @@ pub enum ConfigError {
     GasMax { value: u64 },
     /// A value that must be positive is zero (`what` names it).
     Zero { what: &'static str },
-    /// The locator cap leaves no room: unreachable in practice, listed for completeness.
-    LocatorCap,
 }
 
 impl fmt::Display for ConfigError {
@@ -146,7 +144,6 @@ impl fmt::Display for ConfigError {
                 write!(formatter, "gas_max {value} must be 1..=block_gas_limit")
             }
             Self::Zero { what } => write!(formatter, "{what} must be positive"),
-            Self::LocatorCap => write!(formatter, "locator cap {MAX_LOCATOR_HASHES} too small"),
         }
     }
 }

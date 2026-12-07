@@ -40,14 +40,6 @@ impl<T: Copy + Eq + Hash> RecentSet<T> {
         self.members.contains(value)
     }
 
-    pub fn remove(&mut self, value: &T) -> bool {
-        if !self.members.remove(value) {
-            return false;
-        }
-        self.order.retain(|member| member != value);
-        true
-    }
-
     pub fn len(&self) -> usize {
         self.members.len()
     }
@@ -80,18 +72,5 @@ mod tests {
         assert!(!recent.insert(1));
         assert!(!recent.contains(&1));
         assert!(recent.is_empty());
-    }
-
-    #[test]
-    fn remove_frees_a_slot() {
-        let mut recent = RecentSet::new(2);
-        recent.insert(1);
-        recent.insert(2);
-        assert!(recent.remove(&1));
-        assert!(!recent.remove(&1));
-        recent.insert(3);
-        assert!(recent.contains(&2));
-        assert!(recent.contains(&3));
-        assert_eq!(recent.len(), 2);
     }
 }

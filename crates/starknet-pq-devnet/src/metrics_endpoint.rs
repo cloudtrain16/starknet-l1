@@ -148,11 +148,6 @@ impl Exposition {
         Self(String::new())
     }
 
-    /// The text written so far.
-    pub fn into_text(self) -> String {
-        self.0
-    }
-
     /// The `# HELP` and `# TYPE` lines that open the metric `name`.
     fn open(&mut self, name: &str, kind: &str, help: &str) {
         // Writing to a `String` does not fail.

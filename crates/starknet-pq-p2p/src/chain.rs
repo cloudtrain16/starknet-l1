@@ -185,24 +185,6 @@ impl ChainIndex {
             .map_or(self.tip.hash, |(hash, _)| hash)
     }
 
-    /// The ancestor of `block_hash` at `height`, `block_hash` itself at its own height.
-    pub fn ancestor_at(&self, block_hash: BlockHash, height: Height) -> Option<BlockHash> {
-        let mut current = block_hash;
-        loop {
-            let stored = self.blocks.get(&current)?;
-            if stored.height < height {
-                return None;
-            }
-            if stored.height == height {
-                return Some(current);
-            }
-            if self.is_on_main_chain(current) {
-                return self.main_chain_at(height);
-            }
-            current = stored.header.parent_hash;
-        }
-    }
-
     /// The block locator of design §3.2: the tip and the 9 blocks below it, then a doubling
     /// walk, then genesis.
     pub fn locator(&self) -> Vec<BlockHash> {

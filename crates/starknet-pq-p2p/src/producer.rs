@@ -44,11 +44,6 @@ impl Template {
             && Self::fixed_fields(&self.header) == Self::fixed_fields(&other.header)
     }
 
-    /// Whether `header` is this template with some timestamp.
-    pub fn produced(&self, header: &BlockHeader) -> bool {
-        Self::fixed_fields(&self.header) == Self::fixed_fields(header)
-    }
-
     fn fixed_fields(header: &BlockHeader) -> BlockHeader {
         BlockHeader {
             timestamp: 0,
