@@ -1,5 +1,6 @@
 //! Account definitions: the keys that sign for an account and the rules they sign under
-//! (`docs/ACCOUNT_DESIGN.md` sections 2.1 and 3; requirements AS-N-01 and AS-N-04 to AS-N-09).
+//! (`docs/agents/WORKING_DESIGN.md`, items 28 and 31; requirements AS-N-01 and AS-N-04 to
+//! AS-N-09).
 //!
 //! An [`AccountDefinition`] is what the state holds for a declared account. An
 //! [`AccountDeclaration`] is a definition with a salt: what the account's first transaction
@@ -70,8 +71,8 @@ const CHANGE_CUSTODY_SET: u8 = 2;
 const CUSTODY_ABSENT: u8 = 0;
 const CUSTODY_PRESENT: u8 = 1;
 
-/// A value the owner picks so that one set of keys and rules can have several accounts
-/// (section 3). It has no other meaning, and a definition change cannot touch it.
+/// A value the owner picks so that one set of keys and rules can have several accounts. It
+/// has no other meaning, and a definition change cannot touch it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Salt(pub [u8; SALT_BYTES]);
 
@@ -307,7 +308,7 @@ impl AccountDefinition {
     }
 }
 
-/// What the account's first transaction carries (section 4): its definition and a salt. The
+/// What the account's first transaction carries: its definition and a salt. The
 /// account's address is the ledger hash of this under [`DEFINITION_ADDRESS_TAG`], so the
 /// address is fixed before any transaction exists, and the declaration is checked by hashing
 /// it. The nonce is the transaction body's, not part of this.
@@ -321,7 +322,7 @@ pub struct AccountDeclaration {
 
 impl AccountDeclaration {
     /// The address of the account this declares: the ledger hash under
-    /// [`DEFINITION_ADDRESS_TAG`] of the encoding (section 3). A later change of the definition
+    /// [`DEFINITION_ADDRESS_TAG`] of the encoding. A later change of the definition
     /// leaves the address as it is.
     pub fn address(&self) -> Address {
         Address(LedgerHasher::hash(DEFINITION_ADDRESS_TAG, &self.encode()))
@@ -400,7 +401,7 @@ impl Decode for AccountDefinition {
     }
 }
 
-/// A change to some fields of an account's definition (section 6): a field that does not change
+/// A change to some fields of an account's definition: a field that does not change
 /// is absent, and a list that changes is given whole, so the signers see exactly what they
 /// approve. Applied to the current definition
 /// ([`AccountDefinition::with_change`]), the result must be a definition (AS-N-05).
@@ -410,7 +411,7 @@ impl Decode for AccountDefinition {
 /// result is no definition or is not one the network allows
 /// ([`DelayParams::allows`](crate::DelayParams::allows)). So a change that waits is one that
 /// applies: the definition cannot change under it, since a change that takes effect drops
-/// every other delayed action of the account (`docs/P2P_DESIGN.md`, item 30).
+/// every other delayed action of the account (`docs/agents/WORKING_DESIGN.md`, item 30).
 ///
 /// Encoded as its fields in declaration order, each as one byte (0 absent, 1 present) then the
 /// value when present; the custody guardian's byte is 0 absent, 1 cleared, 2 set, then the

@@ -7,8 +7,8 @@
 //! canceled.
 //!
 //! No time at which the action may take effect is stored: it is decided when the action is
-//! released, by the rules of `docs/P2P_DESIGN.md`, item 30. The executor's rules for the
-//! transaction kinds read and write the row; the node does not call them yet. The row is
+//! released, by the rules of `docs/agents/WORKING_DESIGN.md`, item 30. The executor's rules
+//! for the transaction kinds read and write the row; the node does not call them yet. The row is
 //! checked for its encoding and for the one rule its type can hold, that no
 //! alert is signed with the custodian. That a definition change applies to its account's
 //! definition is for the rule that includes the request to check.

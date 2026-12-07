@@ -11,8 +11,8 @@
 //! The account design, pending integration into the node, uses [`action_gas`], [`cancel_gas`] and
 //! [`release_gas`]. Account thresholds determine the signature charge. An action may
 //! take effect immediately or pay to store a request for later execution
-//! (`docs/P2P_DESIGN.md`, item 30). Without the state, [`least_gas`] and [`action_max_gas`]
-//! bound that gas from below and above.
+//! (`docs/agents/WORKING_DESIGN.md`, item 30). Without the state, [`least_gas`] and
+//! [`action_max_gas`] bound that gas from below and above.
 //!
 //! Gas costs and limits are provisional.
 
@@ -107,8 +107,8 @@ pub fn tx_debit(body: &TxBody, gas: u64, base_price: u128) -> Option<Amount> {
     body.total_transferred()?.checked_add(*fees).map(Amount)
 }
 
-/// State-diff gas per row a request that waits adds to `delayed_actions` (`docs/P2P_DESIGN.md`,
-/// item 30). Set to the gas of creating an account record.
+/// State-diff gas per row a request that waits adds to `delayed_actions`
+/// (`docs/agents/WORKING_DESIGN.md`, item 30). Set to the gas of creating an account record.
 pub const DELAYED_ROW_GAS: u64 = 20_000;
 
 /// The gas of the dearest [`GasEffect`]: the larger of a waiting row, a full list of transfers
@@ -231,9 +231,9 @@ impl NumRequiredSignatures {
 }
 
 /// What a transaction of the account design does to the state when it executes, as far as gas
-/// measures it (the gas table of `docs/P2P_DESIGN.md`, item 30). The block that includes the
-/// transaction decides which, not the signer: one transfer pays at once in one state and waits
-/// in another.
+/// measures it (the gas table of `docs/agents/WORKING_DESIGN.md`, item 30). The block that
+/// includes the transaction decides which, not the signer: one transfer pays at once in one
+/// state and waits in another.
 ///
 /// Its counts are built only by [`Self::pays`] and [`Self::writes`], from a list of transfers
 /// and a definition, so none is past the cap of what it counts.

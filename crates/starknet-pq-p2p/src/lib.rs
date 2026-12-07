@@ -1,6 +1,6 @@
 //! StarknetPQ peer protocol, without I/O.
 //!
-//! Implements the P2P design (`docs/P2P_DESIGN.md`, sections 2–6): the messages peers
+//! Implements the P2P design (`docs/agents/WORKING_DESIGN.md`, sections 2–6): the messages peers
 //! exchange, the transaction pool and the waiting cache, block relay with pending blocks,
 //! headers-first sync with a block locator, the executor that holds the account state,
 //! stateless validation of every block and state validation of the blocks that join the

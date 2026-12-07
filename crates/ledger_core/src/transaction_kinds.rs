@@ -1,9 +1,8 @@
-//! The transaction of the account design (`docs/ACCOUNT_DESIGN.md`, section 5.1; requirement
+//! The transaction of the account design (`docs/agents/WORKING_DESIGN.md`, item 28; requirement
 //! AS-N-09 for the custody route, AS-N-11 to AS-N-13 for alerts), in three kinds: an action an
 //! account sends, a cancel and an execute. Every kind is stored, pooled and listed by a block
 //! under its hash, the ledger hash of its body under the kind's tag, so one table and one pool
-//! hold all three. What waits, for how long and who cancels it is `docs/P2P_DESIGN.md`,
-//! item 30.
+//! hold all three. What waits, for how long and who cancels it is item 30 there.
 //!
 //! [`Transaction`] here is what the storage trait of the account design stores. It replaces
 //! [`crate::transaction::Transaction`] once the block producer moves to the account design;
@@ -214,9 +213,9 @@ const DECLARATION_PRESENT: u8 = 1;
 /// Encoded as one tag byte (0 transfers, 1 definition change, 2 alert), then the payload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
-    /// Moves STRK to the recipients, in order (section 5.3).
+    /// Moves STRK to the recipients, in order.
     Transfers(Transfers),
-    /// Changes some fields of the sender's definition (section 6); see [`DefinitionChange`].
+    /// Changes some fields of the sender's definition; see [`DefinitionChange`].
     ChangeDefinition(DefinitionChange),
     /// Sets the sender's alert level (AS-N-12). Any account may send one; the accounts that
     /// list the sender as an AI guardian wait while its alert lasts (AS-N-14). An alert that
@@ -277,7 +276,7 @@ impl Decode for Action {
     }
 }
 
-/// What an account signs to send an action (section 5.2). A transfer or a definition change
+/// What an account signs to send an action. A transfer or a definition change
 /// executes at once when it has nothing to wait for, and otherwise waits as a delayed action
 /// of the account until an execute or a cancel names it. An [`Action::Alert`] has its own
 /// rule: a raise executes at once and a lowering waits.
@@ -312,7 +311,7 @@ pub struct ActionBody {
     /// [`Action::Alert`].
     pub signed_with_custodian: bool,
     /// The sender's definition with its salt, present exactly when `nonce` is 0: the account's
-    /// first transaction declares the account (section 4), and may act in the same transaction.
+    /// first transaction declares the account, and may act in the same transaction.
     /// A decoder rejects a body with a declaration at another nonce, or none at nonce 0. The
     /// declaration must hash to `sender`, which [`Self::check`] checks on the body alone; the
     /// node writes the definition to the state, and from then on reads the key hashes, the
@@ -485,7 +484,7 @@ const CUSTODY_ABSENT: u8 = 0;
 const CUSTODY_PRESENT: u8 = 1;
 
 /// Who authorizes an action or a cancel: the account's keys, and the custody guardian of the
-/// account's definition when it co-signs (section 5.2; AS-N-09). Every signature is on the
+/// account's definition when it co-signs (AS-N-09). Every signature is on the
 /// body's hash. The custody guardian is not named here: the account's definition names it.
 ///
 /// Encoded as the owner's authorization, then the custody authorization as one byte (0 absent,
@@ -539,7 +538,7 @@ impl Decode for AccountAuthorization {
     }
 }
 
-/// What the account signs to cancel one of its pending transactions (section 5.5). Valid while
+/// What the account signs to cancel one of its pending transactions. Valid while
 /// that transaction is pending. It names the transaction by its hash, since an account may have
 /// several pending; the account it belongs to is the pending transaction's sender, read from
 /// the state.
@@ -599,7 +598,7 @@ impl Decode for CancelBody {
     }
 }
 
-/// What executes a pending transaction once its delay passed (section 5.3). Nobody signs it:
+/// What executes a pending transaction once its delay passed. Nobody signs it:
 /// the pending transaction was authorized when it was announced, and the entry is valid at
 /// most once. Its hash depends on the version, the network and the pending transaction's hash
 /// alone, so every party that builds it builds the same transaction.
@@ -805,7 +804,7 @@ impl Decode for TransactionBody {
     }
 }
 
-/// A transaction of the account design: one of three kinds (section 5.1).
+/// A transaction of the account design: one of three kinds.
 ///
 /// Identified by [`Self::tx_hash`], the hash of its body under its kind's tag, never by the
 /// authorization. As for [`crate::transaction::Transaction`], the derived equality compares the
@@ -817,18 +816,18 @@ impl Decode for TransactionBody {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transaction {
     /// An account's action: executed at once, or announced in the block that includes it and
-    /// executed after the sender's delay (section 5.2). The body is boxed: with a definition it
+    /// executed after the sender's delay. The body is boxed: with a definition it
     /// is far larger than the other kinds.
     Action {
         body: Box<ActionBody>,
         authorization: AccountAuthorization,
     },
-    /// Removes one of the sender's pending transactions (section 5.5).
+    /// Removes one of the sender's pending transactions.
     Cancel {
         body: CancelBody,
         authorization: AccountAuthorization,
     },
-    /// Executes a pending transaction (section 5.3).
+    /// Executes a pending transaction.
     Execute { body: ExecuteBody },
 }
 
