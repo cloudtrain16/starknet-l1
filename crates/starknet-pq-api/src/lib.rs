@@ -1,4 +1,4 @@
-//! The node's JSON-RPC API (the "RPC API" tab of the implementation design): what a wallet or
+//! The node's JSON-RPC API (the "RPC API" part of the implementation design): what a wallet or
 //! an explorer asks a node, and how it submits a transaction.
 //!
 //! JSON-RPC 2.0 over HTTP at `POST /v0`, with parameters by name, and `GET /health` for a load

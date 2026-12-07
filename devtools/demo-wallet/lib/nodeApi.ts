@@ -1,6 +1,6 @@
 /**
  * The node API as the wallet calls it: JSON-RPC 2.0 at `POST /v0`, straight from the browser,
- * with params by name. These are the phase 1 methods of the RPC API tab of the implementation
+ * with params by name. These are the phase 1 methods of the RPC API part of the implementation
  * design, whose "Phase 1 shapes" and "Errors" sections this file follows: it is the only place
  * that knows the wire format. Fields are snake_case on the wire; the parsers also take
  * camelCase.
@@ -12,7 +12,7 @@ export const NODE_API_URL = process.env.NEXT_PUBLIC_SPQ_RPC_URL ?? "http://127.0
 /** The transaction format this wallet signs: today's transfer (`ledger_core::transaction`). */
 export const WALLET_TX_FORMAT = "transfer";
 
-/** The most calls the node takes in one batch (the tab's "Limits"); longer lists go in several. */
+/** The most calls the node takes in one batch (the part's "Limits"); longer lists go in several. */
 export const MAX_BATCH_CALLS = 50;
 
 /** What the network is, from spq_getNetwork. */
@@ -113,7 +113,7 @@ export interface BlockInfo {
   transactions: BlockTx[] | undefined;
 }
 
-/** The names of the node's refusals, by JSON-RPC error code (the tab's "Errors" table). */
+/** The names of the node's refusals, by JSON-RPC error code (the part's "Errors" table). */
 export const REFUSAL_NAMES: Readonly<Record<number, string>> = {
   1: "MALFORMED_TRANSACTION",
   2: "INVALID_SIGNATURE",
@@ -440,7 +440,7 @@ function toError(value: unknown): NodeApiError {
   return new NodeApiError(code, message, error.data);
 }
 
-/** A submission's error as a refusal, with the fields the tab's "Errors" table names. */
+/** A submission's error as a refusal, with the fields the part's "Errors" table names. */
 function refusal(error: NodeApiError): SubmitOutcome {
   const data = (typeof error.data === "object" && error.data !== null ? error.data : {}) as Record<string, unknown>;
   const code = REFUSAL_NAMES[error.code];
