@@ -18,6 +18,20 @@ ignore = [
     # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; this
     # workspace's circuits hash and prove public data only.
     { id = "RUSTSEC-2026-0387", reason = "timing variability, via starknet-crypto; no secrets here" },
+    # serde_json before 1.0.157: two advisories, one fix, both about JSON from an untrusted
+    # source. No crate of this workspace depends on serde_json: it comes with the proving
+    # repo's dependency tree alone (cairo-air, cairo-vm, stwo-cairo-adapter and
+    # stwo-cairo-prover, and through them lambdaworks-math, schemars and serde_with). What
+    # reaches the prover from outside is signatures and the binary frames of its workers,
+    # proofs among them, none of it JSON. The fixed release removed
+    # `Number::from_string_unchecked`, which cairo-vm 3.2.0 calls (circuit-prover →
+    # stwo-cairo-prover → stwo-cairo-adapter), so this workspace cannot build with it. The
+    # root workspace is on the fixed release.
+    # Revisit both when the proving revision moves to a cairo-vm that builds with the fix, and
+    # before this workspace links anything that parses JSON from outside, such as the node's
+    # JSON-RPC API: from then the advisories are reachable here.
+    { id = "RUSTSEC-2026-0649", reason = "serde_json RawValue from a map; no untrusted JSON here, and the fix does not build with cairo-vm 3.2.0" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json Value from deep input; no untrusted JSON here, and the fix does not build with cairo-vm 3.2.0" },
     # Unmaintained, with no known vulnerability.
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, via cairo-air" },
     { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained, a proc macro via ark-ff" },
