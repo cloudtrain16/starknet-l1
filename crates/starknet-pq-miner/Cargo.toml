@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "A StarknetPQ miner: the loop that seals the block candidates producers send a miner node, on a simulated Bitcoin mining job"
 
 [lints]

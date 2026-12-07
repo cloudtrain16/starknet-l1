@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "The node's JSON-RPC API for wallets and explorers: account and chain reads, transaction submission and status, over HTTP"
 
 [lints]

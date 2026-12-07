@@ -2,6 +2,7 @@
   "name": "spq-demo-wallet",
   "version": "0.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "StarknetPQ demo wallet: a dev and testing tool for devnets. Not a product wallet.",
   "type": "module",
   "packageManager": "pnpm@9.15.0",

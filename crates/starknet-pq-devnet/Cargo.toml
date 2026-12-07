@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "The spq-devnet binary: one block producer, miner or wallet of a StarknetPQ development network, the block producer library with the devnet's parameters, funded accounts and signed fabricated transactions"
 
 [[bin]]

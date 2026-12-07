@@ -3,6 +3,7 @@ name = "demo-wallet-signer"
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "Apache-2.0"
 description = "The demo wallet's signer: ledger_core compiled to WebAssembly. For development and testing on devnets only."
 
 # A workspace of its own, as `prover/` is: wasm-bindgen stays out of the node's lockfile, and the

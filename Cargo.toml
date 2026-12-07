@@ -9,6 +9,7 @@ edition = "2024"
 # The prover workspace builds these crates on the proving repo's nightly, which is rustc 1.94.
 rust-version = "1.94"
 publish = false
+license = "Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

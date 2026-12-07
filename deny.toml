@@ -30,10 +30,6 @@ allow = [
 ]
 unused-allowed-license = "allow"
 
-# Workspace crates are unpublished and carry no license field.
-[licenses.private]
-ignore = true
-
 # The proving repo's circuit crates carry no license field; the repo is StarkWare's own and
 # Apache-2.0 at its root. Each is named here, so a new crate from that repo is still checked.
 [[licenses.clarify]]
