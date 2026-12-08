@@ -242,3 +242,116 @@ fn test_a_definition_written_into_a_config_row_keeps_the_rows_other_fields() {
         vec![StateRow::AccountConfig(address(1), Some(config_at_tip))]
     );
 }
+
+/// A transfer of 500 that the account at `sender` requested, which waits in the queue.
+fn queued_transfer(sender: Address) -> DelayedTransfer {
+    DelayedTransfer::new(
+        TxHash(crate::hash::Digest([7; 32])),
+        sender,
+        1_000,
+        0,
+        1,
+        ledger_core::Transfers::new(vec![ledger_core::Transfer {
+            recipient: address(0xee),
+            amount: ledger_core::Amount(500),
+        }])
+        .expect("one transfer is a list of transfers"),
+    )
+    .expect("one record for one transfer")
+}
+
+#[test]
+fn test_a_block_state_holds_the_queue_under_the_checkpoints_of_the_tables_and_gives_its_rows_last()
+{
+    const fn key(release_time: u64, sequence_number: u64) -> DelayedTransferKey {
+        DelayedTransferKey {
+            release_time,
+            sequence_number,
+        }
+    }
+    let executor = Executor::new(16);
+    let mut storage = MemoryStorage::default();
+    // The tip's queue holds one transfer, which took sequence number 0.
+    crate::storage::Storage::write(
+        &mut storage,
+        vec![
+            crate::storage::WriteOp::PutStateRow(StateRow::DelayedTransfer(
+                key(120, 0),
+                Some(queued_transfer(address(1))),
+            )),
+            crate::storage::WriteOp::PutStateRow(StateRow::DelayedSequence(1)),
+        ],
+    );
+    let mut state = BlockState::new(&executor, &storage);
+    assert_eq!(
+        state.first_delayed_transfer(key(0, 0)),
+        Some((key(120, 0), queued_transfer(address(1))))
+    );
+
+    // A transaction puts a transfer in ahead of the tip's and writes an account.
+    assert_eq!(
+        state.push_delayed_transfer(60, queued_transfer(address(2))),
+        Ok(key(60, 1))
+    );
+    let funded = AccountRecord {
+        balance: ledger_core::Amount(5),
+        ..AccountRecord::default()
+    };
+    state.set_account(address(2), funded.clone());
+    assert_eq!(
+        state.first_delayed_transfer(key(0, 0)),
+        Some((key(60, 1), queued_transfer(address(2))))
+    );
+
+    // A transaction that fails is taken back in the queue as in the tables: the row it
+    // deleted is back, the one it put in is gone, and its sequence number is free again.
+    state.checkpoint();
+    assert_eq!(state.delete_delayed_transfer(key(60, 1)), Ok(()));
+    assert_eq!(state.delete_delayed_transfer(key(120, 0)), Ok(()));
+    assert_eq!(
+        state.push_delayed_transfer(180, queued_transfer(address(3))),
+        Ok(key(180, 2))
+    );
+    state.set_account(address(2), AccountRecord::default());
+    assert_eq!(
+        state.first_delayed_transfer(key(0, 0)),
+        Some((key(180, 2), queued_transfer(address(3))))
+    );
+    state.rollback();
+    assert_eq!(state.account(address(2)), funded);
+    assert_eq!(
+        state.first_delayed_transfer(key(0, 0)),
+        Some((key(60, 1), queued_transfer(address(2))))
+    );
+    assert_eq!(
+        state.first_delayed_transfer(key(60, 2)),
+        Some((key(120, 0), queued_transfer(address(1))))
+    );
+    assert_eq!(state.first_delayed_transfer(key(120, 1)), None);
+    // A write the queue refuses changes nothing.
+    assert_eq!(
+        state.delete_delayed_transfer(key(180, 2)),
+        Err(DelayedQueueError::NoRow(key(180, 2)))
+    );
+
+    let (rows, rows_at_tip) = state.into_rows();
+    let mut rows = rows;
+    rows.sort_by_key(StateRow::key);
+    assert_eq!(
+        rows,
+        vec![
+            StateRow::Account(address(2), funded),
+            StateRow::DelayedTransfer(key(60, 1), Some(queued_transfer(address(2)))),
+            StateRow::DelayedSequence(2),
+        ]
+    );
+    // The undo record's rows: the queue's after the tables', and its counter last.
+    assert_eq!(
+        rows_at_tip,
+        vec![
+            StateRow::Account(address(2), AccountRecord::default()),
+            StateRow::DelayedTransfer(key(60, 1), None),
+            StateRow::DelayedSequence(1),
+        ]
+    );
+}

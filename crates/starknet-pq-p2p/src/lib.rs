@@ -26,6 +26,7 @@ mod block_state;
 pub mod chain;
 pub mod chain_proof;
 pub mod config;
+mod delayed_queue_in_block;
 pub mod executor;
 pub mod hash;
 pub mod interval_size;
