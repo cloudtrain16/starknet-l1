@@ -3,8 +3,8 @@ use std::num::NonZeroU64;
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{
     AccountDefinition, Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization,
-    BLOCK_GAS_LIMIT, DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce, PublicKey,
-    Signature, SignatureScheme, SignerSet, TransactionBody, TransactionVersion,
+    BLOCK_GAS_LIMIT, DelayBounds, DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce,
+    PublicKey, Signature, SignatureScheme, SignerSet, TransactionBody, TransactionVersion,
 };
 use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
 use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
@@ -1506,10 +1506,11 @@ proptest::proptest! {
             reward: 1_000,
         };
         let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800]).unwrap();
+        let delay_bounds = DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60).unwrap();
         let params = ExecutionParams {
             network: NetworkId(1),
             gas_max: KIND_GAS_MAX,
-            delay_params: DelayParams::new(4, 60, alert_delays).unwrap(),
+            delay_params: DelayParams::new(4, delay_bounds, alert_delays).unwrap(),
         };
         let directory = TempDir::new().unwrap();
         let mut on_disk = open(&directory);

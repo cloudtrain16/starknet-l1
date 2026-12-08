@@ -17,10 +17,11 @@
 //! and decoding refuse anything else, so a value of the type is a valid definition. Its list of
 //! key hashes and its list of watchtowers are sorted with no repeats, so every definition has one
 //! encoding. Its three delays are in the order `docs/agents/ACCOUNT_TX_DESIGN.md` (3.1) gives
-//! them ([`AccountDelays`]). One rule of the table is not the type's: the shortest delay an
-//! account may set is a parameter of the network, so a definition is to be held to it where
-//! it enters a network's state ([`DelayParams::allows`](crate::DelayParams::allows)). The
-//! executor's rules for the transaction kinds do; the node does not call them yet.
+//! them ([`AccountDelays`]). One rule of the table is not the type's: the bounds on the delays
+//! an account may set are parameters of the network, so a definition is to be held to them
+//! where it enters a network's state
+//! ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)).
+//! The executor's rules for the transaction kinds do; the node does not call them yet.
 //!
 //! The bounds `MAX_KEYS` and `MAX_WATCHTOWERS` are the requirements' parameters; their values
 //! here are placeholders.
@@ -206,8 +207,9 @@ impl AccountDefinition {
     /// A definition from its fields, if they keep the rules of the field table: 1 to
     /// [`MAX_KEYS`] key hashes in increasing order, a threshold of 1 to their number, at most
     /// [`MAX_WATCHTOWERS`] watchtowers in increasing order, and a recovery delay only with a
-    /// guardian. `delays` are in order by their type. The shortest delay a network allows is
-    /// not checked here ([`DelayParams::allows`](crate::DelayParams::allows)).
+    /// guardian. `delays` are in order by their type. The bounds a network sets on them are
+    /// not checked here
+    /// ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)).
     ///
     /// # Errors
     ///
@@ -246,8 +248,9 @@ impl AccountDefinition {
 
     /// The definition of a single-key account: the key whose hash is `key_hash` signs alone
     /// (threshold 1), with no delay, no watchtowers and no guardian. It is the definition
-    /// [`Self::new`] gives for those fields, and encodes in 59 bytes. A delay of 0 is allowed
-    /// by every network ([`DelayParams::allows`](crate::DelayParams::allows)).
+    /// [`Self::new`] gives for those fields, and encodes in 59 bytes. No delay and no
+    /// guardian is allowed by every network
+    /// ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)).
     pub fn single_key(key_hash: KeyHash) -> Self {
         // Keeps every rule of `new`: one key is 1 to `MAX_KEYS` keys and sorted, a threshold
         // of 1 is within them, no watchtowers are within `MAX_WATCHTOWERS` and sorted, and
@@ -473,9 +476,10 @@ impl Decode for AccountDefinition {
 /// The node applies a change to the account's definition when the block that includes the
 /// request executes, whether the change then takes effect or waits, and refuses one whose
 /// result is no definition or is not one the network allows
-/// ([`DelayParams::allows`](crate::DelayParams::allows)). So a change that waits is one that
-/// applies: the definition cannot change under it, since a change that takes effect drops
-/// every other delayed action of the account (`docs/agents/WORKING_DESIGN.md`, item 30).
+/// ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)).
+/// So a change that waits is one that applies: the definition cannot change under it, since a
+/// change that takes effect drops every other delayed action of the account
+/// (`docs/agents/WORKING_DESIGN.md`, item 30).
 ///
 /// Encoded as its fields in declaration order, each as one byte (0 absent, 1 present) then the
 /// value when present; the guardian's byte is 0 absent, 1 cleared, 2 set, then the

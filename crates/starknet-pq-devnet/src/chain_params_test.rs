@@ -348,7 +348,12 @@ fn a_node_of_a_devnet_seals_no_candidates_until_it_is_made_a_miner() {
 fn every_node_of_a_devnet_has_the_devnet_s_delay_parameters() {
     let delay_params = delay_params();
     assert_eq!(delay_params.max_pending_transfers(), 16);
-    assert_eq!(delay_params.min_delay_seconds(), 2);
+    let delay_bounds = delay_params.delay_bounds();
+    assert_eq!(delay_bounds.min_transfer_delay_seconds(), 2);
+    assert_eq!(delay_bounds.max_transfer_delay_seconds(), 604_800);
+    assert_eq!(delay_bounds.max_owner_delay_seconds(), 31_536_000);
+    assert_eq!(delay_bounds.max_recovery_delay_seconds(), 31_536_000);
+    assert_eq!(delay_bounds.time_grid().seconds(), 1);
     assert_eq!(
         delay_params.alert_delays().delay_seconds_by_level(),
         [0, 4, 6, 8]
@@ -366,7 +371,8 @@ fn a_stored_chain_is_not_bound_to_the_delay_parameters_yet() {
     let config = params(7, 10).node_config(accounts.genesis_accounts(), true, None);
     let other_delay_params = DelayParams::new(
         1,
-        60,
+        DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
+            .expect("the bounds are in order, and the grid is within the shortest delay"),
         AlertDelays::new([0, 1, 2, 3]).expect("no alert delays nothing, in increasing order"),
     )
     .expect("one slot and a minute are within the bounds");

@@ -1,7 +1,7 @@
 use ledger_core::{
     AccountDeclaration, AccountDefinitionError, AccountDelays, AccountDelaysError, AlertDelays,
-    DefinitionChange, DelayedSlot, DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_BOUND_SECONDS,
-    Salt, SignerSet, TransactionVersion,
+    DefinitionChange, DelayBounds, DelayedSlot, DelayedSlots, Digest, KIND_GAS_MAX,
+    MAX_DELAY_BOUND_SECONDS, Salt, SignerSet, TransactionVersion,
 };
 
 use super::*;
@@ -39,7 +39,13 @@ fn params() -> ExecutionParams {
     ExecutionParams {
         network: NETWORK,
         gas_max: KIND_GAS_MAX,
-        delay_params: DelayParams::new(2, 60, alert_delays).expect("within the bounds"),
+        delay_params: DelayParams::new(
+            2,
+            DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
+                .expect("the bounds are in order, and the grid is within the shortest delay"),
+            alert_delays,
+        )
+        .expect("within the bounds"),
     }
 }
 
@@ -674,20 +680,44 @@ fn the_nonce_is_the_senders_and_a_definition_must_be_one_the_network_allows() {
             }
         );
     }
-    // A declared delay under the network's shortest, which is a minute here.
-    for (delay_seconds, allowed) in [(1, false), (59, false), (60, true), (0, true)] {
-        let seed = 10 + u8::try_from(delay_seconds).expect("small");
-        let newcomer = account(seed, delay_seconds, vec![], None);
+    // A declared definition against the network's bounds: with a guardian, a transfer delay
+    // of the shortest at least, which is a minute here; with or without one, of the longest
+    // at most, which is 7 days.
+    let guardian = Some(fresh(0x52));
+    let too_short = |transfer_delay_seconds| DefinitionDelayError::TransferDelayTooShort {
+        transfer_delay_seconds,
+        min_transfer_delay_seconds: 60,
+    };
+    let too_long = DefinitionDelayError::TransferDelayTooLong {
+        transfer_delay_seconds: 7 * 24 * HOUR + 1,
+        max_transfer_delay_seconds: 7 * 24 * HOUR,
+    };
+    for (seed, delay_seconds, guardian, refusal) in [
+        (10, 0, guardian, Some(too_short(0))),
+        (11, 59, guardian, Some(too_short(59))),
+        (12, 60, guardian, None),
+        (13, 7 * 24 * HOUR, guardian, None),
+        (14, 7 * 24 * HOUR + 1, guardian, Some(too_long)),
+        (15, 0, None, None),
+        (16, 1, None, None),
+        (17, 59, None, None),
+        (18, 7 * 24 * HOUR, None, None),
+        (19, 7 * 24 * HOUR + 1, None, Some(too_long)),
+    ] {
+        let newcomer = account(seed, delay_seconds, vec![], guardian);
         world.fund(newcomer.address);
         let first = first_transfer(&newcomer, &[(fresh(0x51), 1)]);
-        if allowed {
-            world.apply(START, &[first]).unwrap();
-        } else {
-            assert_eq!(
-                world.failure(START, &first),
-                TxFailure::DelayNotAllowed { delay_seconds }
-            );
-            assert_eq!(world.definition(newcomer.address), None);
+        match refusal {
+            None => {
+                world.apply(START, &[first]).unwrap();
+            }
+            Some(refusal) => {
+                assert_eq!(
+                    world.failure(START, &first),
+                    TxFailure::DelayNotAllowed(refusal)
+                );
+                assert_eq!(world.definition(newcomer.address), None);
+            }
         }
     }
     // An account past its first nonce with no definition in the state signs nothing.
@@ -2548,10 +2578,26 @@ fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_reque
             }
         ))
     );
-    for delay_seconds in [1, 59] {
+    // A delay outside the network's bounds: one past the longest transfer delay, which is 7
+    // days, and for this account, which has a guardian, one under the shortest, which is a
+    // minute.
+    assert_eq!(
+        world.failure(START, &change(&delayed, 1, delay_change(7 * 24 * HOUR + 1))),
+        TxFailure::DelayNotAllowed(DefinitionDelayError::TransferDelayTooLong {
+            transfer_delay_seconds: 7 * 24 * HOUR + 1,
+            max_transfer_delay_seconds: 7 * 24 * HOUR,
+        })
+    );
+    for transfer_delay_seconds in [0, 1, 59] {
         assert_eq!(
-            world.failure(START, &change(&delayed, 1, delay_change(delay_seconds))),
-            TxFailure::DelayNotAllowed { delay_seconds }
+            world.failure(
+                START,
+                &change(&delayed, 1, delay_change(transfer_delay_seconds))
+            ),
+            TxFailure::DelayNotAllowed(DefinitionDelayError::TransferDelayTooShort {
+                transfer_delay_seconds,
+                min_transfer_delay_seconds: 60,
+            })
         );
     }
     // A change that changes nothing: the empty one, and one that names the delay there is.
@@ -2576,8 +2622,8 @@ fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_reque
     );
     assert_eq!(world.slots(delayed.address), DelayedSlots::default());
 
-    // A delay of none, of the shortest, and of the longest are all allowed.
-    for (nonce, delay_seconds) in [(1, 0), (2, 60), (3, MAX_DELAY_BOUND_SECONDS)] {
+    // A delay of the network's shortest, one between, and of its longest are all allowed.
+    for (nonce, delay_seconds) in [(1, 60), (2, HOUR), (3, 7 * 24 * HOUR)] {
         world
             .apply(
                 START,
@@ -3378,8 +3424,10 @@ mod model {
     /// changes, one for an alert lowering.
     const MAX_TRANSFER_SLOTS: usize = 2;
     const MAX_CHANGE_SLOTS: usize = 4;
-    /// The shortest delay under [`params`].
-    const MIN_DELAY: u64 = 60;
+    /// The shortest transfer delay of an account with a guardian under [`params`], and the
+    /// longest of any account.
+    const MIN_TRANSFER_DELAY: u64 = 60;
+    const MAX_TRANSFER_DELAY: u64 = 7 * 24 * HOUR;
     /// The gas costs, as the gas table has them.
     const SIGNATURE: u64 = 50_000;
     const BODY_BYTE: u64 = 16;
@@ -3630,10 +3678,19 @@ mod model {
             address: Address,
         ) -> Option<AccountDefinition> {
             let changed = definition.with_change(change).ok()?;
-            let delay = changed.transfer_delay_seconds();
-            let allowed = delay == 0 || delay >= MIN_DELAY;
-            (allowed && changed != *definition && changed.guardian() != Some(address))
-                .then_some(changed)
+            (Self::within_bounds(&changed)
+                && changed != *definition
+                && changed.guardian() != Some(address))
+            .then_some(changed)
+        }
+
+        /// Whether the delays of `definition` are within the network's bounds. The owner
+        /// delay and the recovery delay of the definitions a run makes are the transfer delay
+        /// and "never", so the transfer delay's bounds are the ones a run can break.
+        fn within_bounds(definition: &AccountDefinition) -> bool {
+            let delay = definition.transfer_delay_seconds();
+            (definition.guardian().is_none() || delay >= MIN_TRANSFER_DELAY)
+                && delay <= MAX_TRANSFER_DELAY
         }
 
         /// Applies `tx` in a block stamped `now` at `base_price`. `Some` with its gas and the
@@ -3694,8 +3751,9 @@ mod model {
             }
             let mut num_declared_bytes = 0;
             if let Some(declaration) = &body.declaration {
-                let delay = declaration.definition.transfer_delay_seconds();
-                if declaration.address() != body.sender || (delay != 0 && delay < MIN_DELAY) {
+                if declaration.address() != body.sender
+                    || !Self::within_bounds(&declaration.definition)
+                {
                     return None;
                 }
                 num_declared_bytes = declaration.definition.encode().len() as u64;
@@ -3981,8 +4039,8 @@ mod generated {
             account(3, 0, vec![watchtower.address], None),
             // A delay, a watchtower and a guardian.
             account(4, 100, vec![watchtower.address], Some(custodian.address)),
-            // No delay, and a guardian.
-            account(5, 0, vec![], Some(custodian.address)),
+            // The shortest delay an account with a guardian may set, and a guardian.
+            account(5, 60, vec![], Some(custodian.address)),
             watchtower.clone(),
             custodian.clone(),
             // A delay and a guardian, and no watchtower: what it co-signs takes effect
@@ -4137,8 +4195,16 @@ mod generated {
         prop_oneof![
             4 => (any::<Index>(), any::<bool>()).prop_map(|(keys, two)| ChangeSpec::Keys(keys, two)),
             1 => Just(ChangeSpec::ThresholdTwo),
-            4 => prop::sample::select(vec![0u64, 1, 60, 100, 200, MAX_DELAY_BOUND_SECONDS + 1])
-                .prop_map(ChangeSpec::Delay),
+            4 => prop::sample::select(vec![
+                0u64,
+                1,
+                60,
+                100,
+                200,
+                7 * 24 * HOUR + 1,
+                MAX_DELAY_BOUND_SECONDS + 1,
+            ])
+            .prop_map(ChangeSpec::Delay),
             2 => any::<bool>().prop_map(ChangeSpec::Watchtowers),
             2 => any::<bool>().prop_map(ChangeSpec::Custodian),
             1 => Just(ChangeSpec::CustodianSelf),
@@ -4605,7 +4671,7 @@ mod generated {
             TxFailure::Body(_) => "Body",
             TxFailure::NoDelayedAction => "NoDelayedAction",
             TxFailure::Nonce { .. } => "Nonce",
-            TxFailure::DelayNotAllowed { .. } => "DelayNotAllowed",
+            TxFailure::DelayNotAllowed(_) => "DelayNotAllowed",
             TxFailure::NoDefinition => "NoDefinition",
             TxFailure::NotAKey { .. } => "NotAKey",
             TxFailure::SignerTwice { .. } => "SignerTwice",

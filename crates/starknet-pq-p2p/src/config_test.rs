@@ -1,4 +1,4 @@
-use ledger_core::AlertDelays;
+use ledger_core::{AlertDelays, DelayBounds};
 
 use super::test_support::config;
 use super::*;
@@ -12,8 +12,13 @@ fn default_test_config_is_valid() {
 fn the_execution_params_are_the_network_the_gas_cap_and_the_delay_parameters() {
     let alert_delays = AlertDelays::new([0, 10, 20, 30])
         .expect("no alert delays nothing and each level delays longer than the one below");
-    let delay_params =
-        DelayParams::new(2, 120, alert_delays).expect("two slots and two minutes are in bounds");
+    let delay_params = DelayParams::new(
+        2,
+        DelayBounds::new(120, 604_800, 31_536_000, 31_536_000, 120)
+            .expect("the bounds are in order, and the grid is within the shortest delay"),
+        alert_delays,
+    )
+    .expect("two slots are in bounds");
     let mut config = config();
     config.network = NetworkId(7);
     config.gas_max = 1_234;

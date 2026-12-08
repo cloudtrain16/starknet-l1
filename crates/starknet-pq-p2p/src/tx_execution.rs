@@ -30,12 +30,12 @@ use core::num::NonZeroU64;
 
 use ledger_core::{
     AccountDefinitionError, Action, ActionBody, ActionBodyError, ActionTag, AlertLevel,
-    BalanceError, CancelBody, DefinitionChange, DelayParams, DelayedSlot, DelayedSlots,
-    ExecuteBody, GasEffect, KeyHash, NetworkId, NumRequiredSignatures, SignerKeyHashes,
-    TakeSlotError, TransactionBody, action_gas, action_wait_seconds, balance_after, cancel_gas,
-    canceled_slot_wait_seconds, fee_in_block, longest_action_wait_seconds,
-    longest_lowering_wait_seconds, lowering_wait_seconds, max_fee, num_required_signatures,
-    priority_fee_per_gas, release_gas, release_point,
+    BalanceError, CancelBody, DefinitionChange, DefinitionDelayError, DelayParams, DelayedSlot,
+    DelayedSlots, ExecuteBody, GasEffect, KeyHash, NetworkId, NumRequiredSignatures,
+    SignerKeyHashes, TakeSlotError, TransactionBody, action_gas, action_wait_seconds,
+    balance_after, cancel_gas, canceled_slot_wait_seconds, fee_in_block,
+    longest_action_wait_seconds, longest_lowering_wait_seconds, lowering_wait_seconds, max_fee,
+    num_required_signatures, priority_fee_per_gas, release_gas, release_point,
 };
 
 use ledger_core::transaction::total_amount;
@@ -109,10 +109,9 @@ pub enum TxFailure {
     NoDelayedAction,
     /// An action's nonce is not its sender's.
     Nonce { expected: u64, found: u64 },
-    /// A definition has a transfer delay of `delay_seconds`, which is neither none nor at least
-    /// the network's shortest: the one an account's first action declares, or the one a
-    /// definition change gives, at its request.
-    DelayNotAllowed { delay_seconds: u64 },
+    /// A definition has a delay outside the network's bounds: the definition an account's
+    /// first action declares, or the one a definition change gives, at its request.
+    DelayNotAllowed(DefinitionDelayError),
     /// The payer set no definition: for an action, an account past its first action that
     /// never declared one; for a cancel or an execute, the state breaks its own rule, since an
     /// action waits only once its account has a definition.
@@ -449,11 +448,11 @@ fn execute_action(
     let definition = match &body.declaration {
         Some(declaration) => {
             let definition = &declaration.definition;
-            if !params.delay_params.allows(definition) {
-                return Err(TxFailure::DelayNotAllowed {
-                    delay_seconds: definition.transfer_delay_seconds(),
-                });
-            }
+            params
+                .delay_params
+                .delay_bounds()
+                .check_definition(definition)
+                .map_err(TxFailure::DelayNotAllowed)?;
             state.set_account_definition(body.sender, definition.clone());
             definition.clone()
         }
@@ -631,11 +630,11 @@ fn changed_definition(
     let changed = definition
         .with_change(change)
         .map_err(TxFailure::ChangeInvalid)?;
-    if !params.delay_params.allows(&changed) {
-        return Err(TxFailure::DelayNotAllowed {
-            delay_seconds: changed.transfer_delay_seconds(),
-        });
-    }
+    params
+        .delay_params
+        .delay_bounds()
+        .check_definition(&changed)
+        .map_err(TxFailure::DelayNotAllowed)?;
     if changed == *definition {
         return Err(TxFailure::ChangesNothing);
     }

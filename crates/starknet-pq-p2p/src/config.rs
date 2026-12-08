@@ -49,10 +49,10 @@ pub struct NodeConfig {
     pub block_gas_limit: u64,
     /// The most gas one transaction may have (the Gas rule); at most `block_gas_limit`.
     pub gas_max: u64,
-    /// What the network sets for delayed actions (design item 30): the slots an account has for delayed transfers, the shortest delay an
-    /// account may set, and the delay of each alert level. Rules of the network, the same on
-    /// every node. The executor's rules for the transaction kinds read them; the node does not
-    /// call those rules yet.
+    /// What the network sets for delayed actions (design item 30): the slots an account has
+    /// for delayed transfers, the bounds on the delays an account may set, and the delay of
+    /// each alert level. Rules of the network, the same on every node. The executor's rules
+    /// for the transaction kinds read them; the node does not call those rules yet.
     pub delay_params: DelayParams,
     /// At most this many transactions per block (design §4.5 step 3, size); at most
     /// [`MAX_TXS_PER_BLOCK_WIRE`].
@@ -229,19 +229,25 @@ impl NodeConfig {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use ledger_core::AlertDelays;
+    use ledger_core::{AlertDelays, DelayBounds};
 
     use super::*;
     use crate::block::test_support::header;
     use crate::transaction::test_support::one_transfer_gas_creating;
 
-    /// Delay parameters for tests: four slots for delayed transfers, a shortest delay of a
-    /// minute, and the alert delays of the requirements (24 hours, 48 hours and 7 days).
+    /// Delay parameters for tests: four slots for delayed transfers, a transfer delay of a
+    /// minute to 7 days with 365 days for the other two, and the alert delays of the
+    /// requirements (24 hours, 48 hours and 7 days).
     pub fn delay_params() -> DelayParams {
         let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
             .expect("no alert delays nothing and each level delays longer than the one below");
-        DelayParams::new(4, 60, alert_delays)
-            .expect("four slots and a minute are within the bounds")
+        DelayParams::new(
+            4,
+            DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
+                .expect("the bounds are in order, and the grid is within the shortest delay"),
+            alert_delays,
+        )
+        .expect("four slots are within the bounds")
     }
 
     /// A config for tests: a pool peer, no producer, the easiest target, an empty genesis

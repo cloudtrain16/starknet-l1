@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use ledger_core::{AlertDelays, DelayParams, SigningKey};
+use ledger_core::{AlertDelays, DelayBounds, DelayParams, SigningKey};
 use starknet_pq_net::framing::{read_message, write_message};
 use starknet_pq_net::service::{
     AccountAtTip, BlockContents, BlockSelector, NodeEvent, NodeHandle, ServiceConfig, SubmitReport,
@@ -61,7 +61,13 @@ fn genesis() -> BlockHeader {
 fn delay_params() -> DelayParams {
     let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
         .expect("no alert delays nothing and each level delays longer than the one below");
-    DelayParams::new(16, 60, alert_delays).expect("16 slots and a minute are within the bounds")
+    DelayParams::new(
+        16,
+        DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
+            .expect("the bounds are in order, and the grid is within the shortest delay"),
+        alert_delays,
+    )
+    .expect("16 slots are within the bounds")
 }
 
 fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {

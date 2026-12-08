@@ -48,7 +48,9 @@ pub use authorization::{
     Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
     SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
 };
-pub use delay_bounds::{DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS};
+pub use delay_bounds::{
+    DefinitionDelayError, DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS,
+};
 pub use delay_params::{DelayParams, DelayParamsError};
 pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
 pub use delayed_slots::{

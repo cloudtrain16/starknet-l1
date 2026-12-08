@@ -1,6 +1,12 @@
 use proptest::prelude::*;
 
-use crate::delay_bounds::{DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS};
+use crate::account_definition::AccountDefinition;
+use crate::account_delays::{AccountDelays, RecoveryDelay};
+use crate::delay_bounds::{
+    DefinitionDelayError, DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS,
+};
+use crate::hash::{DIGEST_LEN, Digest};
+use crate::transaction::{Address, KeyHash};
 
 const HOUR: u64 = 3_600;
 const DAY: u64 = 24 * HOUR;
@@ -194,6 +200,186 @@ fn test_each_error_says_what_is_wrong() {
     );
 }
 
+/// The bounds the definitions below are checked against: a transfer delay of 100 to 1,000
+/// seconds, an owner delay of at most 2,000 and a recovery delay of at most 3,000.
+fn narrow_bounds() -> DelayBounds {
+    DelayBounds::new(100, 1_000, 2_000, 3_000, 1).unwrap()
+}
+
+/// A definition with one key and the three delays given, with a guardian when `guarded`.
+fn definition(
+    transfer_delay_seconds: u64,
+    owner_delay_seconds: u64,
+    recovery_delay: RecoveryDelay,
+    guarded: bool,
+) -> AccountDefinition {
+    AccountDefinition::new(
+        vec![KeyHash(Digest([1; DIGEST_LEN]))],
+        1,
+        AccountDelays::new(transfer_delay_seconds, owner_delay_seconds, recovery_delay).unwrap(),
+        Vec::new(),
+        guarded.then_some(Address(Digest([2; DIGEST_LEN]))),
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_a_definition_with_a_guardian_has_the_shortest_transfer_delay_at_least() {
+    let bounds = narrow_bounds();
+    for transfer_delay_seconds in [0, 1, 99] {
+        assert_eq!(
+            bounds.check_definition(&definition(
+                transfer_delay_seconds,
+                500,
+                RecoveryDelay::Never,
+                true
+            )),
+            Err(DefinitionDelayError::TransferDelayTooShort {
+                transfer_delay_seconds,
+                min_transfer_delay_seconds: 100,
+            })
+        );
+    }
+    bounds
+        .check_definition(&definition(100, 500, RecoveryDelay::Never, true))
+        .unwrap();
+}
+
+#[test]
+fn test_a_definition_with_no_guardian_has_any_transfer_delay_up_to_the_longest() {
+    let bounds = narrow_bounds();
+    for transfer_delay_seconds in [0, 1, 99, 100, 1_000] {
+        bounds
+            .check_definition(&definition(
+                transfer_delay_seconds,
+                1_000,
+                RecoveryDelay::Never,
+                false,
+            ))
+            .unwrap();
+    }
+}
+
+#[test]
+fn test_the_transfer_delay_is_at_most_the_network_s_longest() {
+    let bounds = narrow_bounds();
+    for guarded in [true, false] {
+        bounds
+            .check_definition(&definition(1_000, 1_000, RecoveryDelay::Never, guarded))
+            .unwrap();
+        assert_eq!(
+            bounds.check_definition(&definition(1_001, 1_001, RecoveryDelay::Never, guarded)),
+            Err(DefinitionDelayError::TransferDelayTooLong {
+                transfer_delay_seconds: 1_001,
+                max_transfer_delay_seconds: 1_000,
+            })
+        );
+    }
+}
+
+#[test]
+fn test_the_owner_delay_is_at_most_the_network_s_longest() {
+    let bounds = narrow_bounds();
+    for guarded in [true, false] {
+        bounds
+            .check_definition(&definition(100, 2_000, RecoveryDelay::Never, guarded))
+            .unwrap();
+        assert_eq!(
+            bounds.check_definition(&definition(100, 2_001, RecoveryDelay::Never, guarded)),
+            Err(DefinitionDelayError::OwnerDelayTooLong {
+                owner_delay_seconds: 2_001,
+                max_owner_delay_seconds: 2_000,
+            })
+        );
+    }
+}
+
+#[test]
+fn test_the_recovery_delay_is_never_or_at_most_the_network_s_longest() {
+    let bounds = narrow_bounds();
+    for recovery_delay in [
+        RecoveryDelay::Never,
+        RecoveryDelay::After(2_000),
+        RecoveryDelay::After(3_000),
+    ] {
+        bounds
+            .check_definition(&definition(100, 2_000, recovery_delay, true))
+            .unwrap();
+    }
+    assert_eq!(
+        bounds.check_definition(&definition(100, 2_000, RecoveryDelay::After(3_001), true)),
+        Err(DefinitionDelayError::RecoveryDelayTooLong {
+            recovery_delay_seconds: 3_001,
+            max_recovery_delay_seconds: 3_000,
+        })
+    );
+}
+
+#[test]
+fn test_a_definition_that_breaks_several_bounds_gets_the_error_of_the_first() {
+    let bounds = DelayBounds::new(100, 100, 100, 100, 1).unwrap();
+    // Too short a transfer delay comes before too long an owner delay.
+    assert_eq!(
+        bounds.check_definition(&definition(99, 101, RecoveryDelay::After(101), true)),
+        Err(DefinitionDelayError::TransferDelayTooShort {
+            transfer_delay_seconds: 99,
+            min_transfer_delay_seconds: 100,
+        })
+    );
+    // Too long a transfer delay comes before too long an owner delay.
+    assert_eq!(
+        bounds.check_definition(&definition(101, 102, RecoveryDelay::After(103), true)),
+        Err(DefinitionDelayError::TransferDelayTooLong {
+            transfer_delay_seconds: 101,
+            max_transfer_delay_seconds: 100,
+        })
+    );
+    // Too long an owner delay comes before too long a recovery delay.
+    assert_eq!(
+        bounds.check_definition(&definition(100, 101, RecoveryDelay::After(102), true)),
+        Err(DefinitionDelayError::OwnerDelayTooLong {
+            owner_delay_seconds: 101,
+            max_owner_delay_seconds: 100,
+        })
+    );
+}
+
+#[test]
+fn test_each_refusal_of_a_definition_says_which_bound_broke() {
+    assert_eq!(
+        DefinitionDelayError::TransferDelayTooShort {
+            transfer_delay_seconds: 99,
+            min_transfer_delay_seconds: 100,
+        }
+        .to_string(),
+        "transfer delay 99 s of an account with a guardian is below the network's shortest, 100 s"
+    );
+    assert_eq!(
+        DefinitionDelayError::TransferDelayTooLong {
+            transfer_delay_seconds: 1_001,
+            max_transfer_delay_seconds: 1_000,
+        }
+        .to_string(),
+        "transfer delay 1001 s is above the network's longest, 1000 s"
+    );
+    assert_eq!(
+        DefinitionDelayError::OwnerDelayTooLong {
+            owner_delay_seconds: 2_001,
+            max_owner_delay_seconds: 2_000,
+        }
+        .to_string(),
+        "owner delay 2001 s is above the network's longest, 2000 s"
+    );
+    assert_eq!(
+        DefinitionDelayError::RecoveryDelayTooLong {
+            recovery_delay_seconds: 3_001,
+            max_recovery_delay_seconds: 3_000,
+        }
+        .to_string(),
+        "recovery delay 3001 s is above the network's longest, 3000 s"
+    );
+}
+
 proptest! {
     /// Values are bounds exactly when they are in the one order the type promises, and the
     /// bounds read back as given.
@@ -255,5 +441,37 @@ proptest! {
             ]),
             Ok(in_order_values)
         );
+    }
+
+    /// A definition is within a network's bounds exactly when each of its delays is.
+    #[test]
+    fn test_a_definition_is_within_the_bounds_exactly_when_each_delay_is(
+        transfer_delay_seconds in 0..1_200_u64,
+        owner_delay_extra_seconds in 0..1_500_u64,
+        recovery_delay_extra_seconds in proptest::option::of(0..1_500_u64),
+        guarded in any::<bool>(),
+    ) {
+        let owner_delay_seconds = transfer_delay_seconds + owner_delay_extra_seconds;
+        // An account with no guardian has no recovery delay.
+        let recovery_delay = match recovery_delay_extra_seconds {
+            Some(extra_seconds) if guarded => {
+                RecoveryDelay::After(owner_delay_seconds + extra_seconds)
+            }
+            Some(_) | None => RecoveryDelay::Never,
+        };
+        let within_bounds = (!guarded || transfer_delay_seconds >= 100)
+            && transfer_delay_seconds <= 1_000
+            && owner_delay_seconds <= 2_000
+            && match recovery_delay {
+                RecoveryDelay::Never => true,
+                RecoveryDelay::After(recovery_delay_seconds) => recovery_delay_seconds <= 3_000,
+            };
+        let checked = narrow_bounds().check_definition(&definition(
+            transfer_delay_seconds,
+            owner_delay_seconds,
+            recovery_delay,
+            guarded,
+        ));
+        prop_assert_eq!(checked.is_ok(), within_bounds);
     }
 }

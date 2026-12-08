@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ledger_core::{
-    AccountDeclaration, AccountDefinition, AlertDelays, BLOCK_GAS_LIMIT, DelayParams, Encode,
-    GAS_MAX, NUM_ALERT_LEVELS, Salt, SigningKey,
+    AccountDeclaration, AccountDefinition, AlertDelays, BLOCK_GAS_LIMIT, DelayBounds, DelayParams,
+    Encode, GAS_MAX, MAX_DELAY_BOUND_SECONDS, NUM_ALERT_LEVELS, Salt, SigningKey,
 };
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
@@ -54,15 +54,25 @@ pub const GENESIS_TIMESTAMP: u64 = 1_762_000_000;
 pub const MAX_FUTURE_TIMESTAMP_SECS: u64 = 60;
 /// Slots an account has for delayed transfers (`MAX_PENDING_TRANSFERS`). A placeholder.
 pub const MAX_PENDING_TRANSFERS: usize = 16;
-/// The shortest delay an account may set, in seconds, other than none: seconds, where a real
-/// network has minutes at least, so that a flow on a devnet can wait a delay out. It is below
-/// [`MAX_FUTURE_TIMESTAMP_SECS`], so a producer of a devnet can skip a delay by stamping its
-/// block ahead; a network with something to protect sets it well above.
-pub const MIN_DELAY_SECS: u64 = 2;
+/// The shortest transfer delay an account with a guardian may set, in seconds
+/// (`MIN_TRANSFER_DELAY`): seconds, where a real network has hours, so that a flow on a devnet
+/// can wait a delay out. It is below [`MAX_FUTURE_TIMESTAMP_SECS`], so a producer of a devnet
+/// can skip a delay by stamping its block ahead; a network with something to protect sets it
+/// well above.
+pub const MIN_TRANSFER_DELAY_SECS: u64 = 2;
+/// The longest transfer delay an account may set, in seconds (`MAX_TRANSFER_DELAY`): 7 days,
+/// as on a real network, since a devnet gains nothing from a lower one. A placeholder.
+pub const MAX_TRANSFER_DELAY_SECS: u64 = 7 * 24 * 60 * 60;
+/// The longest owner delay and the longest recovery delay an account may set, in seconds
+/// (`MAX_OWNER_DELAY`, `MAX_RECOVERY_DELAY`): 365 days, the longest any network allows.
+pub const MAX_OWNER_DELAY_SECS: u64 = MAX_DELAY_BOUND_SECONDS;
+/// The grid every due time is rounded up to, in seconds (`TIME_GRID`): one second, so that
+/// rounding lengthens no delay of a devnet. No rule reads it yet.
+pub const TIME_GRID_SECS: u64 = 1;
 /// The delay of each alert level, in seconds, by level number: seconds, where the
 /// requirements have 24 hours, 48 hours and 7 days, for the same reason. Each level above none
-/// delays longer than [`MIN_DELAY_SECS`], so that an alert lengthens the wait of an account
-/// with the shortest delay.
+/// delays longer than [`MIN_TRANSFER_DELAY_SECS`], so that an alert lengthens the wait of an
+/// account with the shortest delay.
 pub const ALERT_DELAYS_SECS: [u64; NUM_ALERT_LEVELS] = [0, 4, 6, 8];
 /// Accounts the genesis state funds when a network names no number, so that transactions can
 /// be sent from the first block.
@@ -375,13 +385,23 @@ impl ChainParams {
     }
 }
 
-/// What every devnet sets for delayed actions: [`MAX_PENDING_TRANSFERS`], [`MIN_DELAY_SECS`]
+/// What every devnet sets for delayed actions: [`MAX_PENDING_TRANSFERS`], the bounds on an
+/// account's delays ([`MIN_TRANSFER_DELAY_SECS`], [`MAX_TRANSFER_DELAY_SECS`],
+/// [`MAX_OWNER_DELAY_SECS`] for the owner delay and the recovery delay, [`TIME_GRID_SECS`])
 /// and [`ALERT_DELAYS_SECS`].
 pub fn delay_params() -> DelayParams {
     let alert_delays = AlertDelays::new(ALERT_DELAYS_SECS)
         .expect("no alert delays nothing and no level delays less than the one below it");
-    DelayParams::new(MAX_PENDING_TRANSFERS, MIN_DELAY_SECS, alert_delays)
-        .expect("the devnet's slots and shortest delay are within the bounds")
+    let delay_bounds = DelayBounds::new(
+        MIN_TRANSFER_DELAY_SECS,
+        MAX_TRANSFER_DELAY_SECS,
+        MAX_OWNER_DELAY_SECS,
+        MAX_OWNER_DELAY_SECS,
+        TIME_GRID_SECS,
+    )
+    .expect("the devnet's bounds are in order, and its grid is within the shortest delay");
+    DelayParams::new(MAX_PENDING_TRANSFERS, delay_bounds, alert_delays)
+        .expect("the devnet's slots are within the bounds")
 }
 
 /// The reward address of the producer numbered `producer_id`: the id in the last eight bytes,

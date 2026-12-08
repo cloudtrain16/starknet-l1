@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ledger_core::{AlertDelays, DelayParams};
+use ledger_core::{AlertDelays, DelayBounds, DelayParams};
 use starknet_pq_net::service::{NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::block::BlockHeader;
@@ -34,7 +34,13 @@ const TICK_INTERVAL: Duration = Duration::from_millis(20);
 fn delay_params() -> DelayParams {
     let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
         .expect("no alert delays nothing and each level delays longer than the one below");
-    DelayParams::new(16, 60, alert_delays).expect("16 slots and a minute are within the bounds")
+    DelayParams::new(
+        16,
+        DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
+            .expect("the bounds are in order, and the grid is within the shortest delay"),
+        alert_delays,
+    )
+    .expect("16 slots are within the bounds")
 }
 
 fn node_config() -> NodeConfig {

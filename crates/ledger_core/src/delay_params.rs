@@ -1,15 +1,14 @@
-//! What a network sets for delayed actions (P2P design item 30): how many delayed transfers
-//! an account may have waiting, the shortest delay an account may set, and the `ALERT_DELAY`
-//! table.
+//! What a network sets for delayed actions (P2P design item 30, and
+//! `docs/agents/ACCOUNT_TX_DESIGN.md`, part 1): how many delayed transfers an account may have
+//! waiting, the bounds on the delays an account may set, and the `ALERT_DELAY` table.
 //!
 //! They are rules of the network: every node runs with the same ones, and a node with others
 //! judges the same block differently.
 
 use core::fmt;
 
-use crate::account_definition::AccountDefinition;
 use crate::alert_delays::AlertDelays;
-use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
+use crate::delay_bounds::DelayBounds;
 use crate::delayed_slots::MAX_DELAYED_TRANSFER_SLOTS;
 
 /// Why values are not a network's [`DelayParams`].
@@ -17,8 +16,6 @@ use crate::delayed_slots::MAX_DELAYED_TRANSFER_SLOTS;
 pub enum DelayParamsError {
     /// `max_pending_transfers` is 0 or above [`MAX_DELAYED_TRANSFER_SLOTS`].
     PendingTransfersOutOfRange { max_pending_transfers: usize },
-    /// `min_delay_seconds` is 0 or above [`MAX_DELAY_BOUND_SECONDS`].
-    MinDelayOutOfRange { min_delay_seconds: u64 },
 }
 
 impl fmt::Display for DelayParamsError {
@@ -31,10 +28,6 @@ impl fmt::Display for DelayParamsError {
                 "{max_pending_transfers} pending transfers: a network allows 1 to \
                  {MAX_DELAYED_TRANSFER_SLOTS}"
             ),
-            Self::MinDelayOutOfRange { min_delay_seconds } => write!(
-                formatter,
-                "shortest delay {min_delay_seconds} s is not 1 to {MAX_DELAY_BOUND_SECONDS}"
-            ),
         }
     }
 }
@@ -46,25 +39,23 @@ impl std::error::Error for DelayParamsError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DelayParams {
     max_pending_transfers: usize,
-    min_delay_seconds: u64,
+    delay_bounds: DelayBounds,
     alert_delays: AlertDelays,
 }
 
 impl DelayParams {
     /// The parameters of a network whose accounts have `max_pending_transfers` slots for
-    /// delayed transfers (`MAX_PENDING_TRANSFERS`) and may set a delay of none or of at least
-    /// `min_delay_seconds`, and whose alert levels delay by `alert_delays`.
+    /// delayed transfers (`MAX_PENDING_TRANSFERS`) and may set delays within `delay_bounds`,
+    /// and whose alert levels delay by `alert_delays`.
     ///
     /// # Errors
     ///
     /// [`DelayParamsError::PendingTransfersOutOfRange`] unless `max_pending_transfers` is 1 to
-    /// [`MAX_DELAYED_TRANSFER_SLOTS`], which is what the row of an account's slots holds, and
-    /// otherwise [`DelayParamsError::MinDelayOutOfRange`] unless `min_delay_seconds` is 1 to
-    /// [`MAX_DELAY_BOUND_SECONDS`]. A shortest delay of 1 allows every delay a definition can
-    /// hold.
+    /// [`MAX_DELAYED_TRANSFER_SLOTS`], which is what the row of an account's slots holds. The
+    /// types of `delay_bounds` and `alert_delays` have checked theirs.
     pub const fn new(
         max_pending_transfers: usize,
-        min_delay_seconds: u64,
+        delay_bounds: DelayBounds,
         alert_delays: AlertDelays,
     ) -> Result<Self, DelayParamsError> {
         if max_pending_transfers == 0 || max_pending_transfers > MAX_DELAYED_TRANSFER_SLOTS {
@@ -72,12 +63,9 @@ impl DelayParams {
                 max_pending_transfers,
             });
         }
-        if min_delay_seconds == 0 || min_delay_seconds > MAX_DELAY_BOUND_SECONDS {
-            return Err(DelayParamsError::MinDelayOutOfRange { min_delay_seconds });
-        }
         Ok(Self {
             max_pending_transfers,
-            min_delay_seconds,
+            delay_bounds,
             alert_delays,
         })
     }
@@ -88,22 +76,15 @@ impl DelayParams {
         self.max_pending_transfers
     }
 
-    /// The shortest delay an account may set, in seconds of block time, other than none.
-    pub const fn min_delay_seconds(&self) -> u64 {
-        self.min_delay_seconds
+    /// The bounds on the three delays of a definition, which a definition is held to where it
+    /// enters the state ([`DelayBounds::check_definition`]), and the time grid.
+    pub const fn delay_bounds(&self) -> &DelayBounds {
+        &self.delay_bounds
     }
 
     /// The delay of each alert level.
     pub const fn alert_delays(&self) -> &AlertDelays {
         &self.alert_delays
-    }
-
-    /// Whether an account of this network may hold `definition` (AS-N-07): its transfer delay is
-    /// none, or at least [`Self::min_delay_seconds`]. The type has already checked every other
-    /// rule of a definition, the longest delay included.
-    pub fn allows(&self, definition: &AccountDefinition) -> bool {
-        let delay_seconds = definition.transfer_delay_seconds();
-        delay_seconds == 0 || delay_seconds >= self.min_delay_seconds
     }
 }
 
