@@ -9,7 +9,7 @@ use ledger_core::encoding::{
     Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
 };
 use ledger_core::{
-    AccountDefinition, AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce,
+    AccountConfig, AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce,
 };
 use starknet_pq_p2p::authorization_record::AuthorizationRecord;
 use starknet_pq_p2p::block::BlockHeader;
@@ -179,10 +179,10 @@ pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
                 address.0,
                 Some(encode_account(record)),
             ),
-            StateRow::AccountConfig(address, definition) => (
+            StateRow::AccountConfig(address, config) => (
                 STATE_TABLE_ACCOUNT_CONFIGS,
                 address.0,
-                definition.as_ref().map(AccountDefinition::encode),
+                config.as_ref().map(AccountConfig::encode),
             ),
             StateRow::DelayedAction(request_hash, delayed_action) => (
                 STATE_TABLE_DELAYED_ACTIONS,
@@ -262,13 +262,10 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
             }
             STATE_TABLE_ACCOUNT_CONFIGS => {
                 let address = Address::decode_from(reader)?;
-                let definition = decode_row_before(
-                    reader,
-                    "AccountDefinition row",
-                    AccountDefinition::decode_from,
-                )?;
-                let was_present = definition.is_some();
-                (StateRow::AccountConfig(address, definition), was_present)
+                let config =
+                    decode_row_before(reader, "AccountConfig row", AccountConfig::decode_from)?;
+                let was_present = config.is_some();
+                (StateRow::AccountConfig(address, config), was_present)
             }
             STATE_TABLE_DELAYED_ACTIONS => {
                 let request_hash = TxHash::decode_from(reader)?;

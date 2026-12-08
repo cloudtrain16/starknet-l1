@@ -323,7 +323,7 @@ fn check_signers(
         .custody_guardian()
         .ok_or(TxFailure::NoCustodyGuardian)?;
     let custodian_definition = state
-        .account_config(custodian)
+        .account_definition(custodian)
         .ok_or(TxFailure::CustodianHasNoDefinition)?;
     check_keys(
         SignerRole::Custodian,
@@ -456,11 +456,11 @@ fn execute_action(
                     delay_seconds: definition.delay_seconds(),
                 });
             }
-            state.set_account_config(body.sender, Some(definition.clone()));
+            state.set_account_definition(body.sender, definition.clone());
             definition.clone()
         }
         None => state
-            .account_config(body.sender)
+            .account_definition(body.sender)
             .ok_or(TxFailure::NoDefinition)?,
     };
     let custodian_definition =
@@ -559,7 +559,7 @@ fn request_change(
             balance_after(action.sender.balance, returned, Amount(0), fee.total)?;
         let address = action.address();
         state.set_account(address, action.sender);
-        state.set_account_config(address, Some(changed));
+        state.set_account_definition(address, changed);
         return Ok(fee.outcome(gas, false));
     }
     let slots = take_request_slot(
@@ -770,7 +770,7 @@ fn execute_cancel(
     let account_address = delayed_action.account();
     let mut account = state.account(account_address);
     let definition = state
-        .account_config(account_address)
+        .account_definition(account_address)
         .ok_or(TxFailure::NoDefinition)?;
     // A cancel has one valid form: that of the action it names.
     if body.signed_with_custodian != delayed_action.signed_with_custodian() {
@@ -841,7 +841,7 @@ fn execute_release(
     let address = delayed_action.account();
     let account = state.account(address);
     let definition = state
-        .account_config(address)
+        .account_definition(address)
         .ok_or(TxFailure::NoDefinition)?;
     let slots = state.delayed_by_account(address);
     let slot = slots
@@ -928,7 +928,7 @@ fn release_change(
     let returned = drop_delayed_actions(state, address)?;
     due.account.balance = balance_after(due.account.balance, returned, Amount(0), fee.total)?;
     state.set_account(address, due.account);
-    state.set_account_config(address, Some(changed));
+    state.set_account_definition(address, changed);
     Ok(fee.outcome(gas, false))
 }
 

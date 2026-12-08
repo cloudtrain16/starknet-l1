@@ -5,8 +5,9 @@ use std::num::NonZeroU64;
 
 use ledger_core::transaction::{Transfer, Transfers};
 use ledger_core::{
-    AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction, DelayedSlot,
-    DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS,
+    AccountConfig, AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction,
+    DelayedSlot, DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS,
+    PendingChange, SignerSet,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
@@ -58,6 +59,57 @@ pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition
                 .expect("sorted sets within the bounds, a threshold within the keys")
             },
         )
+}
+
+/// The config row of an account that set [`account_definition`] of `key_byte`: its delayed
+/// transfers were canceled `key_byte` times, and a change of its delay that its owner signed
+/// is pending.
+pub fn account_config(key_byte: u8) -> AccountConfig {
+    AccountConfig {
+        definition: account_definition(key_byte),
+        cancel_count: u64::from(key_byte),
+        pending_change: Some(PendingChange {
+            change: DefinitionChange {
+                delay_seconds: Some(7_200),
+                ..DefinitionChange::default()
+            },
+            signer_set: SignerSet::Owner,
+            requested_at: 1_000,
+        }),
+    }
+}
+
+/// A config row in every shape a row takes: any definition, any cancel count, and no pending
+/// change or one of any signer set that names no field, the delay, or the custody guardian.
+pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
+    let pending_change = (
+        proptest::option::of(any::<u64>()),
+        proptest::option::of(proptest::option::of(any::<[u8; 32]>())),
+        proptest::sample::select(SignerSet::ALL.to_vec()),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(delay_seconds, custody_guardian, signer_set, requested_at)| PendingChange {
+                change: DefinitionChange {
+                    delay_seconds,
+                    custody_guardian: custody_guardian
+                        .map(|guardian| guardian.map(|address| Address(Digest(address)))),
+                    ..DefinitionChange::default()
+                },
+                signer_set,
+                requested_at,
+            },
+        );
+    (
+        generated_account_definition(),
+        any::<u64>(),
+        proptest::option::of(pending_change),
+    )
+        .prop_map(|(definition, cancel_count, pending_change)| AccountConfig {
+            definition,
+            cancel_count,
+            pending_change,
+        })
 }
 
 /// A transfer of account `account_byte` that waits, signed with its custody guardian.

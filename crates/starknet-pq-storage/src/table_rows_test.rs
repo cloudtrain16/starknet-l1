@@ -4,7 +4,7 @@ use starknet_pq_p2p::units::Target;
 
 use super::*;
 use crate::generated_state_rows::{
-    account_definition, delayed_transfer, generated_account_definition, generated_delayed_action,
+    account_config, delayed_transfer, generated_account_config, generated_delayed_action,
     generated_slots, slots_of,
 };
 
@@ -138,7 +138,7 @@ fn sample_block_undo() -> BlockUndo {
             ),
             StateRow::Account(Address(Digest([3; 32])), AccountRecord::default()),
             StateRow::Account(Address(Digest([4; 32])), AccountRecord::default()),
-            StateRow::AccountConfig(Address(Digest([1; 32])), Some(account_definition(1))),
+            StateRow::AccountConfig(Address(Digest([1; 32])), Some(account_config(1))),
             StateRow::AccountConfig(Address(Digest([5; 32])), None),
             StateRow::DelayedAction(TxHash::from([1; 32]), Some(delayed_transfer(1))),
             StateRow::DelayedAction(TxHash::from([6; 32]), None),
@@ -460,7 +460,7 @@ fn generated_block_undo() -> impl proptest::strategy::Strategy<Value = BlockUndo
         ),
         proptest::collection::btree_map(
             any::<[u8; 32]>(),
-            proptest::option::of(generated_account_definition()),
+            proptest::option::of(generated_account_config()),
             0..4,
         ),
         proptest::collection::btree_map(
@@ -484,8 +484,8 @@ fn generated_block_undo() -> impl proptest::strategy::Strategy<Value = BlockUndo
                     .map(|(address, record)| {
                         StateRow::Account(Address(Digest(address)), record.unwrap_or_default())
                     })
-                    .chain(account_configs.into_iter().map(|(address, definition)| {
-                        StateRow::AccountConfig(Address(Digest(address)), definition)
+                    .chain(account_configs.into_iter().map(|(address, config)| {
+                        StateRow::AccountConfig(Address(Digest(address)), config)
                     }))
                     .chain(delayed_actions.into_iter().map(|(hash, delayed_action)| {
                         StateRow::DelayedAction(TxHash::from(hash), delayed_action)
@@ -564,18 +564,21 @@ fn a_block_undo_holds_rows_of_the_delayed_tables_under_their_own_tags() {
 
 #[test]
 fn a_block_undo_holds_rows_of_the_account_configs_table_under_its_own_tag() {
-    let definition = account_definition(1);
+    let config = account_config(1);
     let undo = BlockUndo {
         rows_before: vec![
-            StateRow::AccountConfig(Address(Digest([0xd1; 32])), Some(definition.clone())),
+            StateRow::AccountConfig(Address(Digest([0xd1; 32])), Some(config.clone())),
             StateRow::AccountConfig(Address(Digest([0xd2; 32])), None),
         ],
     };
-    // The row is the definition's own encoding: two key hashes, the threshold, the delay,
-    // one AI guardian and the custody guardian, 18 bytes and 32 for each hash or address.
-    assert_eq!(definition.encode().len(), 18 + 4 * 32);
+    // The row is the config row's own encoding. First the definition: two key hashes, the
+    // threshold, the delay, one AI guardian and the custody guardian, 18 bytes and 32 for each
+    // hash or address. Then the cancel count, and the pending change behind its byte: five
+    // presence bytes, the delay, the signer set and the time of the request.
+    assert_eq!(config.definition.encode().len(), 18 + 4 * 32);
+    assert_eq!(config.encode().len(), 18 + 4 * 32 + 8 + 1 + 5 + 8 + 1 + 8);
     let expected = block_undo_bytes(&[
-        present_entry_of(ACCOUNT_CONFIGS, 0xd1, &definition.encode()),
+        present_entry_of(ACCOUNT_CONFIGS, 0xd1, &config.encode()),
         absent_entry_of(ACCOUNT_CONFIGS, 0xd2),
     ]);
     assert_eq!(encode_block_undo(&undo), expected);
@@ -598,8 +601,9 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
             reason,
         }))
     };
-    let row = account_definition(1).encode();
-    // The count of key hashes, then the two hashes: the second set below the first.
+    let row = account_config(1).encode();
+    // The definition comes first. The count of key hashes, then the two hashes: the second set
+    // below the first.
     let mut hashes_out_of_order = row.clone();
     hashes_out_of_order[36..68].copy_from_slice(&[0; 32]);
     assert_eq!(
@@ -626,11 +630,33 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
             num_bytes: 1
         }))
     );
+    // The row ends with the time its pending change was requested.
     assert_eq!(
         entry_error(&row[..row.len() - 1]),
         Err(BlockUndoDecodeError::Encoding(DecodeError::UnexpectedEnd {
-            needed: 32,
-            remaining: 31
+            needed: 8,
+            remaining: 7
+        }))
+    );
+    // The byte of the pending change follows the definition and the cancel count: neither none
+    // nor some.
+    let pending_change_at = 18 + 4 * 32 + 8;
+    let mut unknown_pending_change = row.clone();
+    assert_eq!(unknown_pending_change[pending_change_at], 1);
+    unknown_pending_change[pending_change_at] = 2;
+    assert_eq!(
+        entry_error(&unknown_pending_change),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
+            type_name: "AccountConfig.pending_change",
+            tag: 2
+        }))
+    );
+    // A row that ends where the definition does has no cancel count.
+    assert_eq!(
+        entry_error(&row[..18 + 4 * 32]),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::UnexpectedEnd {
+            needed: 8,
+            remaining: 0
         }))
     );
 }

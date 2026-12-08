@@ -2,9 +2,9 @@ use std::num::NonZeroU64;
 
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{
-    Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization, BLOCK_GAS_LIMIT,
-    DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce, PublicKey, Signature,
-    SignatureScheme, TransactionBody, TransactionVersion,
+    AccountDefinition, Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization,
+    BLOCK_GAS_LIMIT, DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce, PublicKey,
+    Signature, SignatureScheme, TransactionBody, TransactionVersion,
 };
 use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
 use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
@@ -22,8 +22,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::generated_state_rows::{
-    account_definition, generated_account_definition, generated_delayed_action, generated_slots,
-    slots_of,
+    account_config, generated_account_config, generated_delayed_action, generated_slots, slots_of,
 };
 
 /// A payment of account `sender` at `nonce`. Storage writes a transaction and reads it back
@@ -133,14 +132,8 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutStateRow(StateRow::Account(address_a, account(1_000, 0))),
             WriteOp::PutStateRow(StateRow::Account(address_b, account(2_000, 0))),
             // Both accounts set a definition.
-            WriteOp::PutStateRow(StateRow::AccountConfig(
-                address_a,
-                Some(account_definition(1)),
-            )),
-            WriteOp::PutStateRow(StateRow::AccountConfig(
-                address_b,
-                Some(account_definition(5)),
-            )),
+            WriteOp::PutStateRow(StateRow::AccountConfig(address_a, Some(account_config(1)))),
+            WriteOp::PutStateRow(StateRow::AccountConfig(address_b, Some(account_config(5)))),
             // Two actions of the first account wait, and one of the second.
             WriteOp::PutStateRow(StateRow::DelayedAction(
                 request_hash(1),
@@ -205,10 +198,7 @@ fn writes() -> Vec<Vec<WriteOp>> {
             WriteOp::PutStateRow(StateRow::Account(address_b, AccountRecord::default())),
             // The first account's definition changed; the second's is gone, as when the
             // block that set it is undone.
-            WriteOp::PutStateRow(StateRow::AccountConfig(
-                address_a,
-                Some(account_definition(3)),
-            )),
+            WriteOp::PutStateRow(StateRow::AccountConfig(address_a, Some(account_config(3)))),
             WriteOp::PutStateRow(StateRow::AccountConfig(address_b, None)),
             // One action of the first account is gone and it has a slot fewer; the second
             // account's only action is gone, and with it its row of slots.
@@ -227,8 +217,8 @@ fn writes() -> Vec<Vec<WriteOp>> {
                         StateRow::Account(address_a, account(1_000, 0)),
                         StateRow::Account(address_b, account(2_000, 0)),
                         StateRow::Account(Address::from([0xcc; 32]), AccountRecord::default()),
-                        StateRow::AccountConfig(address_a, Some(account_definition(1))),
-                        StateRow::AccountConfig(address_b, Some(account_definition(5))),
+                        StateRow::AccountConfig(address_a, Some(account_config(1))),
+                        StateRow::AccountConfig(address_b, Some(account_config(5))),
                         StateRow::AccountConfig(Address::from([0xcc; 32]), None),
                         StateRow::DelayedAction(
                             request_hash(1),
@@ -334,8 +324,8 @@ struct Contents {
     main_chain: Vec<Option<BlockHash>>,
     tip: Option<ChainTip>,
     accounts: Vec<AccountRecord>,
-    /// The definition of each account the script uses, `None` for one that set none.
-    account_configs: Vec<Option<AccountDefinition>>,
+    /// The config row of each account the script uses, `None` for one that set no definition.
+    account_configs: Vec<Option<AccountConfig>>,
     /// The delayed action under each of the request hashes the script uses.
     delayed_actions: Vec<Option<DelayedAction>>,
     /// The slots of each account the script uses.
@@ -1037,14 +1027,11 @@ fn a_file_written_before_the_account_configs_table_opens_with_it_empty_and_its_s
     // The table it gained takes writes.
     reopened.write(vec![WriteOp::PutStateRow(StateRow::AccountConfig(
         address_a,
-        Some(account_definition(1)),
+        Some(account_config(1)),
     ))]);
     drop(reopened);
     let reopened = open(&directory);
-    assert_eq!(
-        reopened.account_config(address_a),
-        Some(account_definition(1))
-    );
+    assert_eq!(reopened.account_config(address_a), Some(account_config(1)));
     assert_eq!(reopened.account_config(address_b), None);
     assert_eq!(reopened.account(address_a), account(1_000, 3));
     assert_eq!(reopened.delayed_action(request_hash(1)), Some(lowering));
@@ -1091,12 +1078,9 @@ fn generated_state_row() -> impl proptest::strategy::Strategy<Value = StateRow> 
             .prop_map(|(index, record)| StateRow::Account(generated_address(index), record)),
         (
             0..NUM_GENERATED_ACCOUNTS,
-            proptest::option::weighted(0.75, generated_account_definition())
+            proptest::option::weighted(0.75, generated_account_config())
         )
-            .prop_map(|(index, definition)| StateRow::AccountConfig(
-                generated_address(index),
-                definition
-            )),
+            .prop_map(|(index, config)| StateRow::AccountConfig(generated_address(index), config)),
         (
             0..NUM_GENERATED_REQUESTS,
             proptest::option::weighted(0.75, generated_delayed_action())
@@ -1357,10 +1341,11 @@ proptest::proptest! {
             .filter(|(_, funded)| *funded)
             .flat_map(|(index, _)| {
                 let address = generated_address(index);
-                let definition = AccountDefinition::single_key(generated_key_hash(index));
+                let config =
+                    AccountConfig::new(AccountDefinition::single_key(generated_key_hash(index)));
                 [
                     StateRow::Account(address, account(1_000_000_000_000, u64::from(index) + 1)),
-                    StateRow::AccountConfig(address, Some(definition)),
+                    StateRow::AccountConfig(address, Some(config)),
                 ]
             })
             .map(WriteOp::PutStateRow)

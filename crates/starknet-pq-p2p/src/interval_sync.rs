@@ -35,7 +35,7 @@ use crate::proven_ranges_reply::{ProvenRangesReply, RangeListing};
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
 use crate::storage::{
-    AccountDefinition, AccountRecord, BlockStatus, ChainTip, DelayedAction, DelayedSlots, StateRow,
+    AccountConfig, AccountRecord, BlockStatus, ChainTip, DelayedAction, DelayedSlots, StateRow,
     StateRowKey, StateStorage, Storage, StoredHeader, WriteOp,
 };
 use crate::transaction::{Transaction, TxBody};
@@ -167,9 +167,9 @@ impl<S: StateStorage> StateStorage for IntervalState<'_, S> {
         }
     }
 
-    fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+    fn account_config(&self, address: Address) -> Option<AccountConfig> {
         match self.rows.get(&StateRowKey::AccountConfig(address)) {
-            Some(StateRow::AccountConfig(_, definition)) => definition.clone(),
+            Some(StateRow::AccountConfig(_, config)) => config.clone(),
             _ => self.base.account_config(address),
         }
     }

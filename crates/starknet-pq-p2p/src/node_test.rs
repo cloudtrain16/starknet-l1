@@ -13,7 +13,7 @@ use crate::proven_range::ProvenRange;
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
 use crate::storage::{
-    AccountDefinition, BlockUndo, DelayedAction, DelayedSlots, MemoryStorage, StateStorage,
+    AccountConfig, BlockUndo, DelayedAction, DelayedSlots, MemoryStorage, StateStorage,
 };
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
@@ -1932,7 +1932,7 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn account(&self, address: Address) -> AccountRecord {
             self.0.account(address)
         }
-        fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+        fn account_config(&self, address: Address) -> Option<AccountConfig> {
             self.0.account_config(address)
         }
         fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
@@ -2051,7 +2051,7 @@ impl StateStorage for CountingStorage {
         self.num_account_reads.set(self.num_account_reads.get() + 1);
         self.inner.account(address)
     }
-    fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+    fn account_config(&self, address: Address) -> Option<AccountConfig> {
         self.inner.account_config(address)
     }
     fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
@@ -4700,7 +4700,7 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         fn account(&self, address: Address) -> AccountRecord {
             self.inner.account(address)
         }
-        fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+        fn account_config(&self, address: Address) -> Option<AccountConfig> {
             self.inner.account_config(address)
         }
         fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {

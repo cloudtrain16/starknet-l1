@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use crate::executor::Executor;
 use crate::hash::{Address, TxHash};
 use crate::storage::{
-    AccountDefinition, AccountRecord, DelayedAction, DelayedSlots, StateRow, StateStorage,
+    AccountConfig, AccountDefinition, AccountRecord, DelayedAction, DelayedSlots, StateRow,
+    StateStorage,
 };
 
 /// One state table as a block sees it while it executes: the tip's rows, with the rows the
@@ -92,7 +93,7 @@ pub(crate) struct BlockState<'a, S> {
     executor: &'a Executor,
     storage: &'a S,
     accounts: TableInBlock<Address, AccountRecord>,
-    account_configs: TableInBlock<Address, Option<AccountDefinition>>,
+    account_configs: TableInBlock<Address, Option<AccountConfig>>,
     delayed_actions: TableInBlock<TxHash, Option<DelayedAction>>,
     delayed_by_account: TableInBlock<Address, DelayedSlots>,
 }
@@ -130,23 +131,42 @@ impl<'a, S: StateStorage> BlockState<'a, S> {
         self.account(address) != AccountRecord::default()
     }
 
-    /// The definition the account at `address` set, as the block sees it now; `None` for an
-    /// account that set none.
-    pub(crate) fn account_config(&mut self, address: Address) -> Option<AccountDefinition> {
+    /// The config row of the account at `address`, as the block sees it now; `None` for an
+    /// account that set no definition.
+    pub(crate) fn account_config(&mut self, address: Address) -> Option<AccountConfig> {
         let storage = self.storage;
         self.account_configs
             .read(address, || storage.account_config(address))
     }
 
-    /// Writes the definition of the account at `address`; `None` deletes it.
-    pub(crate) fn set_account_config(
-        &mut self,
-        address: Address,
-        definition: Option<AccountDefinition>,
-    ) {
+    /// Writes the config row of the account at `address`; `None` deletes it.
+    pub(crate) fn set_account_config(&mut self, address: Address, config: Option<AccountConfig>) {
         let storage = self.storage;
         self.account_configs
-            .write(address, definition, || storage.account_config(address));
+            .write(address, config, || storage.account_config(address));
+    }
+
+    /// The definition the account at `address` set, as its config row holds it now; `None`
+    /// for an account that set none.
+    pub(crate) fn account_definition(&mut self, address: Address) -> Option<AccountDefinition> {
+        self.account_config(address).map(|config| config.definition)
+    }
+
+    /// Writes `definition` into the config row of the account at `address`: the row's other
+    /// fields stay, and an account with no row gets a new one.
+    pub(crate) fn set_account_definition(
+        &mut self,
+        address: Address,
+        definition: AccountDefinition,
+    ) {
+        let config = match self.account_config(address) {
+            Some(config) => AccountConfig {
+                definition,
+                ..config
+            },
+            None => AccountConfig::new(definition),
+        };
+        self.set_account_config(address, Some(config));
     }
 
     /// The action that waits under `request_hash`, as the block sees it now; `None` when none
@@ -218,10 +238,10 @@ impl<'a, S: StateStorage> BlockState<'a, S> {
         let account_configs =
             self.account_configs
                 .into_written()
-                .map(|(address, definition, definition_at_tip)| {
+                .map(|(address, config, config_at_tip)| {
                     (
-                        StateRow::AccountConfig(address, definition),
-                        StateRow::AccountConfig(address, definition_at_tip),
+                        StateRow::AccountConfig(address, config),
+                        StateRow::AccountConfig(address, config_at_tip),
                     )
                 });
         let delayed_actions =

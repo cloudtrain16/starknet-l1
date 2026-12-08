@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use std::num::NonZeroU64;
 
-use ledger_core::{Action, DelayedSlot, Digest, KeyHash};
+use ledger_core::{
+    Action, DefinitionChange, DelayedSlot, Digest, KeyHash, PendingChange, SignerSet,
+};
 
 use super::*;
 use crate::block::test_support::{header, seal};
@@ -390,23 +392,28 @@ fn account_configs_are_rows_of_their_own_table() {
         alert_level: AlertLevel::None,
     };
 
-    let (first_definition, second_definition) =
-        (account_definition(7, 0), account_definition(8, 3_600));
+    // A row as an account's declaration writes it, and one with a count and a pending change.
+    let (first_config, second_config) = (
+        AccountConfig::new(account_definition(7, 0)),
+        AccountConfig {
+            definition: account_definition(8, 3_600),
+            cancel_count: 2,
+            pending_change: Some(PendingChange {
+                change: DefinitionChange::default(),
+                signer_set: SignerSet::Both,
+                requested_at: 1_000,
+            }),
+        },
+    );
     let rows = [
-        StateRow::AccountConfig(second, Some(second_definition.clone())),
-        StateRow::AccountConfig(first, Some(first_definition.clone())),
+        StateRow::AccountConfig(second, Some(second_config.clone())),
+        StateRow::AccountConfig(first, Some(first_config.clone())),
         StateRow::Account(first, record(500, 1)),
     ];
     assert!(rows.iter().all(|row| !row.is_absent()));
     storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
-    assert_eq!(
-        storage.account_config(first),
-        Some(first_definition.clone())
-    );
-    assert_eq!(
-        storage.account_config(second),
-        Some(second_definition.clone())
-    );
+    assert_eq!(storage.account_config(first), Some(first_config.clone()));
+    assert_eq!(storage.account_config(second), Some(second_config.clone()));
     // The tables are apart: a definition is no account record, and the account's record does
     // not stand in for a definition it never set.
     assert_eq!(storage.account(first), record(500, 1));
@@ -418,13 +425,13 @@ fn account_configs_are_rows_of_their_own_table() {
         storage.state_rows(),
         vec![
             StateRow::Account(first, record(500, 1)),
-            StateRow::AccountConfig(first, Some(first_definition)),
-            StateRow::AccountConfig(second, Some(second_definition.clone())),
+            StateRow::AccountConfig(first, Some(first_config)),
+            StateRow::AccountConfig(second, Some(second_config.clone())),
         ]
     );
 
     // A write replaces a row, and the absent value deletes it and nothing else.
-    let replaced = account_definition(9, 60);
+    let replaced = AccountConfig::new(account_definition(9, 60));
     let absent = StateRow::AccountConfig(second, None);
     assert!(absent.is_absent());
     storage.write(vec![WriteOp::PutStateRow(StateRow::AccountConfig(
@@ -432,7 +439,7 @@ fn account_configs_are_rows_of_their_own_table() {
         Some(replaced.clone()),
     ))]);
     assert_eq!(storage.account_config(first), Some(replaced.clone()));
-    assert_eq!(storage.account_config(second), Some(second_definition));
+    assert_eq!(storage.account_config(second), Some(second_config));
     for _ in 0..2 {
         storage.write(vec![WriteOp::PutStateRow(absent.clone())]);
         assert_eq!(storage.account_config(second), None);

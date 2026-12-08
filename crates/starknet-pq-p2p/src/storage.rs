@@ -19,7 +19,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
-pub use ledger_core::{AccountDefinition, AccountRecord, AlertLevel, DelayedAction, DelayedSlots};
+pub use ledger_core::{
+    AccountConfig, AccountDefinition, AccountRecord, AlertLevel, DelayedAction, DelayedSlots,
+};
 
 use crate::authorization_record::AuthorizationRecord;
 use crate::block::BlockHeader;
@@ -64,10 +66,11 @@ pub enum StateRow {
     /// `accounts[address] = record`. The empty record (no balance, nonce zero, no alert) is
     /// the absent row.
     Account(Address, AccountRecord),
-    /// `account_configs[address] = definition`: the definition of an account that set one, with
-    /// each of its keys as the hash of the key. `None` is the absent row: an account that set
-    /// no definition.
-    AccountConfig(Address, Option<AccountDefinition>),
+    /// `account_configs[address] = config`: the config row of an account that set a definition,
+    /// which holds the definition, with each of its keys as the hash of the key, the account's
+    /// cancel count and its pending config change. `None` is the absent row: an account that
+    /// set no definition.
+    AccountConfig(Address, Option<AccountConfig>),
     /// `delayed_actions[request_hash] = delayed_action`: an action that waits out a delay,
     /// under the hash of the request that asked for it. `None` is the absent row.
     DelayedAction(TxHash, Option<DelayedAction>),
@@ -93,7 +96,7 @@ impl StateRow {
     pub fn is_absent(&self) -> bool {
         match self {
             Self::Account(_, record) => *record == AccountRecord::default(),
-            Self::AccountConfig(_, definition) => definition.is_none(),
+            Self::AccountConfig(_, config) => config.is_none(),
             Self::DelayedAction(_, delayed_action) => delayed_action.is_none(),
             Self::DelayedByAccount(_, slots) => slots.is_empty(),
         }
@@ -237,9 +240,10 @@ pub trait StateStorage {
     /// The account's record after the tip; the empty record for an address with no row.
     fn account(&self, address: Address) -> AccountRecord;
 
-    /// The definition the account at `address` set, with each of its keys as the hash of the
-    /// key; `None` for an account with no row, which set none.
-    fn account_config(&self, address: Address) -> Option<AccountDefinition>;
+    /// The config row of the account at `address`: the definition it set, with each of its keys
+    /// as the hash of the key, its cancel count and its pending config change; `None` for an
+    /// account with no row, which set no definition.
+    fn account_config(&self, address: Address) -> Option<AccountConfig>;
 
     /// The action that waits under `request_hash`, the hash of the request that asked for it;
     /// `None` when no action waits there.
@@ -358,7 +362,7 @@ pub struct MemoryStorage {
     main_chain: BTreeMap<Height, BlockHash>,
     tip: Option<ChainTip>,
     accounts: HashMap<Address, AccountRecord>,
-    account_configs: HashMap<Address, AccountDefinition>,
+    account_configs: HashMap<Address, AccountConfig>,
     delayed_actions: HashMap<TxHash, DelayedAction>,
     delayed_by_account: HashMap<Address, DelayedSlots>,
     block_undo: HashMap<BlockHash, BlockUndo>,
@@ -382,26 +386,26 @@ impl MemoryStorage {
 
     /// Every row of the execution state, in key order.
     pub fn state_rows(&self) -> Vec<StateRow> {
-        let mut rows: Vec<StateRow> = self
-            .accounts
-            .iter()
-            .map(|(address, record)| StateRow::Account(*address, record.clone()))
-            .chain(self.account_configs.iter().map(|(address, definition)| {
-                StateRow::AccountConfig(*address, Some(definition.clone()))
-            }))
-            .chain(
-                self.delayed_actions
-                    .iter()
-                    .map(|(request_hash, delayed_action)| {
-                        StateRow::DelayedAction(*request_hash, Some(delayed_action.clone()))
+        let mut rows: Vec<StateRow> =
+            self.accounts
+                .iter()
+                .map(|(address, record)| StateRow::Account(*address, record.clone()))
+                .chain(self.account_configs.iter().map(|(address, config)| {
+                    StateRow::AccountConfig(*address, Some(config.clone()))
+                }))
+                .chain(
+                    self.delayed_actions
+                        .iter()
+                        .map(|(request_hash, delayed_action)| {
+                            StateRow::DelayedAction(*request_hash, Some(delayed_action.clone()))
+                        }),
+                )
+                .chain(
+                    self.delayed_by_account.iter().map(|(address, slots)| {
+                        StateRow::DelayedByAccount(*address, slots.clone())
                     }),
-            )
-            .chain(
-                self.delayed_by_account
-                    .iter()
-                    .map(|(address, slots)| StateRow::DelayedByAccount(*address, slots.clone())),
-            )
-            .collect();
+                )
+                .collect();
         rows.sort_by_key(StateRow::key);
         rows
     }
@@ -417,7 +421,7 @@ impl StateStorage for MemoryStorage {
         self.accounts.get(&address).cloned().unwrap_or_default()
     }
 
-    fn account_config(&self, address: Address) -> Option<AccountDefinition> {
+    fn account_config(&self, address: Address) -> Option<AccountConfig> {
         self.account_configs.get(&address).cloned()
     }
 
@@ -500,8 +504,8 @@ impl Storage for MemoryStorage {
                         StateRow::AccountConfig(address, None) => {
                             self.account_configs.remove(&address);
                         }
-                        StateRow::AccountConfig(address, Some(definition)) => {
-                            self.account_configs.insert(address, definition);
+                        StateRow::AccountConfig(address, Some(config)) => {
+                            self.account_configs.insert(address, config);
                         }
                         StateRow::DelayedAction(request_hash, None) => {
                             self.delayed_actions.remove(&request_hash);

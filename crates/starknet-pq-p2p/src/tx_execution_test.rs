@@ -9,7 +9,9 @@ use crate::block::test_support::header;
 use crate::executor::{Executor, SignedBody, StateFailure};
 use crate::hash::{Address, BlockHash, TxHash};
 use crate::rules::test_support::rules;
-use crate::storage::{AccountRecord, AlertLevel, MemoryStorage, StateRow, Storage, WriteOp};
+use crate::storage::{
+    AccountConfig, AccountRecord, AlertLevel, MemoryStorage, StateRow, Storage, WriteOp,
+};
 use crate::transaction::Transfer;
 
 const NETWORK: NetworkId = NetworkId(9);
@@ -286,7 +288,10 @@ impl World {
     fn declare(&mut self, account: &TestAccount) {
         self.seed(vec![
             StateRow::Account(account.address, record(FUNDS, 1)),
-            StateRow::AccountConfig(account.address, Some(account.definition().clone())),
+            StateRow::AccountConfig(
+                account.address,
+                Some(AccountConfig::new(account.definition().clone())),
+            ),
         ]);
     }
 
@@ -312,7 +317,9 @@ impl World {
     }
 
     fn definition(&self, address: Address) -> Option<AccountDefinition> {
-        self.storage.account_config(address)
+        self.storage
+            .account_config(address)
+            .map(|config| config.definition)
     }
 
     fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
@@ -2147,7 +2154,7 @@ fn a_delayed_change_that_no_longer_applies_is_a_broken_state() {
         .expect("two sorted keys");
     world.seed(vec![StateRow::AccountConfig(
         delayed.address,
-        Some(two_of_two),
+        Some(AccountConfig::new(two_of_two)),
     )]);
     assert_eq!(
         world.failure(START + 100, &release(rotation.tx_hash())),
@@ -4505,7 +4512,10 @@ mod generated {
             ));
         }
         for (address, definition) in &model.definitions {
-            rows.push(StateRow::AccountConfig(*address, Some(definition.clone())));
+            rows.push(StateRow::AccountConfig(
+                *address,
+                Some(AccountConfig::new(definition.clone())),
+            ));
         }
         for (address, lists) in &model.slots {
             rows.push(StateRow::DelayedByAccount(
@@ -4693,7 +4703,7 @@ mod generated {
             if *is_declared {
                 world.seed(vec![StateRow::AccountConfig(
                     account.address,
-                    Some(account.definition().clone()),
+                    Some(AccountConfig::new(account.definition().clone())),
                 )]);
                 model
                     .definitions
