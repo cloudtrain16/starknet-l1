@@ -1,6 +1,7 @@
 //! Fast sync (design §8): what a node serves of its proven chain, and how that chain grows over
-//! blocks the node already holds on its current chain. Part of [`Node`]. Asking a peer for
-//! ranges and executing an interval the node does not hold yet are not built.
+//! blocks the node already holds on its current chain, from a prover's listings or from those
+//! it asks its peers for. Part of [`Node`]. Executing an interval of blocks the node does not
+//! hold yet is not built.
 
 use core::fmt;
 
@@ -13,7 +14,7 @@ use crate::chain_proof::ChainProof;
 use crate::hash::{BlockHash, TxHash};
 use crate::interval_size::IntervalSize;
 use crate::message::Message;
-use crate::node::Node;
+use crate::node::{DisconnectReason, Node};
 use crate::proof_verifier::ProofVerifier;
 use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{
@@ -23,6 +24,32 @@ use crate::proven_ranges_reply::{
 use crate::rules::ConsensusRules;
 use crate::storage::{Storage, WriteOp};
 use crate::units::{Height, PeerId};
+
+/// `PROOF_REQUEST_TIMEOUT` of design §8.10: how long a peer has to answer a request for proven
+/// ranges before the node asks another.
+pub const PROOF_REQUEST_TIMEOUT_SECS: u64 = 5;
+
+/// `PROVEN_RANGES_ASK_INTERVAL` of design §8.10: how long a node waits before it asks a peer,
+/// or another peer at its address, for proven ranges again, after a reply that
+/// did not extend its proven chain or none at all. A prover proves a range in seconds to
+/// minutes, so a node that asks this often is at most this far behind what its peers list.
+pub const PROVEN_RANGES_ASK_INTERVAL_SECS: u64 = 10;
+
+/// Whether [`PROVEN_RANGES_ASK_INTERVAL_SECS`] have passed at `now` since `asked_at`, both in
+/// seconds since the Unix epoch.
+const fn ask_interval_passed(asked_at: u64, now: u64) -> bool {
+    now >= asked_at.saturating_add(PROVEN_RANGES_ASK_INTERVAL_SECS)
+}
+
+/// A request for proven ranges that waits for its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProvenRangesRequest {
+    peer: PeerId,
+    /// The block the request named: where the node's proven chain ended then.
+    after: BlockHash,
+    /// When the node stops waiting, in seconds since the Unix epoch.
+    deadline: u64,
+}
 
 /// Where a node's proven chain ends, and how much of it lies past its last checkpoint. Kept in
 /// memory and rebuilt from the storage at a start.
@@ -162,6 +189,32 @@ impl fmt::Display for ExtendProvenChainError {
 
 impl std::error::Error for ExtendProvenChainError {}
 
+impl ExtendProvenChainError {
+    /// Whether a listing refused with this error is wrong whoever is given it: its sender's
+    /// fault. The node asked from the end of its own proven chain, and the listing's ranges
+    /// end at blocks of its current chain, so a wrong format, a wrong number of records, a
+    /// record the account cannot have, a range with no entry, too many entries and a proof
+    /// that does not verify are all the sender's. The others are the node's own state: it has
+    /// no verifier, its proven chain moved since it asked, it does not hold the listed blocks
+    /// on its chain (yet), or it lacks a signature or a digest.
+    pub const fn is_the_listing_s_fault(&self) -> bool {
+        match self {
+            Self::WrongFormat { .. }
+            | Self::RecordCount { .. }
+            | Self::Record { .. }
+            | Self::EmptyRange { .. }
+            | Self::TooManyEntries { .. }
+            | Self::ProofRejected => true,
+            Self::NoVerifier
+            | Self::NotAtProvenEnd { .. }
+            | Self::ProvenEndNotOnChain { .. }
+            | Self::RangeNotOnChain { .. }
+            | Self::NotCoveredWithoutSignature { .. }
+            | Self::NoOutputToFoldOnto => false,
+        }
+    }
+}
+
 /// The size of a listing of size `listed` with one more range of size `range`.
 ///
 /// # Errors
@@ -220,6 +273,130 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// Where the node's proven chain ends, and how much of it lies past its last checkpoint.
     pub const fn proven_tip(&self) -> ProvenTip {
         self.proven_tip
+    }
+
+    /// Asking for proven ranges (design §8.5), on a tick: gives up a request past its
+    /// deadline, with no penalty, and asks if it is time to.
+    pub(crate) fn proven_ranges_tick(&mut self, now: u64) {
+        if let Some(request) = self
+            .proven_ranges_request
+            .filter(|request| request.deadline <= now)
+        {
+            // The peer is not asked again until its answer comes: see
+            // `proven_ranges_unanswered`.
+            self.proven_ranges_request = None;
+            self.proven_ranges_unanswered.insert(request.peer);
+        }
+        self.proven_ranges_asked_at_ip
+            .retain(|_, asked_at| !ask_interval_passed(*asked_at, now));
+        self.ask_for_proven_ranges(now);
+    }
+
+    /// Whether the node has ranges to ask for and may ask now: it has a verifier, is synced,
+    /// holds blocks past its proven chain's end, and waits for no such reply.
+    ///
+    /// The node extends its proven chain over blocks it holds only
+    /// ([`Self::extend_proven_chain`]): one that is behind syncs the blocks first, by their
+    /// signatures, and asks once it is synced.
+    fn may_ask_for_proven_ranges(&self) -> bool {
+        self.proof_verifier.is_some()
+            && self.proven_ranges_request.is_none()
+            && self.is_synced()
+            && self.chain.tip().height > self.proven_tip.end_height
+    }
+
+    /// Asks one peer for the ranges after the node's proven chain, if the node may ask
+    /// ([`Self::may_ask_for_proven_ranges`]). The peer is the one asked longest ago, the
+    /// lowest ID among equals, of those that owe no answer to an earlier request and whose
+    /// address was not asked within [`PROVEN_RANGES_ASK_INTERVAL_SECS`], which covers the
+    /// peer itself. The address is counted so that a peer that reconnects, which is a new
+    /// peer to the node, waits like one that stayed.
+    fn ask_for_proven_ranges(&mut self, now: u64) {
+        if !self.may_ask_for_proven_ranges() {
+            return;
+        }
+        let asked_at = |peer: &PeerId| self.proven_ranges_asked_at.get(peer).copied();
+        let Some(peer) = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                state.is_handshaken()
+                    && !self.proven_ranges_unanswered.contains(peer)
+                    && self
+                        .proven_ranges_asked_at_ip
+                        .get(&state.ip)
+                        .is_none_or(|asked_at| ask_interval_passed(*asked_at, now))
+            })
+            .map(|(peer, _)| *peer)
+            .min_by_key(|peer| (asked_at(peer), *peer))
+        else {
+            return;
+        };
+        self.send_proven_ranges_request(peer, now);
+    }
+
+    /// Sends `peer` the request for the ranges after the node's proven chain.
+    fn send_proven_ranges_request(&mut self, peer: PeerId, now: u64) {
+        let after = self.proven_tip.end;
+        self.proven_ranges_asked_at.insert(peer, now);
+        let ip = self
+            .peers
+            .get(&peer)
+            .expect("a request goes to a connected peer: one chosen among them, or one whose reply is being handled")
+            .ip;
+        self.proven_ranges_asked_at_ip.insert(ip, now);
+        self.proven_ranges_request = Some(ProvenRangesRequest {
+            peer,
+            after,
+            deadline: now.saturating_add(PROOF_REQUEST_TIMEOUT_SECS),
+        });
+        self.send(peer, Message::GetProvenRanges(after));
+    }
+
+    /// Design §8.5, a `ProvenRanges` reply. One the node does not wait for from this peer is
+    /// ignored: one it never asked for, or the late answer to a request it gave up, after
+    /// which the peer can be asked again. A listing extends the proven chain if it holds
+    /// ([`Self::extend_proven_chain`]), and that peer is then asked again at once, before
+    /// any other: a reply is one interval, and more may follow. A listing that is wrong whoever reads it
+    /// disconnects the peer that sent it: the peer that sent the records sent the proof. One
+    /// the node cannot take for a reason of its own (the listed blocks are not on its chain
+    /// yet, its proven chain moved since it asked) costs nothing, and neither does a reply
+    /// that lists nothing.
+    pub(crate) fn on_proven_ranges(&mut self, peer: PeerId, reply: ProvenRangesReply, now: u64) {
+        let Some(request) = self
+            .proven_ranges_request
+            .filter(|request| request.peer == peer)
+        else {
+            self.proven_ranges_unanswered.remove(&peer);
+            return;
+        };
+        self.proven_ranges_request = None;
+        let ProvenRangesReply::Ranges(listing) = reply else {
+            return;
+        };
+        match self.extend_proven_chain(request.after, &listing) {
+            Ok(()) => {
+                if self.may_ask_for_proven_ranges() {
+                    self.send_proven_ranges_request(peer, now);
+                }
+            }
+            Err(error) if error.is_the_listing_s_fault() => {
+                self.disconnect(peer, DisconnectReason::InvalidProvenRanges(error), now);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Forgets what the node keeps of a peer that is gone for asking it for proven ranges.
+    pub(crate) fn forget_proven_ranges_peer(&mut self, peer: PeerId) {
+        self.proven_ranges_asked_at.remove(&peer);
+        self.proven_ranges_unanswered.remove(&peer);
+        if self
+            .proven_ranges_request
+            .is_some_and(|request| request.peer == peer)
+        {
+            self.proven_ranges_request = None;
+        }
     }
 
     /// Extends the node's proven chain by `listing`, whose first range starts after the block

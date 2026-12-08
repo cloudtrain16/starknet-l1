@@ -30,7 +30,7 @@ use starknet_pq_net::service::NodeHandle;
 use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
 use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::units::{Height, NetworkId};
-use starknet_pq_proof_verifier::{AuthorizationVerifier, FormatVerifier, ProofFormat};
+use starknet_pq_proof_verifier::{AuthorizationVerifier, ProofFormat};
 
 /// Expected hashes per block: the miner is unoptimized in tests, so a block every few hundred
 /// milliseconds.
@@ -76,6 +76,7 @@ fn config(
         api_listen: None,
         wallet_accounts: None,
         verbose: false,
+        proof_format: None,
     }
 }
 
@@ -166,14 +167,13 @@ async fn a_prover_resumes_from_the_chain_proof_it_kept_at_the_range_end_before_a
     let a_addr = on_a.handle().local_addr().unwrap();
     let on_b = producer(3, vec![first_addr]).await;
     let b_addr = on_b.handle().local_addr().unwrap();
-    let node = launch(&config(vec![first_addr, a_addr], None, None))
-        .await
-        .unwrap();
+    let node = launch(&DevnetConfig {
+        proof_format: Some(FORMAT),
+        ..config(vec![first_addr, a_addr], None, None)
+    })
+    .await
+    .unwrap();
     let handle = node.handle().clone();
-    handle
-        .set_proof_verifier(Box::new(FormatVerifier::new(FORMAT)))
-        .await
-        .unwrap();
 
     let pool = WorkerPool::listen(SocketAddr::from(([127, 0, 0, 1], 0)), FORMAT.tag())
         .await

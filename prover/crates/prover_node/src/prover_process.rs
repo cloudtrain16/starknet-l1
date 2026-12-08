@@ -10,11 +10,9 @@ use starknet_pq_devnet::devnet_producer::{
 };
 use starknet_pq_devnet::metrics_endpoint::Role;
 use starknet_pq_producer::runner::RunError;
-use starknet_pq_proof_verifier::{FormatVerifier, ProofFormat};
+use starknet_pq_proof_verifier::ProofFormat;
 
-use crate::chain_prover::{
-    ChainProver, DEFAULT_FAILURE_BACKOFF, DEFAULT_POLL_INTERVAL, ProverStopped,
-};
+use crate::chain_prover::{ChainProver, DEFAULT_FAILURE_BACKOFF, DEFAULT_POLL_INTERVAL};
 use crate::range_policy::RangePolicy;
 use crate::worker_pool::WorkerPool;
 
@@ -31,7 +29,8 @@ pub struct ProveConfig {
     /// end (and the last one at or before them), of the proof it last read from its node and
     /// those it made since.
     pub reorg_depth: u64,
-    /// The prover's node.
+    /// The prover's node. Its `proof_format` must be `format`: the node verifies the
+    /// prover's listings.
     pub devnet: DevnetConfig,
 }
 
@@ -58,7 +57,7 @@ impl fmt::Display for ProverError {
 impl std::error::Error for ProverError {}
 
 /// Runs the prover `config` describes until `config.devnet.run_for` ends, or Ctrl-C or
-/// SIGTERM: its node, which is given the verifier of `config.format`, and the loop that
+/// SIGTERM: its node, which has the verifier of its `proof_format`, and the loop that
 /// proves the node's chain on the workers that connect to `config.workers_listen`. Without a
 /// worker nothing is proven.
 ///
@@ -83,14 +82,6 @@ pub async fn run(
         extra_metrics: None,
         on_launch: Some(Box::new(move |handle| {
             tokio::spawn(async move {
-                // Before the first listing: the node verifies what its prover gives it.
-                if handle
-                    .set_proof_verifier(Box::new(FormatVerifier::new(format)))
-                    .await
-                    .is_err()
-                {
-                    return TaskStopped::from(ProverStopped::ServiceStopped);
-                }
                 let prover = ChainProver {
                     handle,
                     pool,

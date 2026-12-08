@@ -1,5 +1,6 @@
-//! Serving `GetProvenRanges` (design §8.5), and extending the proven chain from a listing
-//! (design §8.4).
+//! Serving `GetProvenRanges` (design §8.5), extending the proven chain from a listing (design
+//! §8.4), dropping what a reorg reverts of it (design §8.6), and asking peers for proven
+//! ranges (design §8.5).
 //!
 //! The serving tests write the rows of the proven chain straight into the node's storage. Their
 //! blocks hold no transactions; the handler serves the records as they are stored and reads no
@@ -21,10 +22,13 @@ use crate::interval_size::IntervalSize;
 use crate::message::Message;
 use crate::node::fast_sync::listed_with_range;
 use crate::node::tests::{
-    FUNDS, NOW, TestNode, announce, block_on, deliver, disconnects, funded, messages_to, node_with,
-    pool_peer,
+    FUNDS, NOW, TestNode, announce, block_on, connect_with_work, deliver, disconnects, funded,
+    messages_to, node_with, pool_peer,
 };
-use crate::node::{ExtendProvenChainError, Node, ProvenTip};
+use crate::node::{
+    DisconnectReason, ExtendProvenChainError, Node, PROOF_REQUEST_TIMEOUT_SECS,
+    PROVEN_RANGES_ASK_INTERVAL_SECS, ProvenTip,
+};
 use crate::proof_verifier::ProofVerifier;
 use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{
@@ -34,7 +38,7 @@ use crate::rules::test_support::rules;
 use crate::storage::{Storage, WriteOp};
 use crate::transaction::Transaction;
 use crate::transaction::test_support::transaction;
-use crate::units::{Height, PeerId};
+use crate::units::{Height, PeerId, Work};
 
 const FORMAT: u8 = 255;
 
@@ -1324,4 +1328,370 @@ fn a_node_takes_its_proven_chain_back_to_its_last_checkpoint_when_told() {
     // And it goes on from the checkpoint.
     extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
     assert_eq!(node.proven_tip().end, hashes[3]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asking for proven ranges
+// ---------------------------------------------------------------------------------------------
+
+/// The requests for proven ranges among `actions`, each with the peer it goes to, in the
+/// order they were sent.
+fn proven_ranges_requests(actions: &[crate::node::Action]) -> Vec<(PeerId, BlockHash)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            crate::node::Action::Send {
+                peer,
+                message: Message::GetProvenRanges(after),
+            } => Some((*peer, *after)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the node asks for proven ranges on a tick at `now`, and of whom.
+fn asked_on_tick(node: &mut TestNode, now: u64) -> Vec<(PeerId, BlockHash)> {
+    node.tick(now);
+    proven_ranges_requests(&node.drain_actions())
+}
+
+/// The node's actions on a `ProvenRanges` reply from `peer`.
+fn replied(
+    node: &mut TestNode,
+    peer: PeerId,
+    reply: ProvenRangesReply,
+) -> Vec<crate::node::Action> {
+    node.handle_message(peer, Message::ProvenRanges(reply), NOW);
+    node.drain_actions()
+}
+
+/// The peer [`node_on_blocks_with_transactions`] connects.
+const FIRST_PEER: PeerId = PeerId(1);
+
+#[test]
+fn a_synced_node_with_a_verifier_asks_a_peer_and_extends_its_proven_chain_by_the_reply() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_3 = fold(digests[0], digests[1]);
+    let at_6 = fold(fold(at_3, digests[2]), digests[3]);
+    // From where its proven chain ends: genesis.
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    // One request at a time.
+    assert_eq!(asked_on_tick(&mut node, NOW + 1), vec![]);
+
+    // The reply is one interval of the peer's; the node asks for the next at once.
+    let first = listing(&hashes, &[(1, &[SIGNED]), (3, &[SIGNED; 2])], at_3);
+    let actions = replied(&mut node, FIRST_PEER, ProvenRangesReply::Ranges(first));
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(node.proven_tip().end, hashes[3]);
+    assert_eq!(
+        proven_ranges_requests(&actions),
+        vec![(FIRST_PEER, hashes[3])]
+    );
+    let second = listing(&hashes, &[(4, &[SIGNED]), (6, &[SIGNED])], at_6);
+    let actions = replied(&mut node, FIRST_PEER, ProvenRangesReply::Ranges(second));
+    assert_eq!(node.proven_tip().end, hashes[6]);
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.output),
+        Some(at_6)
+    );
+    // Its proven chain ends at its tip: nothing to ask for, now or later.
+    assert_eq!(proven_ranges_requests(&actions), vec![]);
+    assert_eq!(asked_on_tick(&mut node, NOW + 1_000), vec![]);
+}
+
+#[test]
+fn a_reply_that_extends_nothing_is_asked_for_again_only_after_the_interval() {
+    let (mut node, hashes, _) = node_on_blocks_with_transactions();
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    let actions = replied(&mut node, FIRST_PEER, ProvenRangesReply::Nothing);
+    assert_eq!(actions, vec![]);
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    let before_the_interval = NOW + PROVEN_RANGES_ASK_INTERVAL_SECS - 1;
+    assert_eq!(asked_on_tick(&mut node, before_the_interval), vec![]);
+    assert_eq!(
+        asked_on_tick(&mut node, before_the_interval + 1),
+        vec![(FIRST_PEER, hashes[0])]
+    );
+}
+
+#[test]
+fn a_node_asks_nobody_without_a_verifier() {
+    let (mut node, _, _) = node_on_blocks_with_transactions();
+    node.proof_verifier = None;
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![]);
+    assert_eq!(asked_on_tick(&mut node, NOW + 1_000), vec![]);
+}
+
+#[test]
+fn a_peer_that_does_not_answer_holds_the_node_back_for_the_timeout_and_another_is_asked() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let second_peer = pool_peer(&mut node, 2);
+    // The lowest ID first among peers never asked.
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    let before_the_deadline = NOW + PROOF_REQUEST_TIMEOUT_SECS - 1;
+    assert_eq!(asked_on_tick(&mut node, before_the_deadline), vec![]);
+    // At the deadline the request is given up, with no penalty, and the other peer is asked.
+    node.tick(before_the_deadline + 1);
+    let actions = node.drain_actions();
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(
+        proven_ranges_requests(&actions),
+        vec![(second_peer, hashes[0])]
+    );
+    // The first peer's answer comes too late: the node no longer waits for it.
+    let late = listing(&hashes, &[(1, &[SIGNED])], digest(&[&txs[0]]));
+    let actions = replied(
+        &mut node,
+        FIRST_PEER,
+        ProvenRangesReply::Ranges(late.clone()),
+    );
+    assert_eq!(actions, vec![]);
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    // The second peer's is the one asked for.
+    replied(&mut node, second_peer, ProvenRangesReply::Ranges(late));
+    assert_eq!(node.proven_tip().end, hashes[1]);
+}
+
+#[test]
+fn a_request_to_a_peer_that_left_is_forgotten() {
+    let (mut node, hashes, _) = node_on_blocks_with_transactions();
+    let second_peer = pool_peer(&mut node, 2);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    node.peer_disconnected(FIRST_PEER, NOW);
+    node.drain_actions();
+    // No deadline to wait for: the next tick asks the peer that is left.
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 1),
+        vec![(second_peer, hashes[0])]
+    );
+}
+
+#[test]
+fn a_listing_that_is_wrong_for_anyone_disconnects_its_sender_and_one_the_node_cannot_take_does_not()
+{
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let second_peer = pool_peer(&mut node, 2);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    // A range that ends at a block the node does not hold: the peer may be ahead of it.
+    let mut ahead = hashes.clone();
+    ahead[3] = BlockHash::from([9; 32]);
+    let beyond = listing(&ahead, &[(3, &[SIGNED; 3])], digest(&[&txs[0]]));
+    let actions = replied(&mut node, FIRST_PEER, ProvenRangesReply::Ranges(beyond));
+    assert_eq!(actions, vec![]);
+    assert_eq!(node.num_peers(), 2);
+
+    // The other peer is asked next, and answers with a proof of other entries.
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 1),
+        vec![(second_peer, hashes[0])]
+    );
+    let false_proof = listing(&hashes, &[(1, &[SIGNED])], digest(&[&txs[1]]));
+    let actions = replied(
+        &mut node,
+        second_peer,
+        ProvenRangesReply::Ranges(false_proof),
+    );
+    assert_eq!(
+        disconnects(&actions),
+        vec![(
+            second_peer,
+            DisconnectReason::InvalidProvenRanges(ExtendProvenChainError::ProofRejected)
+        )]
+    );
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    assert_eq!(node.storage.chain_proof(), None);
+}
+
+#[test]
+fn the_errors_that_are_the_listing_s_fault_are_those_no_state_of_the_node_explains() {
+    let tx_id = transaction(1, 0, 1, 2, 10).tx_hash();
+    let block = BlockHash::from([9; 32]);
+    let the_listing_s = [
+        ExtendProvenChainError::WrongFormat { found: 0 },
+        ExtendProvenChainError::RecordCount {
+            index: 0,
+            num_txs: 3,
+        },
+        ExtendProvenChainError::Record {
+            tx_id,
+            error: DefaultRecordError::NoKey,
+        },
+        ExtendProvenChainError::EmptyRange { index: 0 },
+        ExtendProvenChainError::TooManyEntries {
+            num_entries: CHECKPOINT_ENTRIES + 1,
+        },
+        ExtendProvenChainError::ProofRejected,
+    ];
+    let the_node_s = [
+        ExtendProvenChainError::NoVerifier,
+        ExtendProvenChainError::NotAtProvenEnd { proven_end: block },
+        ExtendProvenChainError::ProvenEndNotOnChain { proven_end: block },
+        ExtendProvenChainError::RangeNotOnChain { index: 0 },
+        ExtendProvenChainError::NotCoveredWithoutSignature { tx_id },
+        ExtendProvenChainError::NoOutputToFoldOnto,
+    ];
+    for error in the_listing_s {
+        assert!(error.is_the_listing_s_fault(), "{error:?}");
+    }
+    for error in the_node_s {
+        assert!(!error.is_the_listing_s_fault(), "{error:?}");
+    }
+}
+
+#[test]
+fn a_node_that_asks_a_node_that_lists_ends_with_the_same_proven_chain() {
+    // Two nodes on the same chain: one was given the proven chain by a prover, in two
+    // steps, and the other asks it.
+    let (mut lister, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_3 = fold(digests[0], digests[1]);
+    let at_6 = fold(fold(at_3, digests[2]), digests[3]);
+    let first = listing(&hashes, &[(1, &[SIGNED]), (3, &[SIGNED; 2])], at_3);
+    assert_eq!(lister.extend_proven_chain(hashes[0], &first), Ok(()));
+    let second = listing(&hashes, &[(4, &[SIGNED]), (6, &[SIGNED])], at_6);
+    assert_eq!(lister.extend_proven_chain(hashes[3], &second), Ok(()));
+
+    let (mut asker, asker_hashes, _) = node_on_blocks_with_transactions();
+    assert_eq!(asker_hashes, hashes);
+    asker.tick(NOW);
+    let mut to_lister = messages_to(&asker.drain_actions(), FIRST_PEER);
+    let mut num_requests = 0;
+    while let Some(request) = to_lister.pop() {
+        assert!(
+            matches!(request, Message::GetProvenRanges(_)),
+            "{request:?}"
+        );
+        num_requests += 1;
+        lister.handle_message(FIRST_PEER, request, NOW);
+        let replies = messages_to(&lister.drain_actions(), FIRST_PEER);
+        assert_eq!(replies.len(), 1);
+        for reply in replies {
+            asker.handle_message(FIRST_PEER, reply, NOW);
+        }
+        let actions = asker.drain_actions();
+        assert_eq!(disconnects(&actions), vec![]);
+        to_lister = messages_to(&actions, FIRST_PEER);
+    }
+    // The lister holds no checkpoint, so its one listing is its whole proven chain.
+    assert_eq!(num_requests, 1);
+    assert_eq!(asker.proven_tip(), lister.proven_tip());
+    assert_eq!(asker.storage.chain_proof(), lister.storage.chain_proof());
+    for after_height in [0, 1, 3, 4] {
+        assert_eq!(
+            stored_range(&asker, &hashes, after_height),
+            stored_range(&lister, &hashes, after_height)
+        );
+    }
+    for block_hash in &hashes[1..] {
+        assert_eq!(
+            asker.storage.block_records(*block_hash),
+            lister.storage.block_records(*block_hash)
+        );
+    }
+}
+
+#[test]
+fn a_peer_that_owes_an_answer_is_not_asked_again_and_its_late_answer_is_no_fault() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    // The deadline passes. The peer, the only one, is not asked again, however long it takes:
+    // a reply names no request, so a second one could be answered by the first one's listing.
+    let after_the_deadline = NOW + PROOF_REQUEST_TIMEOUT_SECS;
+    assert_eq!(asked_on_tick(&mut node, after_the_deadline), vec![]);
+    assert_eq!(asked_on_tick(&mut node, NOW + 1_000), vec![]);
+    // Meanwhile the proven chain moves on, here by a prover's listing.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, digests[0]);
+
+    // The late answer was made for the request from genesis. Checked from where the proven
+    // chain ends now it would not hold; it is not checked at all, and costs the peer nothing.
+    let late = listing(&hashes, &[(1, &[SIGNED])], digests[0]);
+    let actions = replied(&mut node, FIRST_PEER, ProvenRangesReply::Ranges(late));
+    assert_eq!(actions, vec![]);
+    assert_eq!(node.num_peers(), 1);
+    assert_eq!(node.proven_tip().end, hashes[1]);
+    // The peer has answered: it is asked again, from the new end.
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 1_001),
+        vec![(FIRST_PEER, hashes[1])]
+    );
+
+    // It lets that request pass its deadline too, and then reconnects: what it owed went with
+    // the connection, and it is asked again.
+    assert_eq!(asked_on_tick(&mut node, NOW + 2_000), vec![]);
+    assert_eq!(asked_on_tick(&mut node, NOW + 3_000), vec![]);
+    node.peer_disconnected(FIRST_PEER, NOW + 3_000);
+    pool_peer(&mut node, FIRST_PEER.0);
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 3_001),
+        vec![(FIRST_PEER, hashes[1])]
+    );
+}
+
+#[test]
+fn a_peer_that_reconnects_is_not_asked_sooner_than_one_that_stayed() {
+    let (mut node, hashes, _) = node_on_blocks_with_transactions();
+    let second_peer = pool_peer(&mut node, 2);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    replied(&mut node, FIRST_PEER, ProvenRangesReply::Nothing);
+    // The first peer leaves and comes back from the same address: to the node it is a peer
+    // that was never asked. The second peer is asked next all the same, and the first not
+    // before the interval since its address was asked has passed.
+    node.peer_disconnected(FIRST_PEER, NOW);
+    pool_peer(&mut node, FIRST_PEER.0);
+    node.drain_actions();
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 1),
+        vec![(second_peer, hashes[0])]
+    );
+    replied(&mut node, second_peer, ProvenRangesReply::Nothing);
+    let before_the_interval = NOW + PROVEN_RANGES_ASK_INTERVAL_SECS - 1;
+    assert_eq!(asked_on_tick(&mut node, before_the_interval), vec![]);
+    assert_eq!(
+        asked_on_tick(&mut node, before_the_interval + 1),
+        vec![(FIRST_PEER, hashes[0])]
+    );
+}
+
+#[test]
+fn the_peer_whose_listing_extended_the_proven_chain_is_asked_again_before_any_other() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let third_peer = pool_peer(&mut node, 3);
+    // The first peer lists nothing, so the third is asked.
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    replied(&mut node, FIRST_PEER, ProvenRangesReply::Nothing);
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 1),
+        vec![(third_peer, hashes[0])]
+    );
+    // A peer that was never asked connects, with an ID below the third's.
+    pool_peer(&mut node, 2);
+    // The third peer's listing extends the proven chain: the next request is its own.
+    let listed = listing(&hashes, &[(1, &[SIGNED])], digest(&[&txs[0]]));
+    let actions = replied(&mut node, third_peer, ProvenRangesReply::Ranges(listed));
+    assert_eq!(
+        proven_ranges_requests(&actions),
+        vec![(third_peer, hashes[1])]
+    );
+}
+
+#[test]
+fn a_node_that_is_not_synced_asks_nobody() {
+    let (mut node, hashes, _) = node_on_blocks_with_transactions();
+    // A peer that claims more work than the node holds: the node syncs from it, and until
+    // that sync ends it asks no peer for proven ranges.
+    let actions = connect_with_work(&mut node, 2, true, Work(1_000));
+    assert_eq!(proven_ranges_requests(&actions), vec![]);
+    assert!(!node.is_synced());
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![]);
+    assert_eq!(asked_on_tick(&mut node, NOW + 1), vec![]);
+    // The peer leaves, and with it the sync: the node asks the peer that is left.
+    node.peer_disconnected(PeerId(2), NOW + 1);
+    node.drain_actions();
+    assert!(node.is_synced());
+    assert_eq!(
+        asked_on_tick(&mut node, NOW + 2),
+        vec![(FIRST_PEER, hashes[0])]
+    );
 }

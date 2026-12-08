@@ -53,6 +53,7 @@ fn config(peers: Vec<SocketAddr>, data_dir: Option<&Path>) -> DevnetConfig {
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,
+        proof_format: None,
     }
 }
 

@@ -68,8 +68,8 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs,
-        min_version: ProtocolVersion::V7,
-        max_version: ProtocolVersion::V7,
+        min_version: ProtocolVersion::V8,
+        max_version: ProtocolVersion::V8,
         genesis: genesis(),
         genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
         signature_scheme: SignatureScheme::SlhBlake2s128s,
@@ -423,7 +423,7 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
     let (mut control, mut bulk) = (link.control, link.bulk);
     let genesis_hash = genesis().hash();
     let handshake = Message::Handshake(Handshake {
-        version: ProtocolVersion::V7,
+        version: ProtocolVersion::V8,
         network: NETWORK,
         relay_txs: false,
         seals_candidates: false,

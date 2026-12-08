@@ -58,6 +58,7 @@ fn config(peers: Vec<SocketAddr>, producer_id: Option<u64>) -> DevnetConfig {
         api_listen: None,
         wallet_accounts: None,
         verbose: false,
+        proof_format: None,
     }
 }
 

@@ -39,6 +39,7 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,
+        proof_format: None,
     }
 }
 

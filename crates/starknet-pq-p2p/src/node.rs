@@ -43,7 +43,10 @@ use crate::waiting::Waiting;
 #[path = "fast_sync.rs"]
 pub(crate) mod fast_sync;
 
-pub use fast_sync::{ExtendProvenChainError, ProvenTip};
+use fast_sync::ProvenRangesRequest;
+pub use fast_sync::{
+    ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, PROVEN_RANGES_ASK_INTERVAL_SECS, ProvenTip,
+};
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
@@ -92,6 +95,9 @@ pub enum DisconnectReason {
     /// No `Headers` or `BlockTxIds` reply within `request_timeout_secs` of the request
     /// (design §3.7).
     SyncRequestTimedOut,
+    /// A `ProvenRanges` reply the node asked for that does not hold: its ranges, records or
+    /// proof are not those of the node's own blocks (design §8.5 step 6).
+    InvalidProvenRanges(ExtendProvenChainError),
     /// A `Headers` reply whose first header has an unknown parent or whose headers do not
     /// chain (design §3.5 step 1).
     HeadersNotLinked,
@@ -363,6 +369,19 @@ pub struct Node<S, R> {
     proof_verifier: Option<Box<dyn ProofVerifier + Send>>,
     /// Where the node's proven chain ends (design §8.4).
     proven_tip: ProvenTip,
+    /// The request for proven ranges a peer has not answered yet (design §8.5): one at a
+    /// time.
+    proven_ranges_request: Option<ProvenRangesRequest>,
+    /// When each peer was last asked for proven ranges, in seconds since the Unix epoch.
+    proven_ranges_asked_at: HashMap<PeerId, u64>,
+    /// When a peer at each address was last asked for proven ranges, for the addresses asked
+    /// within the last [`PROVEN_RANGES_ASK_INTERVAL_SECS`]. It outlives the peer, so that one
+    /// that reconnects is not asked sooner than one that stayed.
+    proven_ranges_asked_at_ip: HashMap<IpAddr, u64>,
+    /// The peers that let a request for proven ranges pass its deadline and have not answered
+    /// since. None is asked again until its answer comes: a reply names no request, so the
+    /// answer to a second request could not be told from the late answer to the first.
+    proven_ranges_unanswered: HashSet<PeerId>,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -451,6 +470,10 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             last_control_send: HashMap::new(),
             proof_verifier: None,
             proven_tip,
+            proven_ranges_request: None,
+            proven_ranges_asked_at: HashMap::new(),
+            proven_ranges_asked_at_ip: HashMap::new(),
+            proven_ranges_unanswered: HashSet::new(),
         };
         // The pool: its members are checked against the state again; no authorization is
         // verified.
@@ -702,8 +725,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             // §8.7): ignored.
             Message::Bodies(_) => {}
             Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
-            // Nor does it ask for ranges yet (design §8.5): ignored.
-            Message::ProvenRanges(_) => {}
+            Message::ProvenRanges(reply) => self.on_proven_ranges(peer, reply, now),
         }
         self.forget_past_held_cap(now);
     }
@@ -766,6 +788,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if self.age_out(now) {
             self.template_may_change(now);
         }
+        self.proven_ranges_tick(now);
 
         if let Some(producer) = &self.producer
             && let Some(producer_config) = self.config.producer
@@ -3498,6 +3521,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         for tx_id in to_retry {
             self.retry_from_fallback(tx_id, now);
         }
+        self.forget_proven_ranges_peer(peer);
         if self.producer.is_some() && self.is_synced() {
             self.rebuild_template(now, false);
         }

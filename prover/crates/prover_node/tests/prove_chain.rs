@@ -7,10 +7,12 @@
 //! on with empty blocks. The prover's node follows the chain, verifying signatures. The
 //! prover proves under the insecure test format on one proving worker that connects to it
 //! over localhost: one range per block with transactions (N = 1), each block taken once one
-//! block is above it (D = 1). Blocks without transactions close no range. A second worker
-//! connects first, says of the first range it is given that it cannot be proven, and leaves:
-//! the prover gives that range to the workers again and loses nothing else. That a node serves
-//! what it stores of the proven chain is the peer protocol's own test.
+//! block is above it (D = 1). Blocks without transactions close no range.
+//!
+//! A false worker connects first, says of the first range it is given that it cannot be
+//! proven, and leaves: the prover gives that range to the workers again and loses nothing
+//! else. Another node, connected to the prover's, follows the chain by its signatures, asks
+//! the prover's node for its proven ranges, and ends with the same proven chain.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -32,7 +34,7 @@ use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::interval_size::IntervalSize;
 use starknet_pq_p2p::node::ProvenTip;
 use starknet_pq_p2p::units::{Height, NetworkId};
-use starknet_pq_proof_verifier::{AuthorizationVerifier, FormatVerifier, ProofFormat};
+use starknet_pq_proof_verifier::{AuthorizationVerifier, ProofFormat};
 use tokio::net::TcpStream;
 
 /// Expected hashes per block: the miner is unoptimized in tests, so a block every few hundred
@@ -80,6 +82,7 @@ fn config(
         api_listen: None,
         wallet_accounts: None,
         verbose: false,
+        proof_format: None,
     }
 }
 
@@ -133,11 +136,19 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
     let wallet = launch(&config(vec![producer_addr], None, Some(PAYMENT_INTERVAL)))
         .await
         .unwrap();
-    // The prover's node: it does not mine and keeps no pool.
-    let node = launch(&config(vec![producer_addr], None, None))
+    // The prover's node: it does not mine and keeps no pool, and has the format's verifier.
+    let with_verifier = |peers: Vec<SocketAddr>| DevnetConfig {
+        proof_format: Some(FORMAT),
+        ..config(peers, None, None)
+    };
+    let node = launch(&with_verifier(vec![producer_addr])).await.unwrap();
+    let handle = node.handle().clone();
+    // A node like any other, connected to the prover's: it follows the chain by its
+    // signatures, and asks its peers for proven ranges.
+    let node_addr = handle.local_addr().unwrap();
+    let asking_node = launch(&with_verifier(vec![producer_addr, node_addr]))
         .await
         .unwrap();
-    let handle = node.handle().clone();
 
     assert_eq!(handle.chain_proof().await.unwrap(), None);
     // In two blocks at least, so that the chain proof is a fold.
@@ -163,10 +174,6 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
     let (last_proven, _) = *proven_blocks.last().expect("blocks with transactions");
 
     // The prover: a pool with one worker of the same format, and the loop on the node.
-    handle
-        .set_proof_verifier(Box::new(FormatVerifier::new(FORMAT)))
-        .await
-        .unwrap();
     let pool = WorkerPool::listen(SocketAddr::from(([127, 0, 0, 1], 0)), FORMAT.tag())
         .await
         .unwrap();
@@ -267,6 +274,23 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
             .verify_output(chain_proof.proof.as_slice(), &without_last)
             .is_err()
     );
+
+    // The other node asked the prover's node for its proven ranges, verified the listing
+    // against its own blocks, and holds the same proven chain and chain proof.
+    wait_for(
+        "the asking node's proven chain to reach the same end",
+        || async { asking_node.handle().proven_tip().await.unwrap().end == last_proven },
+    )
+    .await;
+    assert_eq!(
+        asking_node.handle().proven_tip().await.unwrap(),
+        handle.proven_tip().await.unwrap()
+    );
+    assert_eq!(
+        asking_node.handle().chain_proof().await.unwrap(),
+        Some(chain_proof.clone())
+    );
+    asking_node.shutdown().await;
 
     // The node's proven chain is taken back to its last checkpoint, here genesis, as a
     // prover does that holds no chain proof where its node's proven chain ends. This prover

@@ -3144,6 +3144,7 @@ dependencies = [
  "starknet-pq-net",
  "starknet-pq-p2p",
  "starknet-pq-producer",
+ "starknet-pq-proof-verifier",
  "starknet-pq-storage",
  "starknet-pq-wallet",
  "tokio",

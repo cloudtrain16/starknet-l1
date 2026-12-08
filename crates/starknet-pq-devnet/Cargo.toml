@@ -20,6 +20,7 @@ starknet-pq-api = { path = "../starknet-pq-api" }
 starknet-pq-miner = { path = "../starknet-pq-miner" }
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-producer = { path = "../starknet-pq-producer" }
+starknet-pq-proof-verifier = { path = "../starknet-pq-proof-verifier" }
 starknet-pq-storage = { path = "../starknet-pq-storage" }
 starknet-pq-wallet = { path = "../starknet-pq-wallet" }
 ledger_core = { path = "../ledger_core" }

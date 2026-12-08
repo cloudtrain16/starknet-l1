@@ -62,6 +62,7 @@ fn config(params: ChainParams, peers: Vec<SocketAddr>, producer_id: Option<u64>)
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,
+        proof_format: None,
     }
 }
 

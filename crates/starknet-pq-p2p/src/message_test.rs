@@ -8,7 +8,7 @@ use ledger_core::decode_exact;
 
 fn sample_handshake() -> Handshake {
     Handshake {
-        version: ProtocolVersion::V7,
+        version: ProtocolVersion::V8,
         network: NetworkId(7),
         relay_txs: true,
         seals_candidates: false,

@@ -80,7 +80,7 @@ fn ip(id: u64) -> IpAddr {
 
 fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
-        version: ProtocolVersion::V7,
+        version: ProtocolVersion::V8,
         network: node.config().network,
         relay_txs,
         seals_candidates: false,
@@ -260,7 +260,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
     let Message::Handshake(mut expected) = handshake(&node, true, Work(1)) else {
         unreachable!("a handshake");
     };
-    expected.version = ProtocolVersion::V7;
+    expected.version = ProtocolVersion::V8;
     assert_eq!(sent, vec![Message::Handshake(expected)]);
 
     // A message before the handshake.
@@ -272,7 +272,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
 
     node.peer_connected(PeerId(2), ip(2), Direction::Inbound, NOW);
     let wrong_network = Message::Handshake(Handshake {
-        version: ProtocolVersion::V7,
+        version: ProtocolVersion::V8,
         network: NetworkId(99),
         relay_txs: true,
         seals_candidates: false,
@@ -312,17 +312,18 @@ fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
             work: Work(1),
         })
     };
-    // Version 6 had the proof messages this build cannot decode, under tags it gave away.
+    // A node of version 7 may be from before the request for proven ranges, which this
+    // build sends and such a node cannot decode.
     let earlier = PeerId(1);
     node.peer_connected(earlier, ip(1), Direction::Inbound, NOW);
     node.drain_actions();
-    node.handle_message(earlier, says(&node, 6), NOW);
+    node.handle_message(earlier, says(&node, 7), NOW);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(
             earlier,
             DisconnectReason::NoCommonVersion {
-                theirs: ProtocolVersion(6)
+                theirs: ProtocolVersion(7)
             }
         )]
     );
@@ -331,7 +332,7 @@ fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
     let later = PeerId(2);
     node.peer_connected(later, ip(2), Direction::Inbound, NOW);
     node.drain_actions();
-    node.handle_message(later, says(&node, 8), NOW);
+    node.handle_message(later, says(&node, 9), NOW);
     assert_eq!(disconnects(&node.drain_actions()), vec![]);
     assert_eq!(node.num_peers(), 1);
 }

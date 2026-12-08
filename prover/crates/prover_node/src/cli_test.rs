@@ -96,6 +96,7 @@ fn default_prove_config() -> ProveConfig {
     let mut devnet = default_config();
     // A prover keeps no pool.
     devnet.relay_txs = false;
+    assert_eq!(devnet.proof_format, Some(ProofFormat::Standard));
     ProveConfig {
         format: ProofFormat::Standard,
         policy: RangePolicy::DEFAULT,
@@ -114,6 +115,7 @@ fn test_a_prover_takes_its_own_flags_and_gives_the_rest_to_its_node() {
     );
     let mut expected = default_prove_config();
     expected.format = ProofFormat::InsecureTest;
+    expected.devnet.proof_format = Some(ProofFormat::InsecureTest);
     expected.policy = RangePolicy {
         max_signatures: 16_384,
         max_blocks: 1_024,
@@ -202,6 +204,11 @@ fn test_a_prover_does_not_mine_and_needs_the_scheme_the_proofs_cover() {
         Err(ProverCliError::SchemeNotProven(
             SignatureScheme::SlhDsaSha2_128s
         ))
+    );
+    // The node's flag for no verifier is not a prover's: its node verifies its listings.
+    assert_eq!(
+        parse(&[&["prove"][..], &listen, &["--no-proofs"]].concat()),
+        Err(ProverCliError::NotForProve("--no-proofs".to_string()))
     );
     // A flag the node does not know is the node's parser's to refuse.
     assert!(matches!(

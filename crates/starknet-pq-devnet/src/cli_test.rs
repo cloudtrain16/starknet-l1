@@ -29,6 +29,32 @@ fn run_without_flags_is_the_default_relay_node() {
     assert_eq!(config.run_for, None);
     assert_eq!(config.metrics_listen, None);
     assert!(!config.verbose);
+    // A node verifies proofs of the standard format unless told otherwise.
+    assert_eq!(config.proof_format, Some(ProofFormat::Standard));
+}
+
+#[test]
+fn a_node_takes_another_proof_format_or_none_and_a_miner_has_none() {
+    let proof_format = |args: &[&str]| match parse(args) {
+        Ok(Command::Run(config)) => config.proof_format,
+        other => panic!("a config, got {other:?}"),
+    };
+    for process in ["run", "wallet"] {
+        assert_eq!(proof_format(&[process]), Some(ProofFormat::Standard));
+        assert_eq!(
+            proof_format(&[process, "--insecure-test-proofs"]),
+            Some(ProofFormat::InsecureTest)
+        );
+        assert_eq!(proof_format(&[process, "--no-proofs"]), None);
+    }
+    // A miner serves no chain: it has no verifier, and the flags are not its own.
+    assert_eq!(proof_format(&["miner"]), None);
+    for flag in ["--insecure-test-proofs", "--no-proofs"] {
+        assert_eq!(
+            parse(&["miner", flag]),
+            Err(CliError::UnknownFlag(flag.to_string()))
+        );
+    }
 }
 
 #[test]
@@ -65,6 +91,7 @@ fn every_flag_applies() {
         "60",
         "--fixed-difficulty",
         "--verbose",
+        "--insecure-test-proofs",
     ]);
     assert_eq!(
         parsed,
@@ -94,6 +121,7 @@ fn every_flag_applies() {
             status_interval: Duration::from_secs(2),
             run_for: Some(Duration::from_secs(60)),
             verbose: true,
+            proof_format: Some(ProofFormat::InsecureTest),
         })))
     );
 }

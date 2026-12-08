@@ -89,6 +89,7 @@ fn relay_config() -> DevnetConfig {
         status_interval: Duration::from_secs(1),
         run_for: None,
         verbose: false,
+        proof_format: None,
     }
 }
 

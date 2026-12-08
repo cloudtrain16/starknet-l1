@@ -136,11 +136,10 @@ pub use ledger_core::NetworkId;
 pub struct ProtocolVersion(pub u16);
 
 impl ProtocolVersion {
-    /// The only version this build speaks. It has `GetBodies` and `Bodies` (design §8.7) and
-    /// none of the proof messages of versions 3 to 6 (`GetAuthorizationProofs`,
-    /// `GetProvenRanges`, `GetChainProof` and their replies), whose tags it gave to the
-    /// messages after them.
-    pub const V7: Self = Self(7);
+    /// The only version this build speaks. A node of this version asks its peers for proven
+    /// ranges (design §8.5), which a node of version 7 from before that message cannot
+    /// decode; and it has `GetBodies` and `Bodies` (design §8.7).
+    pub const V8: Self = Self(8);
 }
 
 impl Encode for ProtocolVersion {

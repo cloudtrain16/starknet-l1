@@ -24,7 +24,7 @@ pub const USAGE: &str = "\
 usage: spq-prover prove --workers-listen ADDR [--range-signatures N] [--range-blocks K]
                         [--range-depth D] [--ranges-in-flight M] [--reorg-depth R]
                         [--insecure-test-proofs]
-                        [spq-devnet run flags, without --producer]
+                        [spq-devnet run flags, without --producer and --no-proofs]
        spq-prover work --prover HOST:PORT [--insecure-test-proofs]
 
 `prove` runs a prover of a StarknetPQ development network (design section 8.9): a node that
@@ -61,7 +61,8 @@ The connection is not authenticated or encrypted; the prover's node verifies eve
                          3.8 GB. For tests and local runs only. A prover and its workers must
                          agree
 
-The other flags of `prove` are those of `spq-devnet run`; see `spq-devnet --help`.";
+The other flags of `prove` are those of `spq-devnet run`, but `--no-proofs`: a prover's node
+verifies what its prover gives it. See `spq-devnet --help`.";
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +91,8 @@ pub enum ProverCliError {
     Flag(CliError),
     /// A flag `work` does not take, given to it.
     NotForWork(String),
+    /// A flag of the devnet node that `prove` does not take, given to it.
+    NotForProve(String),
     /// `work` without `--prover`.
     MissingProver,
     /// `flag` is the last argument and takes a value.
@@ -119,6 +122,7 @@ impl fmt::Display for ProverCliError {
             ),
             Self::Flag(error) => write!(formatter, "{error}"),
             Self::NotForWork(flag) => write!(formatter, "`work` does not take `{flag}`"),
+            Self::NotForProve(flag) => write!(formatter, "`prove` does not take `{flag}`"),
             Self::MissingProver => write!(formatter, "`work` needs `--prover HOST:PORT`"),
             Self::MissingValue { flag } => write!(formatter, "`{flag}` needs a value"),
             Self::NotUnicode { lossy } => write!(formatter, "`{lossy}` is not UTF-8"),
@@ -140,8 +144,9 @@ impl From<CliError> for ProverCliError {
 ///
 /// The command is missing or unknown; for `work`, the first argument that is not UTF-8, is
 /// not one of its flags or lacks its value, or `--prover` is not given; for `prove`, a flag
-/// without its value or with one out of range, a flag the devnet node refuses,
-/// `--workers-listen` not given, a node that mines, or a scheme the proofs do not cover.
+/// without its value or with one out of range, a flag the devnet node refuses, the devnet
+/// node's `--no-proofs`, which a prover's node does not take, `--workers-listen` not given,
+/// a node that mines, or a scheme the proofs do not cover.
 pub fn parse_args(
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<ProverCommand, ProverCliError> {
@@ -173,6 +178,8 @@ fn parse_prove_args(
         let flag = arg.to_str().unwrap_or_default().to_string();
         match flag.as_str() {
             "--insecure-test-proofs" => format = ProofFormat::InsecureTest,
+            // A prover's node verifies what its prover gives it: it cannot go without.
+            "--no-proofs" => return Err(ProverCliError::NotForProve(flag)),
             "--workers-listen" | "--range-signatures" | "--range-blocks" | "--range-depth"
             | "--reorg-depth" | "--ranges-in-flight" => {
                 let value = args
@@ -219,6 +226,8 @@ fn parse_prove_args(
     }
     // A prover keeps no pool: it proves blocks, not the transactions waiting for one.
     devnet.relay_txs = false;
+    // Its node verifies what it proves, in its format.
+    devnet.proof_format = Some(format);
     Ok(ProverCommand::Prove(Box::new(ProveConfig {
         format,
         policy,

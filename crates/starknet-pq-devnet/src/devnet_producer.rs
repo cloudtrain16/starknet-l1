@@ -21,6 +21,7 @@ use starknet_pq_producer::chain_watch::ChainWatch;
 use starknet_pq_producer::runner::{
     RunConfig, RunError, RunningProducer, Status, launch_on_storage,
 };
+use starknet_pq_proof_verifier::{FormatVerifier, ProofFormat};
 use starknet_pq_storage::redb_storage::RedbStorage;
 use starknet_pq_wallet::wallet::{Wallet, WalletConfig, WalletStats};
 use starknet_pq_wallet::wallet_loop::{self, Routing, SharedWallet};
@@ -92,6 +93,10 @@ pub struct DevnetConfig {
     /// How long [`run`] runs; `None` until interrupted.
     pub run_for: Option<Duration>,
     pub verbose: bool,
+    /// The proof format of the network (design §8.1): the node is given the verifier of its
+    /// proofs (design §8.8), and asks its peers for proven ranges. `None` for a node with no
+    /// verifier, which accepts no proof and asks for none.
+    pub proof_format: Option<ProofFormat>,
 }
 
 impl DevnetConfig {
@@ -112,6 +117,8 @@ impl DevnetConfig {
             metrics_listen: None,
             api_listen: None,
             wallet_accounts: None,
+            // A miner seals candidates; it serves no chain.
+            proof_format: None,
             ..self.clone()
         }
     }
@@ -238,6 +245,13 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
             launch_on_storage(node_config, storage, rules, &run).await?
         }
     };
+    if let Some(proof_format) = config.proof_format {
+        producer
+            .handle
+            .set_proof_verifier(Box::new(FormatVerifier::new(proof_format)))
+            .await
+            .map_err(|_| RunError::Stopped)?;
+    }
     let wallet = payers
         .zip(config.payment_interval)
         .map(|(payers, payment_interval)| {

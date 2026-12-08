@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
+use starknet_pq_proof_verifier::ProofFormat;
 
 use crate::chain_params::{
     ChainParams, DEFAULT_BLOCK_INTERVAL_SECS, DEFAULT_NUM_FUNDED_ACCOUNTS,
@@ -41,13 +42,13 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
                       [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
-                      [--run-secs N] [--verbose]
+                      [--run-secs N] [--verbose] [--insecure-test-proofs | --no-proofs]
        spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-block N] [--seed N]
                       [--split-accounts] [--wallet-accounts N] [--data-dir DIR]
                       [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
                       [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
-                      [--run-secs N] [--verbose]
+                      [--run-secs N] [--verbose] [--insecure-test-proofs | --no-proofs]
        spq-devnet miner [--listen ADDR] [--peer ADDR]... [--job-refresh-secs N]
                       [--seed N] [--data-dir DIR] [--block-interval-secs N] [--difficulty N]
                       [--fixed-difficulty] [--scheme NAME] [--network N] [--funded-accounts N]
@@ -119,7 +120,15 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
                         address only behind a load balancer that ends TLS and limits clients
   --status-secs N       seconds between status lines, 1 to 3600 (default 5)
   --run-secs N          stop after N seconds; 0 runs until Ctrl-C (default 0)
-  --verbose             log at debug level";
+  --verbose             log at debug level
+  --insecure-test-proofs
+                        (run, wallet) take proofs of the insecure test format in place of the
+                        standard one: no security at all, for tests and local runs with a
+                        prover started the same way. Every node of a network must agree
+  --no-proofs           (run, wallet) give the node no proof verifier: it accepts no proof and
+                        asks its peers for none. By default a node verifies proofs of the
+                        standard format and asks its peers for proven ranges (design
+                        section 8)";
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +252,7 @@ pub fn default_config() -> DevnetConfig {
         status_interval: Duration::from_secs(DEFAULT_STATUS_SECS),
         run_for: None,
         verbose: false,
+        proof_format: Some(ProofFormat::Standard),
     }
 }
 
@@ -279,6 +289,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
     }
     if miner {
         config.miner = true;
+        config.proof_format = None;
     }
     let mut txs_per_block = DEFAULT_WALLET_TXS_PER_BLOCK;
     let mut flags = flags.iter();
@@ -288,6 +299,14 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         }
         if flag == "--verbose" {
             config.verbose = true;
+            continue;
+        }
+        if !miner && flag == "--insecure-test-proofs" {
+            config.proof_format = Some(ProofFormat::InsecureTest);
+            continue;
+        }
+        if !miner && flag == "--no-proofs" {
+            config.proof_format = None;
             continue;
         }
         if wallet && flag == "--split-accounts" {
