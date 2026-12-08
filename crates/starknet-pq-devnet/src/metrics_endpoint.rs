@@ -318,6 +318,11 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "Blocks the deepest reorg took out of the main chain.",
         status.max_reorg_depth,
     );
+    out.gauge(
+        "spq_proven_height",
+        "Height of the last block of the node's proven chain; 0 while it has none.",
+        status.proven_height.0,
+    );
 
     // Zero on a process that is not a miner.
     let miner = snapshot.status.miner;

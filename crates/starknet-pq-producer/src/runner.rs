@@ -64,6 +64,9 @@ pub struct Status {
     pub blocks_with_txs: u64,
     /// Transactions that entered the pool.
     pub txs_pooled: u64,
+    /// The height of the last block of the node's proven chain (design §8.4); genesis while
+    /// it has none.
+    pub proven_height: Height,
 }
 
 impl fmt::Display for Status {
@@ -72,7 +75,7 @@ impl fmt::Display for Status {
         write!(
             formatter,
             "h={} tip={} peers={} pool={} in-chain={} reorgs={} (max depth {}) \
-             blocks-with-txs={} txs-pooled={}",
+             blocks-with-txs={} txs-pooled={} proven={}",
             self.height,
             &tip[..12],
             self.num_peers,
@@ -82,6 +85,7 @@ impl fmt::Display for Status {
             self.max_reorg_depth,
             self.blocks_with_txs,
             self.txs_pooled,
+            self.proven_height,
         )
     }
 }
@@ -430,6 +434,7 @@ impl RunningProducer {
         let num_peers = self.handle.num_peers().await?;
         let pool_size = self.handle.pool_size().await?;
         let metrics = self.handle.metrics().await?;
+        let proven_tip = self.handle.proven_tip().await?;
         let chain_watch = self.chain_watch.lock().await;
         let tip = chain_watch.tip();
         Ok(Status {
@@ -444,6 +449,7 @@ impl RunningProducer {
             max_reorg_depth: chain_watch.max_reorg_depth(),
             blocks_with_txs: chain_watch.blocks_with_txs(),
             txs_pooled: metrics.txs_pooled,
+            proven_height: proven_tip.end_height,
         })
     }
 
@@ -467,3 +473,7 @@ impl RunningProducer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runner_test.rs"]
+mod runner_test;

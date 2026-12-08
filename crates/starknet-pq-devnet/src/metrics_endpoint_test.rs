@@ -43,6 +43,7 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
                 max_reorg_depth: 5,
                 blocks_with_txs: 21,
                 txs_pooled: 59,
+                proven_height: Height(24),
             },
             wallet,
             miner: None,
@@ -258,6 +259,7 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
         "spq_chain_reorgs_total 2",
         "spq_chain_blocks_dropped_total 14",
         "spq_chain_reorg_max_depth 5",
+        "spq_proven_height 24",
         "spq_miner_seals_sent_total 0",
         "spq_miner_seals_stale_total 0",
         "spq_miner_jobs_started_total 0",
@@ -403,8 +405,8 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 29 of every process, 8 new with the chain's and the messages', and 9 and 2 of the wallet.
-    assert_eq!(num_metrics, 29 + 8 + 9 + 2);
+    // 30 of every process, 8 new with the chain's and the messages', and 9 and 2 of the wallet.
+    assert_eq!(num_metrics, 30 + 8 + 9 + 2);
 }
 
 #[test]
