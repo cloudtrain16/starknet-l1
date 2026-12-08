@@ -109,6 +109,10 @@ pub struct NodeConfig {
     /// candidates they send it. A node may be both a producer and a miner; its own candidates
     /// then still reach it only through another miner peer, never directly.
     pub seals_candidates: bool,
+    /// Whether the node replaces the signatures of the transactions its proven chain covers
+    /// with their records (design §8.7), after which it cannot serve them. Off on a prover's
+    /// node, which proves from them.
+    pub replace_proven_signatures: bool,
 }
 
 /// A configuration the node cannot run with.
@@ -281,6 +285,7 @@ pub(crate) mod test_support {
             known_inventory_size: 64,
             producer: None,
             seals_candidates: false,
+            replace_proven_signatures: false,
         }
     }
 }

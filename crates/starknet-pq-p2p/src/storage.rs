@@ -136,8 +136,8 @@ pub enum WriteOp {
     },
     /// `txs[body.tx_hash()] = body`, without an authorization, marked with the block hash
     /// `after` (design §8.7). It replaces a row with an authorization, which is then
-    /// discarded. Fast sync writes it for a transaction a checkpoint's proof covers, with
-    /// the block the transaction's range starts after as the mark.
+    /// discarded. Fast sync writes it for a transaction a chain proof covers, with the block
+    /// the transaction's range starts after as the mark (design §8.5, §8.7).
     PutProvenBody {
         body: TxBody,
         after: BlockHash,

@@ -12,9 +12,10 @@
 //! A false worker connects first, says of the first range it is given that it cannot be
 //! proven, and leaves: the prover gives that range to the workers again and loses nothing
 //! else. Another node, connected to the prover's, follows the chain by its signatures, asks
-//! the prover's node for its proven ranges, and ends with the same proven chain. A node that
-//! starts once the chain is proven syncs it from the proof, with no signature of the proven
-//! blocks, and ends in the same state.
+//! the prover's node for its proven ranges, and ends with the same proven chain; set to replace
+//! the signatures a proof covers, it then holds the proven transactions without them. A node
+//! that starts once the chain is proven syncs it from the proof, with no signature of the
+//! proven blocks, and ends in the same state.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -85,6 +86,7 @@ fn config(
         wallet_accounts: None,
         verbose: false,
         proof_format: None,
+        replace_proven_signatures: false,
     }
 }
 
@@ -146,11 +148,14 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
     let node = launch(&with_verifier(vec![producer_addr])).await.unwrap();
     let handle = node.handle().clone();
     // A node like any other, connected to the prover's: it follows the chain by its
-    // signatures, and asks its peers for proven ranges.
+    // signatures, asks its peers for proven ranges, and replaces the signatures they cover.
     let node_addr = handle.local_addr().unwrap();
-    let asking_node = launch(&with_verifier(vec![producer_addr, node_addr]))
-        .await
-        .unwrap();
+    let asking_node = launch(&DevnetConfig {
+        replace_proven_signatures: true,
+        ..with_verifier(vec![producer_addr, node_addr])
+    })
+    .await
+    .unwrap();
 
     assert_eq!(handle.chain_proof().await.unwrap(), None);
     // In two blocks at least, so that the chain proof is a fold.
@@ -292,6 +297,30 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
         asking_node.handle().chain_proof().await.unwrap(),
         Some(chain_proof.clone())
     );
+    // On a tick after that, it holds the proven blocks' transactions without their
+    // signatures.
+    wait_for(
+        "the asking node to replace the proven signatures",
+        || async {
+            let mut replaced = true;
+            for (block_hash, _) in &proven_blocks {
+                let transactions = asking_node.handle().block_transactions(*block_hash).await;
+                replaced &= transactions.unwrap().is_none();
+            }
+            replaced
+        },
+    )
+    .await;
+    for (block_hash, entries) in &proven_blocks {
+        assert_eq!(
+            asking_node
+                .handle()
+                .num_block_txs(*block_hash)
+                .await
+                .unwrap(),
+            Some(entries.len())
+        );
+    }
     asking_node.shutdown().await;
 
     // A node that starts now, connected to the prover's node alone, syncs the proven chain

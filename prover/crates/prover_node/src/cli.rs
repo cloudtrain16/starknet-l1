@@ -24,7 +24,8 @@ pub const USAGE: &str = "\
 usage: spq-prover prove --workers-listen ADDR [--range-signatures N] [--range-blocks K]
                         [--range-depth D] [--ranges-in-flight M] [--reorg-depth R]
                         [--insecure-test-proofs]
-                        [spq-devnet run flags, without --producer and --no-proofs]
+                        [spq-devnet run flags, without --producer, --no-proofs and
+                        --replace-signatures]
        spq-prover work --prover HOST:PORT [--insecure-test-proofs]
 
 `prove` runs a prover of a StarknetPQ development network (design section 8.9): a node that
@@ -57,8 +58,9 @@ The connection is not authenticated or encrypted; the prover's node verifies eve
                          3.8 GB. For tests and local runs only. A prover and its workers must
                          agree
 
-The other flags of `prove` are those of `spq-devnet run`, but `--no-proofs`: a prover's node
-verifies what its prover gives it. See `spq-devnet --help`.";
+The other flags of `prove` are those of `spq-devnet run`, but `--no-proofs`, since a prover's
+node verifies what its prover gives it, and `--replace-signatures`, since it keeps every
+signature its prover proves from. See `spq-devnet --help`.";
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,8 +133,8 @@ impl From<CliError> for ProverCliError {
 /// The command is missing or unknown; for `work`, the first argument that is not UTF-8, is
 /// not one of its flags or lacks its value, or `--prover` is not given; for `prove`, a flag
 /// without its value or with one out of range, a flag the devnet node refuses, the devnet
-/// node's `--no-proofs`, which a prover's node does not take, `--workers-listen` not given,
-/// a node that mines, or a scheme the proofs do not cover.
+/// node's `--no-proofs` and `--replace-signatures`, which a prover's node does not take,
+/// `--workers-listen` not given, a node that mines, or a scheme the proofs do not cover.
 pub fn parse_args(
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<ProverCommand, ProverCliError> {
@@ -164,8 +166,11 @@ fn parse_prove_args(
         let flag = arg.to_str().unwrap_or_default().to_string();
         match flag.as_str() {
             "--insecure-test-proofs" => format = ProofFormat::InsecureTest,
-            // A prover's node verifies what its prover gives it: it cannot go without.
-            "--no-proofs" => return Err(ProverCliError::NotForProve(flag)),
+            // A prover's node verifies what its prover gives it, and keeps every signature:
+            // after a reorg its prover proves the ranges since a checkpoint again.
+            "--no-proofs" | "--replace-signatures" => {
+                return Err(ProverCliError::NotForProve(flag));
+            }
             "--workers-listen" | "--range-signatures" | "--range-blocks" | "--range-depth"
             | "--reorg-depth" | "--ranges-in-flight" => {
                 let value = args

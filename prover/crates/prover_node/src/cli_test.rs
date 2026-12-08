@@ -210,6 +210,13 @@ fn test_a_prover_does_not_mine_and_needs_the_scheme_the_proofs_cover() {
         parse(&[&["prove"][..], &listen, &["--no-proofs"]].concat()),
         Err(ProverCliError::NotForProve("--no-proofs".to_string()))
     );
+    // Nor is the one that drops signatures a proof covers: the prover proves from them.
+    assert_eq!(
+        parse(&[&["prove"][..], &listen, &["--replace-signatures"]].concat()),
+        Err(ProverCliError::NotForProve(
+            "--replace-signatures".to_string()
+        ))
+    );
     // A flag the node does not know is the node's parser's to refuse.
     assert!(matches!(
         parse(&[&["prove"][..], &listen, &["--no-such-flag"]].concat()),

@@ -43,12 +43,14 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose] [--insecure-test-proofs | --no-proofs]
+                      [--replace-signatures]
        spq-devnet wallet [--listen ADDR] [--peer ADDR]... [--txs-per-block N] [--seed N]
                       [--split-accounts] [--wallet-accounts N] [--data-dir DIR]
                       [--block-interval-secs N] [--difficulty N] [--fixed-difficulty]
                       [--scheme NAME] [--network N] [--funded-accounts N]
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose] [--insecure-test-proofs | --no-proofs]
+                      [--replace-signatures]
        spq-devnet miner [--listen ADDR] [--peer ADDR]... [--job-refresh-secs N]
                       [--seed N] [--data-dir DIR] [--block-interval-secs N] [--difficulty N]
                       [--fixed-difficulty] [--scheme NAME] [--network N] [--funded-accounts N]
@@ -128,7 +130,11 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --no-proofs           (run, wallet) give the node no proof verifier: it accepts no proof and
                         asks its peers for none. By default a node verifies proofs of the
                         standard format and asks its peers for proven ranges (design
-                        section 8)";
+                        section 8)
+  --replace-signatures  (run, wallet) drop the signatures of the transactions a verified chain
+                        proof covers, about 7.9 KB each, and keep their records (design
+                        section 8.7). The node then cannot serve them to a node that syncs by
+                        signatures, such as a miner. Not with --no-proofs";
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +177,9 @@ pub enum CliError {
         wallet_accounts: u64,
         funded_accounts: u64,
     },
+    /// `--replace-signatures` with `--no-proofs`: the node would verify no proof to replace a
+    /// signature by.
+    ReplaceSignaturesWithoutProofs,
     /// An argument is not valid UTF-8; `lossy` shows it with replacement characters.
     NotUnicode { lossy: String },
 }
@@ -217,6 +226,10 @@ impl fmt::Display for CliError {
                 "`--wallet-accounts` is {wallet_accounts}, above the {funded_accounts} accounts \
                  the network funds"
             ),
+            Self::ReplaceSignaturesWithoutProofs => write!(
+                formatter,
+                "`--replace-signatures` needs a proof verifier, and `--no-proofs` gives none"
+            ),
             Self::NotUnicode { lossy } => write!(formatter, "argument `{lossy}` is not UTF-8"),
         }
     }
@@ -253,6 +266,7 @@ pub fn default_config() -> DevnetConfig {
         run_for: None,
         verbose: false,
         proof_format: Some(ProofFormat::Standard),
+        replace_proven_signatures: false,
     }
 }
 
@@ -307,6 +321,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
         }
         if !miner && flag == "--no-proofs" {
             config.proof_format = None;
+            continue;
+        }
+        if !miner && flag == "--replace-signatures" {
+            config.replace_proven_signatures = true;
             continue;
         }
         if wallet && flag == "--split-accounts" {
@@ -400,6 +418,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, C
                 config.run_for = (run_secs > 0).then(|| Duration::from_secs(run_secs));
             }
         }
+    }
+    // After every flag: `--no-proofs` may follow on the command line.
+    if config.replace_proven_signatures && config.proof_format.is_none() {
+        return Err(CliError::ReplaceSignaturesWithoutProofs);
     }
     // After every flag: the number of funded accounts may follow on the command line.
     if let Some(wallet_accounts) = config.wallet_accounts

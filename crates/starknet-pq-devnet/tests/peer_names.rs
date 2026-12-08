@@ -40,6 +40,7 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         run_for: None,
         verbose: false,
         proof_format: None,
+        replace_proven_signatures: false,
     }
 }
 

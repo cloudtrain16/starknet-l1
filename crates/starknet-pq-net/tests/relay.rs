@@ -107,6 +107,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
             rebuild_interval_secs: 1,
         }),
         seals_candidates: false,
+        replace_proven_signatures: false,
     }
 }
 

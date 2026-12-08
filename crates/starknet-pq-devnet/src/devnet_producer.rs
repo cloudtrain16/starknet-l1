@@ -97,6 +97,10 @@ pub struct DevnetConfig {
     /// proofs (design §8.8), and asks its peers for proven ranges. `None` for a node with no
     /// verifier, which accepts no proof and asks for none.
     pub proof_format: Option<ProofFormat>,
+    /// The node's [`NodeConfig::replace_proven_signatures`].
+    ///
+    /// [`NodeConfig::replace_proven_signatures`]: starknet_pq_p2p::config::NodeConfig::replace_proven_signatures
+    pub replace_proven_signatures: bool,
 }
 
 impl DevnetConfig {
@@ -119,6 +123,7 @@ impl DevnetConfig {
             wallet_accounts: None,
             // A miner seals candidates; it serves no chain.
             proof_format: None,
+            replace_proven_signatures: false,
             ..self.clone()
         }
     }
@@ -224,6 +229,7 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
             .params
             .node_config(accounts.genesis_accounts(), config.relay_txs, producer);
     node_config.seals_candidates = config.miner;
+    node_config.replace_proven_signatures = config.replace_proven_signatures;
     let sealing = config.miner.then_some(SealingConfig {
         job_refresh: config.job_refresh,
         seed: config.seed,

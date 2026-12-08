@@ -707,6 +707,133 @@ fn a_transaction_the_proof_does_not_cover_needs_the_signature_the_node_holds() {
     );
 }
 
+/// Whether the node holds `tx` as its body alone, marked with the block `after` (design §8.7).
+fn held_as_body_alone(node: &TestNode, tx: &Transaction, after: BlockHash) -> bool {
+    let tx_id = tx.tx_hash();
+    node.storage.tx(tx_id).is_none()
+        && node.storage.tx_body(tx_id) == Some(tx.body.clone())
+        && node.storage.proven_by(tx_id) == Some(after)
+}
+
+#[test]
+fn a_node_set_to_replace_signatures_holds_what_its_proven_chain_covers_as_bodies_alone() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    node.config.replace_proven_signatures = true;
+    // Blocks 1 to 3, of whose three transactions the proof covers the first and the last.
+    let records = [SIGNED, AuthorizationRecord::NotCovered, SIGNED];
+    let output = digest(&[&txs[0], &txs[2]]);
+    let listed = listing(&hashes, &[(3, &records)], output);
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+    // The next tick replaces the covered ones. The one the proof does not cover keeps its
+    // signature, and so do those past the proven chain.
+    node.tick(NOW);
+    assert!(held_as_body_alone(&node, &txs[0], hashes[0]));
+    assert!(held_as_body_alone(&node, &txs[2], hashes[0]));
+    for tx in [&txs[1], &txs[3], &txs[4]] {
+        assert_eq!(node.storage.tx(tx.tx_hash()), Some(tx.clone()));
+    }
+
+    extend_by_one_range(
+        &mut node,
+        &hashes,
+        3,
+        4,
+        1,
+        fold(output, digest(&[&txs[3]])),
+    );
+    node.tick(NOW);
+    assert!(held_as_body_alone(&node, &txs[3], hashes[3]));
+    assert_eq!(node.storage.tx(txs[4].tx_hash()), Some(txs[4].clone()));
+}
+
+#[test]
+#[should_panic(expected = "a block's records are one per transaction")]
+fn replacing_signatures_over_a_records_row_shorter_than_its_block_is_a_broken_invariant() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    node.config.replace_proven_signatures = true;
+    let records = [SIGNED, AuthorizationRecord::NotCovered, SIGNED];
+    let listed = listing(&hashes, &[(3, &records)], digest(&[&txs[0], &txs[2]]));
+    assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
+    // A row the node wrote itself, one record per transaction, broken to hold none.
+    node.storage.write(vec![WriteOp::PutBlockRecords {
+        block_hash: hashes[1],
+        records: Vec::new(),
+    }]);
+    node.tick(NOW);
+}
+
+#[test]
+fn a_node_set_to_replace_signatures_at_a_start_does_so_for_the_ranges_it_proved_before() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_3 = fold(digests[0], digests[1]);
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, digests[0]);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, fold(at_3, digests[2]));
+    // Not set to replace them, it keeps them.
+    node.tick(NOW);
+    for tx in &txs {
+        assert_eq!(node.storage.tx(tx.tx_hash()), Some(tx.clone()));
+    }
+
+    // Started again and set to, it goes through its ranges from genesis, at most a range
+    // past the one in which it read the records of the transactions a tick allows: one here.
+    let mut config = node.config().clone();
+    config.replace_proven_signatures = true;
+    let mut node: TestNode = Node::new(config, node.into_storage(), rules(), NOW);
+    node.replace_signatures(1);
+    assert!(held_as_body_alone(&node, &txs[0], hashes[0]));
+    assert_eq!(node.storage.tx(txs[1].tx_hash()), Some(txs[1].clone()));
+    node.replace_signatures(1);
+    assert!(held_as_body_alone(&node, &txs[1], hashes[1]));
+    assert!(held_as_body_alone(&node, &txs[2], hashes[1]));
+    assert_eq!(node.storage.tx(txs[3].tx_hash()), Some(txs[3].clone()));
+    node.replace_signatures(1);
+    assert!(held_as_body_alone(&node, &txs[3], hashes[3]));
+    // At the proven chain's end it stops: block 6 keeps its signature.
+    node.replace_signatures(1);
+    assert_eq!(node.replaced_signatures_to, (hashes[4], Height(4)));
+    assert_eq!(node.storage.tx(txs[4].tx_hash()), Some(txs[4].clone()));
+}
+
+#[test]
+fn a_reverted_transaction_whose_signature_was_replaced_does_not_return_to_the_pool() {
+    // The same reorg on a node that replaces the signatures and on one that keeps them.
+    let digests = four_digests(&node_on_blocks_with_transactions().2);
+    let at_3 = fold(digests[0], digests[1]);
+    for replaces in [false, true] {
+        let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+        node.config.replace_proven_signatures = replaces;
+        extend_by_one_range(&mut node, &hashes, 0, 1, 1, digests[0]);
+        extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+        extend_by_one_range(&mut node, &hashes, 3, 4, 1, fold(at_3, digests[2]));
+        node.tick(NOW);
+        assert_eq!(held_as_body_alone(&node, &txs[2], hashes[1]), replaces);
+
+        // A branch from block 2 reverts blocks 3 to 6. Its first block holds the first of
+        // block 3's transactions again, and block 6's, which no proof covered. Block 3's
+        // second, the first of its sender's, is valid on the branch, and returns to the pool
+        // only from the node that holds its signature.
+        let branch = reorg_to_a_branch_on(&mut node, hashes[2], &[&txs[1], &txs[4]], 5);
+        assert_eq!(node.pool().contains(txs[2].tx_hash()), !replaces);
+
+        // The proven chain, back at block 1, goes on over the branch, and the node replaces
+        // the signature of block 6's transaction once its new range is proven.
+        let on_the_branch = RangeListing::new(
+            vec![ListedRange {
+                last: branch[1],
+                records: vec![SIGNED; 2],
+            }],
+            FORMAT,
+            ProofBytes::new(fold(digests[0], digest(&[&txs[1], &txs[4]])).0.to_vec()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(node.extend_proven_chain(hashes[1], &on_the_branch), Ok(()));
+        node.tick(NOW);
+        assert_eq!(held_as_body_alone(&node, &txs[4], hashes[1]), replaces);
+    }
+}
+
 #[test]
 fn the_cap_on_entries_counts_the_listing_alone() {
     let (mut node, hashes, txs) = node_on_blocks_with_transactions();

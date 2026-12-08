@@ -77,6 +77,7 @@ fn config(
         wallet_accounts: None,
         verbose: false,
         proof_format: None,
+        replace_proven_signatures: false,
     }
 }
 

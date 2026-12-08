@@ -83,6 +83,7 @@ fn node_config() -> NodeConfig {
         known_inventory_size: 256,
         producer: None,
         seals_candidates: false,
+        replace_proven_signatures: false,
     }
 }
 

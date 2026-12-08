@@ -389,6 +389,9 @@ pub struct Node<S, R> {
     proven_ranges_unanswered: HashSet<PeerId>,
     /// The interval the node is syncing from proofs, if it is (design §8.5): one at a time.
     interval_sync: Option<IntervalSync>,
+    /// The range end up to which the node has replaced the signatures its proven chain covers
+    /// since it started, and its height (design §8.7); genesis at a start.
+    replaced_signatures_to: (BlockHash, Height),
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -447,6 +450,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .filter(|(_, banned_at)| Self::ban_end(&config, *banned_at) > now)
             .collect();
         let proven_tip = ProvenTip::from_storage(&storage, &chain);
+        let genesis = (chain.genesis_hash(), Height::GENESIS);
         let start_tip = chain.tip().hash;
         let tip_was_best_stored_block_at_start = chain.best_block(Some(start_tip)) == start_tip;
         let mut node = Self {
@@ -482,6 +486,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proven_ranges_asked_at_ip: HashMap::new(),
             proven_ranges_unanswered: HashSet::new(),
             interval_sync: None,
+            replaced_signatures_to: genesis,
         };
         // The pool: its members are checked against the state again; no authorization is
         // verified.
@@ -796,6 +801,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         self.interval_sync_tick(now);
         self.proven_ranges_tick(now);
+        self.replace_signatures_tick();
 
         if let Some(producer) = &self.producer
             && let Some(producer_config) = self.config.producer
@@ -2479,7 +2485,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         });
         self.storage.write(ops);
         if drops_proven_rows {
-            self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
+            self.proven_chain_cut_back();
         }
         self.metrics.blocks_disconnected += 1;
         self.metrics.txs_disconnected += tx_ids.len() as u64;

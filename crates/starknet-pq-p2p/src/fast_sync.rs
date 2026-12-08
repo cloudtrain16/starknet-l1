@@ -35,6 +35,12 @@ pub const PROOF_REQUEST_TIMEOUT_SECS: u64 = 5;
 /// extend its proven chain or none at all.
 pub const PROVEN_RANGES_ASK_INTERVAL_SECS: u64 = 10;
 
+/// The number of transactions whose records, once read, end a tick's walk to replace
+/// signatures at the end of the range it is in (design §8.7): a tick reads ranges whole, so
+/// it reads this many and at most one range more. A local bound on the work of a tick: a node
+/// set to replace them over a long proven chain goes through it a few ticks at a time.
+pub const REPLACE_SIGNATURES_TXS_PER_TICK: usize = 8_192;
+
 /// Whether [`PROVEN_RANGES_ASK_INTERVAL_SECS`] have passed at `now` since `asked_at`, both in
 /// seconds since the Unix epoch.
 const fn ask_interval_passed(asked_at: u64, now: u64) -> bool {
@@ -475,8 +481,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// only if the proof verifies for the result: the ranges with their digests, the records,
     /// and the proof as its latest chain proof. The chain proof it replaces is kept as a
     /// checkpoint if the interval it ends would not fit one reply with the new ranges
-    /// ([`IntervalSize::ends_at_checkpoint_before`]). No signature is dropped: the node holds
-    /// these blocks' transactions as it did.
+    /// ([`IntervalSize::ends_at_checkpoint_before`]). No signature is dropped here: a node set
+    /// to replace them does so on a tick ([`Self::replace_signatures_tick`]).
     ///
     /// # Errors
     ///
@@ -581,6 +587,66 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         (ops, proven_tip)
     }
 
+    /// Replacing signatures (design §8.7), on a tick, for a node set to replace them.
+    pub(crate) fn replace_signatures_tick(&mut self) {
+        if self.config.replace_proven_signatures {
+            self.replace_signatures(REPLACE_SIGNATURES_TXS_PER_TICK);
+        }
+    }
+
+    /// Replaces with its body alone each covered transaction the node holds with its
+    /// signature, in the ranges of its proven chain after the range end it last reached
+    /// (genesis after a start), marked with the block its range starts after; in one write. It
+    /// stops past the range in which it read the records of `max_txs` transactions, or at the
+    /// proven chain's end.
+    pub(crate) fn replace_signatures(&mut self, max_txs: usize) {
+        let (mut range_start, mut range_start_height) = self.replaced_signatures_to;
+        let mut ops = Vec::new();
+        let mut num_txs = 0;
+        while num_txs < max_txs
+            && let Some(range) = self.storage.proven_range(range_start)
+            // A row that does not go forward is not a chain of ranges.
+            && range.last_height > range_start_height
+        {
+            for height in range_start_height.0 + 1..=range.last_height.0 {
+                let block_hash = self
+                    .chain
+                    .main_chain_at(Height(height))
+                    .expect("a height at or below a block of the current chain");
+                let records = self.storage.block_records(block_hash).expect(
+                    "a stored range's blocks have their records, written and dropped with it",
+                );
+                let tx_ids = self.stored_block_tx_ids(block_hash);
+                assert_eq!(
+                    records.len(),
+                    tx_ids.len(),
+                    "a block's records are one per transaction, checked when they are written"
+                );
+                num_txs += tx_ids.len();
+                let signed_covered: Vec<TxHash> = tx_ids
+                    .into_iter()
+                    .zip(records)
+                    .filter(|(tx_id, record)| {
+                        *record != AuthorizationRecord::NotCovered
+                            && self.storage.proven_by(*tx_id).is_none()
+                    })
+                    .map(|(tx_id, _)| tx_id)
+                    .collect();
+                ops.extend(self.block_bodies(&signed_covered).into_iter().map(|body| {
+                    WriteOp::PutProvenBody {
+                        body,
+                        after: range.after,
+                    }
+                }));
+            }
+            (range_start, range_start_height) = (range.last, range.last_height);
+        }
+        if !ops.is_empty() {
+            self.storage.write(ops);
+        }
+        self.replaced_signatures_to = (range_start, range_start_height);
+    }
+
     /// The chain proof that ends where the node's proven chain does, if it holds one: its
     /// latest chain proof, or its last checkpoint when a reorg left the proven chain ending
     /// there (design §8.6). `None` at genesis, and where the proven chain ends at a range
@@ -605,7 +671,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let mut ops = self.range_drops_from(start, start_height);
         ops.push(WriteOp::DeleteChainProof);
         self.storage.write(ops);
+        self.proven_chain_cut_back();
+    }
+
+    /// Rebuilds the proven tip from the rows once a write dropped ranges of the proven chain,
+    /// and takes the range end the node has replaced signatures up to back to the new end if
+    /// it was past it: the ranges that follow that end from then on are new.
+    pub(crate) fn proven_chain_cut_back(&mut self) {
         self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
+        if self.replaced_signatures_to.1 > self.proven_tip.end_height {
+            self.replaced_signatures_to = (self.proven_tip.end, self.proven_tip.end_height);
+        }
     }
 
     /// The writes that drop what a reorg reverts of the proven chain (design §8.6), for the

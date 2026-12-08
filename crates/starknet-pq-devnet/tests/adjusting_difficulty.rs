@@ -63,6 +63,7 @@ fn config(params: ChainParams, peers: Vec<SocketAddr>, producer_id: Option<u64>)
         run_for: None,
         verbose: false,
         proof_format: None,
+        replace_proven_signatures: false,
     }
 }
 

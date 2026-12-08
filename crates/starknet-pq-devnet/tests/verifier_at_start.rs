@@ -46,6 +46,7 @@ fn config(peers: Vec<SocketAddr>) -> DevnetConfig {
         run_for: None,
         verbose: false,
         proof_format: Some(ProofFormat::InsecureTest),
+        replace_proven_signatures: false,
     }
 }
 

@@ -357,6 +357,7 @@ impl ChainParams {
             known_inventory_size: 4_096,
             producer,
             seals_candidates: false,
+            replace_proven_signatures: false,
         }
     }
 

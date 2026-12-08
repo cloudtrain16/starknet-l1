@@ -90,6 +90,7 @@ fn relay_config() -> DevnetConfig {
         run_for: None,
         verbose: false,
         proof_format: None,
+        replace_proven_signatures: false,
     }
 }
 
