@@ -1,29 +1,24 @@
-//! Frames on a connection: a `u32` little-endian length, then the bytes. The first frame on
-//! every connection is a [`Preamble`] that names the network and which of the two connections
-//! (control or bulk) this one is, with a token that pairs the two (design §1.2, transport).
+//! What one connection carries (design §1.4): a [`Preamble`] that names the network, then the
+//! messages, each in a frame: a `u32` little-endian length, then the message's encoding. A
+//! message is written whole, so the messages of a connection arrive in the order they were
+//! queued.
 
 use core::fmt;
 use std::io;
 
 use ledger_core::{Decode, DecodeError, Encode, Reader, decode_exact};
-use starknet_pq_p2p::message::{Channel, MAX_MESSAGE_BYTES, Message};
+use starknet_pq_p2p::message::{MAX_MESSAGE_BYTES, Message};
 use starknet_pq_p2p::units::NetworkId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The first bytes of every connection: protocol name and framing version.
-pub const MAGIC: [u8; 4] = *b"SPQ1";
-
-/// Length of a session token, which pairs a peer's two connections.
-pub const SESSION_TOKEN_LEN: usize = 16;
-
-/// A session token: random, chosen by the dialer.
-pub type SessionToken = [u8; SESSION_TOKEN_LEN];
+pub const MAGIC: [u8; 4] = *b"SPQ2";
 
 /// Why a frame could not be read.
 #[derive(Debug)]
 pub enum FrameError {
     Io(io::Error),
-    /// A frame longer than the cap: the connection is dropped before reading it.
+    /// A frame longer than [`MAX_MESSAGE_BYTES`]: the connection is dropped before reading it.
     TooLong {
         len: usize,
         max: usize,
@@ -39,7 +34,7 @@ impl fmt::Display for FrameError {
             Self::Io(error) => write!(formatter, "i/o: {error}"),
             Self::TooLong { len, max } => write!(formatter, "frame of {len} bytes, at most {max}"),
             Self::BadMagic => write!(formatter, "not a StarknetPQ connection"),
-            Self::Decode(error) => write!(formatter, "undecodable frame: {error}"),
+            Self::Decode(error) => write!(formatter, "undecodable message: {error}"),
         }
     }
 }
@@ -58,28 +53,21 @@ impl From<DecodeError> for FrameError {
     }
 }
 
-/// The first frame on a connection.
+/// The first bytes on a connection, from the side that dialed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preamble {
     pub network: NetworkId,
-    pub channel: Channel,
-    pub session_token: SessionToken,
 }
 
 impl Preamble {
-    const CONTROL_TAG: u8 = 0;
-    const BULK_TAG: u8 = 1;
+    /// Encoded size, in bytes.
+    pub const ENCODED_BYTES: usize = 4 + 8;
 }
 
 impl Encode for Preamble {
     fn encode_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&MAGIC);
         self.network.encode_to(out);
-        out.push(match self.channel {
-            Channel::Control => Self::CONTROL_TAG,
-            Channel::Bulk => Self::BULK_TAG,
-        });
-        out.extend_from_slice(&self.session_token);
     }
 }
 
@@ -92,108 +80,111 @@ impl Decode for Preamble {
                 tag: magic[0],
             });
         }
-        let network = NetworkId::decode_from(reader)?;
-        let channel = match reader.read_u8()? {
-            Self::CONTROL_TAG => Channel::Control,
-            Self::BULK_TAG => Channel::Bulk,
-            tag => {
-                return Err(DecodeError::UnknownTag {
-                    type_name: "Preamble.channel",
-                    tag,
-                });
-            }
-        };
         Ok(Self {
-            network,
-            channel,
-            session_token: reader.take_array()?,
+            network: NetworkId::decode_from(reader)?,
         })
     }
 }
 
-/// Reads one frame of at most `max_len` bytes.
-pub async fn read_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max_len: usize,
-) -> Result<Vec<u8>, FrameError> {
-    let len = usize::try_from(reader.read_u32_le().await?).unwrap_or(usize::MAX);
-    if len > max_len {
-        return Err(FrameError::TooLong { len, max: max_len });
+/// Reads the preamble. The magic is checked as soon as it arrives, so another protocol on the
+/// port is refused without waiting for the rest.
+pub async fn read_preamble<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Preamble, FrameError> {
+    let mut bytes = [0u8; Preamble::ENCODED_BYTES];
+    reader.read_exact(&mut bytes[..MAGIC.len()]).await?;
+    if bytes[..MAGIC.len()] != MAGIC {
+        return Err(FrameError::BadMagic);
     }
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes).await?;
-    Ok(bytes)
+    reader.read_exact(&mut bytes[MAGIC.len()..]).await?;
+    Ok(decode_exact::<Preamble>(&bytes)?)
 }
 
-/// Writes one frame.
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(|_| io::Error::other("frame too long"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(bytes).await?;
+/// Writes the preamble.
+pub async fn write_preamble<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    preamble: &Preamble,
+) -> io::Result<()> {
+    writer.write_all(&preamble.encode()).await?;
     writer.flush().await
 }
 
 /// Bytes of the length that opens a frame.
 pub const FRAME_LEN_BYTES: usize = 4;
 
-/// Reads one protocol message. Returns it with the bytes its frame took on the wire, the
-/// length prefix included.
-pub async fn read_message<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<(Message, usize), FrameError> {
-    let bytes = read_frame(reader, MAX_MESSAGE_BYTES).await?;
-    Ok((
-        decode_exact::<Message>(&bytes)?,
-        FRAME_LEN_BYTES + bytes.len(),
-    ))
+/// The frame of `message`: the length of its encoding, then the encoding.
+///
+/// # Panics
+///
+/// If the encoding is longer than a `u32` counts, which no message is: each kind's longest is
+/// at most [`MAX_MESSAGE_BYTES`].
+pub fn encode_frame(message: &Message) -> Vec<u8> {
+    let mut frame = vec![0u8; FRAME_LEN_BYTES];
+    message.encode_to(&mut frame);
+    let len = u32::try_from(frame.len() - FRAME_LEN_BYTES)
+        .expect("a message is at most MAX_MESSAGE_BYTES");
+    frame[..FRAME_LEN_BYTES].copy_from_slice(&len.to_le_bytes());
+    frame
 }
 
-/// Writes one protocol message. Returns the bytes its frame took on the wire, the length
-/// prefix included.
+/// Writes one message as a frame. Returns the bytes it took on the wire, the length included.
 pub async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
 ) -> io::Result<usize> {
-    let bytes = message.encode();
-    write_frame(writer, &bytes).await?;
-    Ok(FRAME_LEN_BYTES + bytes.len())
+    let frame = encode_frame(message);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(frame.len())
 }
 
-/// Reads the preamble frame.
-pub async fn read_preamble<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Preamble, FrameError> {
-    let bytes = read_frame(reader, Preamble::ENCODED_BYTES).await?;
-    // Another protocol on the port is told apart from a malformed preamble of ours.
-    if bytes.len() >= MAGIC.len() && bytes[..MAGIC.len()] != MAGIC {
-        return Err(FrameError::BadMagic);
+/// Reads one message. Returns it with the bytes its frame took on the wire, the length
+/// included. A frame longer than [`MAX_MESSAGE_BYTES`] is refused before any of it is read,
+/// and the buffer of one within it grows as its bytes arrive, so a peer does not make the
+/// node hold more than it has sent. Not cancel-safe: a read that is dropped half done loses the frame it was in.
+pub async fn read_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(Message, usize), FrameError> {
+    let len = usize::try_from(reader.read_u32_le().await?).unwrap_or(usize::MAX);
+    if len > MAX_MESSAGE_BYTES {
+        return Err(FrameError::TooLong {
+            len,
+            max: MAX_MESSAGE_BYTES,
+        });
     }
-    Ok(decode_exact::<Preamble>(&bytes)?)
-}
-
-/// Writes the preamble frame.
-pub async fn write_preamble<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    preamble: &Preamble,
-) -> io::Result<()> {
-    write_frame(writer, &preamble.encode()).await
-}
-
-impl Preamble {
-    /// Encoded size, in bytes.
-    pub const ENCODED_BYTES: usize = 4 + 8 + 1 + SESSION_TOKEN_LEN;
+    let mut bytes = Vec::new();
+    // `len` is at most `MAX_MESSAGE_BYTES`.
+    let num_read = reader.take(len as u64).read_to_end(&mut bytes).await?;
+    if num_read < len {
+        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok((decode_exact::<Message>(&bytes)?, FRAME_LEN_BYTES + len))
 }
 
 #[cfg(test)]
 mod tests {
-    use starknet_pq_p2p::hash::TxHash;
+    use starknet_pq_p2p::hash::{BlockHash, TxHash};
+    use starknet_pq_p2p::message::{BlockTxIds, BlockTxIdsReply};
 
     use super::*;
 
     fn preamble() -> Preamble {
         Preamble {
             network: NetworkId(5),
-            channel: Channel::Bulk,
-            session_token: [7; 16],
         }
+    }
+
+    fn announce(num_ids: usize) -> Message {
+        Message::TxAnnounce((0..num_ids).map(|i| TxHash::from([i as u8; 32])).collect())
+    }
+
+    /// A message of a few hundred kilobytes: the ID list of a block of 8,192 transactions.
+    fn big_reply() -> Message {
+        Message::BlockTxIds(BlockTxIdsReply {
+            blocks: vec![BlockTxIds {
+                block_hash: BlockHash::from([1; 32]),
+                tx_ids: (0..8_192).map(|i| TxHash::from([i as u8; 32])).collect(),
+            }],
+            not_found: vec![],
+        })
     }
 
     #[test]
@@ -202,7 +193,7 @@ mod tests {
         assert_eq!(bytes.len(), Preamble::ENCODED_BYTES);
         assert_eq!(&bytes[..4], &MAGIC);
         assert_eq!(decode_exact::<Preamble>(&bytes), Ok(preamble()));
-        let mut wrong_magic = bytes.clone();
+        let mut wrong_magic = bytes;
         wrong_magic[0] = b'X';
         assert_eq!(
             decode_exact::<Preamble>(&wrong_magic),
@@ -211,68 +202,88 @@ mod tests {
                 tag: b'X'
             })
         );
-        let mut wrong_channel = bytes;
-        wrong_channel[12] = 2;
-        assert_eq!(
-            decode_exact::<Preamble>(&wrong_channel),
-            Err(DecodeError::UnknownTag {
-                type_name: "Preamble.channel",
-                tag: 2
-            })
-        );
     }
 
-    #[tokio::test]
-    async fn frames_and_messages_round_trip_over_a_duplex() {
-        let (mut client, mut server) = tokio::io::duplex(1 << 16);
-        write_preamble(&mut client, &preamble()).await.unwrap();
-        let message = Message::TxAnnounce(vec![TxHash::from([3; 32])]);
-        // The frame is the encoding behind its four-byte length.
-        let frame_bytes = 4 + message.encode().len();
-        assert_eq!(
-            write_message(&mut client, &message).await.unwrap(),
-            frame_bytes
-        );
-        assert_eq!(read_preamble(&mut server).await.unwrap(), preamble());
-        assert_eq!(
-            read_message(&mut server).await.unwrap(),
-            (message, frame_bytes)
-        );
-    }
-
-    #[tokio::test]
-    async fn oversized_frame_is_refused_before_reading_it() {
-        let (mut client, mut server) = tokio::io::duplex(64);
-        client.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
-        match read_frame(&mut server, 10).await {
-            Err(FrameError::TooLong { len, max: 10 }) => assert_eq!(len, u32::MAX as usize),
-            other => panic!("unexpected: {other:?}"),
+    #[test]
+    fn a_frame_is_the_length_of_the_encoding_and_then_the_encoding() {
+        for message in [announce(0), announce(3), big_reply()] {
+            let encoded = message.encode();
+            let frame = encode_frame(&message);
+            assert_eq!(frame.len(), FRAME_LEN_BYTES + encoded.len());
+            assert_eq!(
+                frame[..FRAME_LEN_BYTES],
+                (encoded.len() as u32).to_le_bytes()
+            );
+            assert_eq!(frame[FRAME_LEN_BYTES..], encoded);
         }
     }
 
     #[tokio::test]
-    async fn bad_magic_and_truncation_are_reported() {
-        let (mut client, mut server) = tokio::io::duplex(64);
-        write_frame(&mut client, b"XXXX").await.unwrap();
-        assert!(matches!(
-            read_preamble(&mut server).await,
-            Err(FrameError::BadMagic)
-        ));
+    async fn preamble_and_messages_round_trip_over_a_duplex() {
+        let (mut client, mut server) = tokio::io::duplex(1 << 20);
+        write_preamble(&mut client, &preamble()).await.unwrap();
+        assert_eq!(read_preamble(&mut server).await.unwrap(), preamble());
+        for message in [announce(1), big_reply(), announce(2)] {
+            let frame_bytes = FRAME_LEN_BYTES + message.encode().len();
+            assert_eq!(
+                write_message(&mut client, &message).await.unwrap(),
+                frame_bytes
+            );
+            assert_eq!(
+                read_message(&mut server).await.unwrap(),
+                (message, frame_bytes)
+            );
+        }
+    }
 
+    #[tokio::test]
+    async fn bad_frames_are_refused() {
+        // One byte longer than a message may be: refused before any of it is read. Nothing
+        // follows the length here, so a reader that tried to read the frame would not return.
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let too_long = MAX_MESSAGE_BYTES + 1;
+        client
+            .write_all(&(too_long as u32).to_le_bytes())
+            .await
+            .unwrap();
+        match read_message(&mut server).await {
+            Err(FrameError::TooLong { len, max }) => {
+                assert_eq!(len, too_long);
+                assert_eq!(max, MAX_MESSAGE_BYTES);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Cut short.
         let (mut client, mut server) = tokio::io::duplex(64);
         client.write_all(&5u32.to_le_bytes()).await.unwrap();
         client.write_all(&[1, 2]).await.unwrap();
         drop(client);
         assert!(matches!(
-            read_frame(&mut server, 10).await,
+            read_message(&mut server).await,
             Err(FrameError::Io(_))
         ));
 
-        let (mut client, mut server) = tokio::io::duplex(64);
-        write_frame(&mut client, &[99]).await.unwrap();
+        // Complete frames that are no message: an unknown kind, and nothing at all.
+        let mut garbage: &[u8] = &[1, 0, 0, 0, 99];
         assert!(matches!(
-            read_message(&mut server).await,
+            read_message(&mut garbage).await,
             Err(FrameError::Decode(_))
+        ));
+        let mut empty: &[u8] = &[0, 0, 0, 0];
+        assert!(matches!(
+            read_message(&mut empty).await,
+            Err(FrameError::Decode(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bad_magic_is_refused_before_the_rest_of_the_preamble_arrives() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(b"HTTP").await.unwrap();
+        assert!(matches!(
+            read_preamble(&mut server).await,
+            Err(FrameError::BadMagic)
         ));
     }
 

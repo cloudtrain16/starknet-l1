@@ -1,5 +1,5 @@
 //! The connection manager (design §1.2): which discovered nodes to dial, slot refill, backoff
-//! after failed dials and disconnects, an inbound cap, and bans. The design is reth's
+//! after failed dials and disconnects, caps on inbound connections, and bans. The design is reth's
 //! `PeersManager`, reduced to what StarknetPQ needs; without I/O, the service drives it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,6 +45,9 @@ pub struct PeerManagerConfig {
     pub max_outbound: usize,
     /// Inbound connections accepted at once (design §1.2, open: the value).
     pub max_inbound: usize,
+    /// Inbound connections accepted at once from one IP address. A loopback address is exempt,
+    /// so that a network on one machine is not held to it.
+    pub max_inbound_per_ip: usize,
     pub backoff: BackoffDurations,
     /// Seconds before dialing a peer again after a disconnect (design §4.7,
     /// `reconnect_backoff`).
@@ -60,6 +63,7 @@ impl Default for PeerManagerConfig {
         Self {
             max_outbound: 8,
             max_inbound: 32,
+            max_inbound_per_ip: 4,
             backoff: BackoffDurations::default(),
             reconnect_backoff_secs: 60,
             max_dial_failures: 8,
@@ -232,10 +236,19 @@ impl PeerManager {
             .insert(addr, Candidate { failures, retry_at });
     }
 
-    /// Whether an inbound connection from `addr` may be kept: not banned and under the cap.
+    /// Whether an inbound connection from `addr` may be kept: its IP is not banned, and the
+    /// caps on all inbound connections and on those of one IP leave room. Asked as soon as the
+    /// connection is accepted, before anything is read from it, and the connection counts from
+    /// then until [`Self::disconnected`], whether or not it ever completes its preamble.
     pub fn accept_inbound(&mut self, addr: SocketAddr, now: u64) -> bool {
         if self.is_banned(addr.ip(), now) || self.inbound.len() >= self.config.max_inbound {
             return false;
+        }
+        if !addr.ip().is_loopback() {
+            let from_ip = self.inbound.iter().filter(|other| other.ip() == addr.ip());
+            if from_ip.count() >= self.config.max_inbound_per_ip {
+                return false;
+            }
         }
         self.candidates.remove(&addr);
         self.inbound.insert(addr);
@@ -458,6 +471,36 @@ mod tests {
         manager.add_candidate(addr(1, 1), 0);
         assert_eq!(manager.num_candidates(), 0);
         assert!(manager.is_connected(addr(1, 1)));
+    }
+
+    #[test]
+    fn inbound_connections_of_one_ip_are_capped_unless_it_is_loopback() {
+        let mut manager = PeerManager::new(PeerManagerConfig {
+            max_inbound: 32,
+            max_inbound_per_ip: 2,
+            ..PeerManagerConfig::default()
+        });
+        assert!(manager.accept_inbound(addr(1, 1), 0));
+        assert!(manager.accept_inbound(addr(1, 2), 0));
+        assert!(!manager.accept_inbound(addr(1, 3), 0));
+        // Another IP is not held to it, and a closed connection frees a place.
+        assert!(manager.accept_inbound(addr(2, 1), 0));
+        manager.disconnected(addr(1, 1), 0);
+        assert!(manager.accept_inbound(addr(1, 3), 0));
+        // The total cap still applies to the others, and loopback is exempt from the per-IP cap
+        // only.
+        let loopback = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        for port in 0..10 {
+            assert!(manager.accept_inbound(loopback(port), 0));
+        }
+        assert_eq!(manager.num_inbound(), 3 + 10);
+        let mut small = PeerManager::new(PeerManagerConfig {
+            max_inbound: 2,
+            ..PeerManagerConfig::default()
+        });
+        assert!(small.accept_inbound(loopback(1), 0));
+        assert!(small.accept_inbound(loopback(2), 0));
+        assert!(!small.accept_inbound(loopback(3), 0));
     }
 
     #[test]

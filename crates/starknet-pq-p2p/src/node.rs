@@ -121,12 +121,12 @@ pub enum Action {
         peer: PeerId,
         message: Message,
     },
-    /// Close both connections; the node forgot the peer already.
+    /// Close the connection; the node forgot the peer already.
     Disconnect {
         peer: PeerId,
         reason: DisconnectReason,
     },
-    /// Close both connections and refuse `ip` until `until` (seconds since the Unix epoch).
+    /// Close the connection and refuse `ip` until `until` (seconds since the Unix epoch).
     Ban {
         peer: PeerId,
         ip: IpAddr,
@@ -671,7 +671,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     // Events
     // ---------------------------------------------------------------------------------------
 
-    /// Both connections to a new peer are up: send our `Handshake` (design §2.1).
+    /// The connection to a new peer is up: send our `Handshake` (design §2.1).
     pub fn peer_connected(&mut self, peer: PeerId, ip: IpAddr, direction: Direction, now: u64) {
         if self.is_banned(ip, now) {
             self.actions.push(Action::Disconnect {
@@ -3442,8 +3442,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
         }
         if message.channel() == Channel::Control {
-            // A transaction announcement or request joins the one queued just before it on the
-            // peer's control connection, up to the list's limit (design §2, "One message for
+            // A transaction announcement or request joins the control message queued to the
+            // peer just before it, up to the list's limit (design §2, "One message for
             // many IDs"). One event can announce or ask for many transactions one at a time: a
             // reply of a block's transactions puts each in the pool, and a peer that goes away
             // hands each of its requests to a fallback. One message per transaction fills the

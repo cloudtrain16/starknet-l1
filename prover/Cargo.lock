@@ -3171,7 +3171,7 @@ name = "starknet-pq-net"
 version = "0.1.0"
 dependencies = [
  "ledger_core",
- "rand 0.10.3",
+ "socket2",
  "starknet-pq-p2p",
  "tokio",
  "tracing",

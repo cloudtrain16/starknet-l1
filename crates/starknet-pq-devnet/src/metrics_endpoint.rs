@@ -8,7 +8,7 @@ use core::fmt::{self, Write as _};
 use std::time::Duration;
 
 use starknet_pq_metrics::histogram::Histogram;
-use starknet_pq_net::message_stats::{MessageKindStats, NUM_MESSAGE_KINDS};
+use starknet_pq_net::message_stats::{MessageKindStats, NUM_MESSAGE_KINDS, SEND_WAIT_BOUNDS_MS};
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::message::Message;
@@ -191,6 +191,42 @@ impl Exposition {
             seconds_from_millis(histogram.sum_ms()),
         );
         self.sample(&format!("{name}_count"), "", histogram.count());
+    }
+
+    /// One histogram per kind of message: the time its messages took from being queued to a
+    /// peer to being written to its connection, in seconds.
+    fn send_waits(
+        &mut self,
+        name: &str,
+        help: &str,
+        messages: &[MessageKindStats; NUM_MESSAGE_KINDS],
+    ) {
+        self.open(name, "histogram", help);
+        let bucket = format!("{name}_bucket");
+        for (kind_name, stats) in Message::KIND_NAMES.iter().zip(messages) {
+            // A metric: the sum of a kind's buckets is the count of its messages.
+            let mut cumulative_count: u64 = 0;
+            for (bound_ms, count) in SEND_WAIT_BOUNDS_MS.iter().zip(stats.send_wait_counts) {
+                cumulative_count = cumulative_count.saturating_add(count);
+                let labels = format!(
+                    "message=\"{kind_name}\",le=\"{}\"",
+                    seconds_from_millis(*bound_ms)
+                );
+                self.sample(&bucket, &labels, cumulative_count);
+            }
+            let num_waits = stats
+                .send_wait_counts
+                .iter()
+                .fold(0u64, |total, count| total.saturating_add(*count));
+            let labels = format!("message=\"{kind_name}\"");
+            self.sample(&bucket, &format!("{labels},le=\"+Inf\""), num_waits);
+            self.sample(
+                &format!("{name}_sum"),
+                &labels,
+                seconds_from_nanos(stats.send_wait_nanos),
+            );
+            self.sample(&format!("{name}_count"), &labels, num_waits);
+        }
     }
 
     /// One counter per kind of message, and per direction when `sent` is given: `received`
@@ -452,6 +488,12 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         &snapshot.messages,
         |stats| seconds_from_nanos(stats.handling_nanos),
         None,
+    );
+    out.send_waits(
+        "spq_message_send_wait_seconds",
+        "Time the messages written to peers took from being queued to a peer to being \
+         written to its connection, by kind: the wait behind the messages queued before.",
+        &snapshot.messages,
     );
 
     if let Some(storage_file_bytes) = snapshot.storage_file_bytes {

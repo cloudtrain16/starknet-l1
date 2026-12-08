@@ -1303,8 +1303,8 @@ fn consecutive_announcements_and_requests_to_a_peer_join_up_to_their_limits_in_o
         vec![Message::TxAnnounce(vec![tx_ids[0]])]
     );
 
-    // Requests join up to 32 IDs. A message on the bulk connection in between does not end
-    // the join; another kind on the control connection does, so the order stays as sent.
+    // Requests join up to 32 IDs. A bulk message in between does not end the join; a
+    // control message of another kind does, so the order of the control messages stays as sent.
     for tx_id in &tx_ids[..33] {
         node.send(first, Message::GetTxs(vec![*tx_id]));
     }

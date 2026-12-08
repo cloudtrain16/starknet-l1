@@ -1,10 +1,10 @@
 //! StarknetPQ networking: the peer protocol of `starknet-pq-p2p` on real sockets.
 //!
 //! - [`framing`]: length-prefixed frames and the preamble that opens every connection.
-//! - [`transport`]: the two TCP connections per peer (control and bulk, design §1.2), dialing,
-//!   accepting and pairing them, and the session-authentication hook.
+//! - [`transport`]: the one TCP connection per peer (design §1.4), dialing, reading the
+//!   preamble of an accepted connection, and the session-authentication hook.
 //! - [`peer_manager`]: the connection manager after reth's design: slot refill, backoff,
-//!   inbound cap and bans.
+//!   caps on inbound connections (all, and per IP) and bans.
 //! - [`message_stats`]: what the connections carried and what handling it cost, per kind of
 //!   message.
 //! - [`service`]: the loop that runs a node on its peers, and the handle to it.

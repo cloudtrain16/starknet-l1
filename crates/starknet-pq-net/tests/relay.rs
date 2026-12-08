@@ -21,7 +21,7 @@ use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::interval_size::IntervalSize;
 use starknet_pq_p2p::merkle::tx_list_root;
-use starknet_pq_p2p::message::{Handshake, MAX_TX_IDS_PER_REQUEST, Message, TxsReply};
+use starknet_pq_p2p::message::{Channel, Handshake, MAX_TX_IDS_PER_REQUEST, Message, TxsReply};
 use starknet_pq_p2p::node::{
     ExtendProvenChainError, Node, Placement, ProvenTip, Refusal, SubmitOutcome,
 };
@@ -403,12 +403,12 @@ async fn other_network_peers_are_dropped_after_the_handshake() {
 }
 
 /// A peer that asks for more replies at once than the node queues to it, and reads none of
-/// them until the queue is full, is answered in full and stays connected (design §2, "One
-/// message for many IDs").
+/// them until the queue is busy, is answered in full and stays connected (design §2, "Replies
+/// wait for the peer to read").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
-    // More than the 64 replies the service queues to a peer, by enough that the replies no
-    // socket buffer absorbs still overflow it.
+async fn a_burst_of_requests_larger_than_the_send_queue_is_answered_in_full() {
+    // Replies of far more bytes together than the megabyte from which the service stops
+    // handling a peer's requests, and than the socket buffers absorb.
     const NUM_REQUESTS: u64 = 300;
     let node = spawn_node(true, false).await;
     let tx = payment(0, Address::from([9; 32]), 100);
@@ -421,7 +421,7 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
     let link = dial(node.local_addr().unwrap(), NETWORK, WAIT)
         .await
         .unwrap();
-    let (mut control, mut bulk) = (link.control, link.bulk);
+    let (mut replies, mut control) = link.stream.into_split();
     let genesis_hash = genesis().hash();
     let handshake = Message::Handshake(Handshake {
         version: ProtocolVersion::V8,
@@ -449,9 +449,11 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
             .position(|kind_name| *kind_name == name)
             .unwrap()
     };
-    wait_for("a full reply queue", || async {
-        let stats = node.message_stats();
-        stats[kind("GetTxs")].num_received >= stats[kind("Txs")].num_sent + 64
+    // The node reads every request while we read no reply, though it answers them only as we
+    // read: its reader does not wait for the send queue, since the connection is also how it
+    // would read our replies to it.
+    wait_for("every request read", || async {
+        node.message_stats()[kind("GetTxs")].num_received == NUM_REQUESTS
     })
     .await;
 
@@ -460,13 +462,20 @@ async fn a_burst_of_requests_larger_than_the_reply_queue_is_answered_in_full() {
         not_found: vec![],
     });
     for num_read in 0..NUM_REQUESTS {
-        let (reply, _) = tokio::time::timeout(WAIT, read_message(&mut bulk))
-            .await
-            .unwrap_or_else(|_| panic!("timed out after {num_read} replies"))
-            .unwrap_or_else(|error| {
-                panic!("the node dropped us after {num_read} replies: {error}")
-            });
-        assert_eq!(reply, expected_reply, "reply {num_read}");
+        // The node's own messages to us, its handshake first, share the connection.
+        let reply = loop {
+            let (message, _) = tokio::time::timeout(WAIT, read_message(&mut replies))
+                .await
+                .unwrap_or_else(|_| panic!("timed out after {num_read} replies"))
+                .unwrap_or_else(|error| {
+                    panic!("the node dropped us after {num_read} replies: {error}")
+                });
+            if message.channel() == Channel::Bulk {
+                break message;
+            }
+        };
+        // Not `assert_eq!`, which would print a reply of several kilobytes on a mismatch.
+        assert!(reply == expected_reply, "reply {num_read} differs");
     }
     let _control = requests.await.unwrap();
     assert_eq!(node.num_peers().await.unwrap(), 1);

@@ -30,9 +30,11 @@ pub const MAX_HEADERS_PER_MESSAGE: usize = 2_000;
 /// Longest encoded message, in bytes. Every message's worst case fits (checked below).
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
-/// Which of the two TCP connections to a peer carries a message (design §1.2): transaction
-/// transfers and transaction-ID lists go on the bulk connection so a large transaction
-/// never delays a block announcement.
+/// The class of a message (design §1.4). Both classes go on the peer's one connection, in the
+/// order queued. A bulk message is a reply that carries transactions, transaction-ID lists or
+/// proofs: a node handles one as it arrives. A control message may be a request: a node
+/// handles one only while what it has queued to the peer is under a limit, so that the replies
+/// a peer asked for do not pile up ahead of a block announcement to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Channel {
     Control,

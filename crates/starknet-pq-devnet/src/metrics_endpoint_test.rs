@@ -102,6 +102,8 @@ fn messages() -> [MessageKindStats; NUM_MESSAGE_KINDS] {
         received_bytes: 160_000,
         num_sent: 21,
         sent_bytes: 168_000,
+        send_wait_nanos: 2_250_000_000,
+        send_wait_counts: [15, 3, 2, 0, 1, 0],
         handling_nanos: 1_500_000_007,
     };
     messages[4] = MessageKindStats {
@@ -109,6 +111,8 @@ fn messages() -> [MessageKindStats; NUM_MESSAGE_KINDS] {
         received_bytes: 6_000,
         num_sent: 31,
         sent_bytes: 6_200,
+        send_wait_nanos: 12_000_000_001,
+        send_wait_counts: [30, 0, 0, 0, 0, 1],
         handling_nanos: 42,
     };
     messages
@@ -181,6 +185,28 @@ fn message_samples() -> Vec<String> {
         samples.push(format!(
             "spq_message_handling_seconds_total{{message=\"{kind_name}\"}} {seconds}"
         ));
+    }
+    for (kind, kind_name) in Message::KIND_NAMES.iter().enumerate() {
+        // Cumulative counts at 1 ms, 10 ms, 100 ms, 1 s and 10 s, then every message.
+        let (cumulative_counts, sum, count) = match kind {
+            3 => ([15, 18, 20, 20, 21], "2.250000000", 21),
+            4 => ([30, 30, 30, 30, 30], "12.000000001", 31),
+            _ => ([0; 5], "0.000000000", 0),
+        };
+        let name = "spq_message_send_wait_seconds";
+        for (bound, cumulative_count) in ["0.001", "0.01", "0.1", "1", "10"]
+            .iter()
+            .zip(cumulative_counts)
+        {
+            samples.push(format!(
+                "{name}_bucket{{message=\"{kind_name}\",le=\"{bound}\"}} {cumulative_count}"
+            ));
+        }
+        samples.push(format!(
+            "{name}_bucket{{message=\"{kind_name}\",le=\"+Inf\"}} {count}"
+        ));
+        samples.push(format!("{name}_sum{{message=\"{kind_name}\"}} {sum}"));
+        samples.push(format!("{name}_count{{message=\"{kind_name}\"}} {count}"));
     }
     samples
 }
@@ -405,8 +431,8 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 30 of every process, 8 new with the chain's and the messages', and 9 and 2 of the wallet.
-    assert_eq!(num_metrics, 30 + 8 + 9 + 2);
+    // 30 of every process, 9 new with the chain's and the messages', and 9 and 2 of the wallet.
+    assert_eq!(num_metrics, 30 + 9 + 9 + 2);
 }
 
 #[test]

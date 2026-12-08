@@ -1,38 +1,43 @@
-//! Two TCP connections per peer (design §1.2, decided 2026-11-03): a control connection for
-//! handshakes, announcements, headers and requests, and a bulk connection for transaction
-//! transfers, so a large transaction never delays a block announcement.
+//! One TCP connection per peer (design §1.4). The dialer opens it and sends a [`Preamble`]
+//! that names its network; the acceptor reads the preamble within a timeout. Every message
+//! to the peer then goes on it, in the order queued (see [`crate::framing`]).
 //!
-//! The dialer opens both, sending a [`Preamble`] with one random session token on each; the
-//! acceptor pairs the two by token. Session authentication (design §1.2: a hybrid post-quantum
-//! signature over the TLS exporter) runs on the control connection through
-//! [`SessionAuthenticator`] once both are paired; TLS itself and the signature scheme are
-//! still open and not implemented here, so [`NoSessionAuth`] is the only authenticator.
+//! A message waits behind what is queued before it, in the service's send queue and in the
+//! kernel's send buffer. The service keeps its queue near a megabyte; the kernel's buffer
+//! grows to several on a busy connection, which on a slow link is seconds. [`tune`] therefore
+//! limits the data the kernel holds unsent (`TCP_NOTSENT_LOWAT`), on Linux, so that the
+//! service's limit is the one that counts.
+//!
+//! Session authentication runs on the connection through [`SessionAuthenticator`] before the
+//! protocol handshake; TLS itself and the signature scheme are still open and not implemented
+//! here, so [`NoSessionAuth`] is the only authenticator.
 
 use core::fmt;
-use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use starknet_pq_p2p::message::Channel;
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::units::NetworkId;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
-use crate::framing::{FrameError, Preamble, SessionToken, read_preamble, write_preamble};
+use crate::framing::{FrameError, Preamble, read_preamble, write_preamble};
 
-/// Both connections to a peer, paired.
+/// How much data the kernel may hold unsent on a connection, in bytes. It is the delay a
+/// message can find in the kernel's queue ahead of it, beyond the service's send queue:
+/// 16 KiB take 1.3 ms at 100 Mbit/s. It does not limit the data in flight, so it costs no
+/// throughput on a long path.
+pub const SEND_QUEUE_LOW_WATER: u32 = 16 << 10;
+
+/// A peer's connection.
 #[derive(Debug)]
 pub struct PeerLink {
-    pub control: TcpStream,
-    pub bulk: TcpStream,
-    /// The remote address of the control connection: the dialed address for an outbound
-    /// peer, the ephemeral source port for an inbound one.
+    pub stream: TcpStream,
+    /// The remote address: the dialed address for an outbound peer, the ephemeral source port
+    /// for an inbound one.
     pub addr: SocketAddr,
     pub direction: Direction,
 }
@@ -43,6 +48,8 @@ pub enum TransportError {
     Io(io::Error),
     Timeout,
     Frame(FrameError),
+    /// The preamble named another network.
+    OtherNetwork(NetworkId),
 }
 
 impl fmt::Display for TransportError {
@@ -51,6 +58,7 @@ impl fmt::Display for TransportError {
             Self::Io(error) => write!(formatter, "i/o: {error}"),
             Self::Timeout => write!(formatter, "timed out"),
             Self::Frame(error) => write!(formatter, "{error}"),
+            Self::OtherNetwork(network) => write!(formatter, "network {}", network.0),
         }
     }
 }
@@ -69,12 +77,12 @@ impl From<FrameError> for TransportError {
     }
 }
 
-/// Authenticates a paired peer on its control connection, before the protocol handshake.
+/// Authenticates a peer on its connection, before the protocol handshake.
 pub trait SessionAuthenticator: Send + Sync + 'static {
     /// Runs the authentication exchange; an error drops the peer.
     fn authenticate<'a>(
         &'a self,
-        control: &'a mut TcpStream,
+        stream: &'a mut TcpStream,
         direction: Direction,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 }
@@ -87,45 +95,35 @@ pub struct NoSessionAuth;
 impl SessionAuthenticator for NoSessionAuth {
     fn authenticate<'a>(
         &'a self,
-        _control: &'a mut TcpStream,
+        _stream: &'a mut TcpStream,
         _direction: Direction,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
 }
 
-/// Opens both connections to `addr`, within `timeout` in all.
+/// Sets the socket options of a peer connection: no Nagle delay, and a limit on the unsent data
+/// the kernel holds ([`SEND_QUEUE_LOW_WATER`]; Linux only, elsewhere a message can wait behind
+/// more data than the service's send queue holds).
+fn tune(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(stream).set_tcp_notsent_lowat(SEND_QUEUE_LOW_WATER)?;
+    Ok(())
+}
+
+/// Opens the connection to `addr` and sends the preamble, within `timeout` in all.
 pub async fn dial(
     addr: SocketAddr,
     network: NetworkId,
     timeout: Duration,
 ) -> Result<PeerLink, TransportError> {
-    let session_token: SessionToken = rand::random();
     let connect = async {
-        let mut control = TcpStream::connect(addr).await?;
-        control.set_nodelay(true)?;
-        write_preamble(
-            &mut control,
-            &Preamble {
-                network,
-                channel: Channel::Control,
-                session_token,
-            },
-        )
-        .await?;
-        let mut bulk = TcpStream::connect(addr).await?;
-        write_preamble(
-            &mut bulk,
-            &Preamble {
-                network,
-                channel: Channel::Bulk,
-                session_token,
-            },
-        )
-        .await?;
+        let mut stream = TcpStream::connect(addr).await?;
+        tune(&stream)?;
+        write_preamble(&mut stream, &Preamble { network }).await?;
         Ok::<PeerLink, TransportError>(PeerLink {
-            control,
-            bulk,
+            stream,
             addr,
             direction: Direction::Outbound,
         })
@@ -135,205 +133,113 @@ pub async fn dial(
         .map_err(|_| TransportError::Timeout)?
 }
 
-struct Arrival {
-    preamble: Preamble,
-    stream: TcpStream,
-    addr: SocketAddr,
-}
-
-/// Accepts connections and pairs them into [`PeerLink`]s.
-pub struct Acceptor {
-    local_addr: SocketAddr,
-    arrivals: mpsc::Receiver<Arrival>,
-    /// Connections waiting for their other half, by session token.
-    pending: HashMap<SessionToken, (Arrival, Instant)>,
-    pairing_timeout: Duration,
-    accept_task: JoinHandle<()>,
-}
-
-impl Acceptor {
-    /// Listens on `listen`. A connection has `pairing_timeout` to send its preamble, and its
-    /// other half has as long to arrive.
-    pub async fn bind(
-        listen: SocketAddr,
-        network: NetworkId,
-        pairing_timeout: Duration,
-    ) -> io::Result<Self> {
-        let listener = TcpListener::bind(listen).await?;
-        let local_addr = listener.local_addr()?;
-        let (arrivals_tx, arrivals) = mpsc::channel(64);
-        let accept_task = tokio::spawn(async move {
-            loop {
-                let (mut stream, addr) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        warn!(target: "net::transport", %error, "accept failed");
-                        continue;
-                    }
-                };
-                let arrivals_tx = arrivals_tx.clone();
-                tokio::spawn(async move {
-                    match tokio::time::timeout(pairing_timeout, read_preamble(&mut stream)).await {
-                        Ok(Ok(preamble)) if preamble.network == network => {
-                            let _ = arrivals_tx
-                                .send(Arrival {
-                                    preamble,
-                                    stream,
-                                    addr,
-                                })
-                                .await;
-                        }
-                        Ok(Ok(preamble)) => {
-                            debug!(target: "net::transport", %addr, network = preamble.network.0, "other network");
-                        }
-                        Ok(Err(error)) => {
-                            debug!(target: "net::transport", %addr, %error, "bad preamble");
-                        }
-                        Err(_) => debug!(target: "net::transport", %addr, "no preamble in time"),
-                    }
-                });
-            }
-        });
-        Ok(Self {
-            local_addr,
-            arrivals,
-            pending: HashMap::new(),
-            pairing_timeout,
-            accept_task,
-        })
-    }
-
-    pub const fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// The next paired peer. `None` once the listener task is gone.
-    pub async fn accept(&mut self) -> Option<PeerLink> {
-        loop {
-            let arrival = self.arrivals.recv().await?;
-            let now = Instant::now();
-            let pairing_timeout = self.pairing_timeout;
-            self.pending
-                .retain(|_, (_, since)| now.duration_since(*since) < pairing_timeout);
-            let token = arrival.preamble.session_token;
-            match self.pending.remove(&token) {
-                Some((other, _))
-                    if other.preamble.channel != arrival.preamble.channel
-                        && other.addr.ip() == arrival.addr.ip() =>
-                {
-                    let (control, bulk) = if arrival.preamble.channel == Channel::Control {
-                        (arrival, other)
-                    } else {
-                        (other, arrival)
-                    };
-                    if let Err(error) = control.stream.set_nodelay(true) {
-                        debug!(target: "net::transport", %error, "set_nodelay failed");
-                    }
-                    return Some(PeerLink {
-                        addr: control.addr,
-                        control: control.stream,
-                        bulk: bulk.stream,
-                        direction: Direction::Inbound,
-                    });
-                }
-                Some(_) => {
-                    debug!(target: "net::transport", addr = %arrival.addr, "mismatched pair, dropping both");
-                }
-                None => {
-                    self.pending.insert(token, (arrival, now));
-                }
+/// The next connection `listener` accepts. An error from the listener (out of file
+/// descriptors, say) is logged and retried after a pause, so it does not spin.
+pub async fn accept_stream(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                warn!(target: "net::transport", %error, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
 }
 
-impl Drop for Acceptor {
-    fn drop(&mut self) {
-        self.accept_task.abort();
+/// Reads the preamble of an accepted connection, within `timeout`: the connection of a peer on
+/// `network`, or an error if it names another network, is not ours, or is silent. The caller
+/// has already decided that the address may connect.
+pub async fn accept_peer(
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    network: NetworkId,
+    timeout: Duration,
+) -> Result<PeerLink, TransportError> {
+    let preamble = tokio::time::timeout(timeout, read_preamble(&mut stream))
+        .await
+        .map_err(|_| TransportError::Timeout)??;
+    if preamble.network != network {
+        return Err(TransportError::OtherNetwork(preamble.network));
     }
+    tune(&stream)?;
+    Ok(PeerLink {
+        stream,
+        addr,
+        direction: Direction::Inbound,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use ledger_core::Encode;
+    use starknet_pq_p2p::hash::TxHash;
+    use starknet_pq_p2p::message::Message;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::framing::{read_message, write_message};
 
     const NETWORK: NetworkId = NetworkId(1);
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    async fn acceptor() -> Acceptor {
-        Acceptor::bind("127.0.0.1:0".parse().unwrap(), NETWORK, TIMEOUT)
-            .await
-            .unwrap()
+    async fn listener() -> TcpListener {
+        TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    async fn accept(listener: &TcpListener, timeout: Duration) -> Result<PeerLink, TransportError> {
+        let (stream, addr) = accept_stream(listener).await;
+        accept_peer(stream, addr, NETWORK, timeout).await
     }
 
     #[tokio::test]
-    async fn dial_and_accept_pair_the_two_connections() {
-        let mut acceptor = acceptor().await;
-        let addr = acceptor.local_addr();
-        let (dialed, accepted) = tokio::join!(dial(addr, NETWORK, TIMEOUT), acceptor.accept());
-        let dialed = dialed.unwrap();
-        let accepted = accepted.unwrap();
+    async fn dial_and_accept_make_one_connection_that_carries_both_ways() {
+        let listener = listener().await;
+        let addr = listener.local_addr().unwrap();
+        let (dialed, accepted) =
+            tokio::join!(dial(addr, NETWORK, TIMEOUT), accept(&listener, TIMEOUT));
+        let mut dialed = dialed.unwrap();
+        let mut accepted = accepted.unwrap();
         assert_eq!(dialed.direction, Direction::Outbound);
         assert_eq!(accepted.direction, Direction::Inbound);
         assert_eq!(dialed.addr, addr);
         assert_eq!(accepted.addr.ip(), addr.ip());
-        // Control pairs with control: a frame written on one side's control connection is read
-        // on the other side's control connection.
-        let mut dialed = dialed;
-        let mut accepted = accepted;
-        crate::framing::write_frame(&mut dialed.control, b"control")
-            .await
-            .unwrap();
-        crate::framing::write_frame(&mut dialed.bulk, b"bulk")
-            .await
-            .unwrap();
-        assert_eq!(
-            crate::framing::read_frame(&mut accepted.control, 16)
-                .await
-                .unwrap(),
-            b"control"
-        );
-        assert_eq!(
-            crate::framing::read_frame(&mut accepted.bulk, 16)
-                .await
-                .unwrap(),
-            b"bulk"
-        );
+        assert_eq!(accepted.addr, dialed.stream.local_addr().unwrap());
+
+        let there = Message::TxAnnounce(vec![TxHash::from([1; 32])]);
+        let back = Message::TxAnnounce(vec![TxHash::from([2; 32])]);
+        write_message(&mut dialed.stream, &there).await.unwrap();
+        write_message(&mut accepted.stream, &back).await.unwrap();
+        assert_eq!(read_message(&mut accepted.stream).await.unwrap().0, there);
+        assert_eq!(read_message(&mut dialed.stream).await.unwrap().0, back);
     }
 
     #[tokio::test]
-    async fn other_network_and_garbage_are_dropped() {
-        let mut acceptor = acceptor().await;
-        let addr = acceptor.local_addr();
-        let other_network = tokio::spawn(dial(addr, NetworkId(2), TIMEOUT));
+    async fn another_network_garbage_and_silence_are_refused() {
+        let listener = listener().await;
+        let addr = listener.local_addr().unwrap();
+
+        let (other, accepted) = tokio::join!(
+            dial(addr, NetworkId(2), TIMEOUT),
+            accept(&listener, TIMEOUT)
+        );
+        other.unwrap();
+        assert!(matches!(
+            accepted,
+            Err(TransportError::OtherNetwork(NetworkId(2)))
+        ));
+
         let mut garbage = TcpStream::connect(addr).await.unwrap();
-        garbage.write_all(b"\x04\x00\x00\x00HTTP").await.unwrap();
-        other_network.await.unwrap().unwrap();
-        let accepted = tokio::time::timeout(Duration::from_millis(300), acceptor.accept()).await;
-        assert!(accepted.is_err(), "nothing should pair");
-    }
+        garbage.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        assert!(matches!(
+            accept(&listener, TIMEOUT).await,
+            Err(TransportError::Frame(FrameError::BadMagic))
+        ));
 
-    #[tokio::test]
-    async fn two_halves_of_the_same_channel_do_not_pair() {
-        let mut acceptor = acceptor().await;
-        let addr = acceptor.local_addr();
-        let preamble = Preamble {
-            network: NETWORK,
-            channel: Channel::Control,
-            session_token: [9; 16],
-        };
-        for _ in 0..2 {
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            crate::framing::write_frame(&mut stream, &preamble.encode())
-                .await
-                .unwrap();
-            std::mem::forget(stream);
-        }
-        let accepted = tokio::time::timeout(Duration::from_millis(300), acceptor.accept()).await;
-        assert!(accepted.is_err());
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        assert!(matches!(
+            accept(&listener, Duration::from_millis(100)).await,
+            Err(TransportError::Timeout)
+        ));
     }
 
     #[tokio::test]
@@ -352,14 +258,34 @@ mod tests {
         ));
     }
 
+    /// The kernel holds little unsent data on either end, which is what lets a control message
+    /// overtake bulk data that the writer has not yet handed over.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn both_ends_limit_the_unsent_data_in_the_kernel() {
+        let listener = listener().await;
+        let addr = listener.local_addr().unwrap();
+        let (dialed, accepted) =
+            tokio::join!(dial(addr, NETWORK, TIMEOUT), accept(&listener, TIMEOUT));
+        for link in [dialed.unwrap(), accepted.unwrap()] {
+            assert_eq!(
+                socket2::SockRef::from(&link.stream)
+                    .tcp_notsent_lowat()
+                    .unwrap(),
+                SEND_QUEUE_LOW_WATER
+            );
+            assert!(link.stream.nodelay().unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn no_session_auth_accepts_everyone() {
-        let mut acceptor = acceptor().await;
-        let addr = acceptor.local_addr();
-        let (dialed, _) = tokio::join!(dial(addr, NETWORK, TIMEOUT), acceptor.accept());
+        let listener = listener().await;
+        let addr = listener.local_addr().unwrap();
+        let (dialed, _) = tokio::join!(dial(addr, NETWORK, TIMEOUT), accept(&listener, TIMEOUT));
         let mut dialed = dialed.unwrap();
         NoSessionAuth
-            .authenticate(&mut dialed.control, Direction::Outbound)
+            .authenticate(&mut dialed.stream, Direction::Outbound)
             .await
             .unwrap();
     }
