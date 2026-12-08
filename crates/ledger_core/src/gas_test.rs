@@ -169,8 +169,8 @@ fn body(num_transfers: usize, num_definition_bytes: usize) -> TxBody {
 // The gas of the transactions of the account design: the gas table of the P2P design's
 // item 30, each case with its value worked out by hand.
 
-/// A definition with `num_keys` key hashes, of which `threshold` sign, and no guardians: 50
-/// bytes with one key.
+/// A definition with `num_keys` key hashes, of which `threshold` sign, and no watchtowers or
+/// guardian: 50 bytes with one key.
 fn definition(num_keys: u8, threshold: u8) -> AccountDefinition {
     let key_hashes = (1..=num_keys)
         .map(|index| KeyHash(Digest([index; 32])))
@@ -378,7 +378,7 @@ fn test_a_request_that_waits_pays_for_its_row_whatever_it_asks_for() {
 
 #[test]
 fn test_a_definition_that_is_written_pays_for_its_bytes() {
-    // A definition of one key and no guardians is 50 bytes.
+    // A definition of one key and no watchtowers or guardian is 50 bytes.
     let one_key = definition(1, 1);
     assert_eq!(one_key.encoded_len(), 50);
     assert_eq!(
@@ -492,8 +492,8 @@ fn test_the_signatures_paid_for_are_the_ones_the_state_asks_for() {
     }
 }
 
-/// An account's first action at every cap: a declaration of eight key hashes, eight AI
-/// guardians and a custody guardian, and 16 transfers to distinct recipients.
+/// An account's first action at every cap: a declaration of eight key hashes, eight
+/// watchtowers and a guardian, and 16 transfers to distinct recipients.
 fn largest_action_body() -> ActionBody {
     let addresses = |first_byte: u8| -> Vec<Address> {
         (0..8)
@@ -522,7 +522,7 @@ fn largest_action_body() -> ActionBody {
 
 #[test]
 fn test_the_gas_max_of_the_kinds_is_the_gas_of_the_largest_action() {
-    // Eight signatures of the account and eight of its custody guardian, a body of 1,450
+    // Eight signatures of the account and eight of its guardian, a body of 1,450
     // bytes, the payer's balance change, a declared definition of 562 bytes, and 16 credits
     // that each create a record.
     let body = largest_action_body();
@@ -638,7 +638,7 @@ fn test_the_least_gas_of_a_transfer_is_its_gas_where_every_recipient_has_a_recor
         2 * 50_000 + 282 * 16 + 500 + 114 * 64 + 500
     );
     assert_eq!(least_gas(&of_any_kind(&two_of_three)), 112_808);
-    // Signed with the custodian: one signature more, the fewest its custody guardian's
+    // Signed with the custodian: one signature more, the fewest its guardian's
     // definition can ask for.
     let co_signed = ActionBody {
         signer_set: SignerSet::Both,
@@ -847,7 +847,7 @@ fn arb_action_and_effect() -> impl Strategy<Value = (ActionBody, GasEffect)> {
             prop::option::of(1..=8u8),
             any::<bool>()
         )
-            .prop_map(|(num_keys, num_guardians, threshold, sets_custodian)| {
+            .prop_map(|(num_keys, num_watchtowers, threshold, sets_custodian)| {
                 let digests = |count: u8| (1..=count).map(|index| Digest([index; 32]));
                 Action::ChangeDefinition(DefinitionChange {
                     key_hashes: num_keys.map(|count| {
@@ -856,11 +856,11 @@ fn arb_action_and_effect() -> impl Strategy<Value = (ActionBody, GasEffect)> {
                     }),
                     threshold,
                     delay_seconds: Some(MAX_DELAY_SECONDS),
-                    ai_guardians: num_guardians.map(|count| {
+                    watchtowers: num_watchtowers.map(|count| {
                         BoundedVec::new(digests(count).map(Address).collect())
                             .expect("at most eight")
                     }),
-                    custody_guardian: sets_custodian.then_some(Some(Address(Digest([0xc5; 32])))),
+                    guardian: sets_custodian.then_some(Some(Address(Digest([0xc5; 32])))),
                 })
             }),
         prop::sample::select(AlertLevel::ALL.to_vec()).prop_map(Action::Alert),

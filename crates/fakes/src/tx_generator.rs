@@ -31,7 +31,8 @@ pub struct FakeTx {
 }
 
 /// The record that funds `body` in every state: the nonce is `body`'s, the balance is the most
-/// the transaction can cost where every recipient is a new record, and no alert. `None` if that cost overflows a `u128`.
+/// the transaction can cost where every recipient is a new record, and no alert. `None` if that
+/// cost overflows a `u128`.
 pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
     Some(AccountRecord {
         balance: tx_max_cost(body, tx_max_gas(body))?,
@@ -54,7 +55,7 @@ pub struct FakeAction {
 }
 
 /// The record that funds `body`, an action of an account whose definition is `definition`
-/// and has no custody guardian, in every state: the nonce is `body`'s, the balance is the
+/// and has no guardian, in every state: the nonce is `body`'s, the balance is the
 /// most the action can cost ([`action_max_cost`] at [`action_max_gas`], where every recipient
 /// is a new record or the action waits, whichever costs more), and no alert. `None` if that
 /// cost overflows a `u128`.
@@ -74,7 +75,8 @@ pub fn funded_action_record(
 /// Generates plausible fake accounts of one signature scheme, and transactions signed by them.
 ///
 /// The shape of a generated body: a nonce of 0 to 3, a price of [`MIN_FAKE_PRICE`] (1) to
-/// [`MAX_FAKE_PRICE`] (10), a priority of 0 to [`MAX_FAKE_PRIORITY`] (9), zero to three transfers of 1 to 10,000 to random addresses, and, one time in eight, a new definition of
+/// [`MAX_FAKE_PRICE`] (10), a priority of 0 to [`MAX_FAKE_PRIORITY`] (9), zero to three transfers
+/// of 1 to 10,000 to random addresses, and, one time in eight, a new definition of
 /// 16 to 128 random bytes. All bounds are inclusive.
 ///
 /// The shape of a generated action of the account design ([`Self::action_body`]): for

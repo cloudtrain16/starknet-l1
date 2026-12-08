@@ -8,7 +8,7 @@ fn alert_delays() -> AlertDelays {
     AlertDelays::new([0, 86_400, 172_800, 604_800]).unwrap()
 }
 
-/// A definition with one key and no guardians, whose delay is `delay_seconds`.
+/// A definition with one key and no watchtowers or guardian, whose delay is `delay_seconds`.
 fn definition(delay_seconds: u64) -> AccountDefinition {
     AccountDefinition::new(
         vec![KeyHash(Digest([1; DIGEST_LEN]))],

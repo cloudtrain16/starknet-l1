@@ -17,7 +17,7 @@ fn alert_delays() -> AlertDelays {
     AlertDelays::new(DELAYS).unwrap()
 }
 
-/// A definition with one key and no guardians, whose delay is `delay_seconds`.
+/// A definition with one key and no watchtowers or guardian, whose delay is `delay_seconds`.
 fn definition(delay_seconds: u64) -> AccountDefinition {
     AccountDefinition::new(
         vec![KeyHash(Digest([1; DIGEST_LEN]))],
@@ -43,9 +43,10 @@ fn any_delay_seconds() -> impl Strategy<Value = u64> {
 }
 
 /// The release point, in hours after the request, of a transfer of an account with a delay of
-/// 48 hours whose AI guardians are at `guardian_levels` when the release executes.
-fn release_hours(signed_with_custodian: bool, guardian_levels: &[AlertLevel]) -> u64 {
-    let alert_delay_seconds = alert_delays().longest_delay_seconds(guardian_levels.iter().copied());
+/// 48 hours whose watchtowers are at `watchtower_levels` when the release executes.
+fn release_hours(signed_with_custodian: bool, watchtower_levels: &[AlertLevel]) -> u64 {
+    let alert_delay_seconds =
+        alert_delays().longest_delay_seconds(watchtower_levels.iter().copied());
     let wait_seconds = action_wait_seconds(
         &definition(48 * HOUR),
         signed_with_custodian,
@@ -60,7 +61,7 @@ fn release_hours(signed_with_custodian: bool, guardian_levels: &[AlertLevel]) ->
 /// with a delay of 48 hours, where level 1 is 24 hours and level 3 is 168.
 #[test]
 fn the_six_alert_cases_have_their_release_points() {
-    // No listed guardian is above level 0 at the release.
+    // No listed watchtower is above level 0 at the release.
     assert_eq!(release_hours(false, &[AlertLevel::None]), 48);
     assert_eq!(release_hours(false, &[]), 48);
     // Level 1 is up: the account's delay is the longer.
@@ -76,7 +77,7 @@ fn the_six_alert_cases_have_their_release_points() {
     // Level 3 was up and a lowering to level 1 took effect at hour 100: the release point
     // falls back to hour 48, which has passed.
     assert_eq!(release_hours(false, &[AlertLevel::Low]), 48);
-    // The custody guardian signed the request, and level 1 is up.
+    // The guardian signed the request, and level 1 is up.
     assert_eq!(release_hours(true, &[AlertLevel::Low]), 24);
     // With no alert, such an action executes at once.
     assert_eq!(release_hours(true, &[AlertLevel::None]), 0);
@@ -95,7 +96,7 @@ fn an_action_waits_the_longer_delay_and_not_the_sum() {
     assert_eq!(action_wait_seconds(&definition(100), false, 70), 100);
     assert_eq!(action_wait_seconds(&definition(100), false, 250), 250);
     assert_eq!(action_wait_seconds(&definition(100), false, 100), 100);
-    // An alert holds an action the custody guardian signed, which has no delay of its own.
+    // An alert holds an action the guardian signed, which has no delay of its own.
     assert_eq!(action_wait_seconds(&definition(100), true, 70), 70);
     // With neither delay the action executes at once.
     assert_eq!(action_wait_seconds(&definition(0), false, 0), 0);
@@ -144,20 +145,20 @@ proptest! {
     fn the_wait_is_the_longer_of_the_two_delays(
         delay_seconds in any_delay_seconds(),
         signed_with_custodian in any::<bool>(),
-        guardian_levels in prop::collection::vec(any_level(), 0..9),
+        watchtower_levels in prop::collection::vec(any_level(), 0..9),
     ) {
         let definition = definition(delay_seconds);
-        let alert_delay_seconds = alert_delays().longest_delay_seconds(guardian_levels);
+        let alert_delay_seconds = alert_delays().longest_delay_seconds(watchtower_levels);
         let own_delay_seconds = if signed_with_custodian { 0 } else { delay_seconds };
         let wait_seconds =
             action_wait_seconds(&definition, signed_with_custodian, alert_delay_seconds);
         prop_assert_eq!(wait_seconds, own_delay_seconds.max(alert_delay_seconds));
         // The bound of the storage design: no action waits longer than the longer of its own
-        // delay and the delay of the highest level, whatever a guardian does.
+        // delay and the delay of the highest level, whatever a watchtower does.
         let longest_wait_seconds = longest_action_wait_seconds(&definition, &alert_delays());
         prop_assert_eq!(longest_wait_seconds, delay_seconds.max(DELAYS[NUM_ALERT_LEVELS - 1]));
         prop_assert!(wait_seconds <= longest_wait_seconds);
-        // The custody guardian's signature never lengthens a wait, and never shortens the
+        // The guardian's signature never lengthens a wait, and never shortens the
         // time a canceled slot stays taken.
         prop_assert!(wait_seconds <= action_wait_seconds(&definition, false, alert_delay_seconds));
         prop_assert_eq!(

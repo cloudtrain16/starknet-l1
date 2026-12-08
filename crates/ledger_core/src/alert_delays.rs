@@ -1,7 +1,7 @@
 //! The network's `ALERT_DELAY` table: how long each alert level makes the actions of an
 //! account's followers wait (AS-N-11, AS-N-12; P2P design item 30).
 //!
-//! The table is a parameter of the network, the same for every guardian: a guardian picks a
+//! The table is a parameter of the network, the same for every watchtower: a watchtower picks a
 //! level, never a duration.
 
 use core::fmt;
@@ -39,7 +39,7 @@ impl std::error::Error for AlertDelaysError {}
 
 /// The delay of each alert level, in seconds of block time. Built only through [`Self::new`],
 /// which keeps two rules: [`AlertLevel::None`] delays nothing, and a higher level never delays
-/// less than a lower one. So the highest level among an account's AI guardians is the one with
+/// less than a lower one. So the highest level among an account's watchtowers is the one with
 /// the longest delay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AlertDelays([u64; NUM_ALERT_LEVELS]);
@@ -76,7 +76,7 @@ impl AlertDelays {
     }
 
     /// The delay of the highest of `levels`, in seconds, which is the longest of their delays:
-    /// the alert delay of an account whose AI guardians are at these levels. 0 for no levels.
+    /// the alert delay of an account whose watchtowers are at these levels. 0 for no levels.
     pub fn longest_delay_seconds(&self, levels: impl IntoIterator<Item = AlertLevel>) -> u64 {
         levels
             .into_iter()

@@ -38,7 +38,8 @@ fn key_hash(seed: u8) -> KeyHash {
     KeyHash(Digest([seed; 32]))
 }
 
-/// What the first action of test account `seed` declares: its one key, no delay, no guardian.
+/// What the first action of test account `seed` declares: its one key, no delay, no
+/// watchtowers or guardian.
 fn declaration(seed: u8) -> AccountDeclaration {
     AccountDeclaration {
         definition: AccountDefinition::single_key(key_hash(seed)),
@@ -1187,7 +1188,7 @@ fn revert_writes_back_the_rows_of_every_state_table() {
         },
     )
     .unwrap();
-    // One key, a delay of an hour, no guardian.
+    // One key, a delay of an hour, no watchtowers or guardian.
     let config = AccountConfig::new(
         AccountDefinition::new(vec![KeyHash(Digest([8; 32]))], 1, 3_600, vec![], None).unwrap(),
     );

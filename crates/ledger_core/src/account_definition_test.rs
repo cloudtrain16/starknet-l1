@@ -37,7 +37,7 @@ fn salt(byte: u8) -> Salt {
     Salt([byte; SALT_BYTES])
 }
 
-/// One key, threshold 1, no delay, no guardians: a single-key account.
+/// One key, threshold 1, no delay, no watchtowers or guardian: a single-key account.
 fn single_key() -> AccountDefinition {
     AccountDefinition::new(vec![key_hash(1)], 1, 0, vec![], None).expect("valid")
 }
@@ -45,7 +45,7 @@ fn single_key() -> AccountDefinition {
 /// The delay of [`guarded`], in seconds.
 const GUARDED_DELAY_SECONDS: u64 = 60;
 
-/// Two keys at threshold 2, a delay, two AI guardians and a custody guardian.
+/// Two keys at threshold 2, a delay, two watchtowers and a guardian.
 fn guarded() -> AccountDefinition {
     AccountDefinition::new(
         sorted_key_hashes(&[1, 2]),
@@ -74,9 +74,9 @@ fn the_fields_are_read_back() {
     );
     assert_eq!(definition.threshold(), 2);
     assert_eq!(definition.delay_seconds(), 60);
-    assert_eq!(definition.ai_guardians(), sorted_addresses(&[0xa1, 0xa2]));
-    assert_eq!(definition.custody_guardian(), Some(address(0xc1)));
-    assert_eq!(single_key().custody_guardian(), None);
+    assert_eq!(definition.watchtowers(), sorted_addresses(&[0xa1, 0xa2]));
+    assert_eq!(definition.guardian(), Some(address(0xc1)));
+    assert_eq!(single_key().guardian(), None);
 }
 
 #[test]
@@ -132,22 +132,22 @@ fn every_rule_of_the_field_table_is_checked() {
         );
     }
     assert_eq!(MAX_DELAY_SECONDS, 2_592_000);
-    let many: Vec<u8> = (1..=u8::try_from(MAX_GUARDIANS + 1).expect("small")).collect();
+    let many: Vec<u8> = (1..=u8::try_from(MAX_WATCHTOWERS + 1).expect("small")).collect();
     assert_eq!(
         valid(one_key(), 1, 0, sorted_addresses(&many)),
-        Err(AccountDefinitionError::TooManyAiGuardians {
-            num_guardians: MAX_GUARDIANS + 1
+        Err(AccountDefinitionError::TooManyWatchtowers {
+            num_watchtowers: MAX_WATCHTOWERS + 1
         })
     );
     assert_eq!(
         valid(one_key(), 1, 0, vec![address(2), address(1)]),
-        Err(AccountDefinitionError::AiGuardiansNotSorted)
+        Err(AccountDefinitionError::WatchtowersNotSorted)
     );
     assert_eq!(
         valid(one_key(), 1, 0, vec![address(1), address(1)]),
-        Err(AccountDefinitionError::AiGuardiansNotSorted)
+        Err(AccountDefinitionError::WatchtowersNotSorted)
     );
-    // The custody guardian may also be an AI guardian.
+    // The guardian may also be a watchtower.
     assert!(
         AccountDefinition::new(one_key(), 1, 0, sorted_addresses(&[1]), Some(address(1))).is_ok()
     );
@@ -164,8 +164,8 @@ fn the_encoding_is_the_fields_in_order() {
     expected.push(2);
     expected.extend(60u64.to_le_bytes());
     expected.extend(2u32.to_le_bytes());
-    for guardian in sorted_addresses(&[0xa1, 0xa2]) {
-        expected.extend(guardian.encode());
+    for watchtower in sorted_addresses(&[0xa1, 0xa2]) {
+        expected.extend(watchtower.encode());
     }
     expected.push(1);
     expected.extend([0xc1; 32]);
@@ -177,7 +177,7 @@ fn the_encoding_is_the_fields_in_order() {
         Ok(definition.clone())
     );
 
-    // No custody guardian: tag byte 0, no address.
+    // No guardian: tag byte 0, no address.
     let single = single_key();
     let encoded = single.encode();
     assert_eq!(encoded[encoded.len() - 1], 0);
@@ -199,12 +199,12 @@ fn the_encoding_is_the_fields_in_order() {
 #[test]
 fn the_fullest_definition_fits_the_cap() {
     let keys: Vec<u8> = (1..=u8::try_from(MAX_KEYS).expect("small")).collect();
-    let guardians: Vec<u8> = (1..=u8::try_from(MAX_GUARDIANS).expect("small")).collect();
+    let watchtowers: Vec<u8> = (1..=u8::try_from(MAX_WATCHTOWERS).expect("small")).collect();
     let fullest = AccountDefinition::new(
         sorted_key_hashes(&keys),
         u8::try_from(MAX_KEYS).expect("small"),
         MAX_DELAY_SECONDS,
-        sorted_addresses(&guardians),
+        sorted_addresses(&watchtowers),
         Some(address(0xc1)),
     )
     .expect("valid");
@@ -231,7 +231,7 @@ fn a_definition_is_18_bytes_and_32_per_key_hash_or_address() {
     assert_eq!(single_key().encode().len(), 50);
     assert_eq!(MAX_ACCOUNT_DEFINITION_BYTES, 562);
     // A change that sets every field: five presence bytes more than the definition, less the
-    // custody guardian's byte, which is its presence byte.
+    // guardian's byte, which is its presence byte.
     assert_eq!(MAX_DEFINITION_CHANGE_BYTES, 566);
 }
 
@@ -246,10 +246,10 @@ fn a_single_key_definition_is_the_one_new_gives_for_one_key_alone() {
     assert_eq!(single.key_hashes(), [only_key].as_slice());
     assert_eq!(single.threshold(), 1);
     assert_eq!(single.delay_seconds(), 0);
-    assert_eq!(single.ai_guardians(), [].as_slice());
-    assert_eq!(single.custody_guardian(), None);
-    // The key count, the key hash, the threshold, the delay, the guardian count and the
-    // custody guardian's tag.
+    assert_eq!(single.watchtowers(), [].as_slice());
+    assert_eq!(single.guardian(), None);
+    // The key count, the key hash, the threshold, the delay, the watchtower count and the
+    // guardian's tag.
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(only_key.as_bytes());
     expected.push(1);
@@ -266,7 +266,7 @@ fn a_single_key_definition_is_the_one_new_gives_for_one_key_alone() {
 #[test]
 fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     // The tag and the preimage spelled out, independently of the constants and encoders under
-    // test: the keys, the threshold, the delay, the AI guardians, the custody guardian, the salt.
+    // test: the keys, the threshold, the delay, the watchtowers, the guardian, the salt.
     let declaration = declared(guarded(), 7);
     let mut preimage = Vec::new();
     preimage.extend(2u32.to_le_bytes());
@@ -276,8 +276,8 @@ fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     preimage.push(2);
     preimage.extend(60u64.to_le_bytes());
     preimage.extend(2u32.to_le_bytes());
-    for guardian in sorted_addresses(&[0xa1, 0xa2]) {
-        preimage.extend(guardian.as_bytes());
+    for watchtower in sorted_addresses(&[0xa1, 0xa2]) {
+        preimage.extend(watchtower.as_bytes());
     }
     preimage.push(1);
     preimage.extend([0xc1; 32]);
@@ -341,13 +341,13 @@ fn decoding_refuses_fields_that_are_not_a_definition() {
     assert_eq!(
         decode_exact::<AccountDefinition>(&unknown_custody),
         Err(DecodeError::UnknownTag {
-            type_name: "AccountDefinition.custody_guardian",
+            type_name: "AccountDefinition.guardian",
             tag: 2,
         })
     );
 
     // Cut short, the read that does not fit says so: the key count, the first key hash, and
-    // the custody guardian's address with none and with all but one of its bytes.
+    // the guardian's address with none and with all but one of its bytes.
     let encoded = guarded().encode();
     for (cut, needed, remaining) in [
         (0, 4, 0),
@@ -396,21 +396,21 @@ fn errors_display_their_rule() {
 fn arb_definition() -> impl Strategy<Value = AccountDefinition> {
     (
         prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS),
-        prop::collection::btree_set(any::<u8>(), 0..=MAX_GUARDIANS),
+        prop::collection::btree_set(any::<u8>(), 0..=MAX_WATCHTOWERS),
         prop::option::of(any::<u8>()),
         prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS],
         any::<u8>(),
     )
         .prop_map(
-            |(key_seeds, ai_seeds, custody_seed, delay_seconds, threshold_pick)| {
+            |(key_seeds, watchtower_seeds, guardian_seed, delay_seconds, threshold_pick)| {
                 let keys = sorted_key_hashes(&key_seeds.into_iter().collect::<Vec<_>>());
                 let num_keys = u8::try_from(keys.len()).expect("small");
                 AccountDefinition::new(
                     keys,
                     1 + threshold_pick % num_keys,
                     delay_seconds,
-                    sorted_addresses(&ai_seeds.into_iter().collect::<Vec<_>>()),
-                    custody_seed.map(address),
+                    sorted_addresses(&watchtower_seeds.into_iter().collect::<Vec<_>>()),
+                    guardian_seed.map(address),
                 )
                 .expect("built within the rules")
             },
@@ -439,8 +439,8 @@ fn a_change_replaces_only_the_fields_it_names() {
             key_hashes: Some(bounded(sorted_key_hashes(&[1, 2, 3]))),
             threshold: Some(3),
             delay_seconds: Some(MAX_DELAY_SECONDS),
-            ai_guardians: Some(bounded(vec![])),
-            custody_guardian: Some(None),
+            watchtowers: Some(bounded(vec![])),
+            guardian: Some(None),
         })
         .expect("valid");
     assert_eq!(
@@ -449,16 +449,16 @@ fn a_change_replaces_only_the_fields_it_names() {
     );
     assert_eq!(changed.threshold(), 3);
     assert_eq!(changed.delay_seconds(), MAX_DELAY_SECONDS);
-    assert!(changed.ai_guardians().is_empty());
-    assert_eq!(changed.custody_guardian(), None);
+    assert!(changed.watchtowers().is_empty());
+    assert_eq!(changed.guardian(), None);
 
     let custodian_set = before
         .with_change(&DefinitionChange {
-            custody_guardian: Some(Some(address(0xc2))),
+            guardian: Some(Some(address(0xc2))),
             ..DefinitionChange::default()
         })
         .expect("valid");
-    assert_eq!(custodian_set.custody_guardian(), Some(address(0xc2)));
+    assert_eq!(custodian_set.guardian(), Some(address(0xc2)));
     assert_eq!(custodian_set.key_hashes(), before.key_hashes());
 
     // A change whose result breaks a rule is refused: AS-N-05.
@@ -474,15 +474,15 @@ fn a_change_replaces_only_the_fields_it_names() {
     );
     assert_eq!(
         before.with_change(&DefinitionChange {
-            ai_guardians: Some(bounded(vec![address(2), address(1)])),
+            watchtowers: Some(bounded(vec![address(2), address(1)])),
             ..DefinitionChange::default()
         }),
-        Err(AccountDefinitionError::AiGuardiansNotSorted)
+        Err(AccountDefinitionError::WatchtowersNotSorted)
     );
 }
 
 #[test]
-fn a_change_holds_no_more_keys_or_guardians_than_a_definition() {
+fn a_change_holds_no_more_keys_or_watchtowers_than_a_definition() {
     let too_many_keys =
         sorted_key_hashes(&(1..=u8::try_from(MAX_KEYS + 1).expect("small")).collect::<Vec<_>>());
     assert_eq!(
@@ -492,14 +492,14 @@ fn a_change_holds_no_more_keys_or_guardians_than_a_definition() {
             cap: MAX_KEYS
         })
     );
-    let too_many_guardians = sorted_addresses(
-        &(1..=u8::try_from(MAX_GUARDIANS + 1).expect("small")).collect::<Vec<_>>(),
+    let too_many_watchtowers = sorted_addresses(
+        &(1..=u8::try_from(MAX_WATCHTOWERS + 1).expect("small")).collect::<Vec<_>>(),
     );
     assert_eq!(
-        BoundedVec::<Address, MAX_GUARDIANS>::new(too_many_guardians),
+        BoundedVec::<Address, MAX_WATCHTOWERS>::new(too_many_watchtowers),
         Err(OverCapError {
-            len: MAX_GUARDIANS + 1,
-            cap: MAX_GUARDIANS
+            len: MAX_WATCHTOWERS + 1,
+            cap: MAX_WATCHTOWERS
         })
     );
 }
@@ -510,8 +510,8 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
         key_hashes: None,
         threshold: Some(2),
         delay_seconds: None,
-        ai_guardians: Some(bounded(sorted_addresses(&[0xa1]))),
-        custody_guardian: Some(Some(address(0xc1))),
+        watchtowers: Some(bounded(sorted_addresses(&[0xa1]))),
+        guardian: Some(Some(address(0xc1))),
     };
     let mut expected = vec![0, 1, 2, 0, 1];
     expected.extend(1u32.to_le_bytes());
@@ -524,7 +524,7 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
 
     assert_eq!(DefinitionChange::default().encode(), vec![0; 5]);
     let cleared = DefinitionChange {
-        custody_guardian: Some(None),
+        guardian: Some(None),
         ..DefinitionChange::default()
     };
     assert_eq!(cleared.encode(), vec![0, 0, 0, 0, 1]);
@@ -539,10 +539,10 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
         ))),
         threshold: Some(1),
         delay_seconds: Some(0),
-        ai_guardians: Some(bounded(sorted_addresses(
-            &(1..=u8::try_from(MAX_GUARDIANS).expect("small")).collect::<Vec<_>>(),
+        watchtowers: Some(bounded(sorted_addresses(
+            &(1..=u8::try_from(MAX_WATCHTOWERS).expect("small")).collect::<Vec<_>>(),
         ))),
-        custody_guardian: Some(Some(address(0xc1))),
+        guardian: Some(Some(address(0xc1))),
     };
     assert_eq!(fullest.encode().len(), MAX_DEFINITION_CHANGE_BYTES);
 
@@ -550,8 +550,8 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
         (vec![2u8], "DefinitionChange.key_hashes"),
         (vec![0, 2], "DefinitionChange.threshold"),
         (vec![0, 0, 2], "DefinitionChange.delay_seconds"),
-        (vec![0, 0, 0, 2], "DefinitionChange.ai_guardians"),
-        (vec![0, 0, 0, 0, 3], "DefinitionChange.custody_guardian"),
+        (vec![0, 0, 0, 2], "DefinitionChange.watchtowers"),
+        (vec![0, 0, 0, 0, 3], "DefinitionChange.guardian"),
     ] {
         assert_eq!(
             decode_exact::<DefinitionChange>(&bytes),
@@ -569,19 +569,22 @@ fn arb_change() -> impl Strategy<Value = DefinitionChange> {
         prop::option::of(prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS)),
         prop::option::of(1..=u8::try_from(MAX_KEYS).expect("small")),
         prop::option::of(prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS]),
-        prop::option::of(prop::collection::btree_set(any::<u8>(), 0..=MAX_GUARDIANS)),
+        prop::option::of(prop::collection::btree_set(
+            any::<u8>(),
+            0..=MAX_WATCHTOWERS,
+        )),
         prop::option::of(prop::option::of(any::<u8>())),
     )
         .prop_map(
-            |(keys, threshold, delay_seconds, ai_guardians, custody)| DefinitionChange {
+            |(keys, threshold, delay_seconds, watchtowers, custody)| DefinitionChange {
                 key_hashes: keys.map(|seeds| {
                     bounded(sorted_key_hashes(&seeds.into_iter().collect::<Vec<_>>()))
                 }),
                 threshold,
                 delay_seconds,
-                ai_guardians: ai_guardians
+                watchtowers: watchtowers
                     .map(|seeds| bounded(sorted_addresses(&seeds.into_iter().collect::<Vec<_>>()))),
-                custody_guardian: custody.map(|seed| seed.map(address)),
+                guardian: custody.map(|seed| seed.map(address)),
             },
         )
 }
@@ -624,8 +627,8 @@ proptest! {
             key_hashes: Some(bounded(definition.key_hashes().to_vec())),
             threshold: Some(definition.threshold()),
             delay_seconds: Some(definition.delay_seconds()),
-            ai_guardians: Some(bounded(definition.ai_guardians().to_vec())),
-            custody_guardian: Some(definition.custody_guardian()),
+            watchtowers: Some(bounded(definition.watchtowers().to_vec())),
+            guardian: Some(definition.guardian()),
         };
         prop_assert_eq!(changed.with_change(&back), Ok(definition));
     }

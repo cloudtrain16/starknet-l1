@@ -80,7 +80,7 @@ fn the_errors_say_which_rule_broke() {
 }
 
 #[test]
-fn the_highest_level_among_guardians_gives_the_delay() {
+fn the_highest_level_among_watchtowers_gives_the_delay() {
     let delays = AlertDelays::new(DELAYS).unwrap();
     assert_eq!(delays.longest_delay_seconds([]), 0);
     assert_eq!(

@@ -662,7 +662,7 @@ fn a_block_undo_holds_rows_of_the_account_configs_table_under_its_own_tag() {
         ],
     };
     // The row is the config row's own encoding. First the definition: two key hashes, the
-    // threshold, the delay, one AI guardian and the custody guardian, 18 bytes and 32 for each
+    // threshold, the delay, one watchtower and the guardian, 18 bytes and 32 for each
     // hash or address. Then the cancel count, and the pending change behind its byte: five
     // presence bytes, the delay, the signer set and the time of the request.
     assert_eq!(config.definition.encode().len(), 18 + 4 * 32);

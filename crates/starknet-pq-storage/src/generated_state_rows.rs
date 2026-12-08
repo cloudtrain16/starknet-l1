@@ -8,13 +8,13 @@ use ledger_core::transaction::{MAX_RECIPIENTS, Transfer, Transfers};
 use ledger_core::{
     AccountConfig, AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction,
     DelayedSlot, DelayedSlots, DelayedTransfer, DelayedTransferKey, Digest, KeyHash,
-    MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, PendingChange, SignerSet,
+    MAX_DELAY_SECONDS, MAX_KEYS, MAX_WATCHTOWERS, PendingChange, SignerSet,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
 
 /// A definition of two keys, whose hashes are 32 bytes `key_byte` and the byte after it, of
-/// which one signs; a delay of an hour, one AI guardian and a custody guardian.
+/// which one signs; a delay of an hour, one watchtower and a guardian.
 pub fn account_definition(key_byte: u8) -> AccountDefinition {
     AccountDefinition::new(
         vec![
@@ -30,18 +30,18 @@ pub fn account_definition(key_byte: u8) -> AccountDefinition {
 }
 
 /// A definition in every shape a row takes: from one key to the most, any threshold they
-/// allow, no delay or one up to the longest, from no AI guardian to the most, with or without a
-/// custody guardian.
+/// allow, no delay or one up to the longest, from no watchtower to the most, with or without a
+/// guardian.
 pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition> {
     (
         proptest::collection::btree_set(any::<[u8; 32]>(), 1..=MAX_KEYS),
         any::<proptest::sample::Index>(),
         prop_oneof![Just(0), 1..=MAX_DELAY_SECONDS],
-        proptest::collection::btree_set(any::<[u8; 32]>(), 0..=MAX_GUARDIANS),
+        proptest::collection::btree_set(any::<[u8; 32]>(), 0..=MAX_WATCHTOWERS),
         proptest::option::of(any::<[u8; 32]>()),
     )
         .prop_map(
-            |(key_hashes, threshold, delay_seconds, ai_guardians, custody_guardian)| {
+            |(key_hashes, threshold, delay_seconds, watchtowers, guardian)| {
                 let threshold = u8::try_from(threshold.index(key_hashes.len()) + 1)
                     .expect("at most MAX_KEYS, which fits a byte");
                 AccountDefinition::new(
@@ -51,11 +51,11 @@ pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition
                         .collect(),
                     threshold,
                     delay_seconds,
-                    ai_guardians
+                    watchtowers
                         .into_iter()
                         .map(|address| Address(Digest(address)))
                         .collect(),
-                    custody_guardian.map(|address| Address(Digest(address))),
+                    guardian.map(|address| Address(Digest(address))),
                 )
                 .expect("sorted sets within the bounds, a threshold within the keys")
             },
@@ -81,7 +81,7 @@ pub fn account_config(key_byte: u8) -> AccountConfig {
 }
 
 /// A config row in every shape a row takes: any definition, any cancel count, and no pending
-/// change or one of any signer set that names no field, the delay, or the custody guardian.
+/// change or one of any signer set that names no field, the delay, or the guardian.
 pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
     let pending_change = (
         proptest::option::of(any::<u64>()),
@@ -90,10 +90,10 @@ pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
         any::<u64>(),
     )
         .prop_map(
-            |(delay_seconds, custody_guardian, signer_set, requested_at)| PendingChange {
+            |(delay_seconds, guardian, signer_set, requested_at)| PendingChange {
                 change: DefinitionChange {
                     delay_seconds,
-                    custody_guardian: custody_guardian
+                    guardian: guardian
                         .map(|guardian| guardian.map(|address| Address(Digest(address)))),
                     ..DefinitionChange::default()
                 },
@@ -113,7 +113,7 @@ pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
         })
 }
 
-/// A transfer of account `account_byte` that waits, signed with its custody guardian.
+/// A transfer of account `account_byte` that waits, signed with its guardian.
 pub fn delayed_transfer(account_byte: u8) -> DelayedAction {
     DelayedAction::new(
         Address(Digest([account_byte; 32])),

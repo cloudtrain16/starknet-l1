@@ -54,7 +54,7 @@ impl ActionTag {
 /// Why fields are not a delayed action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelayedActionError {
-    /// An alert that is said to be signed with the custodian. The custody guardian has no part
+    /// An alert that is said to be signed with the custodian. The guardian has no part
     /// in an alert: the account's keys alone request one.
     AlertSignedWithCustodian,
 }
@@ -125,7 +125,7 @@ impl DelayedAction {
         self.account
     }
 
-    /// Whether the account's custody guardian signed the request beside the account's keys:
+    /// Whether the account's guardian signed the request beside the account's keys:
     /// the request body names the signer set `both`. A transfer or a definition change can
     /// have it; an alert never does.
     pub const fn signed_with_custodian(&self) -> bool {

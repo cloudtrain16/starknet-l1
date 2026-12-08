@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use crate::account_definition::{DefinitionChange, MAX_GUARDIANS, MAX_KEYS};
+use crate::account_definition::{DefinitionChange, MAX_KEYS, MAX_WATCHTOWERS};
 use crate::encoding::{BoundedVec, DecodeError, Encode, decode_exact};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::pending_change::PendingChange;
@@ -104,13 +104,13 @@ fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
         proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=MAX_KEYS)),
         proptest::option::of(any::<u8>()),
         proptest::option::of(any::<u64>()),
-        proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=MAX_GUARDIANS)),
+        proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=MAX_WATCHTOWERS)),
         proptest::option::of(proptest::option::of(any::<u8>())),
         proptest::sample::select(SignerSet::ALL.to_vec()),
         any::<u64>(),
     )
         .prop_map(
-            |(keys, threshold, delay_seconds, guardians, custody, signer_set, requested_at)| {
+            |(keys, threshold, delay_seconds, watchtowers, custody, signer_set, requested_at)| {
                 PendingChange {
                     change: DefinitionChange {
                         key_hashes: keys.map(|keys| {
@@ -122,11 +122,11 @@ fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
                         }),
                         threshold,
                         delay_seconds,
-                        ai_guardians: guardians.map(|guardians| {
-                            BoundedVec::new(guardians.into_iter().map(address).collect())
-                                .expect("at most MAX_GUARDIANS")
+                        watchtowers: watchtowers.map(|watchtowers| {
+                            BoundedVec::new(watchtowers.into_iter().map(address).collect())
+                                .expect("at most MAX_WATCHTOWERS")
                         }),
-                        custody_guardian: custody.map(|guardian| guardian.map(address)),
+                        guardian: custody.map(|guardian| guardian.map(address)),
                     },
                     signer_set,
                     requested_at,

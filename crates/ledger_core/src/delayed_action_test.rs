@@ -183,13 +183,13 @@ fn arbitrary_action() -> impl Strategy<Value = Action> {
         proptest::option::of(any::<u64>()),
         proptest::option::of(proptest::collection::vec(any::<u8>(), 0..4)),
     )
-        .prop_map(|(threshold, delay_seconds, guardians)| {
+        .prop_map(|(threshold, delay_seconds, watchtowers)| {
             Action::ChangeDefinition(DefinitionChange {
                 threshold,
                 delay_seconds,
-                ai_guardians: guardians.map(|guardians| {
-                    BoundedVec::new(guardians.into_iter().map(address).collect())
-                        .expect("fewer than four guardians are under the cap")
+                watchtowers: watchtowers.map(|watchtowers| {
+                    BoundedVec::new(watchtowers.into_iter().map(address).collect())
+                        .expect("fewer than four watchtowers are under the cap")
                 }),
                 ..DefinitionChange::default()
             })

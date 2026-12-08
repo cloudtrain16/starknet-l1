@@ -5,8 +5,8 @@
 //! point after an alert is raised or lowered.
 //!
 //! Times are block timestamps, in seconds since the Unix epoch, and waits are in seconds. The
-//! alert delay of an account is [`AlertDelays::longest_delay_seconds`] of the levels of its AI
-//! guardians.
+//! alert delay of an account is [`AlertDelays::longest_delay_seconds`] of the levels of its
+//! watchtowers.
 //!
 //! A release point moves with the alert levels, but never past the request's timestamp plus
 //! its longest wait ([`longest_action_wait_seconds`], [`longest_lowering_wait_seconds`]). A
@@ -20,7 +20,7 @@ use crate::alert_delays::AlertDelays;
 use crate::transaction_kinds::AlertLevel;
 
 /// The delay of its own that a transfer or a definition change of the account with
-/// `definition` has, in seconds: none when the custody guardian signed the request beside the
+/// `definition` has, in seconds: none when the guardian signed the request beside the
 /// account's keys (`signed_with_custodian`), otherwise the account's delay.
 pub fn own_delay_seconds(definition: &AccountDefinition, signed_with_custodian: bool) -> u64 {
     if signed_with_custodian {
@@ -34,9 +34,9 @@ pub fn own_delay_seconds(definition: &AccountDefinition, signed_with_custodian: 
 /// of its own delay ([`own_delay_seconds`]) and `alert_delay_seconds`, never their sum. The
 /// action executes at once exactly when this is 0.
 ///
-/// `alert_delay_seconds` is the delay of the highest alert level among the account's AI
-/// guardians, 0 when all of them are at no alert. An alert holds every transfer and definition
-/// change, one the custody guardian signed included.
+/// `alert_delay_seconds` is the delay of the highest alert level among the account's
+/// watchtowers, 0 when all of them are at no alert. An alert holds every transfer and definition
+/// change, one the guardian signed included.
 pub fn action_wait_seconds(
     definition: &AccountDefinition,
     signed_with_custodian: bool,
@@ -55,15 +55,15 @@ pub fn canceled_slot_wait_seconds(definition: &AccountDefinition, alert_delay_se
 
 /// How long an alert lowering waits from its request, in seconds, and how long its canceled
 /// slot stays taken: the delay of `current_level`, the alert level of the account that lowers
-/// it, and nothing else. Neither the account's delay, nor a custody guardian, nor the alerts
-/// of the account's own AI guardians change it.
+/// it, and nothing else. Neither the account's delay, nor a guardian, nor the alerts
+/// of the account's own watchtowers change it.
 pub const fn lowering_wait_seconds(alert_delays: &AlertDelays, current_level: AlertLevel) -> u64 {
     alert_delays.delay_seconds(current_level)
 }
 
 /// The longest a transfer or a definition change of the account with `definition` can wait
 /// from its request, and its slot stay taken once it is canceled, in seconds, whatever the
-/// alert levels of the account's AI guardians do meanwhile: the longer of the account's delay
+/// alert levels of the account's watchtowers do meanwhile: the longer of the account's delay
 /// and the delay of the highest alert level. The definition cannot change in that time: a
 /// change that takes effect drops every delayed action of the account and frees all its slots.
 pub fn longest_action_wait_seconds(

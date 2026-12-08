@@ -61,23 +61,23 @@ impl TestAccount {
     }
 }
 
-/// The account whose one key hashes to `key_hash(seed)`, with `delay_seconds`, the AI
-/// guardians and the custody guardian given.
+/// The account whose one key hashes to `key_hash(seed)`, with `delay_seconds`, the
+/// watchtowers and the guardian given.
 fn account(
     seed: u8,
     delay_seconds: u64,
-    mut ai_guardians: Vec<Address>,
-    custody_guardian: Option<Address>,
+    mut watchtowers: Vec<Address>,
+    guardian: Option<Address>,
 ) -> TestAccount {
-    ai_guardians.sort();
+    watchtowers.sort();
     let definition = AccountDefinition::new(
         vec![key_hash(seed)],
         1,
         delay_seconds,
-        ai_guardians,
-        custody_guardian,
+        watchtowers,
+        guardian,
     )
-    .expect("one key of one, a delay within the longest, sorted guardians");
+    .expect("one key of one, a delay within the longest, sorted watchtowers");
     let declaration = AccountDeclaration {
         definition,
         salt: Salt([seed; 32]),
@@ -89,7 +89,7 @@ fn account(
     }
 }
 
-/// An account with no delay and no guardians.
+/// An account with no delay and no watchtowers or guardian.
 fn plain(seed: u8) -> TestAccount {
     account(seed, 0, vec![], None)
 }
@@ -795,7 +795,7 @@ fn a_custodian_signs_under_its_own_definition_and_only_where_the_body_says_so() 
     world.declare(&unguarded);
     let pay = |nonce| co_signed_transfer(&custodial, &custodian, nonce, &[(recipient, 5)]);
 
-    // The custody guardian set no definition yet: nothing says which keys sign for it.
+    // The guardian set no definition yet: nothing says which keys sign for it.
     assert_eq!(
         world.failure(START, &pay(1)),
         TxFailure::CustodianHasNoDefinition
@@ -816,7 +816,7 @@ fn a_custodian_signs_under_its_own_definition_and_only_where_the_body_says_so() 
             START,
             &co_signed_transfer(&unguarded, &custodian, 1, &[(recipient, 5)])
         ),
-        TxFailure::NoCustodyGuardian
+        TxFailure::NoGuardian
     );
     // The custodian's place taken by nobody, by a stranger, and by the account's own key.
     assert_eq!(
@@ -855,7 +855,7 @@ fn a_custodian_signs_under_its_own_definition_and_only_where_the_body_says_so() 
     assert_eq!(world.slots(custodial.address), DelayedSlots::default());
 }
 
-/// A custody guardian of three keys, two of which must sign for it.
+/// A guardian of three keys, two of which must sign for it.
 fn two_of_three_custodian() -> TestAccount {
     let definition = AccountDefinition::new(
         vec![key_hash(21), key_hash(22), key_hash(23)],
@@ -879,10 +879,10 @@ fn two_of_three_custodian() -> TestAccount {
 #[test]
 fn a_custodian_meets_its_own_threshold_and_the_gas_counts_it() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = two_of_three_custodian();
     // An account of one key of one, whose custodian asks for two of its three keys.
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
@@ -927,7 +927,7 @@ fn a_custodian_meets_its_own_threshold_and_the_gas_counts_it() {
 
     // Under an alert the co-signed transfer waits, and its cancel must meet the custodian's
     // threshold too.
-    world.set_alert_level(guardian.address, AlertLevel::Low);
+    world.set_alert_level(watchtower.address, AlertLevel::Low);
     let request = pay(2, &[key_hash(21), key_hash(22)]);
     let applied = world
         .apply(START + 1, core::slice::from_ref(&request))
@@ -958,14 +958,14 @@ fn a_custodian_meets_its_own_threshold_and_the_gas_counts_it() {
 #[test]
 fn a_custodian_declared_earlier_in_the_block_signs_for_the_transactions_after() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.fund(custodian.address);
     // Under an alert, so that a co-signed transfer waits and can be canceled.
-    world.set_alert_level(guardian.address, AlertLevel::Low);
+    world.set_alert_level(watchtower.address, AlertLevel::Low);
     let request = co_signed_transfer(&custodial, &custodian, 1, &[(recipient, 5)]);
     // Before the custodian's first action, nothing says which keys sign for it.
     assert_eq!(
@@ -1010,16 +1010,16 @@ fn a_custodian_declared_earlier_in_the_block_signs_for_the_transactions_after() 
 #[test]
 fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
-    // No delay and no guardian; a delay; no delay, and a guardian.
+    let watchtower = plain(8);
+    // No delay and no watchtower; a delay; no delay, and a watchtower.
     let plain_account = plain(1);
     let delayed = account(2, 100, vec![], None);
-    let guarded = account(3, 0, vec![guardian.address], None);
+    let guarded = account(3, 0, vec![watchtower.address], None);
 
-    let run = |sender: &TestAccount, guardian_level: AlertLevel| {
+    let run = |sender: &TestAccount, watchtower_level: AlertLevel| {
         let mut world = World::new();
         world.declare(sender);
-        world.set_alert_level(guardian.address, guardian_level);
+        world.set_alert_level(watchtower.address, watchtower_level);
         let tx = transfer(sender, 1, &[(recipient, 700)]);
         // Admission is told whether it would wait.
         let at_tip = world.outcome_at_tip(START, &tx);
@@ -1028,13 +1028,13 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
     };
 
     // It executes: the recipient is paid in this block.
-    for (sender, guardian_level) in [
+    for (sender, watchtower_level) in [
         (&plain_account, AlertLevel::None),
-        // An alert of an account that is not this account's guardian changes nothing.
+        // An alert of an account that is not this account's watchtower changes nothing.
         (&plain_account, AlertLevel::High),
         (&guarded, AlertLevel::None),
     ] {
-        let (world, request_hash, applied, at_tip) = run(sender, guardian_level);
+        let (world, request_hash, applied, at_tip) = run(sender, watchtower_level);
         let gas = TRANSFER_BASE_GAS + 500 + 20_000;
         let outcome = TxOutcome {
             gas,
@@ -1050,12 +1050,12 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
     }
 
     // It waits: the amount leaves the balance and sits in the delayed action.
-    for (sender, guardian_level) in [
+    for (sender, watchtower_level) in [
         (&delayed, AlertLevel::None),
         (&guarded, AlertLevel::Low),
         (&guarded, AlertLevel::High),
     ] {
-        let (world, request_hash, applied, at_tip) = run(sender, guardian_level);
+        let (world, request_hash, applied, at_tip) = run(sender, watchtower_level);
         let gas = TRANSFER_BASE_GAS + 20_000;
         let outcome = TxOutcome {
             gas,
@@ -1102,14 +1102,14 @@ fn one_body_executes_or_waits_by_the_state_of_the_block_that_includes_it() {
 #[test]
 fn a_co_signed_transfer_skips_the_accounts_delay_and_not_an_alert() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
-    for (guardian_level, waits) in [(AlertLevel::None, false), (AlertLevel::Low, true)] {
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
+    for (watchtower_level, waits) in [(AlertLevel::None, false), (AlertLevel::Low, true)] {
         let mut world = World::new();
         world.declare(&custodial);
         world.declare(&custodian);
-        world.set_alert_level(guardian.address, guardian_level);
+        world.set_alert_level(watchtower.address, watchtower_level);
         let tx = co_signed_transfer(&custodial, &custodian, 1, &[(recipient, 700)]);
         world.apply(START, core::slice::from_ref(&tx)).unwrap();
         if waits {
@@ -1214,19 +1214,19 @@ fn slots_limit_how_many_transfers_wait_and_a_canceled_slot_stays_taken_for_the_w
 #[test]
 fn a_co_signed_request_waits_as_long_as_any_for_a_canceled_slot() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
     // A delay of 48 hours, longer than level 1's 24.
     let custodial = account(
         1,
         48 * HOUR,
-        vec![guardian.address],
+        vec![watchtower.address],
         Some(custodian.address),
     );
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
-    world.set_alert_level(guardian.address, AlertLevel::Low);
+    world.set_alert_level(watchtower.address, AlertLevel::Low);
     let first = transfer(&custodial, 1, &[(recipient, 10)]);
     let second = transfer(&custodial, 2, &[(recipient, 10)]);
     world
@@ -1442,33 +1442,33 @@ fn a_release_that_fails_on_the_price_or_the_balance_is_valid_again_later() {
 }
 
 /// The six cases of the alert rule in the node storage layout design: an account with a delay
-/// of 48 hours, an AI guardian and a custody guardian, which requests a transfer at hour 0.
-/// The guardian's level is set between blocks, behind the rules' back, so that each case has
+/// of 48 hours, a watchtower and a guardian, which requests a transfer at hour 0.
+/// The watchtower's level is set between blocks, behind the rules' back, so that each case has
 /// exactly the history it names.
 struct AlertCase {
     world: World,
-    guardian: TestAccount,
+    watchtower: TestAccount,
     request: TxHash,
     recipient: Address,
 }
 
 impl AlertCase {
-    /// The case where the guardian is at `level_at_request` when the transfer is requested,
+    /// The case where the watchtower is at `level_at_request` when the transfer is requested,
     /// co-signed or not.
     fn new(level_at_request: AlertLevel, co_signed: bool) -> Self {
         let recipient = fresh(0x51);
-        let guardian = plain(8);
+        let watchtower = plain(8);
         let custodian = plain(7);
         let delayed = account(
             1,
             48 * HOUR,
-            vec![guardian.address],
+            vec![watchtower.address],
             Some(custodian.address),
         );
         let mut world = World::new();
         world.declare(&delayed);
         world.declare(&custodian);
-        world.set_alert_level(guardian.address, level_at_request);
+        world.set_alert_level(watchtower.address, level_at_request);
         let request = if co_signed {
             co_signed_transfer(&delayed, &custodian, 1, &[(recipient, 700)])
         } else {
@@ -1477,15 +1477,15 @@ impl AlertCase {
         world.apply(START, core::slice::from_ref(&request)).unwrap();
         Self {
             world,
-            guardian,
+            watchtower,
             request: request.tx_hash(),
             recipient,
         }
     }
 
-    /// Sets the guardian's level from the next block on.
+    /// Sets the watchtower's level from the next block on.
     fn set_level(&mut self, level: AlertLevel) -> &mut Self {
-        self.world.set_alert_level(self.guardian.address, level);
+        self.world.set_alert_level(self.watchtower.address, level);
         self
     }
 
@@ -1607,12 +1607,12 @@ fn the_latest_release_point_counts_the_longest_wait_of_the_request() {
 
     // A lowering from level 2 waits 48 hours, and is refused once the 168 hours of level 3
     // would not fit.
-    let guardian = plain(2);
+    let watchtower = plain(2);
     let mut world = World::new();
-    world.declare(&guardian);
-    world.set_alert_level(guardian.address, AlertLevel::Medium);
+    world.declare(&watchtower);
+    world.set_alert_level(watchtower.address, AlertLevel::Medium);
     let last_lowering = u64::MAX - 168 * HOUR;
-    let lowering = alert(&guardian, 1, AlertLevel::Low);
+    let lowering = alert(&watchtower, 1, AlertLevel::Low);
     assert_eq!(
         world.failure(last_lowering + 1, &lowering),
         TxFailure::RequestTooLate
@@ -1732,8 +1732,8 @@ fn a_cancel_returns_the_amounts_and_keeps_the_slots_time() {
 #[test]
 fn a_cancel_is_paid_from_what_it_returns_and_valid_until_a_release() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
-    let delayed = account(1, 100, vec![guardian.address], None);
+    let watchtower = plain(8);
+    let delayed = account(1, 100, vec![watchtower.address], None);
     let mut world = World::new();
     world.declare(&delayed);
     // The whole balance but the request's fee sits in the transfer.
@@ -1745,14 +1745,14 @@ fn a_cancel_is_paid_from_what_it_returns_and_valid_until_a_release() {
 
     // An alert does not hold a cancel: under level 3 it is valid long before the release
     // point.
-    world.set_alert_level(guardian.address, AlertLevel::High);
+    world.set_alert_level(watchtower.address, AlertLevel::High);
     assert_eq!(
         world.check(START + 50, &cancel(&delayed, request.tx_hash())),
         Ok(CANCEL_GAS)
     );
     // Nor does the release point having passed. With the alert gone the point is START + 100,
     // and the release is due: it fails only because nothing was kept for its fee.
-    world.set_alert_level(guardian.address, AlertLevel::None);
+    world.set_alert_level(watchtower.address, AlertLevel::None);
     assert_eq!(
         world.check(START + 500, &release(request.tx_hash())),
         Err(TxFailure::Balance)
@@ -1766,14 +1766,14 @@ fn a_cancel_is_paid_from_what_it_returns_and_valid_until_a_release() {
 #[test]
 fn a_cancel_has_the_form_of_the_action_it_names() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
     // Under an alert, so that a co-signed request waits too.
-    world.set_alert_level(guardian.address, AlertLevel::Low);
+    world.set_alert_level(watchtower.address, AlertLevel::Low);
     let own = transfer(&custodial, 1, &[(recipient, 10)]);
     let co_signed = co_signed_transfer(&custodial, &custodian, 2, &[(recipient, 20)]);
     world
@@ -2396,10 +2396,10 @@ const fn table_gas(num_signatures: u64, body_bytes: u64, effect: u64) -> u64 {
     num_signatures * 50_000 + body_bytes * 16 + 500 + effect
 }
 
-/// The bytes of a definition of `num_keys` keys, `num_ai_guardians` AI guardians and, when
-/// `has_custodian`, a custody guardian: 18 and 32 for each.
-const fn definition_bytes(num_keys: u64, num_ai_guardians: u64, has_custodian: bool) -> u64 {
-    18 + 32 * (num_keys + num_ai_guardians + if has_custodian { 1 } else { 0 })
+/// The bytes of a definition of `num_keys` keys, `num_watchtowers` watchtowers and, when
+/// `has_custodian`, a guardian: 18 and 32 for each.
+const fn definition_bytes(num_keys: u64, num_watchtowers: u64, has_custodian: bool) -> u64 {
+    18 + 32 * (num_keys + num_watchtowers + if has_custodian { 1 } else { 0 })
 }
 
 /// The body of an alert's action is 85 bytes, and of a change of the delay alone 97.
@@ -2545,9 +2545,9 @@ fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_reque
             TxFailure::ChangesNothing
         );
     }
-    // The account as its own custody guardian.
+    // The account as its own guardian.
     let to_itself = DefinitionChange {
-        custody_guardian: Some(Some(delayed.address)),
+        guardian: Some(Some(delayed.address)),
         ..DefinitionChange::default()
     };
     assert_eq!(
@@ -2583,7 +2583,7 @@ fn sender_keys(account: &TestAccount) -> Vec<KeyHash> {
     account.definition().key_hashes().to_vec()
 }
 
-/// An account with a delay, an AI guardian and a custody guardian, where every kind of delayed
+/// An account with a delay, a watchtower and a guardian, where every kind of delayed
 /// action of its waits: two transfers, of which the first is canceled, a definition change,
 /// and an alert lowering. Returns the world, the requests that wait, and the canceled one.
 struct Loaded {
@@ -2601,9 +2601,9 @@ struct Loaded {
 
 fn loaded() -> Loaded {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
@@ -2794,15 +2794,15 @@ fn a_fifth_delayed_change_is_invalid_while_four_wait() {
 
 #[test]
 fn a_co_signed_change_executes_with_no_alert_and_waits_under_one() {
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let new_delay = delay_change(300);
-    for (guardian_level, waits) in [(AlertLevel::None, false), (AlertLevel::Low, true)] {
+    for (watchtower_level, waits) in [(AlertLevel::None, false), (AlertLevel::Low, true)] {
         let mut world = World::new();
         world.declare(&custodial);
         world.declare(&custodian);
-        world.set_alert_level(guardian.address, guardian_level);
+        world.set_alert_level(watchtower.address, watchtower_level);
         let tx = co_signed_change(&custodial, &custodian, 1, new_delay.clone());
         let applied = world.apply(START, core::slice::from_ref(&tx)).unwrap();
         if waits {
@@ -2851,13 +2851,13 @@ fn an_owner_alone_change_drops_a_co_signed_transfer_that_an_alert_still_holds() 
     // Accepted by decision: no delayed action outlives the definition it was requested under,
     // whoever signed it.
     let recipient = fresh(0x51);
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
-    world.set_alert_level(guardian.address, AlertLevel::Low);
+    world.set_alert_level(watchtower.address, AlertLevel::Low);
     let held = co_signed_transfer(&custodial, &custodian, 1, &[(recipient, 700)]);
     let owner_change = change(&custodial, 2, delay_change(300));
     world
@@ -3034,14 +3034,14 @@ fn a_cancel_of_what_holds_no_coins_is_paid_from_the_balance() {
 
 #[test]
 fn a_raise_takes_effect_in_its_block_and_an_alert_at_the_current_level_is_invalid() {
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
-    // Even an account with a delay and an alert of its own guardian raises at once.
-    world.set_alert_level(guardian.address, AlertLevel::High);
+    // Even an account with a delay and an alert of its own watchtower raises at once.
+    world.set_alert_level(watchtower.address, AlertLevel::High);
     let applied = world
         .apply(START, &[alert(&custodial, 1, AlertLevel::Medium)])
         .unwrap();
@@ -3081,14 +3081,14 @@ fn a_raise_takes_effect_in_its_block_and_an_alert_at_the_current_level_is_invali
 
 #[test]
 fn a_lowering_waits_in_its_slot_for_the_delay_of_the_current_level_alone() {
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let custodian = plain(7);
-    // Its own delay, its custody guardian and its own guardian's alert play no part.
-    let custodial = account(1, 100, vec![guardian.address], Some(custodian.address));
+    // Its own delay, its guardian and its own watchtower's alert play no part.
+    let custodial = account(1, 100, vec![watchtower.address], Some(custodian.address));
     let mut world = World::new();
     world.declare(&custodial);
     world.declare(&custodian);
-    world.set_alert_level(guardian.address, AlertLevel::High);
+    world.set_alert_level(watchtower.address, AlertLevel::High);
     world
         .apply(START, &[alert(&custodial, 1, AlertLevel::High)])
         .unwrap();
@@ -3231,12 +3231,12 @@ fn a_canceled_lowering_slot_is_taken_for_the_delay_of_the_current_level() {
 }
 
 #[test]
-fn a_follower_waits_from_its_guardians_raise_on() {
+fn a_follower_waits_from_its_watchtowers_raise_on() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
-    let follower = account(3, 0, vec![guardian.address], None);
+    let watchtower = plain(8);
+    let follower = account(3, 0, vec![watchtower.address], None);
     let mut world = World::new();
-    world.declare(&guardian);
+    world.declare(&watchtower);
     world.declare(&follower);
     let before = transfer(&follower, 1, &[(recipient, 5)]);
     let after = transfer(&follower, 2, &[(recipient, 7)]);
@@ -3245,7 +3245,7 @@ fn a_follower_waits_from_its_guardians_raise_on() {
             START,
             &[
                 before.clone(),
-                alert(&guardian, 1, AlertLevel::Low),
+                alert(&watchtower, 1, AlertLevel::Low),
                 after.clone(),
             ],
         )
@@ -3263,22 +3263,22 @@ fn a_follower_waits_from_its_guardians_raise_on() {
 
 #[test]
 fn the_gas_of_an_alert_is_the_same_with_no_followers_and_with_many() {
-    let guardian = plain(8);
+    let watchtower = plain(8);
     let followers: Vec<TestAccount> = (1..=3)
-        .map(|seed| account(seed, 100, vec![guardian.address], None))
+        .map(|seed| account(seed, 100, vec![watchtower.address], None))
         .collect();
     let mut gas = Vec::new();
     for num_followers in [0, 3] {
         let mut world = World::new();
-        world.declare(&guardian);
+        world.declare(&watchtower);
         for follower in &followers[..num_followers] {
             world.declare(follower);
         }
         let applied = world
-            .apply(START, &[alert(&guardian, 1, AlertLevel::High)])
+            .apply(START, &[alert(&watchtower, 1, AlertLevel::High)])
             .unwrap();
         gas.push(applied.gas.clone());
-        // It writes the guardian's record and the producer's, and no follower's row.
+        // It writes the watchtower's record and the producer's, and no follower's row.
         let undo = world
             .storage
             .block_undo(applied.header.hash())
@@ -3286,7 +3286,7 @@ fn the_gas_of_an_alert_is_the_same_with_no_followers_and_with_many() {
         let mut keys: Vec<_> = undo.rows_before.iter().map(StateRow::key).collect();
         keys.sort();
         let mut expected = vec![
-            StateRow::Account(guardian.address, AccountRecord::default()).key(),
+            StateRow::Account(watchtower.address, AccountRecord::default()).key(),
             StateRow::Account(PRODUCER, AccountRecord::default()).key(),
         ];
         expected.sort();
@@ -3299,17 +3299,17 @@ fn the_gas_of_an_alert_is_the_same_with_no_followers_and_with_many() {
 #[test]
 fn the_release_of_a_lowering_frees_what_the_alert_held() {
     let recipient = fresh(0x51);
-    let guardian = plain(8);
-    let follower = account(3, 0, vec![guardian.address], None);
+    let watchtower = plain(8);
+    let follower = account(3, 0, vec![watchtower.address], None);
     let mut world = World::new();
-    world.declare(&guardian);
+    world.declare(&watchtower);
     world.declare(&follower);
-    // The guardian is at level 3, and lowers to none: 7 days.
-    let lowering = alert(&guardian, 2, AlertLevel::None);
+    // The watchtower is at level 3, and lowers to none: 7 days.
+    let lowering = alert(&watchtower, 2, AlertLevel::None);
     world
         .apply(
             START,
-            &[alert(&guardian, 1, AlertLevel::High), lowering.clone()],
+            &[alert(&watchtower, 1, AlertLevel::High), lowering.clone()],
         )
         .unwrap();
     // Six days later the follower's transfer waits too, 7 days from then at level 3.
@@ -3332,7 +3332,10 @@ fn the_release_of_a_lowering_frees_what_the_alert_held() {
             &[release(lowering.tx_hash()), release(held.tx_hash())],
         )
         .unwrap();
-    assert_eq!(world.record(guardian.address).alert_level, AlertLevel::None);
+    assert_eq!(
+        world.record(watchtower.address).alert_level,
+        AlertLevel::None
+    );
     assert_eq!(world.balance(recipient), 5);
 }
 
@@ -3442,12 +3445,12 @@ mod model {
             self.account(address) != (0, 0, 0)
         }
 
-        /// The delay of the highest alert level among the AI guardians of `definition`.
+        /// The delay of the highest alert level among the watchtowers of `definition`.
         fn alert_delay(&self, definition: &AccountDefinition) -> u128 {
             definition
-                .ai_guardians()
+                .watchtowers()
                 .iter()
-                .map(|guardian| ALERT_DELAYS[usize::from(self.account(*guardian).2)])
+                .map(|watchtower| ALERT_DELAYS[usize::from(self.account(*watchtower).2)])
                 .max()
                 .unwrap_or(0)
         }
@@ -3477,7 +3480,7 @@ mod model {
             if !co_signed {
                 return tx.custodian.is_empty().then_some(own);
             }
-            let custodian = self.definitions.get(&definition.custody_guardian()?)?;
+            let custodian = self.definitions.get(&definition.guardian()?)?;
             Self::sign_for(&tx.custodian, custodian)
                 .then_some(own + u64::from(custodian.threshold()))
         }
@@ -3613,7 +3616,7 @@ mod model {
             let changed = definition.with_change(change).ok()?;
             let delay = changed.delay_seconds();
             let allowed = delay == 0 || delay >= MIN_DELAY;
-            (allowed && changed != *definition && changed.custody_guardian() != Some(address))
+            (allowed && changed != *definition && changed.guardian() != Some(address))
                 .then_some(changed)
         }
 
@@ -3939,43 +3942,43 @@ mod generated {
     /// The accounts of a generated run: one of each shape the rules tell apart.
     struct Cast {
         accounts: Vec<TestAccount>,
-        guardian: Address,
+        watchtower: Address,
         custodian: TestAccount,
         /// Where transfers go: the accounts, and three addresses with no record.
         recipients: Vec<Address>,
     }
 
-    /// The position of the guardian in [`Cast::accounts`].
-    const GUARDIAN: usize = 5;
+    /// The position of the watchtower in [`Cast::accounts`].
+    const WATCHTOWER: usize = 5;
 
     fn cast() -> Cast {
-        let guardian = plain(20);
+        let watchtower = plain(20);
         // Two of its three keys sign for it: so that what the custodian co-signs is checked,
         // and paid for, under its own threshold and not the account's.
         let custodian = two_of_three_custodian();
         let accounts = vec![
-            // No delay, no guardian.
+            // No delay, no watchtower.
             plain(1),
             // A delay.
             account(2, 100, vec![], None),
-            // No delay, and an AI guardian.
-            account(3, 0, vec![guardian.address], None),
-            // A delay, an AI guardian and a custody guardian.
-            account(4, 100, vec![guardian.address], Some(custodian.address)),
-            // No delay, and a custody guardian.
+            // No delay, and a watchtower.
+            account(3, 0, vec![watchtower.address], None),
+            // A delay, a watchtower and a guardian.
+            account(4, 100, vec![watchtower.address], Some(custodian.address)),
+            // No delay, and a guardian.
             account(5, 0, vec![], Some(custodian.address)),
-            guardian.clone(),
+            watchtower.clone(),
             custodian.clone(),
-            // A delay and a custody guardian, and no AI guardian: what it co-signs takes effect
+            // A delay and a guardian, and no watchtower: what it co-signs takes effect
             // at once, while what its keys alone send waits.
             account(6, 100, vec![], Some(custodian.address)),
-            // A delay longer than level 1's alert, an AI guardian and a custody guardian: what
+            // A delay longer than level 1's alert, a watchtower and a guardian: what
             // it co-signs under the alert waits the alert's delay alone, and a slot its cancel
             // left is still free only after the longer delay, the account's.
             account(
                 7,
                 48 * HOUR,
-                vec![guardian.address],
+                vec![watchtower.address],
                 Some(custodian.address),
             ),
         ];
@@ -3983,21 +3986,21 @@ mod generated {
         recipients.extend([fresh(0x51), fresh(0x52), fresh(0x53)]);
         Cast {
             accounts,
-            guardian: guardian.address,
+            watchtower: watchtower.address,
             custodian,
             recipients,
         }
     }
 
     /// The senders an action is drawn from, each as often as it appears: the accounts with a
-    /// delay or a guardian more often, so that their slots fill.
+    /// delay or a watchtower more often, so that their slots fill.
     const SENDERS: [usize; 18] = [0, 1, 1, 2, 2, 3, 3, 3, 4, 5, 6, 7, 7, 7, 7, 8, 8, 8];
-    /// The senders of a definition change: the accounts with a custody guardian most often,
+    /// The senders of a definition change: the accounts with a guardian most often,
     /// whose co-signed changes take effect at once and drop what waits.
     const CHANGE_SENDERS: [usize; 9] = [0, 1, 3, 4, 6, 7, 7, 7, 8];
-    /// The senders of an alert: the guardian most often, since its level is what others wait
+    /// The senders of an alert: the watchtower most often, since its level is what others wait
     /// on.
-    const ALERT_SENDERS: [usize; 6] = [GUARDIAN, GUARDIAN, GUARDIAN, GUARDIAN, 0, 3];
+    const ALERT_SENDERS: [usize; 6] = [WATCHTOWER, WATCHTOWER, WATCHTOWER, WATCHTOWER, 0, 3];
 
     /// Who is said to have signed, where the body says who should.
     #[derive(Clone, Copy, Debug)]
@@ -4038,11 +4041,11 @@ mod generated {
         /// A threshold of two: valid only with two keys.
         ThresholdTwo,
         Delay(u64),
-        /// The AI guardians become none, or the run's guardian.
-        Guardians(bool),
-        /// The custody guardian is cleared, or set to the run's custodian.
+        /// The watchtowers become none, or the run's watchtower.
+        Watchtowers(bool),
+        /// The guardian is cleared, or set to the run's custodian.
         Custodian(bool),
-        /// The account becomes its own custody guardian.
+        /// The account becomes its own guardian.
         CustodianSelf,
         /// The empty change.
         Nothing,
@@ -4120,7 +4123,7 @@ mod generated {
             1 => Just(ChangeSpec::ThresholdTwo),
             4 => prop::sample::select(vec![0u64, 1, 60, 100, 200, MAX_DELAY_SECONDS + 1])
                 .prop_map(ChangeSpec::Delay),
-            2 => any::<bool>().prop_map(ChangeSpec::Guardians),
+            2 => any::<bool>().prop_map(ChangeSpec::Watchtowers),
             2 => any::<bool>().prop_map(ChangeSpec::Custodian),
             1 => Just(ChangeSpec::CustodianSelf),
             1 => Just(ChangeSpec::Nothing),
@@ -4224,7 +4227,7 @@ mod generated {
             })
     }
 
-    /// The inputs of one run: the guardian's level at the start, which accounts have sent
+    /// The inputs of one run: the watchtower's level at the start, which accounts have sent
     /// their first action already, and the blocks.
     type RunInputs = (AlertLevel, Vec<bool>, Vec<BlockSpec>);
 
@@ -4240,9 +4243,9 @@ mod generated {
             prop::collection::vec(any_block_spec(), 1..12),
         )
             .prop_map(
-                |(guardian_level, mut declared, custodian_declared, blocks)| {
+                |(watchtower_level, mut declared, custodian_declared, blocks)| {
                     declared[CUSTODIAN] = custodian_declared;
-                    (guardian_level, declared, blocks)
+                    (watchtower_level, declared, blocks)
                 },
             )
     }
@@ -4314,19 +4317,19 @@ mod generated {
                 ..DefinitionChange::default()
             },
             ChangeSpec::Delay(delay_seconds) => delay_change(delay_seconds),
-            ChangeSpec::Guardians(some) => DefinitionChange {
-                ai_guardians: Some(
-                    ledger_core::BoundedVec::new(if some { vec![cast.guardian] } else { vec![] })
+            ChangeSpec::Watchtowers(some) => DefinitionChange {
+                watchtowers: Some(
+                    ledger_core::BoundedVec::new(if some { vec![cast.watchtower] } else { vec![] })
                         .expect("at most one"),
                 ),
                 ..DefinitionChange::default()
             },
             ChangeSpec::Custodian(some) => DefinitionChange {
-                custody_guardian: Some(some.then_some(cast.custodian.address)),
+                guardian: Some(some.then_some(cast.custodian.address)),
                 ..DefinitionChange::default()
             },
             ChangeSpec::CustodianSelf => DefinitionChange {
-                custody_guardian: Some(Some(sender.address)),
+                guardian: Some(Some(sender.address)),
                 ..DefinitionChange::default()
             },
             ChangeSpec::Nothing => DefinitionChange::default(),
@@ -4363,10 +4366,10 @@ mod generated {
             Target::Seen(index) if !seen.is_empty() => seen[index.index(seen.len())],
             Target::Seen(_) | Target::Unknown => unknown,
         };
-        // A sender whose definition names no custody guardian is said to be co-signed only
+        // A sender whose definition names no guardian is said to be co-signed only
         // when its signers are mismatched as well, which is rare.
         let co_signed_for = |sender: &TestAccount, co_signed: bool, signing: Signing| {
-            let has_custodian = definition_now(model, sender).custody_guardian().is_some();
+            let has_custodian = definition_now(model, sender).guardian().is_some();
             co_signed && (has_custodian || matches!(signing, Signing::CustodianMismatch))
         };
         // The body of an action of `sender` at its nonce, with its declaration at nonce 0.
@@ -4453,7 +4456,7 @@ mod generated {
                 let sender = &cast.accounts[ALERT_SENDERS[sender.index(ALERT_SENDERS.len())]];
                 let nonce = model.account(sender.address).1;
                 let co_signed = matches!(signing, Signing::CustodianMismatch)
-                    && definition_now(model, sender).custody_guardian().is_some();
+                    && definition_now(model, sender).guardian().is_some();
                 let body = action_body(sender, nonce, Action::Alert(*level), co_signed);
                 sign(
                     cast,
@@ -4592,7 +4595,7 @@ mod generated {
             TxFailure::SignerTwice { .. } => "SignerTwice",
             TxFailure::ThresholdNotMet { .. } => "ThresholdNotMet",
             TxFailure::UnexpectedCustodianSigners => "UnexpectedCustodianSigners",
-            TxFailure::NoCustodyGuardian => "NoCustodyGuardian",
+            TxFailure::NoGuardian => "NoGuardian",
             TxFailure::CustodianHasNoDefinition => "CustodianHasNoDefinition",
             TxFailure::ChangeInvalid(_) => "ChangeInvalid",
             TxFailure::ChangesNothing => "ChangesNothing",
@@ -4680,7 +4683,7 @@ mod generated {
     /// agree at every step. Returns what the run reached.
     #[expect(clippy::too_many_lines)]
     fn run(inputs: &RunInputs) -> Result<Coverage, TestCaseError> {
-        let (guardian_level, declared, blocks) = inputs;
+        let (watchtower_level, declared, blocks) = inputs;
         let cast = cast();
         let mut world = World::new();
         let mut model = Model {
@@ -4691,8 +4694,8 @@ mod generated {
         // Every account is funded. Some have sent their first action already, and the others
         // declare themselves in the run.
         for (account, is_declared) in cast.accounts.iter().zip(declared) {
-            let level = if account.address == cast.guardian {
-                *guardian_level
+            let level = if account.address == cast.watchtower {
+                *watchtower_level
             } else {
                 AlertLevel::None
             };
@@ -4906,7 +4909,7 @@ mod generated {
             "NotAKey",
             "ThresholdNotMet",
             "UnexpectedCustodianSigners",
-            "NoCustodyGuardian",
+            "NoGuardian",
             "CustodianHasNoDefinition",
             "ChangeInvalid",
             "ChangesNothing",

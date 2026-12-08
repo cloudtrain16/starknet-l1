@@ -122,7 +122,7 @@ fn a_funded_account_declares_its_key_alone_under_a_salt_of_its_network_and_index
             salt: salt(7, 3),
         }
     );
-    // The key signs alone, at once, with no guardians.
+    // The key signs alone, at once, with no watchtowers or guardian.
     let definition = &accounts.declaration(3).definition;
     assert_eq!(
         definition.key_hashes(),
@@ -130,8 +130,8 @@ fn a_funded_account_declares_its_key_alone_under_a_salt_of_its_network_and_index
     );
     assert_eq!(definition.threshold(), 1);
     assert_eq!(definition.delay_seconds(), 0);
-    assert!(definition.ai_guardians().is_empty());
-    assert_eq!(definition.custody_guardian(), None);
+    assert!(definition.watchtowers().is_empty());
+    assert_eq!(definition.guardian(), None);
     // The salt differs per index and per network, and repeats for the same two.
     assert_ne!(accounts.declaration(3).salt, accounts.declaration(4).salt);
     assert_eq!(

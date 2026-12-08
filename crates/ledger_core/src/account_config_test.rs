@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use crate::account_config::AccountConfig;
 use crate::account_definition::{
-    AccountDefinition, DefinitionChange, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS,
+    AccountDefinition, DefinitionChange, MAX_DELAY_SECONDS, MAX_KEYS, MAX_WATCHTOWERS,
 };
 use crate::encoding::{DecodeError, Encode, decode_exact};
 use crate::hash::{DIGEST_LEN, Digest};
@@ -136,7 +136,7 @@ fn test_a_truncated_or_padded_config_row_is_rejected() {
 fn arbitrary_definition() -> impl Strategy<Value = AccountDefinition> {
     (
         proptest::collection::btree_set(any::<u8>(), 1..=MAX_KEYS),
-        proptest::collection::btree_set(any::<u8>(), 0..=MAX_GUARDIANS),
+        proptest::collection::btree_set(any::<u8>(), 0..=MAX_WATCHTOWERS),
         proptest::option::of(any::<u8>()),
         0..=MAX_DELAY_SECONDS,
         any::<proptest::sample::Index>(),
@@ -169,7 +169,7 @@ fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
                 change: DefinitionChange {
                     threshold,
                     delay_seconds,
-                    custody_guardian: guardian.map(|guardian| guardian.map(address)),
+                    guardian: guardian.map(|guardian| guardian.map(address)),
                     ..DefinitionChange::default()
                 },
                 signer_set,

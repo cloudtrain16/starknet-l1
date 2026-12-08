@@ -147,7 +147,7 @@ const MAX_EFFECT_GAS: u64 = {
 
 /// The largest gas a transaction of the account design can have ([`action_gas`],
 /// [`cancel_gas`], [`release_gas`]): an account's first action, with the longest declaration
-/// and the longest payload, signed by every key of the account and of its custody guardian,
+/// and the longest payload, signed by every key of the account and of its guardian,
 /// with the dearest effect. Every such transaction is within it in every state, since every
 /// field is capped. It takes the place of [`GAS_MAX`] when the node moves to these
 /// transactions.
@@ -220,7 +220,7 @@ pub fn num_new_recipients(
 pub struct NumRequiredSignatures(u16);
 
 /// Signature count for an action or cancel (gas table, item 30). Add the account's threshold
-/// to the custody guardian's threshold when `custodian_definition` is present.
+/// to the guardian's threshold when `custodian_definition` is present.
 pub fn num_required_signatures(
     definition: &AccountDefinition,
     custodian_definition: Option<&AccountDefinition>,

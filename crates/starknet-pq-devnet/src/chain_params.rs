@@ -127,9 +127,9 @@ pub struct ChainParams {
 /// moment under the hash-based schemes, so this is built once and shared.
 ///
 /// Each account also has its declaration under the account design: its key signs alone, with
-/// no delay and no guardians, under a salt derived from the network id and the index. The
-/// genesis state funds the key's address under the default definition until the node runs the
-/// account design.
+/// no delay and no watchtowers or guardian, under a salt derived from the network id and the
+/// index. The genesis state funds the key's address under the default definition until the node
+/// runs the account design.
 pub struct FundedAccounts {
     keys: Vec<Arc<SigningKey>>,
     /// The declaration of each account, in account order.

@@ -15,8 +15,8 @@ pub struct AccountRecord {
     pub balance: Amount,
     /// The nonce the account's next transaction must carry.
     pub nonce: Nonce,
-    /// The account's alert level (AS-N-11): what the accounts that list this one as an AI
-    /// guardian wait on. Only the account's own alert changes it.
+    /// The account's alert level (AS-N-11): what the accounts that list this one as a
+    /// watchtower wait on. Only the account's own alert changes it.
     pub alert_level: AlertLevel,
     /// The timestamp, in seconds, of the block that first raised the account's active alert,
     /// from which the alert's expiry is counted (`docs/agents/ACCOUNT_TX_DESIGN.md`, 6.3). An

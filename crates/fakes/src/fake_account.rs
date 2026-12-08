@@ -55,7 +55,7 @@ impl FakeAccount {
     }
 
     /// The definition the account declares: this account's key signs alone, with no delay and
-    /// no guardians.
+    /// no watchtowers or guardian.
     pub fn definition(&self) -> &AccountDefinition {
         &self.declaration.definition
     }

@@ -32,7 +32,7 @@ pub use account_config::AccountConfig;
 pub use account_definition::{
     AccountDeclaration, AccountDefinition, AccountDefinitionError, DefinitionChange,
     MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
-    MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, Salt,
+    MAX_DELAY_SECONDS, MAX_KEYS, MAX_WATCHTOWERS, Salt,
 };
 pub use action_wait::{
     action_wait_seconds, canceled_slot_wait_seconds, longest_action_wait_seconds,

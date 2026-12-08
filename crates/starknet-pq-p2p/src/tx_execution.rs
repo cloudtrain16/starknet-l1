@@ -15,7 +15,7 @@
 //!    execute names;
 //! 3. the nonce, for an action;
 //! 4. the signers, for an action and a cancel, against the payer's definition, and against the
-//!    custody guardian's own for a transaction signed with the custodian; for a cancel, its
+//!    guardian's own for a transaction signed with the custodian; for a cancel, its
 //!    form first: signed with the custodian exactly when the action it names was;
 //! 5. what its kind asks;
 //! 6. the gas, then the price;
@@ -51,7 +51,7 @@ use crate::transaction::{Amount, Nonce, Transfers};
 pub struct Signers<'a> {
     /// The keys that signed for the account.
     pub owner: &'a [KeyHash],
-    /// The keys that signed for the account's custody guardian: none unless the transaction
+    /// The keys that signed for the account's guardian: none unless the transaction
     /// is signed with the custodian.
     pub custodian: &'a [KeyHash],
 }
@@ -93,7 +93,7 @@ pub enum Pricing {
 pub enum SignerRole {
     /// The account's own keys.
     Owner,
-    /// The keys of the account's custody guardian.
+    /// The keys of the account's guardian.
     Custodian,
 }
 
@@ -130,9 +130,9 @@ pub enum TxFailure {
     /// The transaction is not signed with the custodian, and custodian signers came with it.
     UnexpectedCustodianSigners,
     /// The transaction is signed with the custodian, and the account's definition names no
-    /// custody guardian.
-    NoCustodyGuardian,
-    /// The custody guardian set no definition, so nothing says which keys sign for it.
+    /// guardian.
+    NoGuardian,
+    /// The guardian set no definition, so nothing says which keys sign for it.
     CustodianHasNoDefinition,
     /// A definition change gives no definition: its result breaks this rule of the field
     /// table. Checked when the request executes, so only a change that applies ever waits.
@@ -141,7 +141,7 @@ pub enum TxFailure {
     /// transactions design, decided provisionally as recommended: invalid, like an alert at the
     /// current level).
     ChangesNothing,
-    /// A definition change makes the account its own custody guardian, which would let its
+    /// A definition change makes the account its own guardian, which would let its
     /// keys alone co-sign and so skip its delay (open question 13, decided provisionally as
     /// recommended: invalid).
     CustodianIsSelf,
@@ -304,7 +304,7 @@ fn check_keys(
 }
 
 /// Check 4 of the module's list for an action or a cancel of the account with `definition`.
-/// Returns the definition of the custody guardian for a transaction signed with the custodian,
+/// Returns the definition of the guardian for a transaction signed with the custodian,
 /// which the gas counts the threshold of.
 fn check_signers(
     state: &mut BlockState<'_, impl StateStorage>,
@@ -319,9 +319,7 @@ fn check_signers(
         }
         return Ok(None);
     }
-    let custodian = definition
-        .custody_guardian()
-        .ok_or(TxFailure::NoCustodyGuardian)?;
+    let custodian = definition.guardian().ok_or(TxFailure::NoGuardian)?;
     let custodian_definition = state
         .account_definition(custodian)
         .ok_or(TxFailure::CustodianHasNoDefinition)?;
@@ -334,7 +332,7 @@ fn check_signers(
 }
 
 /// The alert delay of the account with `definition` now, in seconds: the delay of the highest
-/// alert level among its AI guardians.
+/// alert level among its watchtowers.
 fn alert_delay_seconds(
     state: &mut BlockState<'_, impl StateStorage>,
     params: &ExecutionParams,
@@ -342,9 +340,9 @@ fn alert_delay_seconds(
 ) -> u64 {
     params.delay_params.alert_delays().longest_delay_seconds(
         definition
-            .ai_guardians()
+            .watchtowers()
             .iter()
-            .map(|guardian| state.account(*guardian).alert_level),
+            .map(|watchtower| state.account(*watchtower).alert_level),
     )
 }
 
@@ -580,8 +578,8 @@ fn request_change(
 
 /// An alert that raises the account's level takes effect at once, and drops a lowering that
 /// waits. One that lowers it waits in the account's lowering slot for the delay of the level
-/// it is at, and for nothing else: neither the account's own delay, nor its custody guardian,
-/// nor its own AI guardians count. One at the account's level is invalid.
+/// it is at, and for nothing else: neither the account's own delay, nor its guardian,
+/// nor its own watchtowers count. One at the account's level is invalid.
 fn request_alert(
     state: &mut BlockState<'_, impl StateStorage>,
     params: &ExecutionParams,
@@ -623,7 +621,7 @@ fn request_alert(
 
 /// The definition `change` gives the account at `address`, whose definition is `definition`:
 /// a definition, one the network allows, other than `definition`, and one that does not make
-/// the account its own custody guardian.
+/// the account its own guardian.
 fn changed_definition(
     params: &ExecutionParams,
     definition: &AccountDefinition,
@@ -641,7 +639,7 @@ fn changed_definition(
     if changed == *definition {
         return Err(TxFailure::ChangesNothing);
     }
-    if changed.custody_guardian() == Some(address) {
+    if changed.guardian() == Some(address) {
         return Err(TxFailure::CustodianIsSelf);
     }
     Ok(changed)
@@ -847,7 +845,7 @@ fn execute_release(
     let slot = slots
         .slot_of(body.pending)
         .ok_or(TxFailure::NoSlotOfAction)?;
-    // The wait is the one of now: the account's alert level, or its AI guardians' levels, as
+    // The wait is the one of now: the account's alert level, or its watchtowers' levels, as
     // they are at this point of this block, not as they were at the request.
     let wait_seconds = match delayed_action.action() {
         Action::Alert(_) => {

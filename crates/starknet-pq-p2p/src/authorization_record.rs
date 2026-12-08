@@ -114,7 +114,7 @@ pub enum AuthorizationRecord {
     Covered {
         /// The keys of the account's definition that signed. An execute has none.
         owner_keys: KeyBits,
-        /// The keys of the custody guardian's definition that signed; empty unless the
+        /// The keys of the guardian's definition that signed; empty unless the
         /// transaction is signed with the custodian.
         custody_keys: KeyBits,
     },
@@ -208,14 +208,14 @@ impl std::error::Error for RecordError {}
 pub struct RecordSigners {
     /// The account's keys that signed, in its definition's order.
     pub owner: Vec<KeyHash>,
-    /// The custody guardian's keys that signed, in its definition's order.
+    /// The guardian's keys that signed, in its definition's order.
     pub custodian: Vec<KeyHash>,
 }
 
 impl RecordSigners {
     /// The keys that `owner_keys` and `custody_keys` name under the account's `definition`
     /// and, for a transaction signed with the custodian, the `custodian_definition` of the
-    /// account's custody guardian. Both definitions are the caller's, read from the state at
+    /// account's guardian. Both definitions are the caller's, read from the state at
     /// the transaction's point (design §8.3 steps 1 to 3); whether the keys meet the
     /// thresholds is execution's check.
     ///

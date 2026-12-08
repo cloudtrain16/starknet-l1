@@ -23,12 +23,13 @@ fn key(seed_byte: u8) -> SigningKey {
         .expect("a seed of the scheme's length")
 }
 
-/// The definition of a single-key account of `signer`, with no delay and no guardians.
+/// The definition of a single-key account of `signer`, with no delay, no
+/// watchtowers and no guardian.
 fn definition_of(signer: &SigningKey) -> AccountDefinition {
     AccountDefinition::new(vec![signer.public_key().key_hash()], 1, 0, vec![], None).expect("valid")
 }
 
-/// The definition of a single-key account of `signer` whose custody guardian is `guardian`.
+/// The definition of a single-key account of `signer` whose guardian is `guardian`.
 fn definition_with_custodian(signer: &SigningKey, guardian: Address) -> AccountDefinition {
     AccountDefinition::new(
         vec![signer.public_key().key_hash()],
@@ -40,7 +41,8 @@ fn definition_with_custodian(signer: &SigningKey, guardian: Address) -> AccountD
     .expect("valid")
 }
 
-/// The declaration of a single-key account of `signer`, with no delay and no guardians.
+/// The declaration of a single-key account of `signer`, with no delay, no
+/// watchtowers and no guardian.
 fn declaration_of(signer: &SigningKey) -> AccountDeclaration {
     AccountDeclaration {
         definition: definition_of(signer),
@@ -95,7 +97,7 @@ fn signed_by(signer: &SigningKey, tx_hash: &TxHash) -> AccountAuthorization {
     }
 }
 
-/// The authorization of the transaction under `tx_hash` by `signer`, and the custody
+/// The authorization of the transaction under `tx_hash` by `signer`, and the
 /// guardian's by `guardian`.
 fn co_signed_by(
     signer: &SigningKey,
@@ -113,7 +115,7 @@ fn owner_only(signer: &SigningKey, body: &ActionBody) -> AccountAuthorization {
     signed_by(signer, &body.action_hash())
 }
 
-/// The owner's authorization of `body` by `signer`, and the custody guardian's by `guardian`.
+/// The owner's authorization of `body` by `signer`, and the guardian's by `guardian`.
 fn with_custody_authorization(
     signer: &SigningKey,
     body: &ActionBody,
@@ -637,7 +639,7 @@ fn the_custody_authorization_verifies_against_the_definitions_custodian() {
     // The definition names no custodian.
     assert_eq!(
         transaction.verify(&definition_of(&signer)),
-        Err(VerifyError::NoCustodyGuardian)
+        Err(VerifyError::NoGuardian)
     );
     // Not signed with the custodian: the custodian, if any, plays no part.
     let alone_body = sample_action_body(signer.address());
@@ -755,7 +757,7 @@ fn a_cancel_carries_the_custodians_authorization_exactly_when_its_body_says_so()
     );
     assert_eq!(
         co_signed.verify(&definition_of(&signer)),
-        Err(VerifyError::NoCustodyGuardian)
+        Err(VerifyError::NoGuardian)
     );
 
     // The account's keys alone, on a body that says so: the custodian plays no part.
@@ -991,7 +993,7 @@ fn a_body_is_held_to_its_own_rules_before_any_state_or_signature() {
 
 #[test]
 fn an_action_whose_body_is_invalid_is_authorized_by_nobody() {
-    // Signed by the account's key and by its custody guardian, as the body says: every
+    // Signed by the account's key and by its guardian, as the body says: every
     // signature is good, and the body is an alert, which the custodian has no part in.
     let signer = key(1);
     let guardian = key(2);
@@ -1348,7 +1350,7 @@ fn the_body_names_the_sender_for_an_action_only() {
 }
 
 /// The sample action's body, signed with the custodian, and authorized by `signer` and by
-/// `guardian` as the custody guardian.
+/// `guardian` as the guardian.
 fn co_signed_action(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
     let body = ActionBody {
         signer_set: SignerSet::Both,
@@ -1361,7 +1363,7 @@ fn co_signed_action(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
 }
 
 /// The sample cancel's body, signed with the custodian, and authorized by `signer` and by
-/// `guardian` as the custody guardian.
+/// `guardian` as the guardian.
 fn co_signed_cancel(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
     let body = CancelBody {
         signed_with_custodian: true,
@@ -1531,7 +1533,7 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
             transaction.signer_key_hashes()
         );
     }
-    // The custody guardian's signature tampered with.
+    // The guardian's signature tampered with.
     let mut tampered_custody = co_signed_action(&signer, &guardian);
     let Transaction::Action { authorization, .. } = &mut tampered_custody else {
         unreachable!("built as an action");
@@ -1540,7 +1542,7 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     *custody = tampered(custody);
     assert_eq!(tampered_custody.check_signer_keys(), Ok(()));
     assert_eq!(tampered_custody.verify_signatures(), invalid);
-    // The custody guardian's signature on the hash of another body: the one not signed with
+    // The guardian's signature on the hash of another body: the one not signed with
     // the custodian.
     let alone_body = sample_action_body(signer.address());
     let crossed_body = ActionBody {
@@ -1562,7 +1564,7 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     };
     assert_eq!(crossed.verify_signatures(), invalid);
     // Both bad. No byte string of a signature's length is refused as malformed, so all ones
-    // is an invalid signature like any other, the owner's or the custody guardian's.
+    // is an invalid signature like any other, the owner's or the guardian's.
     let mut all_ones_owner = tampered_custody;
     let Transaction::Action { authorization, .. } = &mut all_ones_owner else {
         unreachable!("built as an action");
@@ -1937,8 +1939,8 @@ fn truncated_and_padded_encodings_are_rejected() {
 #[test]
 fn verify_errors_display_their_cause() {
     assert_eq!(
-        VerifyError::NoCustodyGuardian.to_string(),
-        "a custody authorization for an account with no custody guardian"
+        VerifyError::NoGuardian.to_string(),
+        "a custody authorization for an account with no guardian"
     );
     assert_eq!(
         VerifyError::from(AuthorizationError::InvalidSignature).to_string(),
@@ -2041,13 +2043,13 @@ fn arb_declaration() -> impl Strategy<Value = AccountDeclaration> {
         any::<[u8; SALT_BYTES]>(),
         prop::option::of(arb_address()),
     )
-        .prop_map(|(key_hash, salt, custody_guardian)| AccountDeclaration {
+        .prop_map(|(key_hash, salt, guardian)| AccountDeclaration {
             definition: AccountDefinition::new(
                 vec![KeyHash(Digest(key_hash))],
                 1,
                 0,
                 vec![],
-                custody_guardian,
+                guardian,
             )
             .expect("valid"),
             salt: Salt(salt),
@@ -2081,10 +2083,10 @@ fn arb_action_body_under(signer_sets: Vec<SignerSet>) -> impl Strategy<Value = A
                 prop::option::of(1..=2u8),
                 prop::option::of(prop::option::of(arb_address()))
             )
-                .prop_map(|(threshold, custody_guardian)| {
+                .prop_map(|(threshold, guardian)| {
                     Action::ChangeDefinition(DefinitionChange {
                         threshold,
-                        custody_guardian,
+                        guardian,
                         ..DefinitionChange::default()
                     })
                 }),
@@ -2258,7 +2260,7 @@ proptest! {
     }
 
     /// The authorization bytes need not verify for the encoding to round-trip, so they are
-    /// random bytes of either scheme: one pair serves every body, the custody guardian's when
+    /// random bytes of either scheme: one pair serves every body, the guardian's when
     /// one co-signs.
     #[test]
     fn transactions_round_trip(
@@ -2290,9 +2292,9 @@ proptest! {
     }
 
     /// What a transaction's accessors read agrees with its encoding and its body, on bodies of
-    /// every shape, with and without the custody guardian's authorization. No accessor
+    /// every shape, with and without the guardian's authorization. No accessor
     /// verifies a signature, so the authorizations are random bytes of either scheme, the
-    /// owner's and the custody guardian's apart.
+    /// owner's and the guardian's apart.
     #[test]
     fn the_accessors_agree_with_the_encoding_and_the_body(
         action in arb_carried_action_body(),
