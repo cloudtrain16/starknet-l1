@@ -5,6 +5,7 @@
 //! for it.
 
 pub mod account;
+pub mod account_config;
 pub mod account_definition;
 pub mod action_wait;
 pub mod alert_delays;
@@ -17,12 +18,15 @@ pub mod encoding;
 pub mod fee;
 pub mod gas;
 pub mod hash;
+pub mod pending_change;
+pub mod signer_set;
 pub mod slh_blake2s;
 pub mod slh_dsa;
 pub mod transaction;
 pub mod transaction_kinds;
 
 pub use account::AccountRecord;
+pub use account_config::AccountConfig;
 pub use account_definition::{
     AccountDeclaration, AccountDefinition, AccountDefinitionError, DefinitionChange,
     MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
@@ -60,6 +64,8 @@ pub use gas::{
 pub use hash::{
     Blake2s256, DIGEST_LEN, Digest, DomainTag, LedgerHash, LedgerHasher, MAX_DOMAIN_TAG_LEN,
 };
+pub use pending_change::PendingChange;
+pub use signer_set::SignerSet;
 pub use transaction::{
     Address, Amount, Definition, DefinitionError, KeyHash, MAX_TRANSACTION_BYTES,
     MAX_TX_BODY_BYTES, Nonce, Transaction, Transfer, Transfers, TxBody, TxHash,
