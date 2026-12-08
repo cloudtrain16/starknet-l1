@@ -1,0 +1,168 @@
+# The prover (design section 8.9): one pod that follows the chain without mining, has its
+# proving workers prove ranges of it, folds each range's proof onto one chain proof, and serves
+# the result to the nodes that ask. A StatefulSet, so it keeps its name, by which its workers
+# dial it, and its volume, which holds its chain and its proven chain across restarts. Nothing
+# depends on it: without it the nodes verify every signature, as they do past the last proof.
+apiVersion: v1
+kind: Service
+metadata:
+  name: provers
+spec:
+  clusterIP: None
+  # Workers resolve the prover while it starts, which takes a while (it derives the funded
+  # accounts' keys and reads its chain back first).
+  publishNotReadyAddresses: true
+  selector:
+    app: spq-prover
+  ports:
+    - name: p2p
+      port: 9000
+    # Keep equal to PROVER_WORKERS_PORT in config.yaml.
+    - name: workers
+      port: 9100
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prover
+spec:
+  serviceName: provers
+  # One prover per network: two would prove the same ranges.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spq-prover
+  template:
+    metadata:
+      labels:
+        app: spq-prover
+      # For a Prometheus that finds its targets by annotation. Google Managed Prometheus
+      # does not read these: it takes pod-monitoring.yaml.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      # The volumes are pd-balanced Persistent Disks, from the default storage class
+      # (standard-rwo), which N4 machines cannot attach; GKE clusters may have N4 node pools.
+      # The binary is built for AVX2 (prover/Dockerfile), which some N1 machines lack: it
+      # would die there of an illegal instruction.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/machine-family
+                    operator: NotIn
+                    values: [n4, n1]
+      containers:
+        - name: prover
+          image: spq-prover
+          env:
+            - name: ROLE
+              value: prover
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+            # Keep equal to METRICS_PORT in config.yaml.
+            - name: metrics
+              containerPort: 9464
+            # Keep equal to PROVER_WORKERS_PORT in config.yaml.
+            - name: workers
+              containerPort: 9100
+          resources:
+            # The prover proves nothing itself: it is a node that verifies each proof its
+            # workers send, tens of milliseconds each, and holds the chain proofs of the last
+            # REORG_DEPTH blocks, 173 KB each. On dev-01 on 2026-12-08, with six workers, it
+            # used 73 MiB and a few millicores, as a producer does.
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          # The port opens once the node is up: it derives the funded accounts' keys and
+          # reads its chain back from its volume first, which takes longer as the chain grows.
+          # Until then the pod is not ready and the liveness probe waits; after 15 minutes the
+          # kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+# Proving workers (design section 8.9). A worker has no node, no volume and no port: it dials
+# the prover, proves the ranges and folds it is given and sends the proofs back. If one goes
+# away, a spot machine that is taken back included, the prover gives its work to another. The
+# prover proves nothing itself, so without a worker no range is proven.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prover-worker
+spec:
+  # The shipped load, 141 payments a minute, keeps 4.2 workers busy at 1.8 seconds a
+  # signature; the fifth catches up after a slow stretch (README, "The prover").
+  replicas: 5
+  selector:
+    matchLabels:
+      app: spq-prover-worker
+  template:
+    metadata:
+      labels:
+        app: spq-prover-worker
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      # The binary is built for AVX2 (prover/Dockerfile), which some N1 machines lack: it
+      # would die there of an illegal instruction.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/machine-family
+                    operator: NotIn
+                    values: [n1]
+      containers:
+        - name: worker
+          image: spq-prover
+          env:
+            - name: ROLE
+              value: prover-worker
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          resources:
+            # A machine of 32 vCPUs to itself. On n2-highcpu-32 spot machines on dev-01 on
+            # 2026-12-08 a worker used about 25 cores while it proved and peaked at 16.2 GiB,
+            # under the standard format. One signature took 1.78 seconds of the worker,
+            # whatever the size of the range, so about 34 a minute.
+            requests:
+              cpu: "28"
+              memory: 18Gi
+            limits:
+              memory: 22Gi

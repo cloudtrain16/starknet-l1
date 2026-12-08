@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner, the
-# wallet or a node that serves the API (`spq-devnet`, in the devnet image).
+# wallet, a node that serves the API or a node that only syncs (`spq-devnet`, in the devnet
+# image), or the prover or one of its proving workers (`spq-prover`, in the prover image,
+# prover/Dockerfile).
 #
 # Producers are the pods of one StatefulSet, so producer <i> is reachable by the others at
 # <PRODUCER_PREFIX>-<i>.<PEER_DOMAIN>:<PORT>, whatever its address is after a restart. Producer
-# <i> dials the producers before it; a miner, the wallet and an API node dial all of them.
+# <i> dials the producers before it; a miner, the wallet, an API node, a syncing node and the
+# prover dial all of them. A proving worker has no node: it dials the prover's port for
+# workers, <PROVER_PREFIX>-0.<PROVER_DOMAIN>:<PROVER_WORKERS_PORT>.
 #
 # Environment:
-#   ROLE              producer | miner | wallet | api
+#   ROLE              producer | miner | wallet | api | sync | prover | prover-worker
 #   POD_NAME          (producer, miner) the pod's name; its ordinal + 1 is the producer's number,
 #                     and a miner's seed is made from its ordinal. A miner without it is
 #                     miner-0
@@ -34,10 +38,23 @@
 #                     leave the others to people (default: all of them)
 #   API_PORT          (api) the port that serves the JSON-RPC API, POST /v0, and GET /health
 #                     (default 9545)
+#   PROOFS            (every role but miner) the proof format: standard (the default),
+#                     insecure-test (no security at all, for trying the prover on small
+#                     machines) or none (a node that verifies no proof and asks for none; not
+#                     for the prover or its workers). Every node of a network must agree
+#   PROVER_WORKERS_PORT
+#                     (prover, prover-worker) the prover's port that its proving workers
+#                     connect to (default 9100)
+#   RANGE_SIGNATURES, RANGE_BLOCKS, RANGE_DEPTH, RANGES_IN_FLIGHT, REORG_DEPTH
+#                     (prover) `spq-prover prove`'s --range-signatures, --range-blocks,
+#                     --range-depth, --ranges-in-flight and --reorg-depth (default: the
+#                     binary's)
+#   PROVER_PREFIX     (prover-worker) the prover's StatefulSet name (default prover)
+#   PROVER_DOMAIN     (prover-worker) the prover's headless Service (default provers)
 #   SPQ_PRINT_COMMAND 1: print the command line and exit, to check a configuration
 set -euo pipefail
 
-role=${ROLE:?ROLE must be producer, miner, wallet or api}
+role=${ROLE:?ROLE must be producer, miner, wallet, api, sync, prover or prover-worker}
 producers=${PRODUCERS:?PRODUCERS must be the number of producers}
 network=${NETWORK:?NETWORK must be the network id}
 scheme=${SCHEME:?SCHEME must be the signature scheme}
@@ -64,6 +81,37 @@ peer() {
     args+=(--peer "$prefix-$1.$domain:$port")
 }
 
+# The proof format, which every node of the network must agree on. A miner takes no proof.
+proofs=${PROOFS:-standard}
+case "$proofs" in
+standard | insecure-test | none) ;;
+*)
+    echo "PROOFS must be standard, insecure-test or none, got $proofs" >&2
+    exit 1
+    ;;
+esac
+proof_format() {
+    case "$proofs" in
+    insecure-test) args+=(--insecure-test-proofs) ;;
+    none) args+=(--no-proofs) ;;
+    esac
+}
+
+# A flag of `spq-prover prove` from the variable of that name, when it is set.
+prover_flag() {
+    if [ -n "${!2:-}" ]; then
+        args+=("$1" "${!2}")
+    fi
+}
+
+# The prover and its workers make proofs, so they need a format.
+needs_proofs() {
+    if [ "$proofs" = none ]; then
+        echo "PROOFS=none: a $role makes proofs, set PROOFS to standard or insecure-test" >&2
+        exit 1
+    fi
+}
+
 binary=spq-devnet
 
 case "$role" in
@@ -75,6 +123,7 @@ producer)
         exit 1
     fi
     command=run
+    proof_format
     args+=(--producer "$((ordinal + 1))")
     for ((i = 0; i < ordinal; i++)); do
         peer "$i"
@@ -106,6 +155,7 @@ wallet)
         echo "TXS_PER_MINUTE is no longer read: set TXS_PER_BLOCK, the payments per block interval" >&2
         exit 1
     fi
+    proof_format
     args+=(--txs-per-block "${TXS_PER_BLOCK:-5}")
     if [ "${SPLIT_ACCOUNTS:-true}" = true ]; then
         args+=(--split-accounts)
@@ -121,13 +171,46 @@ api)
     # A node that produces nothing: it follows the chain, answers the API from it and relays
     # the transactions it is sent to the producers.
     command=run
+    proof_format
     args+=(--api-listen "0.0.0.0:${API_PORT:-9545}")
     for ((i = 0; i < producers; i++)); do
         peer "$i"
     done
     ;;
+sync)
+    # A node that produces and serves nothing: it syncs from its volume on, from proofs where
+    # its peers hold them, and follows the chain.
+    command=run
+    proof_format
+    for ((i = 0; i < producers; i++)); do
+        peer "$i"
+    done
+    ;;
+prover)
+    needs_proofs
+    binary=spq-prover
+    command=prove
+    proof_format
+    args+=(--workers-listen "0.0.0.0:${PROVER_WORKERS_PORT:-9100}")
+    prover_flag --range-signatures RANGE_SIGNATURES
+    prover_flag --range-blocks RANGE_BLOCKS
+    prover_flag --range-depth RANGE_DEPTH
+    prover_flag --ranges-in-flight RANGES_IN_FLIGHT
+    prover_flag --reorg-depth REORG_DEPTH
+    for ((i = 0; i < producers; i++)); do
+        peer "$i"
+    done
+    ;;
+prover-worker)
+    needs_proofs
+    binary=spq-prover
+    command=work
+    # A worker is not a node: none of the node's flags.
+    args=(--prover "${PROVER_PREFIX:-prover}-0.${PROVER_DOMAIN:-provers}:${PROVER_WORKERS_PORT:-9100}")
+    proof_format
+    ;;
 *)
-    echo "ROLE must be producer, miner, wallet or api, got $role" >&2
+    echo "ROLE must be producer, miner, wallet, api, sync, prover or prover-worker, got $role" >&2
     exit 1
     ;;
 esac

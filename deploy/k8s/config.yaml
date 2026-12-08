@@ -51,3 +51,13 @@ data:
   # API node only (api.yaml): the port of the JSON-RPC API; keep equal to its `api`
   # container port and to the Services' target port.
   API_PORT: "9545"
+  # Every node but the miner: the proof format, "standard", "insecure-test" or "none". A node
+  # verifies the proofs of its format and asks its peers for proven ranges; with "none" it
+  # verifies every signature. "insecure-test" has no security at all: it is for trying the
+  # prover on small machines (a worker proves in up to 3.8 GB in place of 14.5). Every node
+  # and the prover must agree. A node's volume keeps the proofs it took, and a prover stops on
+  # a volume whose chain proof is of another format, so change it with "Start over" (README).
+  PROOFS: "standard"
+  # Prover and proving workers (deploy/k8s/prover): the prover's port that the workers
+  # connect to; keep equal to the `workers` ports of prover.yaml.
+  PROVER_WORKERS_PORT: "9100"

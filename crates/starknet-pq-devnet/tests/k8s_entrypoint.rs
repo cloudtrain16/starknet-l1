@@ -1,6 +1,7 @@
 //! The pod entrypoint (`deploy/k8s/entrypoint.sh`) builds command lines the binary accepts:
 //! producer <i> produces as number i + 1 and dials the producers before it by name, and a
-//! miner, the wallet and an API node dial all of them.
+//! miner, the wallet, an API node, a syncing node and the prover dial all of them. A proving
+//! worker dials the prover alone.
 
 use std::path::PathBuf;
 use std::process::Command as Process;
@@ -10,10 +11,20 @@ use starknet_pq_devnet::cli::{CliError, Command, parse_args};
 use starknet_pq_devnet::devnet_producer::DevnetConfig;
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
+use starknet_pq_proof_verifier::ProofFormat;
 
 /// Runs the entrypoint with `env` on top of a network of three producers, asking it to print
-/// its command line: the words after the program name, or the error it printed.
+/// its command line: the words after the program name, or the error it printed. The program
+/// must be `spq-devnet`.
 fn entrypoint(env: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let mut words = command_line(env)?.into_iter();
+    assert_eq!(words.next().as_deref(), Some("spq-devnet"));
+    Ok(words.collect())
+}
+
+/// The whole command line the entrypoint prints for `env`, the program included, or the error
+/// it printed.
+fn command_line(env: &[(&str, &str)]) -> Result<Vec<String>, String> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/k8s/entrypoint.sh");
     let output = Process::new("bash")
         .arg(script)
@@ -33,9 +44,15 @@ fn entrypoint(env: &[(&str, &str)]) -> Result<Vec<String>, String> {
         return Err(String::from_utf8(output.stderr).unwrap());
     }
     let line = String::from_utf8(output.stdout).unwrap();
-    let mut words = line.split_whitespace().map(str::to_string);
-    assert_eq!(words.next().as_deref(), Some("spq-devnet"));
-    Ok(words.collect())
+    Ok(line.split_whitespace().map(str::to_string).collect())
+}
+
+/// The text of `name` under `deploy/k8s`.
+fn manifest(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/k8s")
+        .join(name);
+    std::fs::read_to_string(path).unwrap()
 }
 
 fn parsed(env: &[(&str, &str)]) -> DevnetConfig {
@@ -165,10 +182,18 @@ fn an_api_pod_serves_the_api_relays_and_produces_nothing() {
         &[("ROLE", "wallet")][..],
         &[("ROLE", "producer"), ("POD_NAME", "producer-0")],
         &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
+        &[("ROLE", "sync")],
     ] {
         let mut env = role.to_vec();
         env.push(("API_PORT", "9545"));
         assert_eq!(parsed(&env).api_listen, None);
+    }
+    for role in ["prover", "prover-worker"] {
+        let words = command_line(&[("ROLE", role), ("API_PORT", "9545")]).unwrap();
+        assert!(
+            !words.iter().any(|word| word == "--api-listen"),
+            "{words:?}"
+        );
     }
 }
 
@@ -237,14 +262,15 @@ fn every_pod_serves_metrics_unless_the_port_is_zero() {
 /// default: the shared configuration, and each pod's container port and scrape annotation.
 #[test]
 fn the_manifests_agree_on_the_metrics_port() {
-    let manifest = |name: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/k8s")
-            .join(name);
-        std::fs::read_to_string(path).unwrap()
-    };
     assert!(manifest("config.yaml").contains("\n  METRICS_PORT: \"9464\"\n"));
-    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml", "api.yaml"] {
+    for pods in [
+        "producers.yaml",
+        "miner.yaml",
+        "wallet.yaml",
+        "api.yaml",
+        "prover/prover.yaml",
+        "prover/syncer.yaml",
+    ] {
         let pods = manifest(pods);
         assert!(pods.contains("            - name: metrics\n              containerPort: 9464\n"));
         assert!(pods.contains("        prometheus.io/port: \"9464\"\n"));
@@ -252,20 +278,22 @@ fn the_manifests_agree_on_the_metrics_port() {
     assert!(manifest("pod-monitoring.yaml").contains("    - port: metrics\n"));
 }
 
-/// Each pod (producers, miner, wallet, API node) keeps its chain on a persistent volume and
-/// reads it back before it opens its port, so each has the same startup probe: 15 minutes
-/// before the kubelet restarts it. A liveness probe alone would restart a pod that is still
-/// reading a long chain.
+/// Each pod with a node (producers, miner, wallet, API node, prover) keeps its chain on a
+/// persistent volume and reads it back before it opens its port, so each has the same startup
+/// probe: 15 minutes before the kubelet restarts it. A liveness probe alone would restart a pod
+/// that is still reading a long chain. The syncer starts from an empty chain, with the same
+/// probe.
 #[test]
 fn every_pod_has_fifteen_minutes_to_open_its_port() {
-    let manifest = |name: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/k8s")
-            .join(name);
-        std::fs::read_to_string(path).unwrap()
-    };
     let startup_probe = "          startupProbe:\n            tcpSocket:\n              port: p2p\n            periodSeconds: 10\n            failureThreshold: 90\n";
-    for pods in ["producers.yaml", "miner.yaml", "wallet.yaml", "api.yaml"] {
+    for pods in [
+        "producers.yaml",
+        "miner.yaml",
+        "wallet.yaml",
+        "api.yaml",
+        "prover/prover.yaml",
+        "prover/syncer.yaml",
+    ] {
         let text = manifest(pods);
         assert!(
             text.contains(startup_probe),
@@ -283,12 +311,6 @@ fn every_pod_has_fifteen_minutes_to_open_its_port() {
 /// Each Service sends to the container port by its name.
 #[test]
 fn the_manifests_agree_on_the_api_port() {
-    let manifest = |name: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/k8s")
-            .join(name);
-        std::fs::read_to_string(path).unwrap()
-    };
     assert!(manifest("config.yaml").contains("\n  API_PORT: \"9545\"\n"));
     let api = manifest("api.yaml");
     assert!(api.contains("            - name: api\n              containerPort: 9545\n"));
@@ -311,12 +333,6 @@ fn the_manifests_agree_on_the_api_port() {
 /// in the pod monitoring is not scraped.
 #[test]
 fn every_kind_of_pod_is_deployed_and_scraped() {
-    let manifest = |name: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/k8s")
-            .join(name);
-        std::fs::read_to_string(path).unwrap()
-    };
     let kustomization = manifest("kustomization.yaml");
     for (pods, role, app) in [
         ("producers.yaml", "producer", "spq-producer"),
@@ -331,10 +347,28 @@ fn every_kind_of_pod_is_deployed_and_scraped() {
         )));
         assert!(pods.contains(&format!("        app: {app}\n")));
     }
-    assert!(
-        manifest("pod-monitoring.yaml")
-            .contains("        values: [spq-producer, spq-miner, spq-wallet, spq-api]\n")
-    );
+    // The prover's, applied on their own.
+    let prover_kustomization = manifest("prover/kustomization.yaml");
+    for (pods, role, app) in [
+        ("prover/prover.yaml", "prover", "spq-prover"),
+        ("prover/prover.yaml", "prover-worker", "spq-prover-worker"),
+        ("prover/syncer.yaml", "sync", "spq-syncer"),
+    ] {
+        let file = pods.trim_start_matches("prover/");
+        assert!(
+            prover_kustomization.contains(&format!("\n  - {file}\n")),
+            "{pods}"
+        );
+        let pods = manifest(pods);
+        assert!(pods.contains(&format!(
+            "            - name: ROLE\n              value: {role}\n"
+        )));
+        assert!(pods.contains(&format!("        app: {app}\n")));
+    }
+    // Every pod with a node is scraped; a proving worker has no node and serves no metrics.
+    assert!(manifest("pod-monitoring.yaml").contains(
+        "        values: [spq-producer, spq-miner, spq-wallet, spq-api, spq-prover, spq-syncer]\n"
+    ));
 }
 
 #[test]
@@ -418,6 +452,8 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
             "SPLIT_ACCOUNTS",
             "WALLET_ACCOUNTS",
             "API_PORT",
+            "PROOFS",
+            "PROVER_WORKERS_PORT",
         ]
     );
     let mut wallet_env = vec![("ROLE", "wallet")];
@@ -451,6 +487,26 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     assert_eq!(api.params, wallet.params);
     assert_eq!(api.api_listen, Some("0.0.0.0:9545".parse().unwrap()));
     assert_eq!(api.wallet_accounts, None);
+    // Every node verifies proofs of the standard format.
+    for node in [&wallet, &api] {
+        assert_eq!(node.proof_format, Some(ProofFormat::Standard));
+    }
+    // The prover listens for its workers where the workers dial it.
+    let mut prover_env = vec![("ROLE", "prover")];
+    prover_env.extend(entries.iter().copied());
+    let prover = command_line(&prover_env).unwrap().join(" ");
+    assert!(prover.contains("--workers-listen 0.0.0.0:9100"), "{prover}");
+    let mut worker_env = vec![("ROLE", "prover-worker")];
+    worker_env.extend(entries.iter().copied());
+    assert_eq!(
+        command_line(&worker_env).unwrap(),
+        ["spq-prover", "work", "--prover", "prover-0.provers:9100"]
+    );
+    assert!(manifest("prover/prover.yaml").contains("    - name: workers\n      port: 9100\n"));
+    assert!(
+        manifest("prover/prover.yaml")
+            .contains("            - name: workers\n              containerPort: 9100\n")
+    );
 }
 
 #[test]
@@ -461,4 +517,157 @@ fn a_pod_outside_the_network_is_refused() {
     assert!(unnamed.unwrap_err().contains("POD_NAME"));
     let other_role = entrypoint(&[("ROLE", "observer")]);
     assert!(other_role.unwrap_err().contains("ROLE must be"));
+}
+
+#[test]
+fn a_sync_pod_follows_every_producer_and_serves_nothing() {
+    let sync = parsed(&[("ROLE", "sync")]);
+    assert_eq!(sync.producer_id, None);
+    assert!(!sync.miner);
+    assert_eq!(sync.api_listen, None);
+    assert!(sync.payment_interval.is_none());
+    assert_eq!(
+        sync.peer_names,
+        vec![
+            "producer-0.producers:9000",
+            "producer-1.producers:9000",
+            "producer-2.producers:9000"
+        ]
+    );
+    assert_eq!(sync.data_dir, Some("/data".into()));
+    assert_eq!(sync.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
+    let producer = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-0")]);
+    assert_eq!(sync.params, producer.params);
+}
+
+/// `PROOFS` is the format every node verifies, the same for all of them; the miner takes none.
+#[test]
+fn every_node_takes_the_network_s_proof_format() {
+    let nodes = [
+        &[("ROLE", "producer"), ("POD_NAME", "producer-1")][..],
+        &[("ROLE", "wallet")],
+        &[("ROLE", "api")],
+        &[("ROLE", "sync")],
+    ];
+    for (proofs, format) in [
+        (None, Some(ProofFormat::Standard)),
+        (Some("standard"), Some(ProofFormat::Standard)),
+        (Some("insecure-test"), Some(ProofFormat::InsecureTest)),
+        (Some("none"), None),
+    ] {
+        for node in nodes {
+            let mut env = node.to_vec();
+            if let Some(proofs) = proofs {
+                env.push(("PROOFS", proofs));
+            }
+            assert_eq!(parsed(&env).proof_format, format, "{env:?}");
+        }
+        // The miner's command line takes no proof flag, whatever the setting.
+        let mut miner = vec![("ROLE", "miner"), ("POD_NAME", "miner-0")];
+        if let Some(proofs) = proofs {
+            miner.push(("PROOFS", proofs));
+        }
+        let words = entrypoint(&miner).unwrap();
+        assert!(
+            !words
+                .iter()
+                .any(|word| word == "--insecure-test-proofs" || word == "--no-proofs"),
+            "{words:?}"
+        );
+    }
+    let other = entrypoint(&[("ROLE", "api"), ("PROOFS", "fast")]);
+    assert!(
+        other
+            .unwrap_err()
+            .contains("PROOFS must be standard, insecure-test or none")
+    );
+}
+
+/// The prover runs `spq-prover prove`: its own flags, then those of the devnet node it is,
+/// which `spq-devnet run` takes.
+#[test]
+fn the_prover_pod_proves_with_workers_and_dials_every_producer() {
+    let words = command_line(&[("ROLE", "prover")]).unwrap();
+    assert_eq!(&words[..2], ["spq-prover", "prove"]);
+    let at = words
+        .iter()
+        .position(|word| word == "--workers-listen")
+        .unwrap();
+    assert_eq!(words[at + 1], "0.0.0.0:9100");
+    // Without its own flags, the rest is a devnet node that follows the chain.
+    let mut node_words = vec!["run".to_string()];
+    node_words.extend(words[2..at].iter().chain(&words[at + 2..]).cloned());
+    let node = match parse_args(node_words.iter().map(Into::into)) {
+        Ok(Command::Run(config)) => *config,
+        other => panic!("{node_words:?} parsed as {other:?}"),
+    };
+    assert_eq!(node.producer_id, None);
+    assert_eq!(
+        node.peer_names,
+        vec![
+            "producer-0.producers:9000",
+            "producer-1.producers:9000",
+            "producer-2.producers:9000"
+        ]
+    );
+    assert_eq!(node.data_dir, Some("/data".into()));
+    let producer = parsed(&[("ROLE", "producer"), ("POD_NAME", "producer-0")]);
+    assert_eq!(node.params, producer.params);
+
+    // The range flags come from the environment, only when set; the format from `PROOFS`.
+    let set = command_line(&[
+        ("ROLE", "prover"),
+        ("PROVER_WORKERS_PORT", "9200"),
+        ("RANGE_SIGNATURES", "48"),
+        ("RANGE_BLOCKS", "60"),
+        ("RANGE_DEPTH", "3"),
+        ("RANGES_IN_FLIGHT", "8"),
+        ("REORG_DEPTH", "50"),
+        ("PROOFS", "insecure-test"),
+    ])
+    .unwrap()
+    .join(" ");
+    for flags in [
+        "--workers-listen 0.0.0.0:9200",
+        "--range-signatures 48",
+        "--range-blocks 60",
+        "--range-depth 3",
+        "--ranges-in-flight 8",
+        "--reorg-depth 50",
+        "--insecure-test-proofs",
+    ] {
+        assert!(set.contains(flags), "{flags} in {set}");
+    }
+    assert!(
+        !words
+            .iter()
+            .any(|word| word.starts_with("--range") || word == "--reorg-depth")
+    );
+    let none = command_line(&[("ROLE", "prover"), ("PROOFS", "none")]);
+    assert!(none.unwrap_err().contains("a prover makes proofs"));
+}
+
+#[test]
+fn a_proving_worker_pod_dials_the_prover_alone() {
+    assert_eq!(
+        command_line(&[("ROLE", "prover-worker")]).unwrap(),
+        ["spq-prover", "work", "--prover", "prover-0.provers:9100"]
+    );
+    assert_eq!(
+        command_line(&[
+            ("ROLE", "prover-worker"),
+            ("PROVER_WORKERS_PORT", "9200"),
+            ("PROOFS", "insecure-test"),
+        ])
+        .unwrap(),
+        [
+            "spq-prover",
+            "work",
+            "--prover",
+            "prover-0.provers:9200",
+            "--insecure-test-proofs"
+        ]
+    );
+    let none = command_line(&[("ROLE", "prover-worker"), ("PROOFS", "none")]);
+    assert!(none.unwrap_err().contains("a prover-worker makes proofs"));
 }

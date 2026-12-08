@@ -1,0 +1,71 @@
+# A node that syncs from genesis, to try the prover's proofs. None runs until it is scaled up:
+#
+#   kubectl scale -n <namespace> deployment syncer --replicas=1
+#
+# It keeps its chain in an emptyDir, so every new pod starts from genesis and syncs the whole
+# chain again: each checkpoint interval its peers hold a proof of from that proof, without the
+# signatures it covers, and the rest by its signatures. Applying this file again scales it back
+# to 0.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: syncer
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: spq-syncer
+  template:
+    metadata:
+      labels:
+        app: spq-syncer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: syncer
+          image: spq-devnet
+          env:
+            - name: ROLE
+              value: sync
+          envFrom:
+            - configMapRef:
+                name: spq-network
+          ports:
+            - name: p2p
+              containerPort: 9000
+            # Keep equal to METRICS_PORT in config.yaml.
+            - name: metrics
+              containerPort: 9464
+          resources:
+            # As a producer: a node that follows the chain. On dev-01 on 2026-12-08 a syncer
+            # used 72 MiB after it synced 49 blocks.
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          # The port opens once the node has derived the funded accounts' keys; it has no
+          # chain to read back. After 15 minutes the kubelet restarts it.
+          startupProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 10
+            failureThreshold: 90
+          livenessProbe:
+            tcpSocket:
+              port: p2p
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
