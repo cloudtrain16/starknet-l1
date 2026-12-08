@@ -58,6 +58,12 @@ data:
   # and the prover must agree. A node's volume keeps the proofs it took, and a prover stops on
   # a volume whose chain proof is of another format, so change it with "Start over" (README).
   PROOFS: "standard"
+  # Producers but producer-0, the wallet, the API node and the syncer: "true" drops the 7.9 KB
+  # signature of each transaction a verified proof covers and keeps its record (docs/DEVNET.md).
+  # producer-0 keeps them for the miner, which syncs by signatures, and so does the prover.
+  # A restart applies a change, also to the blocks proven before it. Ignored with PROOFS
+  # "none", where no node holds a proof.
+  REPLACE_SIGNATURES: "true"
   # Prover and proving workers (deploy/k8s/prover): the prover's port that the workers
   # connect to; keep equal to the `workers` ports of prover.yaml.
   PROVER_WORKERS_PORT: "9100"

@@ -42,6 +42,11 @@
 #                     insecure-test (no security at all, for trying the prover on small
 #                     machines) or none (a node that verifies no proof and asks for none; not
 #                     for the prover or its workers). Every node of a network must agree
+#   REPLACE_SIGNATURES
+#                     (producer, wallet, api, sync) true: the node drops the signatures its
+#                     proven chain covers (`--replace-signatures`; default false). Producer 0
+#                     keeps them, for the miner, which syncs by signatures. Ignored with
+#                     PROOFS=none, where no node holds a proof to replace them by
 #   PROVER_WORKERS_PORT
 #                     (prover, prover-worker) the prover's port that its proving workers
 #                     connect to (default 9100)
@@ -97,6 +102,23 @@ proof_format() {
     esac
 }
 
+# Whether a node drops the signatures its proven chain covers. Not the miner's or the prover's:
+# they take no such flag. With PROOFS=none no node holds a proof, so there is nothing to
+# replace, and the node would refuse the flag.
+replace=${REPLACE_SIGNATURES:-false}
+case "$replace" in
+true | false) ;;
+*)
+    echo "REPLACE_SIGNATURES must be true or false, got $replace" >&2
+    exit 1
+    ;;
+esac
+replace_signatures() {
+    if [ "$replace" = true ] && [ "$proofs" != none ]; then
+        args+=(--replace-signatures)
+    fi
+}
+
 # A flag of `spq-prover prove` from the variable of that name, when it is set.
 prover_flag() {
     if [ -n "${!2:-}" ]; then
@@ -124,6 +146,11 @@ producer)
     fi
     command=run
     proof_format
+    # Producer 0 keeps every signature: every other node dials it, and the miner, which has
+    # no verifier, syncs the proven blocks by their signatures.
+    if [ "$ordinal" -gt 0 ]; then
+        replace_signatures
+    fi
     args+=(--producer "$((ordinal + 1))")
     for ((i = 0; i < ordinal; i++)); do
         peer "$i"
@@ -156,6 +183,7 @@ wallet)
         exit 1
     fi
     proof_format
+    replace_signatures
     args+=(--txs-per-block "${TXS_PER_BLOCK:-5}")
     if [ "${SPLIT_ACCOUNTS:-true}" = true ]; then
         args+=(--split-accounts)
@@ -172,6 +200,7 @@ api)
     # the transactions it is sent to the producers.
     command=run
     proof_format
+    replace_signatures
     args+=(--api-listen "0.0.0.0:${API_PORT:-9545}")
     for ((i = 0; i < producers; i++)); do
         peer "$i"
@@ -182,6 +211,7 @@ sync)
     # its peers hold them, and follows the chain.
     command=run
     proof_format
+    replace_signatures
     for ((i = 0; i < producers; i++)); do
         peer "$i"
     done

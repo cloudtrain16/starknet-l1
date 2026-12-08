@@ -453,6 +453,7 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
             "WALLET_ACCOUNTS",
             "API_PORT",
             "PROOFS",
+            "REPLACE_SIGNATURES",
             "PROVER_WORKERS_PORT",
         ]
     );
@@ -487,10 +488,15 @@ fn the_shipped_configuration_is_a_minute_a_block_and_141_payments_per_block() {
     assert_eq!(api.params, wallet.params);
     assert_eq!(api.api_listen, Some("0.0.0.0:9545".parse().unwrap()));
     assert_eq!(api.wallet_accounts, None);
-    // Every node verifies proofs of the standard format.
+    // Every node verifies proofs of the standard format, and drops the signatures they cover.
     for node in [&wallet, &api] {
         assert_eq!(node.proof_format, Some(ProofFormat::Standard));
+        assert!(node.replace_proven_signatures);
     }
+    // But producer 0, which keeps them for the miner.
+    let mut producer_env = vec![("ROLE", "producer"), ("POD_NAME", "producer-0")];
+    producer_env.extend(entries.iter().copied());
+    assert!(!parsed(&producer_env).replace_proven_signatures);
     // The prover listens for its workers where the workers dial it.
     let mut prover_env = vec![("ROLE", "prover")];
     prover_env.extend(entries.iter().copied());
@@ -580,6 +586,63 @@ fn every_node_takes_the_network_s_proof_format() {
         other
             .unwrap_err()
             .contains("PROOFS must be standard, insecure-test or none")
+    );
+}
+
+/// `REPLACE_SIGNATURES` drops the signatures the proven chain covers on every node that may,
+/// but producer 0, which keeps them for the miner. The miner and the prover take no such flag.
+#[test]
+fn every_node_but_producer_0_replaces_signatures_when_set() {
+    for (setting, replaces) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+        let with = |env: &[(&'static str, &'static str)]| {
+            let mut env = env.to_vec();
+            env.extend(setting.map(|setting| ("REPLACE_SIGNATURES", setting)));
+            env
+        };
+        for node in [
+            &[("ROLE", "producer"), ("POD_NAME", "producer-1")][..],
+            &[("ROLE", "producer"), ("POD_NAME", "producer-2")],
+            &[("ROLE", "wallet")],
+            &[("ROLE", "api")],
+            &[("ROLE", "sync")],
+        ] {
+            assert_eq!(
+                parsed(&with(node)).replace_proven_signatures,
+                replaces,
+                "{node:?}"
+            );
+        }
+        for node in [
+            &[("ROLE", "producer"), ("POD_NAME", "producer-0")][..],
+            &[("ROLE", "miner"), ("POD_NAME", "miner-0")],
+        ] {
+            assert!(!parsed(&with(node)).replace_proven_signatures, "{node:?}");
+        }
+        let prover = command_line(&with(&[("ROLE", "prover")])).unwrap();
+        assert!(
+            !prover.iter().any(|word| word == "--replace-signatures"),
+            "{prover:?}"
+        );
+    }
+    // With no proofs there is nothing to replace: the setting is left out, and the node
+    // starts.
+    for node in [
+        &[("ROLE", "producer"), ("POD_NAME", "producer-1")][..],
+        &[("ROLE", "wallet")],
+        &[("ROLE", "api")],
+        &[("ROLE", "sync")],
+    ] {
+        let mut env = node.to_vec();
+        env.extend([("PROOFS", "none"), ("REPLACE_SIGNATURES", "true")]);
+        let config = parsed(&env);
+        assert_eq!(config.proof_format, None, "{env:?}");
+        assert!(!config.replace_proven_signatures, "{env:?}");
+    }
+    let other = entrypoint(&[("ROLE", "api"), ("REPLACE_SIGNATURES", "yes")]);
+    assert!(
+        other
+            .unwrap_err()
+            .contains("REPLACE_SIGNATURES must be true or false, got yes")
     );
 }
 
