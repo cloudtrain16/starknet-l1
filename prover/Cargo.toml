@@ -96,16 +96,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.circuit-multiverifier]
 opt-level = 3
-# Tests and the demo generate ML-DSA keys and sign and verify transactions; see the root
-# workspace's profile.
-[profile.dev.package.ml-dsa]
-opt-level = 3
-[profile.dev.package.module-lattice]
-opt-level = 3
-[profile.dev.package.keccak]
-opt-level = 3
-[profile.dev.package.shake]
-opt-level = 3
+# Tests and the demo generate keys and sign and verify transactions; see the root workspace's
+# profile.
 [profile.dev.package.hybrid-array]
 opt-level = 3
 [profile.dev.package.slh-dsa]

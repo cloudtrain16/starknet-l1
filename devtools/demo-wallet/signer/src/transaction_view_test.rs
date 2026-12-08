@@ -5,8 +5,8 @@ use crate::hex_bytes::{from_hex, to_hex};
 use crate::transfer::{TransferLine, TransferRequest, sign_transfer, transfer_body};
 
 fn signed_raw() -> (SigningKey, Vec<u8>, String) {
-    let key = SigningKey::from_seed(SignatureScheme::MlDsa44, &[3; 32])
-        .expect("32 bytes is ML-DSA-44's seed");
+    let key = SigningKey::from_seed(SignatureScheme::SlhBlake2s128s, &[3; 48])
+        .expect("48 bytes is SLH-BLAKE2s-128s's seed");
     let request = TransferRequest {
         nonce: 4,
         price: "3".to_owned(),
@@ -38,11 +38,11 @@ fn shows_every_field_of_a_signed_transfer() {
         }]
     );
     assert_eq!(view.definition_bytes, None);
-    assert_eq!(view.scheme, "ML-DSA-44");
+    assert_eq!(view.scheme, "SLH-BLAKE2s-128s");
     assert_eq!(view.public_key, to_hex(key.public_key().as_bytes()));
     assert_eq!(
         view.signature_bytes,
-        SignatureScheme::MlDsa44.signature_bytes()
+        SignatureScheme::SlhBlake2s128s.signature_bytes()
     );
     assert!(view.signature_verifies);
     assert_eq!(view.transaction_bytes, raw.len());

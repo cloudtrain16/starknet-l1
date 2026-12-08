@@ -246,7 +246,7 @@ fn a_default_definition_transaction_is_covered_by_its_one_key_when_its_scheme_is
     assert_eq!(record, covered(0b1, 0));
     assert_eq!(
         default_definition_record(&transaction, |scheme| {
-            scheme == SignatureScheme::SlhBlake2s128s
+            scheme == SignatureScheme::SlhDsaSha2_128s
         }),
         AuthorizationRecord::NotCovered
     );

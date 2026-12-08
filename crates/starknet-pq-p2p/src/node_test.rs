@@ -638,7 +638,7 @@ fn a_transaction_outside_the_networks_limits_disconnects_its_sender() {
     use ledger_core::{Definition, SigningKey};
 
     // Signed under a scheme that is not the network's.
-    let key = SigningKey::slh_blake2s_128s(&[5; 48]);
+    let key = SigningKey::slh_dsa_sha2_128s(&[5; 48]);
     let other_scheme_body = TxBody {
         sender: key.address(),
         ..body(1, 0, 2, 2, 100)
@@ -1213,14 +1213,16 @@ fn a_reply_that_pools_many_transactions_announces_them_to_a_peer_in_one_message(
     // announced. When a node catches up, every reply of its sync is such a batch: announced
     // one message per transaction, they filled the other peers' send queues on the devnet and
     // the node was dropped by all of them.
-    let mut node = node_with_senders(40);
+    // 35 transactions, each signed and verified: the fewest that fill one request of 32 and
+    // leave a second whose reply holds two that pool together and one that completes the block.
+    let mut node = node_with_senders(35);
     let (source, other) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
-    let txs = payment_from_each(40);
+    let txs = payment_from_each(35);
     let block = block_on(node.tip().hash, &txs.iter().collect::<Vec<_>>(), 1);
     let requests = requested_ids(messages_to(&announce(&mut node, source, &block), source));
     assert_eq!(
         requests.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![32, 8],
+        vec![32, 3],
         "asked of the announcer in requests of up to 32"
     );
 
@@ -1234,13 +1236,13 @@ fn a_reply_that_pools_many_transactions_announces_them_to_a_peer_in_one_message(
         vec![Message::TxAnnounce(requests[0].clone())]
     );
 
-    // The second reply's first 7 enter the pool the same way and go in one announcement; its
+    // The second reply's first 2 enter the pool the same way and go in one announcement; its
     // last completes the block, which joins the chain with every transaction it lists.
     node.handle_message(source, txs_reply(&with_ids(&txs, &requests[1])), NOW);
     let actions = node.drain_actions();
     assert_eq!(
         messages_to(&actions, other),
-        vec![Message::TxAnnounce(requests[1][..7].to_vec())]
+        vec![Message::TxAnnounce(requests[1][..2].to_vec())]
     );
     assert_eq!(node.tip().hash, block.hash());
     assert!(node.pool().is_empty());
@@ -1248,12 +1250,10 @@ fn a_reply_that_pools_many_transactions_announces_them_to_a_peer_in_one_message(
 
 #[test]
 fn requests_handed_to_a_fallback_together_go_in_full_messages() {
-    let mut node = node_with_senders(40);
+    let mut node = new_node();
     let (first, second) = (pool_peer(&mut node, 1), pool_peer(&mut node, 2));
-    let tx_ids: Vec<TxHash> = payment_from_each(40)
-        .iter()
-        .map(Transaction::tx_hash)
-        .collect();
+    // IDs alone: no transaction is delivered here, so none is built or signed.
+    let tx_ids: Vec<TxHash> = (0..40).map(synthetic_tx_id).collect();
     node.handle_message(first, Message::TxAnnounce(tx_ids.clone()), NOW);
     assert_eq!(
         requested_ids(messages_to(&node.drain_actions(), first)),

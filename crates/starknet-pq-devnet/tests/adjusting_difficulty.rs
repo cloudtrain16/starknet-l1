@@ -31,8 +31,8 @@ const PARAMS: ChainParams = ChainParams {
     // A few milliseconds a block where two seconds are asked for. Tests run unoptimized, where
     // a thread hashes a few hundred thousand headers per second.
     difficulty: 500,
-    // The fastest scheme to derive the funded accounts' keys with.
-    scheme: SignatureScheme::MlDsa44,
+    // The scheme the devnet runs by default.
+    scheme: SignatureScheme::SlhBlake2s128s,
     num_funded_accounts: 2,
     // Above a second: timestamps a second apart are the fastest a chain can show, and the
     // difficulty rises only if that is faster than asked for.

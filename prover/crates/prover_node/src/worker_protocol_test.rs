@@ -13,8 +13,8 @@ use crate::worker_protocol::{
 };
 
 fn signatures(count: usize) -> Vec<TxSignature> {
-    // The fastest scheme to sign with; the protocol carries any signature.
-    let mut generator = FakeTxGenerator::with_scheme(7, SignatureScheme::MlDsa44);
+    // The protocol carries any signature.
+    let mut generator = FakeTxGenerator::with_scheme(7, SignatureScheme::SlhBlake2s128s);
     (0..count)
         .map(|_| {
             TxSignature::of_transaction(&generator.transaction().expect("a fake signs").transaction)

@@ -27,8 +27,8 @@ const PARAMS: ChainParams = ChainParams {
     network: NetworkId(45),
     // Tests run unoptimized but for the hash itself: a block every few hundred milliseconds.
     difficulty: 100_000,
-    // The fastest scheme to sign with.
-    scheme: SignatureScheme::MlDsa44,
+    // The scheme the devnet runs by default.
+    scheme: SignatureScheme::SlhBlake2s128s,
     num_funded_accounts: 8,
     block_interval_secs: 10,
     difficulty_period_blocks: None,
@@ -259,7 +259,7 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
             "api_version": "0.1.0",
             "network_id": 45,
             "genesis_hash": genesis_hash,
-            "scheme": "ML-DSA-44",
+            "scheme": "SLH-BLAKE2s-128s",
             "tx_format": "transfer",
             "block_interval_secs": 10,
             "max_future_timestamp_secs": 60,

@@ -22,7 +22,7 @@ fn entrypoint(env: &[(&str, &str)]) -> Result<Vec<String>, String> {
         .envs([
             ("NETWORK", "7"),
             ("DIFFICULTY", "5000"),
-            ("SCHEME", "ML-DSA-44"),
+            ("SCHEME", "SLH-BLAKE2s-128s"),
             ("PRODUCERS", "3"),
             ("SPQ_PRINT_COMMAND", "1"),
         ])
@@ -55,7 +55,7 @@ fn a_producer_pod_mines_and_dials_the_producers_before_it() {
     assert_eq!(first.data_dir, Some("/data".into()));
     assert_eq!(first.params.network, NetworkId(7));
     assert_eq!(first.params.difficulty, 5000);
-    assert_eq!(first.params.scheme, SignatureScheme::MlDsa44);
+    assert_eq!(first.params.scheme, SignatureScheme::SlhBlake2s128s);
     assert!(first.relay_txs && first.payment_interval.is_none());
     assert_eq!(first.metrics_listen, Some("0.0.0.0:9464".parse().unwrap()));
 

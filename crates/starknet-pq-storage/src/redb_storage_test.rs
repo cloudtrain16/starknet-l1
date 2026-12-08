@@ -2,8 +2,9 @@ use std::num::NonZeroU64;
 
 use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{
-    Action, ActionBody, AlertDelays, AlertLevel, Amount, BLOCK_GAS_LIMIT, DelayParams, Digest,
-    KIND_GAS_MAX, KeyHash, NetworkId, Nonce, SigningKey, TransactionBody, TransactionVersion,
+    Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization, BLOCK_GAS_LIMIT,
+    DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce, PublicKey, Signature,
+    SignatureScheme, TransactionBody, TransactionVersion,
 };
 use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
 use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
@@ -25,10 +26,21 @@ use crate::generated_state_rows::{
     slots_of,
 };
 
+/// A payment of account `sender` at `nonce`. Storage writes a transaction and reads it back
+/// and never verifies one, so its key and signature are bytes of the scheme's lengths that
+/// no key signed: `sender` repeated for the key, and the nonce's low byte for the signature.
+/// The sender is that key's address, as in a signed transaction.
 fn transaction(sender: u8, nonce: u64) -> Transaction {
-    let key = SigningKey::ml_dsa_44(&[sender; 32]);
+    let scheme = SignatureScheme::SlhBlake2s128s;
+    let public_key = PublicKey::new(scheme, &vec![sender; scheme.public_key_bytes()])
+        .expect("the scheme's key length");
+    let signature = Signature::new(
+        scheme,
+        &vec![nonce.to_le_bytes()[0]; scheme.signature_bytes()],
+    )
+    .expect("the scheme's signature length");
     let body = TxBody {
-        sender: key.address(),
+        sender: public_key.address(),
         nonce: Nonce(nonce),
         price: Amount(3),
         priority: Amount(1),
@@ -39,10 +51,9 @@ fn transaction(sender: u8, nonce: u64) -> Transaction {
         .unwrap(),
         definition: None,
     };
-    let authorization = key.authorize_tx(&body.tx_hash()).unwrap();
     Transaction {
         body,
-        authorization,
+        authorization: Authorization::new(public_key, signature).expect("one scheme"),
     }
 }
 

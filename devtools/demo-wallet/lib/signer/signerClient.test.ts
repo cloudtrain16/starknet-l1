@@ -41,14 +41,14 @@ describe("SignerClient", () => {
   it("answers each call with the worker's answer to its id", async () => {
     const client = new SignerClient();
     const first = client.seedLength("SLH-BLAKE2s-128s");
-    const second = client.seedLength("ML-DSA-44");
+    const second = client.seedLength("SLH-DSA-SHA2-128s");
     expect(worker().posted.map((message) => [message.id, message.op])).toEqual([
       [1, "seedLength"],
       [2, "seedLength"],
     ]);
-    worker().onmessage?.({ data: { id: 2, ok: true, value: 32 } });
+    worker().onmessage?.({ data: { id: 2, ok: true, value: 48 } });
     worker().onmessage?.({ data: { id: 1, ok: false, error: "unknown scheme" } });
-    await expect(second).resolves.toBe(32);
+    await expect(second).resolves.toBe(48);
     await expect(first).rejects.toThrow("unknown scheme");
   });
 

@@ -69,3 +69,21 @@ fn the_max_cost_is_the_amount_plus_the_gas_at_the_price() {
         Some(Amount(100 + gas * (1 + 5)))
     );
 }
+
+/// The table the test helpers read addresses from holds, for each seed, the address of the
+/// key the helpers sign with. Derives every key of the table.
+#[test]
+fn the_pinned_addresses_are_the_keys() {
+    assert_eq!(PINNED_ADDRESSES.len(), 43);
+    for &(seed, address_hex) in PINNED_ADDRESSES {
+        let derived = signing_key(seed).address();
+        // `Display`: 64 lowercase hex digits, no `0x`.
+        assert_eq!(derived.to_string(), address_hex, "seed {seed}");
+        assert_eq!(address(seed), derived, "seed {seed}");
+    }
+    // A seed the table does not hold has its key derived.
+    assert!(PINNED_ADDRESSES.iter().all(|(seed, _)| *seed != 250));
+    assert_eq!(address(250), signing_key(250).address());
+    // A transaction's sender, read from the table, is the address its signature verifies for.
+    assert_eq!(transaction(1, 0, 5, 2, 100).verify(), Ok(()));
+}

@@ -21,9 +21,8 @@ use crate::transaction_kinds::{SignerKeyHashes, VerifyError};
 /// built or decoded. The value is a placeholder (`docs/agents/WORKING_DESIGN.md`, item 20,
 /// "Bounds on a transaction").
 pub const MAX_RECIPIENTS: usize = 16;
-/// Longest account definition, in bytes. Room for a multisig definition holding several ML-DSA
-/// public keys (1,312 to 2,592 bytes each). Placeholder: the definition language and its bound
-/// are open.
+/// Longest account definition, in bytes. A placeholder with room to spare: the definition is
+/// opaque bytes here, and its language and its bound are open.
 pub const MAX_DEFINITION_BYTES: usize = 16_384;
 /// Bytes of an encoded [`Amount`].
 pub const AMOUNT_BYTES: usize = 16;

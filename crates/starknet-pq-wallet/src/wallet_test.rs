@@ -9,7 +9,7 @@ const CONFIG: WalletConfig = WalletConfig {
 const FUNDS: u128 = 10_000_000;
 
 fn key(seed: u8) -> SigningKey {
-    SigningKey::ml_dsa_44(&[seed; 32])
+    SigningKey::slh_blake2s_128s(&[seed; 48])
 }
 
 /// The declaration of a single-key account of key `seed`, salted with `seed`.

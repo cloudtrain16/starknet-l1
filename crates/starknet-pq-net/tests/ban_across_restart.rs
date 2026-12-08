@@ -52,7 +52,7 @@ fn node_config() -> NodeConfig {
             difficulty_target: Target::EASIEST,
         },
         genesis_accounts: Vec::new(),
-        signature_scheme: SignatureScheme::MlDsa44,
+        signature_scheme: SignatureScheme::SlhBlake2s128s,
         block_gas_limit: 10_000_000,
         gas_max: 1_000_000,
         delay_params: delay_params(),

@@ -106,7 +106,7 @@ describe("the signer in WebAssembly", () => {
   });
 
   it("refuses a malformed request with the reason", () => {
-    const key = signer.WalletKey.funded(1n, 450, "ML-DSA-44");
+    const key = signer.WalletKey.funded(1n, 450, "SLH-BLAKE2s-128s");
     expect(() =>
       key.signTransfer(
         JSON.stringify({ nonce: 0, price: "2", priority: "1", transfers: [{ recipient: "0x12", amount: "5" }] }),
@@ -126,7 +126,7 @@ describe("the signer in WebAssembly", () => {
     expect(key.address).toBe("0x507c0a92ac9351f68aaa481d154fd15e62c8a7df7e32ef066e66d850f2ed9eda");
     key.free();
     expect(signer.seedLength("SLH-BLAKE2s-128s")).toBe(48);
-    expect(signer.seedLength("ML-DSA-44")).toBe(32);
+    expect(signer.seedLength("SLH-DSA-SHA2-128s")).toBe(48);
     expect(() => signer.WalletKey.fromSeed("SLH-BLAKE2s-128s", "0x" + "09".repeat(47))).toThrow(
       "a SLH-BLAKE2s-128s seed is 48 bytes, and this one is 47",
     );

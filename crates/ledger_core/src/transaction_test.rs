@@ -81,7 +81,7 @@ fn test_trailing_bytes_are_rejected() {
         decode_exact::<TxBody>(&bytes),
         Err(DecodeError::TrailingBytes { num_bytes: 1 })
     );
-    let mut bytes = signed(SignatureScheme::MlDsa44, sample_body()).encode();
+    let mut bytes = signed(SignatureScheme::SlhBlake2s128s, sample_body()).encode();
     bytes.extend([0, 0]);
     assert_eq!(
         decode_exact::<Transaction>(&bytes),
@@ -179,7 +179,7 @@ fn test_newtypes_deref_to_their_inner_value() {
 
 #[test]
 fn test_transaction_layout_is_body_then_authorization_and_round_trips() {
-    let transaction = signed(SignatureScheme::MlDsa44, sample_body());
+    let transaction = signed(SignatureScheme::SlhBlake2s128s, sample_body());
     let mut expected = transaction.body.encode();
     expected.extend(transaction.authorization.encode());
     assert_eq!(transaction.encode(), expected);
@@ -193,7 +193,6 @@ fn test_maximum_length_is_the_longest_body_and_the_longest_authorization() {
         MAX_TRANSACTION_BYTES,
         MAX_TX_BODY_BYTES + MAX_AUTHORIZATION_BYTES
     );
-    // SLH-DSA's authorization is the longer one.
     let transaction = signed(SignatureScheme::SlhDsaSha2_128s, maximal_body());
     let bytes = transaction.encode();
     assert_eq!(bytes.len(), MAX_TRANSACTION_BYTES);
@@ -202,7 +201,7 @@ fn test_maximum_length_is_the_longest_body_and_the_longest_authorization() {
 
 #[test]
 fn test_every_truncated_transaction_is_an_unexpected_end() {
-    let bytes = signed(SignatureScheme::MlDsa44, sample_body()).encode();
+    let bytes = signed(SignatureScheme::SlhBlake2s128s, sample_body()).encode();
     for len in [0, 1, bytes.len() / 2, bytes.len() - 1] {
         assert!(matches!(
             decode_exact::<Transaction>(&bytes[..len]),
@@ -217,7 +216,7 @@ fn test_verify_accepts_the_senders_signature_and_names_each_failure() {
         let transaction = signed(scheme, sample_body());
         assert_eq!(transaction.verify(), Ok(()), "{scheme}");
     }
-    let transaction = signed(SignatureScheme::MlDsa44, sample_body());
+    let transaction = signed(SignatureScheme::SlhBlake2s128s, sample_body());
     // Another body under the same authorization: the signature is on another hash.
     let mut other_body = transaction.clone();
     other_body.body.priority = Amount(9);
@@ -238,7 +237,7 @@ fn test_verify_accepts_the_senders_signature_and_names_each_failure() {
 
 #[test]
 fn test_the_stand_ins_read_what_the_account_designs_methods_read() {
-    let transaction = signed(SignatureScheme::MlDsa44, sample_body());
+    let transaction = signed(SignatureScheme::SlhBlake2s128s, sample_body());
     let key_hash = transaction.authorization.public_key().key_hash();
     // Under the default definition the key's hash is the sender's address.
     assert_eq!(Address(key_hash.0), transaction.body.sender);
@@ -246,12 +245,9 @@ fn test_the_stand_ins_read_what_the_account_designs_methods_read() {
     assert_eq!(transaction.sender(), Some(transaction.body.sender));
     assert_eq!(transaction.nonce(), Some(Nonce(7)));
     // The body of 80 bytes, two transfers and three definition bytes, then the authorization:
-    // its tag, its key of 1,312 bytes and its signature of 2,420.
-    assert_eq!(
-        transaction.encoded_len(),
-        80 + 2 * 48 + 3 + 1 + 1_312 + 2_420
-    );
-    assert_eq!(transaction.encoded_len(), 3_912);
+    // its tag, its key of 32 bytes and its signature of 7,856.
+    assert_eq!(transaction.encoded_len(), 80 + 2 * 48 + 3 + 1 + 32 + 7_856);
+    assert_eq!(transaction.encoded_len(), 8_068);
     assert_eq!(transaction.encoded_len(), transaction.encode().len());
     assert_eq!(transaction.num_signatures(), 1);
     assert_eq!(

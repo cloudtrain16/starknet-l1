@@ -7,22 +7,20 @@
 //!
 //! The signature scheme is configurable. [`SignatureScheme`] lists the schemes an account can
 //! use; a public key names its scheme, and the address hashes the scheme's tag with the key, so an
-//! address commits to one scheme. The first two are NIST standards from RustCrypto crates, whose own
-//! known-answer tests cover them; the third is this repository's:
+//! address commits to one scheme. Both schemes are hash-based, with 32-byte keys and 7,856-byte
+//! signatures. The first is a NIST standard from a RustCrypto crate, whose own known-answer tests
+//! cover it; the second is this repository's:
 //!
-//! - ML-DSA-44 (FIPS 204, the `ml-dsa` crate): lattice-based, 1,312-byte keys and 2,420-byte
-//!   signatures.
-//! - SLH-DSA-SHA2-128s (FIPS 205, the `slh-dsa` crate): hash-based, its security resting on SHA-256
-//!   alone; 32-byte keys and 7,856-byte signatures, slower to sign.
+//! - SLH-DSA-SHA2-128s (FIPS 205, the `slh-dsa` crate): its security rests on SHA-256 alone.
 //! - SLH-BLAKE2s-128s (the `slh_dsa` and `slh_blake2s` modules): the same algorithms and sizes with
 //!   BLAKE2s, the ledger's hash, in place of SHA-256, so a circuit can verify it cheaply. Not a
 //!   NIST parameter set: the algorithms pass the FIPS 205 vectors under SHAKE, and only the
 //!   BLAKE2s instantiation is this repository's own.
 //!
 //! Which scheme the ledger settles on is open; another one is another variant here.
-//! Signing is deterministic in all three, so a key signs a message the same way every time and
-//! needs no randomness: ML-DSA's deterministic variant (FIPS 204 Algorithm 2 with a zero `rnd`),
-//! and SLH-DSA's (FIPS 205 Algorithm 22 with `opt_rand` set to `PK.seed`) for both SLH schemes.
+//! Signing is deterministic in both, so a key signs a message the same way every time and needs
+//! no randomness: SLH-DSA's deterministic variant (FIPS 205 Algorithm 22 with `opt_rand` set to
+//! `PK.seed`).
 //!
 //! A signed message is a transaction hash, under its own ledger-hash tag, and the context string
 //! of every scheme names the role ([`TX_AUTHORIZATION_CONTEXT`]), so a signature made for another
@@ -30,9 +28,7 @@
 
 use core::fmt;
 
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, Seed};
 use slh_dsa::Sha2_128s;
-use zeroize::Zeroize;
 
 use crate::LedgerHasher;
 use crate::encoding::{Decode, DecodeError, Encode, Reader};
@@ -46,12 +42,11 @@ pub const ADDRESS_TAG: DomainTag = DomainTag::new("SNPQ/ADDRESS/v0");
 /// Context string of a transaction authorization, whose message is the transaction hash.
 pub const TX_AUTHORIZATION_CONTEXT: &[u8] = b"SNPQ/TX-AUTHORIZATION/v0";
 
-/// A signature scheme the default definition verifies. Encoded as a one-byte tag: 0 for
-/// ML-DSA-44, 1 for SLH-DSA-SHA2-128s, 2 for SLH-BLAKE2s-128s.
+/// A signature scheme the default definition verifies. Encoded as a one-byte tag: 1 for
+/// SLH-DSA-SHA2-128s, 2 for SLH-BLAKE2s-128s. Tag 0 was a scheme since removed, and is not
+/// given to another: an encoding that carries it does not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SignatureScheme {
-    /// ML-DSA-44 (FIPS 204), the lowest security level of ML-DSA (NIST category 2).
-    MlDsa44,
     /// SLH-DSA-SHA2-128s (FIPS 205): the SHA-256 instantiation at NIST category 1, with small
     /// signatures and slow signing.
     SlhDsaSha2_128s,
@@ -62,35 +57,29 @@ pub enum SignatureScheme {
 
 impl SignatureScheme {
     /// Every scheme, in tag order.
-    pub const ALL: [Self; 3] = [Self::MlDsa44, Self::SlhDsaSha2_128s, Self::SlhBlake2s128s];
+    pub const ALL: [Self; 2] = [Self::SlhDsaSha2_128s, Self::SlhBlake2s128s];
 
-    const ML_DSA_44_TAG: u8 = 0;
     const SLH_DSA_SHA2_128S_TAG: u8 = 1;
     const SLH_BLAKE2S_128S_TAG: u8 = 2;
 
-    /// Bytes of an encoded public key: ML-DSA's `pkEncode` (FIPS 204 Algorithm 22), or SLH-DSA's
-    /// `PK.seed || PK.root` (FIPS 205 Section 9.1).
+    /// Bytes of an encoded public key: SLH-DSA's `PK.seed || PK.root` (FIPS 205 Section 9.1).
     pub const fn public_key_bytes(self) -> usize {
         match self {
-            Self::MlDsa44 => 1_312,
             Self::SlhDsaSha2_128s | Self::SlhBlake2s128s => 32,
         }
     }
 
-    /// Bytes of an encoded signature: ML-DSA's `sigEncode` (FIPS 204 Algorithm 26), or SLH-DSA's
-    /// `R || SIG_FORS || SIG_HT` (FIPS 205 Section 9.2).
+    /// Bytes of an encoded signature: SLH-DSA's `R || SIG_FORS || SIG_HT` (FIPS 205 Section 9.2).
     pub const fn signature_bytes(self) -> usize {
         match self {
-            Self::MlDsa44 => 2_420,
             Self::SlhDsaSha2_128s | Self::SlhBlake2s128s => 7_856,
         }
     }
 
-    /// Bytes of a signing-key seed: ML-DSA's `ξ` (FIPS 204 Algorithm 6), or SLH-DSA's
-    /// `SK.seed || SK.prf || PK.seed` (FIPS 205 Algorithm 18).
+    /// Bytes of a signing-key seed: SLH-DSA's `SK.seed || SK.prf || PK.seed` (FIPS 205
+    /// Algorithm 18).
     pub const fn seed_bytes(self) -> usize {
         match self {
-            Self::MlDsa44 => 32,
             Self::SlhDsaSha2_128s | Self::SlhBlake2s128s => 48,
         }
     }
@@ -98,7 +87,6 @@ impl SignatureScheme {
     /// The scheme's name as its standard writes it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::MlDsa44 => "ML-DSA-44",
             Self::SlhDsaSha2_128s => "SLH-DSA-SHA2-128s",
             Self::SlhBlake2s128s => "SLH-BLAKE2s-128s",
         }
@@ -106,7 +94,6 @@ impl SignatureScheme {
 
     const fn tag(self) -> u8 {
         match self {
-            Self::MlDsa44 => Self::ML_DSA_44_TAG,
             Self::SlhDsaSha2_128s => Self::SLH_DSA_SHA2_128S_TAG,
             Self::SlhBlake2s128s => Self::SLH_BLAKE2S_128S_TAG,
         }
@@ -133,7 +120,6 @@ impl Encode for SignatureScheme {
 impl Decode for SignatureScheme {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         match reader.read_u8()? {
-            Self::ML_DSA_44_TAG => Ok(Self::MlDsa44),
             Self::SLH_DSA_SHA2_128S_TAG => Ok(Self::SlhDsaSha2_128s),
             Self::SLH_BLAKE2S_128S_TAG => Ok(Self::SlhBlake2s128s),
             tag => Err(DecodeError::UnknownTag {
@@ -145,8 +131,7 @@ impl Decode for SignatureScheme {
 }
 
 /// Longest encoded [`Authorization`], in bytes: the longest of any scheme's whole authorization,
-/// its tag, key and signature together. Not the largest key plus the largest signature, which no
-/// single scheme has.
+/// its tag, key and signature together.
 pub const MAX_AUTHORIZATION_BYTES: usize = {
     let mut longest = 0;
     let mut index = 0;
@@ -269,10 +254,8 @@ impl Decode for PublicKey {
     }
 }
 
-/// A signature of one of the schemes, as that scheme encodes it. Not every ML-DSA-44 byte string
-/// decodes to a signature; verification rejects those that do not as
-/// [`AuthorizationError::MalformedSignature`]. Every SLH-DSA or SLH-BLAKE2s byte string of the
-/// right length does.
+/// A signature of one of the schemes, as that scheme encodes it. Every byte string of the
+/// scheme's length is a signature encoding, of some message or of none.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Signature {
     scheme: SignatureScheme,
@@ -346,9 +329,6 @@ impl std::error::Error for SchemeMismatch {}
 pub enum AuthorizationError {
     /// The public key is the key of `key_address`, not of the account that must authorize.
     KeyMismatch { key_address: Address },
-    /// The signature bytes are not a signature encoding of the scheme (for ML-DSA-44, FIPS 204
-    /// Algorithm 27 rejects them).
-    MalformedSignature,
     /// The signature does not verify for this key, message and context.
     InvalidSignature,
 }
@@ -359,7 +339,6 @@ impl fmt::Display for AuthorizationError {
             Self::KeyMismatch { key_address } => {
                 write!(formatter, "the public key belongs to {key_address}")
             }
-            Self::MalformedSignature => write!(formatter, "malformed signature"),
             Self::InvalidSignature => write!(formatter, "invalid signature"),
         }
     }
@@ -434,23 +413,12 @@ impl Authorization {
         let key_bytes = self.public_key.as_bytes();
         let signature_bytes = self.signature.as_bytes();
         match self.scheme() {
-            SignatureScheme::MlDsa44 => {
-                let encoded_key = EncodedVerifyingKey::<MlDsa44>::try_from(key_bytes)
-                    .expect("PublicKey::new checked ML-DSA-44's key size");
-                let verifying_key = ml_dsa::VerifyingKey::<MlDsa44>::decode(&encoded_key);
-                let encoded_signature = EncodedSignature::<MlDsa44>::try_from(signature_bytes)
-                    .expect("Signature::new checked ML-DSA-44's signature size");
-                let signature = ml_dsa::Signature::<MlDsa44>::decode(&encoded_signature)
-                    .ok_or(AuthorizationError::MalformedSignature)?;
-                if !verifying_key.verify_with_context(message, context, &signature) {
-                    return Err(AuthorizationError::InvalidSignature);
-                }
-            }
             SignatureScheme::SlhDsaSha2_128s => {
                 let verifying_key = slh_dsa::VerifyingKey::<Sha2_128s>::try_from(key_bytes)
                     .expect("PublicKey::new checked SLH-DSA-SHA2-128s's key size");
+                // The crate's decoder refuses only another length, which `Signature` rules out.
                 let signature = slh_dsa::Signature::<Sha2_128s>::try_from(signature_bytes)
-                    .map_err(|_| AuthorizationError::MalformedSignature)?;
+                    .map_err(|_| AuthorizationError::InvalidSignature)?;
                 verifying_key
                     .try_verify_with_context(message, context, &signature)
                     .map_err(|_| AuthorizationError::InvalidSignature)?;
@@ -495,9 +463,8 @@ impl Decode for Authorization {
     }
 }
 
-/// Signing failed. For ML-DSA, the rejection-sampling loop of FIPS 204 Algorithm 7 ran out of
-/// attempts; the `ml-dsa` crate bounds the loop so this happens with negligible probability, but
-/// it is not impossible, so signing reports it. SLH-DSA and SLH-BLAKE2s signing do not fail.
+/// Signing failed. The `slh-dsa` crate refuses a context string over 255 bytes; the contexts
+/// signed here are constants under that, so no key of either scheme reports it today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SigningError;
 
@@ -511,8 +478,6 @@ impl std::error::Error for SigningError {}
 
 /// The secret key of one scheme.
 enum SchemeSigningKey {
-    /// Boxed: an expanded ML-DSA key is tens of kilobytes.
-    MlDsa44(Box<ExpandedSigningKey<MlDsa44>>),
     SlhDsaSha2_128s(slh_dsa::SigningKey<Sha2_128s>),
     /// The four n-byte parts, its seeds zeroized on drop.
     SlhBlake2s128s(slh::SecretKey),
@@ -527,7 +492,7 @@ pub struct SigningKey {
 
 impl SigningKey {
     /// The `scheme` key derived from `seed`, which must be `scheme.seed_bytes()` long: see
-    /// [`Self::ml_dsa_44`] and [`Self::slh_dsa_sha2_128s`].
+    /// [`Self::slh_dsa_sha2_128s`] and [`Self::slh_blake2s_128s`].
     pub fn from_seed(scheme: SignatureScheme, seed: &[u8]) -> Result<Self, SchemeLengthError> {
         let wrong_length = SchemeLengthError {
             scheme,
@@ -535,10 +500,6 @@ impl SigningKey {
             len: seed.len(),
         };
         match scheme {
-            SignatureScheme::MlDsa44 => seed
-                .try_into()
-                .map(Self::ml_dsa_44)
-                .map_err(|_| wrong_length),
             SignatureScheme::SlhDsaSha2_128s => seed
                 .try_into()
                 .map(Self::slh_dsa_sha2_128s)
@@ -547,26 +508,6 @@ impl SigningKey {
                 .try_into()
                 .map(Self::slh_blake2s_128s)
                 .map_err(|_| wrong_length),
-        }
-    }
-
-    /// The ML-DSA-44 key derived from `seed`, ML-DSA's `ξ` (FIPS 204 Algorithm 6,
-    /// ML-DSA.KeyGen_internal). The seed is the whole secret: it must come from a cryptographic
-    /// RNG and stay secret. This function zeroizes its own copy; the caller zeroizes `seed`.
-    pub fn ml_dsa_44(seed: &[u8; 32]) -> Self {
-        // Copied once, from the borrowed seed, into a value this function zeroizes.
-        let mut ml_dsa_seed =
-            Seed::try_from(seed.as_slice()).expect("32 bytes is ML-DSA's seed size");
-        let expanded_key = ExpandedSigningKey::<MlDsa44>::from_seed(&ml_dsa_seed);
-        ml_dsa_seed.zeroize();
-        let public_key = PublicKey::new(
-            SignatureScheme::MlDsa44,
-            expanded_key.verifying_key().encode().as_slice(),
-        )
-        .expect("ML-DSA-44 encodes keys at its key size");
-        Self {
-            secret_key: SchemeSigningKey::MlDsa44(Box::new(expanded_key)),
-            public_key,
         }
     }
 
@@ -640,14 +581,7 @@ impl SigningKey {
     }
 
     fn authorize(&self, message: &[u8], context: &[u8]) -> Result<Authorization, SigningError> {
-        // Both contexts are constants under the 255-byte limit, so the only error left is
-        // ML-DSA's rejection loop running out.
         let signature_bytes = match &self.secret_key {
-            SchemeSigningKey::MlDsa44(secret_key) => secret_key
-                .sign_deterministic(message, context)
-                .map_err(|_| SigningError)?
-                .encode()
-                .to_vec(),
             SchemeSigningKey::SlhDsaSha2_128s(secret_key) => secret_key
                 .try_sign_with_context(message, context, None)
                 .map_err(|_| SigningError)?

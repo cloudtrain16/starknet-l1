@@ -23,8 +23,8 @@ const PARAMS: ChainParams = ChainParams {
     network: NetworkId(46),
     // Tests run unoptimized but for the hash itself: a block every few hundred milliseconds.
     difficulty: 100_000,
-    // The fastest scheme to sign with.
-    scheme: SignatureScheme::MlDsa44,
+    // The scheme the devnet runs by default.
+    scheme: SignatureScheme::SlhBlake2s128s,
     num_funded_accounts: NUM_FUNDED_ACCOUNTS as u64,
     block_interval_secs: 10,
     difficulty_period_blocks: None,

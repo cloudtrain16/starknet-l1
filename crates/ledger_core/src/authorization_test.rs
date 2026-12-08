@@ -1,12 +1,12 @@
-//! How this crate uses ML-DSA-44 and SLH-DSA-SHA2-128s: the scheme tags and sizes, the address
-//! preimage, key derivation from seeds, the signed message and context strings, the encodings, and
-//! the errors. The schemes themselves are the `ml-dsa` and `slh-dsa` crates', tested against the
-//! FIPS 204 and FIPS 205 vectors there; the expected framings below are spelled out, not taken
-//! from the constants under test.
+//! How this crate uses SLH-DSA-SHA2-128s and SLH-BLAKE2s-128s: the scheme tags and sizes, the
+//! address preimage, key derivation from seeds, the signed message and context strings, the
+//! encodings, and the errors. SLH-DSA-SHA2-128s itself is the `slh-dsa` crate's, tested against
+//! the FIPS 205 vectors there, and the algorithms under SLH-BLAKE2s-128s are tested against them
+//! in `slh_dsa_test.rs`; the expected framings below are spelled out, not taken from the constants
+//! under test.
 
 use crate::slh_blake2s::Blake2sSlh;
 use crate::slh_dsa as slh;
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa44};
 use slh_dsa::Sha2_128s;
 
 use crate::authorization::{
@@ -18,15 +18,11 @@ use crate::{
     decode_exact,
 };
 
-const ML_DSA: SignatureScheme = SignatureScheme::MlDsa44;
 const SLH_DSA: SignatureScheme = SignatureScheme::SlhDsaSha2_128s;
 const SLH_BLAKE2S: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 
 #[test]
 fn test_scheme_sizes_are_the_standards() {
-    assert_eq!(ML_DSA.public_key_bytes(), 1_312);
-    assert_eq!(ML_DSA.signature_bytes(), 2_420);
-    assert_eq!(ML_DSA.seed_bytes(), 32);
     assert_eq!(SLH_DSA.public_key_bytes(), 32);
     assert_eq!(SLH_DSA.signature_bytes(), 7_856);
     assert_eq!(SLH_DSA.seed_bytes(), 48);
@@ -34,23 +30,13 @@ fn test_scheme_sizes_are_the_standards() {
     assert_eq!(SLH_BLAKE2S.public_key_bytes(), 32);
     assert_eq!(SLH_BLAKE2S.signature_bytes(), 7_856);
     assert_eq!(SLH_BLAKE2S.seed_bytes(), 48);
-    assert_eq!(
-        EncodedVerifyingKey::<MlDsa44>::default().len(),
-        ML_DSA.public_key_bytes()
-    );
-    assert_eq!(
-        EncodedSignature::<MlDsa44>::default().len(),
-        ML_DSA.signature_bytes()
-    );
-    // A tag, then an SLH key and signature, 32 and 7,856 bytes, the longest pair.
+    // A tag, then an SLH key and signature, 32 and 7,856 bytes.
     assert_eq!(MAX_AUTHORIZATION_BYTES, 1 + 32 + 7_856);
 }
 
 #[test]
 fn test_scheme_tags_names_and_order_are_pinned() {
-    assert_eq!(ML_DSA.encode(), vec![0]);
     assert_eq!(SLH_DSA.encode(), vec![1]);
-    assert_eq!(decode_exact::<SignatureScheme>(&[0]), Ok(ML_DSA));
     assert_eq!(decode_exact::<SignatureScheme>(&[1]), Ok(SLH_DSA));
     assert_eq!(SLH_BLAKE2S.encode(), vec![2]);
     assert_eq!(decode_exact::<SignatureScheme>(&[2]), Ok(SLH_BLAKE2S));
@@ -61,15 +47,50 @@ fn test_scheme_tags_names_and_order_are_pinned() {
             tag: 3
         })
     );
-    assert_eq!(SignatureScheme::ALL, [ML_DSA, SLH_DSA, SLH_BLAKE2S]);
-    assert_eq!(ML_DSA.to_string(), "ML-DSA-44");
+    assert_eq!(SignatureScheme::ALL, [SLH_DSA, SLH_BLAKE2S]);
     assert_eq!(SLH_DSA.to_string(), "SLH-DSA-SHA2-128s");
     assert_eq!(SLH_BLAKE2S.to_string(), "SLH-BLAKE2s-128s");
 }
 
+/// Tag 0 was a lattice scheme's, with a 1,312-byte key and a 2,420-byte signature. The scheme is
+/// removed and its tag is no scheme's: nothing that carries it decodes, at that scheme's lengths
+/// or at the lengths of the schemes that stay.
+#[test]
+fn test_the_tag_of_the_removed_scheme_is_rejected() {
+    let unknown_tag = || DecodeError::UnknownTag {
+        type_name: "SignatureScheme",
+        tag: 0,
+    };
+    assert_eq!(decode_exact::<SignatureScheme>(&[0]), Err(unknown_tag()));
+    for key_bytes in [1_312, 32] {
+        assert_eq!(
+            decode_exact::<PublicKey>(&[vec![0], vec![7; key_bytes]].concat()),
+            Err(unknown_tag()),
+            "a {key_bytes}-byte key"
+        );
+    }
+    for (key_bytes, signature_bytes) in [(1_312, 2_420), (32, 7_856)] {
+        assert_eq!(
+            decode_exact::<Authorization>(
+                &[vec![0], vec![7; key_bytes + signature_bytes]].concat()
+            ),
+            Err(unknown_tag()),
+            "a {key_bytes}-byte key and a {signature_bytes}-byte signature"
+        );
+    }
+    // A signed authorization of a scheme that stays, with its tag set to the removed one.
+    let mut bytes = key(SLH_BLAKE2S, 1)
+        .authorize_tx(&TxHash(Digest([0x41; 32])))
+        .expect("signs")
+        .encode();
+    assert_eq!(bytes[0], 2);
+    bytes[0] = 0;
+    assert_eq!(decode_exact::<Authorization>(&bytes), Err(unknown_tag()));
+}
+
 #[test]
 fn test_address_is_the_tagged_hash_of_the_scheme_tag_then_the_key() {
-    for (scheme, tag) in [(ML_DSA, 0u8), (SLH_DSA, 1), (SLH_BLAKE2S, 2)] {
+    for (scheme, tag) in [(SLH_DSA, 1u8), (SLH_BLAKE2S, 2)] {
         let signing_key = key(scheme, 1);
         let mut preimage = vec![tag];
         preimage.extend(signing_key.public_key().as_bytes());
@@ -83,17 +104,6 @@ fn test_address_is_the_tagged_hash_of_the_scheme_tag_then_the_key() {
             "{scheme}"
         );
     }
-}
-
-#[test]
-fn test_ml_dsa_key_is_ml_dsa_key_generation_from_the_seed() {
-    let seed = [3; 32];
-    let expected = ml_dsa::SigningKey::<MlDsa44>::from_seed(&seed.into());
-    let expected_bytes = ml_dsa::signature::Keypair::verifying_key(&expected).encode();
-    assert_eq!(
-        SigningKey::ml_dsa_44(&seed).public_key().as_bytes(),
-        expected_bytes.as_slice()
-    );
 }
 
 #[test]
@@ -144,16 +154,16 @@ fn test_slh_blake2s_key_is_slh_keygen_over_blake2s_and_signs_the_pure_message() 
 #[test]
 fn test_from_seed_checks_the_seed_length_of_the_scheme() {
     assert_eq!(
-        SigningKey::from_seed(ML_DSA, &[3; 32])
-            .expect("32 bytes")
-            .public_key(),
-        SigningKey::ml_dsa_44(&[3; 32]).public_key()
-    );
-    assert_eq!(
         SigningKey::from_seed(SLH_DSA, &[3; 48])
             .expect("48 bytes")
             .public_key(),
         SigningKey::slh_dsa_sha2_128s(&[3; 48]).public_key()
+    );
+    assert_eq!(
+        SigningKey::from_seed(SLH_BLAKE2S, &[3; 48])
+            .expect("48 bytes")
+            .public_key(),
+        SigningKey::slh_blake2s_128s(&[3; 48]).public_key()
     );
     let error = SigningKey::from_seed(SLH_DSA, &[3; 32]).expect_err("32 bytes");
     assert_eq!(
@@ -169,11 +179,11 @@ fn test_from_seed_checks_the_seed_length_of_the_scheme() {
         "SLH-DSA-SHA2-128s needs 48 bytes, got 32"
     );
     assert_eq!(
-        SigningKey::from_seed(ML_DSA, &[3; 48]).map(|key| key.address()),
+        SigningKey::from_seed(SLH_BLAKE2S, &[3; 49]).map(|key| key.address()),
         Err(SchemeLengthError {
-            scheme: ML_DSA,
-            expected: 32,
-            len: 48
+            scheme: SLH_BLAKE2S,
+            expected: 48,
+            len: 49
         })
     );
 }
@@ -243,7 +253,7 @@ fn test_tampered_signature_is_invalid() {
         let signing_key = key(scheme, 1);
         let tx_hash = TxHash(Digest([0x49; 32]));
         let authorization = signing_key.authorize_tx(&tx_hash).expect("signs");
-        // ML-DSA's challenge hash c̃, or SLH-DSA's randomizer R: any value decodes as either.
+        // SLH-DSA's randomizer R, which is any 16 bytes.
         let tampered = with_signature_bytes(&authorization, |bytes| bytes[0] ^= 1);
         assert_eq!(
             tampered.verify_tx(&signing_key.address(), &tx_hash),
@@ -254,22 +264,17 @@ fn test_tampered_signature_is_invalid() {
 }
 
 #[test]
-fn test_all_ones_is_malformed_for_ml_dsa_and_merely_invalid_for_slh_dsa() {
-    for (scheme, expected) in [
-        // All ones packs every z coefficient to γ1 − (2^18 − 1), whose norm is over γ1 − β, so
-        // FIPS 204 Algorithm 27 rejects it.
-        (ML_DSA, AuthorizationError::MalformedSignature),
-        // Every SLH byte string of the right length is a signature, of nothing.
-        (SLH_DSA, AuthorizationError::InvalidSignature),
-        (SLH_BLAKE2S, AuthorizationError::InvalidSignature),
-    ] {
+fn test_all_ones_is_a_signature_of_nothing() {
+    // Every SLH byte string of the right length is a signature encoding, so none is refused as
+    // malformed: it is invalid.
+    for scheme in SignatureScheme::ALL {
         let signing_key = key(scheme, 1);
         let tx_hash = TxHash(Digest([0x4a; 32]));
         let authorization = signing_key.authorize_tx(&tx_hash).expect("signs");
         let all_ones = with_signature_bytes(&authorization, |bytes| bytes.fill(0xff));
         assert_eq!(
             all_ones.verify_tx(&signing_key.address(), &tx_hash),
-            Err(expected),
+            Err(AuthorizationError::InvalidSignature),
             "{scheme}"
         );
     }
@@ -277,20 +282,22 @@ fn test_all_ones_is_malformed_for_ml_dsa_and_merely_invalid_for_slh_dsa() {
 
 #[test]
 fn test_key_and_signature_must_be_of_one_scheme() {
-    let ml_dsa_key = key(ML_DSA, 1).public_key().clone();
+    // The two schemes have keys and signatures of the same lengths, so only the tags tell them
+    // apart.
+    let slh_blake2s_key = key(SLH_BLAKE2S, 1).public_key().clone();
     let slh_dsa_signature =
         Signature::new(SLH_DSA, &[0; 7_856]).expect("an SLH-DSA signature is 7,856 bytes");
-    let error = Authorization::new(ml_dsa_key, slh_dsa_signature).expect_err("two schemes");
+    let error = Authorization::new(slh_blake2s_key, slh_dsa_signature).expect_err("two schemes");
     assert_eq!(
         error,
         SchemeMismatch {
-            key: ML_DSA,
+            key: SLH_BLAKE2S,
             signature: SLH_DSA
         }
     );
     assert_eq!(
         error.to_string(),
-        "a ML-DSA-44 key with a SLH-DSA-SHA2-128s signature"
+        "a SLH-BLAKE2s-128s key with a SLH-DSA-SHA2-128s signature"
     );
 }
 
@@ -305,11 +312,11 @@ fn test_keys_and_signatures_must_have_their_schemes_length() {
         })
     );
     assert_eq!(
-        Signature::new(ML_DSA, &[0; 7_856]),
+        Signature::new(SLH_BLAKE2S, &[0; 7_855]),
         Err(SchemeLengthError {
-            scheme: ML_DSA,
-            expected: 2_420,
-            len: 7_856
+            scheme: SLH_BLAKE2S,
+            expected: 7_856,
+            len: 7_855
         })
     );
 }
@@ -318,8 +325,7 @@ fn test_keys_and_signatures_must_have_their_schemes_length() {
 fn test_authorization_encodes_as_the_tag_the_key_then_the_signature_and_round_trips() {
     // The tag, then the length: one tag byte, the key and the signature.
     for (scheme, tag, encoded_len) in [
-        (ML_DSA, 0u8, 1 + 1_312 + 2_420),
-        (SLH_DSA, 1, 1 + 32 + 7_856),
+        (SLH_DSA, 1u8, 1 + 32 + 7_856),
         (SLH_BLAKE2S, 2, 1 + 32 + 7_856),
     ] {
         let authorization = key(scheme, 1)
@@ -353,14 +359,11 @@ fn test_truncated_or_unknown_authorizations_are_rejected() {
             remaining: 7_855
         })
     );
-    // The same bytes under the ML-DSA tag have room for the key and the signature, with bytes left
-    // over.
-    bytes[0] = 0;
+    // One byte long instead.
+    bytes.extend([0; 2]);
     assert_eq!(
         decode_exact::<Authorization>(&bytes),
-        Err(DecodeError::TrailingBytes {
-            num_bytes: 32 + 7_855 - 1_312 - 2_420
-        })
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
     );
     bytes[0] = 3;
     assert_eq!(
@@ -371,9 +374,9 @@ fn test_truncated_or_unknown_authorizations_are_rejected() {
         })
     );
     assert_eq!(
-        decode_exact::<PublicKey>(&[0, 1, 2]),
+        decode_exact::<PublicKey>(&[2, 1, 2]),
         Err(DecodeError::UnexpectedEnd {
-            needed: 1_312,
+            needed: 32,
             remaining: 2
         })
     );
@@ -393,14 +396,14 @@ fn test_debug_shows_schemes_and_addresses_never_key_material() {
             format!("PublicKey({scheme}, address={address})")
         );
     }
-    let mut signature_bytes = [0; 2_420];
+    let mut signature_bytes = [0; 7_856];
     signature_bytes[..8].copy_from_slice(&[0, 1, 2, 3, 0xa4, 0xb5, 0xc6, 0xd7]);
     assert_eq!(
         format!(
             "{:?}",
-            Signature::new(ML_DSA, &signature_bytes).expect("2,420 bytes")
+            Signature::new(SLH_BLAKE2S, &signature_bytes).expect("7,856 bytes")
         ),
-        "Signature(ML-DSA-44, 00010203a4b5c6d7…)"
+        "Signature(SLH-BLAKE2s-128s, 00010203a4b5c6d7…)"
     );
 }
 
@@ -412,13 +415,18 @@ fn test_authorization_error_messages() {
         format!("the public key belongs to {key_address}")
     );
     assert_eq!(
-        AuthorizationError::MalformedSignature.to_string(),
-        "malformed signature"
-    );
-    assert_eq!(
         AuthorizationError::InvalidSignature.to_string(),
         "invalid signature"
     );
+}
+
+/// SLH-DSA-SHA2-128s hashes the signing seed with SHA-256, so the hasher must wipe its state
+/// when dropped. That is `sha2`'s `zeroize` feature, which this crate turns on; with it off
+/// the bound below does not hold and this does not compile.
+#[test]
+fn test_the_sha_256_hasher_wipes_its_state_on_drop() {
+    fn wiped_on_drop<Hasher: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<sha2::Sha256>();
 }
 
 /// A key of `scheme` from a seed filled with `byte`.
@@ -443,16 +451,6 @@ fn scheme_verifies(authorization: &Authorization, message: &[u8], context: &[u8]
     let key_bytes = authorization.public_key().as_bytes();
     let signature_bytes = authorization.signature().as_bytes();
     match authorization.scheme() {
-        SignatureScheme::MlDsa44 => {
-            let encoded_key =
-                EncodedVerifyingKey::<MlDsa44>::try_from(key_bytes).expect("key size");
-            let encoded_signature =
-                EncodedSignature::<MlDsa44>::try_from(signature_bytes).expect("signature size");
-            let signature =
-                ml_dsa::Signature::<MlDsa44>::decode(&encoded_signature).expect("a signature");
-            ml_dsa::VerifyingKey::<MlDsa44>::decode(&encoded_key)
-                .verify_with_context(message, context, &signature)
-        }
         SignatureScheme::SlhBlake2s128s => slh::verify_internal::<Blake2sSlh>(
             &slh::pure_message(context, message).expect("a short context"),
             signature_bytes,

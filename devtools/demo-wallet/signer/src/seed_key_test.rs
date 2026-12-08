@@ -52,14 +52,14 @@ fn refuses_a_seed_of_another_length() {
         Some(SeedKeyError::Hex(HexError::TooLong { max_bytes: 48 }))
     );
     assert_eq!(
-        key_from_seed_hex(SignatureScheme::MlDsa44, &to_hex(&[1; 48])).err(),
-        Some(SeedKeyError::Hex(HexError::TooLong { max_bytes: 32 }))
+        key_from_seed_hex(SignatureScheme::SlhDsaSha2_128s, &to_hex(&[1; 49])).err(),
+        Some(SeedKeyError::Hex(HexError::TooLong { max_bytes: 48 }))
     );
 }
 
 #[test]
 fn refuses_what_is_not_hex() {
-    let scheme = SignatureScheme::MlDsa44;
+    let scheme = SignatureScheme::SlhDsaSha2_128s;
     assert_eq!(
         key_from_seed_hex(scheme, "zz").err(),
         Some(SeedKeyError::Hex(HexError::MissingPrefix))

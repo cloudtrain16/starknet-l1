@@ -26,13 +26,11 @@ circuits = { git = "https://github.com/starkware-libs/proving", rev = "3a396f510
 circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
 stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
-# ML-DSA (FIPS 204), the signature scheme behind addresses and authorizations. Default features off,
-# so neither its RNG support nor its PKCS#8 encoding is enabled: keys come from seeds and signing is
-# deterministic.
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-# SLH-DSA (FIPS 205), the hash-based alternative. Pinned exactly: 0.2 is a release candidate, and
-# it shares ml-dsa's dependencies, where the stable 0.1 pulls pre-release ones of its own. Its PKCS#8
-# support is not optional, so `pkcs8` is compiled for it; nothing here uses it.
+# SLH-DSA (FIPS 205), one of the two signature schemes behind addresses and authorizations; the
+# other is this repository's own code in ledger_core. Pinned exactly: 0.2 is a release candidate,
+# where the stable 0.1 pulls pre-release dependencies of its own. Keys come from seeds and signing
+# is deterministic. Its PKCS#8 support is not optional, so `pkcs8` is compiled for it; nothing here
+# uses it.
 slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"] }
 proptest = "1.6.0"
 # SHAKE, for the FIPS 205 known-answer tests of the generic SLH-DSA in ledger_core. Test-only.
@@ -42,19 +40,13 @@ sha3 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 zeroize = "1.8"
 
-# Most tests generate ML-DSA keys and sign and verify transactions. Unoptimized, a key, a signature
-# and a verification take about 14 ms together; optimized, about 4 ms.
-[profile.dev.package.ml-dsa]
-opt-level = 3
-[profile.dev.package.module-lattice]
-opt-level = 3
-[profile.dev.package.keccak]
-opt-level = 3
-[profile.dev.package.shake]
-opt-level = 3
+# Most tests generate keys and sign and verify transactions. SLH-DSA signing computes millions of
+# SHA-256 compressions.
 [profile.dev.package.hybrid-array]
 opt-level = 3
-# SLH-DSA signing computes millions of SHA-256 compressions.
+# SHAKE, under the FIPS 205 known-answer tests.
+[profile.dev.package.keccak]
+opt-level = 3
 [profile.dev.package.slh-dsa]
 opt-level = 3
 [profile.dev.package.sha2]

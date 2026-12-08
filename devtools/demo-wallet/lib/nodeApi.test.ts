@@ -57,7 +57,7 @@ describe("parsers, on the design's phase 1 shapes", () => {
       fundedAccounts: 512,
       nodeCommit: "1697780",
     });
-    const offDevnet = parseNetwork({ network_id: 7, scheme: "ML-DSA-44", funded_accounts: null, node_commit: null });
+    const offDevnet = parseNetwork({ network_id: 7, scheme: "SLH-DSA-SHA2-128s", funded_accounts: null, node_commit: null });
     expect(offDevnet.fundedAccounts).toBeUndefined();
     expect(offDevnet.nodeCommit).toBeUndefined();
   });

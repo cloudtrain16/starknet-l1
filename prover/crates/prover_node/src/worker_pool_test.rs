@@ -20,8 +20,8 @@ const FORMAT: u8 = 255;
 const WAIT: Duration = Duration::from_secs(20);
 
 fn signatures(seed: u64, count: usize) -> Vec<TxSignature> {
-    // The fastest scheme to sign with; the pool carries any signature.
-    let mut generator = FakeTxGenerator::with_scheme(seed, SignatureScheme::MlDsa44);
+    // The pool carries any signature.
+    let mut generator = FakeTxGenerator::with_scheme(seed, SignatureScheme::SlhBlake2s128s);
     (0..count)
         .map(|_| {
             TxSignature::of_transaction(&generator.transaction().expect("a fake signs").transaction)

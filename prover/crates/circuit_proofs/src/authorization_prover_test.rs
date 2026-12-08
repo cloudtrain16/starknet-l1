@@ -23,12 +23,12 @@ fn test_valid_signatures_pass() {
 #[test]
 fn test_a_signature_of_another_scheme_is_refused() {
     let mut signatures = signed(SignatureScheme::SlhBlake2s128s, 1);
-    signatures.extend(signed(SignatureScheme::MlDsa44, 1));
+    signatures.extend(signed(SignatureScheme::SlhDsaSha2_128s, 1));
     assert_eq!(
         check_signatures(&signatures),
         Err(ProveError::UnsupportedScheme {
             signature_index: 1,
-            scheme: SignatureScheme::MlDsa44,
+            scheme: SignatureScheme::SlhDsaSha2_128s,
         })
     );
 }

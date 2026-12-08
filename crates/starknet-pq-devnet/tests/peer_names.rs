@@ -18,8 +18,10 @@ fn config(producer_id: Option<u64>, peer_names: Vec<String>) -> DevnetConfig {
         params: ChainParams {
             network: NetworkId(47),
             difficulty: 100_000,
-            scheme: SignatureScheme::MlDsa44,
-            num_funded_accounts: 32,
+            scheme: SignatureScheme::SlhBlake2s128s,
+            // The fewest a network may fund: nothing here pays, and every process derives the
+            // funded accounts' keys when it starts.
+            num_funded_accounts: 2,
             block_interval_secs: 10,
             difficulty_period_blocks: None,
         },

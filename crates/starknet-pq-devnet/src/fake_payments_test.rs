@@ -8,7 +8,7 @@ fn accounts() -> Arc<FundedAccounts> {
     Arc::new(FundedAccounts::new(&ChainParams {
         network: NetworkId(7),
         difficulty: 1,
-        scheme: SignatureScheme::MlDsa44,
+        scheme: SignatureScheme::SlhBlake2s128s,
         num_funded_accounts: 32,
         block_interval_secs: 10,
         difficulty_period_blocks: None,

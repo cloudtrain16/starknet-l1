@@ -24,9 +24,10 @@ const PARAMS: ChainParams = ChainParams {
     // Expected hashes per block. Tests run unoptimized, where a thread hashes a few hundred
     // thousand headers per second.
     difficulty: 100_000,
-    // The fastest scheme to sign with.
-    scheme: SignatureScheme::MlDsa44,
-    num_funded_accounts: 32,
+    // The scheme the devnet runs by default.
+    scheme: SignatureScheme::SlhBlake2s128s,
+    // Every process derives the funded accounts' keys when it starts, and the wallet needs few.
+    num_funded_accounts: 8,
     block_interval_secs: 10,
     difficulty_period_blocks: None,
 };
@@ -222,7 +223,7 @@ async fn a_restarted_producer_continues_from_its_stored_tip_and_state() {
     // And to this signature scheme, which the genesis block does not say.
     let other_scheme = DevnetConfig {
         params: ChainParams {
-            scheme: SignatureScheme::SlhBlake2s128s,
+            scheme: SignatureScheme::SlhDsaSha2_128s,
             ..PARAMS
         },
         ..config(vec![], Some(&producer_dir))
@@ -251,7 +252,7 @@ async fn a_restarted_producer_continues_from_its_stored_tip_and_state() {
     // And to the accounts its state started with.
     let more_accounts = DevnetConfig {
         params: ChainParams {
-            num_funded_accounts: 33,
+            num_funded_accounts: PARAMS.num_funded_accounts + 1,
             ..PARAMS
         },
         ..config(vec![], Some(&producer_dir))

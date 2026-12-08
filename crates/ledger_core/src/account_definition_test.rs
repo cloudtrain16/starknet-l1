@@ -1,15 +1,13 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::authorization::SigningKey;
 use crate::encoding::{OverCapError, decode_exact};
 use crate::hash::{Digest, DomainTag};
 
-/// The hash of the ML-DSA-44 public key derived from `seed_byte`.
-fn key_hash(seed_byte: u8) -> KeyHash {
-    SigningKey::ml_dsa_44(&[seed_byte; 32])
-        .public_key()
-        .key_hash()
+/// A key hash of `byte` repeated. A definition holds key hashes and never the keys, so any 32
+/// bytes stand for a key here and no key is derived.
+fn key_hash(byte: u8) -> KeyHash {
+    KeyHash(Digest([byte; 32]))
 }
 
 /// The key hashes of `seed_bytes`, in the order a definition needs.

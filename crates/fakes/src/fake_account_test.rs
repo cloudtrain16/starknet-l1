@@ -34,8 +34,10 @@ fn test_declaration_is_the_keys_single_key_definition_salted_from_the_seed() {
         assert_ne!(declaration.address(), account.address());
     }
     // Another seed gives another salt, and another key.
-    let first = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[4; 32]).expect("32 bytes");
-    let other = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[5; 32]).expect("32 bytes");
+    let first =
+        FakeAccount::from_seed(SignatureScheme::SlhBlake2s128s, &[4; 48]).expect("48 bytes");
+    let other =
+        FakeAccount::from_seed(SignatureScheme::SlhBlake2s128s, &[5; 48]).expect("48 bytes");
     assert_ne!(first.declaration().salt, other.declaration().salt);
     assert_ne!(first.definition(), other.definition());
 }
@@ -102,7 +104,8 @@ fn test_signed_action_is_authorized_for_its_sender() {
 #[test]
 fn test_action_of_another_sender_is_signed_but_not_authorized() {
     let account = account();
-    let other = FakeAccount::from_seed(SignatureScheme::MlDsa44, &[5; 32]).expect("32 bytes");
+    let other =
+        FakeAccount::from_seed(SignatureScheme::SlhBlake2s128s, &[5; 48]).expect("48 bytes");
     let not_a_key = VerifyError::NotAnAccountKey {
         key_address: account.address(),
     };
@@ -130,7 +133,10 @@ fn test_debug_shows_only_the_address() {
     let account = account();
     assert_eq!(
         format!("{account:?}"),
-        format!("FakeAccount(ML-DSA-44, address={})", account.address())
+        format!(
+            "FakeAccount(SLH-BLAKE2s-128s, address={})",
+            account.address()
+        )
     );
 }
 
@@ -146,7 +152,7 @@ fn body(sender: Address) -> TxBody {
 }
 
 fn account() -> FakeAccount {
-    FakeAccount::from_seed(SignatureScheme::MlDsa44, &[4; 32]).expect("32 bytes")
+    FakeAccount::from_seed(SignatureScheme::SlhBlake2s128s, &[4; 48]).expect("48 bytes")
 }
 
 /// An action of `declared`'s account, sent from `sender` at `nonce`, with no transfers: the

@@ -14,9 +14,13 @@ use crate::{
 #[test]
 fn test_generated_transactions_are_authorized_and_funded_exactly() {
     let mut generator = FakeTxGenerator::new(8);
-    for _ in 0..20 {
+    let mut shapes = BTreeSet::new();
+    // Four signed transactions: the first four of this seed hold every number of transfers,
+    // a first and a later nonce, and a definition and none, which is checked below.
+    for _ in 0..4 {
         let fake = generator.transaction().expect("signs");
         let body = &fake.transaction.body;
+        shapes.insert((body.transfers.len(), body.definition.is_some()));
         assert_eq!(
             fake.transaction.authorization.public_key().address(),
             body.sender
@@ -35,6 +39,10 @@ fn test_generated_transactions_are_authorized_and_funded_exactly() {
         assert_eq!(fake.transaction.verify(), Ok(()));
         assert_eq!(fake.sender_record.alert_level, AlertLevel::None);
     }
+    assert_eq!(
+        shapes,
+        BTreeSet::from([(0, false), (1, true), (2, false), (3, true)])
+    );
 }
 
 #[test]
@@ -52,7 +60,10 @@ fn test_accounts_sign_with_the_generators_scheme() {
             Ok(())
         );
     }
-    assert_eq!(FakeTxGenerator::new(8).scheme(), SignatureScheme::MlDsa44);
+    assert_eq!(
+        FakeTxGenerator::new(8).scheme(),
+        SignatureScheme::SlhBlake2s128s
+    );
 }
 
 #[test]
@@ -114,7 +125,8 @@ fn test_generator_produces_every_shape_it_documents() {
 #[test]
 fn test_every_transaction_comes_from_a_fresh_account() {
     let mut generator = FakeTxGenerator::new(8);
-    let senders: HashSet<Address> = (0..20)
+    // Three signed transactions have three senders.
+    let mut senders: HashSet<Address> = (0..3)
         .map(|_| {
             generator
                 .transaction()
@@ -124,7 +136,11 @@ fn test_every_transaction_comes_from_a_fresh_account() {
                 .sender
         })
         .collect();
-    assert_eq!(senders.len(), 20);
+    assert_eq!(senders.len(), 3);
+    // A transaction's sender is the generator's next account, and the accounts do not repeat:
+    // twenty more, taken without signing, are twenty other addresses.
+    senders.extend((0..20).map(|_| generator.account().address()));
+    assert_eq!(senders.len(), 23);
 }
 
 #[test]
@@ -165,9 +181,19 @@ fn test_funded_record_is_none_when_the_cost_overflows() {
 #[test]
 fn test_generated_transactions_are_authorized_and_funded_exactly_kinds() {
     let mut generator = FakeTxGenerator::new(8);
-    for _ in 0..20 {
+    let (mut num_declaring, mut num_transfers, mut num_changes) = (0, 0, 0);
+    // Five signed actions: the first five of this seed hold a first action with its
+    // declaration and later ones without, transfers and a definition change, which is checked
+    // below.
+    for _ in 0..5 {
         let fake = generator.action_transaction().expect("signs");
         let body = fake.transaction.action_body().expect("an action");
+        num_declaring += usize::from(body.declaration.is_some());
+        match &body.action {
+            Action::Transfers(_) => num_transfers += 1,
+            Action::ChangeDefinition(_) => num_changes += 1,
+            Action::Alert(level) => panic!("no alert is generated, found {level:?}"),
+        }
         assert_eq!(body.check(), Ok(()));
         let owner = fake.sender_definition.key_hashes()[0];
         assert_eq!(
@@ -186,6 +212,7 @@ fn test_generated_transactions_are_authorized_and_funded_exactly_kinds() {
         );
         assert_eq!(fake.sender_record.alert_level, AlertLevel::None);
     }
+    assert_eq!((num_declaring, num_transfers, num_changes), (1, 4, 1));
 }
 
 #[test]
@@ -291,7 +318,8 @@ fn test_generator_produces_every_shape_it_documents_kinds() {
 #[test]
 fn test_every_transaction_comes_from_a_fresh_account_kinds() {
     let mut generator = FakeTxGenerator::new(8);
-    let senders: HashSet<Address> = (0..20)
+    // Three signed actions have three senders.
+    let mut senders: HashSet<Address> = (0..3)
         .map(|_| {
             generator
                 .action_transaction()
@@ -301,7 +329,11 @@ fn test_every_transaction_comes_from_a_fresh_account_kinds() {
                 .expect("an action names its sender")
         })
         .collect();
-    assert_eq!(senders.len(), 20);
+    assert_eq!(senders.len(), 3);
+    // An action's sender is the generator's next account, and the accounts do not repeat:
+    // twenty more, taken without signing, are twenty other addresses.
+    senders.extend((0..20).map(|_| generator.account().declaration().address()));
+    assert_eq!(senders.len(), 23);
 }
 
 #[test]

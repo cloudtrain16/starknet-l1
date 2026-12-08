@@ -314,7 +314,7 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
     });
     let mut prover = accept(&listener).await;
     // Any signatures do: nothing proves them here.
-    let mut generator = FakeTxGenerator::with_scheme(32, SignatureScheme::MlDsa44);
+    let mut generator = FakeTxGenerator::with_scheme(32, SignatureScheme::SlhBlake2s128s);
     let range = vec![TxSignature::of_transaction(
         &generator.transaction().expect("a fake signs").transaction,
     )];

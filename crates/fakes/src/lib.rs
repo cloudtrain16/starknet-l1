@@ -2,7 +2,7 @@
 //! transactions with the account records that fund them, and the seeded byte stream behind them.
 //!
 //! Everything here is deterministic from a seed, so a failing test reproduces exactly. Signatures
-//! are real ML-DSA or SLH-DSA signatures by fake keys.
+//! are real SLH-DSA or SLH-BLAKE2s signatures by fake keys.
 //! The randomness is not secret, so nothing here is fit for production keys.
 
 mod fake_account;

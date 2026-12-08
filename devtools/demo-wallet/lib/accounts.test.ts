@@ -15,7 +15,7 @@ describe("randomSeedHex", () => {
 });
 
 describe("nextOwnLabel", () => {
-  const account = (label: string): OwnAccount => ({ label, scheme: "ML-DSA-44", seed: "0x00", address: "0x00", createdAt: 0 });
+  const account = (label: string): OwnAccount => ({ label, scheme: "SLH-DSA-SHA2-128s", seed: "0x00", address: "0x00", createdAt: 0 });
 
   it("numbers accounts from 1 and skips labels in use", () => {
     expect(nextOwnLabel([])).toBe("My account 1");
@@ -29,7 +29,7 @@ describe("keyName", () => {
     expect(keyName({ kind: "funded", network: 1, scheme: "SLH-BLAKE2s-128s", index: 511 })).toBe(
       "funded/1/SLH-BLAKE2s-128s/511",
     );
-    expect(keyName({ kind: "seed", scheme: "ML-DSA-44", seed: "0xab" })).toBe("seed/ML-DSA-44/0xab");
+    expect(keyName({ kind: "seed", scheme: "SLH-DSA-SHA2-128s", seed: "0xab" })).toBe("seed/SLH-DSA-SHA2-128s/0xab");
   });
 });
 

@@ -54,8 +54,11 @@ impl Process {
                 DIFFICULTY,
                 "--fixed-difficulty",
             ])
-            // The fastest scheme to sign with.
-            .args(["--scheme", "ML-DSA-44", "--status-secs", "1"])
+            // The scheme the devnet runs by default.
+            .args(["--scheme", "SLH-BLAKE2s-128s", "--status-secs", "1"])
+            // Every process derives the funded accounts' keys each time it starts, 256 of them
+            // by default, and the wallet needs few.
+            .args(["--funded-accounts", "8"])
             .arg("--data-dir")
             .arg(data_dir)
             .args(flags)

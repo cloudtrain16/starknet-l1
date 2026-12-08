@@ -41,7 +41,7 @@ use starknet_pq_p2p::waiting::WaitingLimits;
 const NETWORK: NetworkId = NetworkId(7);
 const WAIT: Duration = Duration::from_secs(20);
 /// The key of the account the genesis state funds.
-static PAYER: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::ml_dsa_44(&[1; 32]));
+static PAYER: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::slh_blake2s_128s(&[1; 48]));
 const PAYER_FUNDS: u128 = 1_000_000_000;
 const REWARD: u128 = 1_000_000;
 
@@ -72,7 +72,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
         max_version: ProtocolVersion::V7,
         genesis: genesis(),
         genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
-        signature_scheme: SignatureScheme::MlDsa44,
+        signature_scheme: SignatureScheme::SlhBlake2s128s,
         block_gas_limit: 10_000_000,
         gas_max: 1_000_000,
         delay_params: delay_params(),

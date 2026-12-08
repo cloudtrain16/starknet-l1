@@ -10,7 +10,7 @@
 //!
 //! A definition holds each of its keys as the key's hash
 //! ([`PublicKey::key_hash`](crate::PublicKey::key_hash)), and so does a declaration and a
-//! change: a public key is up to 1,312 bytes, its hash is 32. The keys themselves are carried
+//! change: a key's hash is 32 bytes whatever the scheme's key size. The keys themselves are carried
 //! by the authorizations they sign, and are checked against the hashes here.
 //!
 //! A definition keeps the rules of the field table by construction: [`AccountDefinition::new`]

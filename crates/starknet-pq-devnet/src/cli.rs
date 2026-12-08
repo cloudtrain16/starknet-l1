@@ -105,8 +105,8 @@ Logs go to stderr, status lines to stdout. Ctrl-C or SIGTERM stops the process.
   --fixed-difficulty    keep the difficulty at --difficulty: no adjustment. The block interval
                         is then what the hash rate gives, and --block-interval-secs should
                         be set to it
-  --scheme NAME         signature scheme of the network's accounts: ML-DSA-44,
-                        SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s (default SLH-BLAKE2s-128s)
+  --scheme NAME         signature scheme of the network's accounts: SLH-DSA-SHA2-128s or
+                        SLH-BLAKE2s-128s (default SLH-BLAKE2s-128s)
   --network N           network id (default 1)
   --funded-accounts N   accounts the genesis state funds and the wallet pays from, 2 to 1024
                         (default 256). Every process derives their keys when it starts
@@ -198,7 +198,7 @@ impl fmt::Display for CliError {
             }
             Self::UnknownScheme(name) => write!(
                 formatter,
-                "unknown signature scheme `{name}`: ML-DSA-44, SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s"
+                "unknown signature scheme `{name}`: SLH-DSA-SHA2-128s or SLH-BLAKE2s-128s"
             ),
             Self::WalletAccountsAboveFunded {
                 wallet_accounts,

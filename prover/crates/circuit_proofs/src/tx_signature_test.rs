@@ -28,7 +28,7 @@ fn test_the_entry_is_the_transaction_id_with_the_hash_of_the_key_that_signed() {
 
 #[test]
 fn test_the_encoding_is_the_transaction_id_then_the_authorization_and_round_trips() {
-    for scheme in [SignatureScheme::SlhBlake2s128s, SignatureScheme::MlDsa44] {
+    for scheme in SignatureScheme::ALL {
         let signature = signature(scheme);
         let encoded = signature.encode();
         let expected = [

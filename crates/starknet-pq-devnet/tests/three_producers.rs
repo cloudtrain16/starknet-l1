@@ -24,9 +24,10 @@ const WAIT: Duration = Duration::from_secs(120);
 const PARAMS: ChainParams = ChainParams {
     network: NetworkId(42),
     difficulty: TEST_DIFFICULTY,
-    // The fastest scheme to sign with.
-    scheme: SignatureScheme::MlDsa44,
-    num_funded_accounts: 32,
+    // The scheme the devnet runs by default.
+    scheme: SignatureScheme::SlhBlake2s128s,
+    // Every process derives the funded accounts' keys when it starts, and the wallet needs few.
+    num_funded_accounts: 8,
     block_interval_secs: 10,
     difficulty_period_blocks: None,
 };

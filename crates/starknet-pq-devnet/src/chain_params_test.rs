@@ -4,8 +4,9 @@ fn params(network: u64, difficulty: u64) -> ChainParams {
     ChainParams {
         network: NetworkId(network),
         difficulty,
-        scheme: SignatureScheme::MlDsa44,
-        num_funded_accounts: 32,
+        scheme: SignatureScheme::SlhBlake2s128s,
+        // `FundedAccounts::new` derives a key for each, and the tests here read the first few.
+        num_funded_accounts: 8,
         block_interval_secs: 10,
         difficulty_period_blocks: None,
     }
@@ -34,7 +35,7 @@ fn genesis_differs_per_network_and_carries_the_target_and_no_transactions() {
 #[test]
 fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
     let accounts = FundedAccounts::new(&params(7, 10));
-    assert_eq!(accounts.len(), 32);
+    assert_eq!(accounts.len(), 8);
     assert!(!accounts.is_empty());
     let genesis = accounts.genesis_accounts();
     let addresses: std::collections::HashSet<_> =
@@ -47,7 +48,7 @@ fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
     );
     assert_eq!(genesis[3].0, accounts.address(3));
     assert_eq!(accounts.key(3).address(), accounts.address(3));
-    assert_eq!(accounts.key(3).scheme(), SignatureScheme::MlDsa44);
+    assert_eq!(accounts.key(3).scheme(), SignatureScheme::SlhBlake2s128s);
     let wallet_accounts = accounts.wallet_accounts();
     assert_eq!(wallet_accounts.len(), accounts.len());
     assert_eq!(wallet_accounts[3].key().address(), accounts.address(3));
@@ -63,7 +64,6 @@ fn funded_accounts_are_distinct_reproducible_and_differ_per_network() {
     );
 }
 
-const ML_DSA: SignatureScheme = SignatureScheme::MlDsa44;
 const SLH_SHA2: SignatureScheme = SignatureScheme::SlhDsaSha2_128s;
 const SLH_BLAKE2S: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 
@@ -72,14 +72,6 @@ const SLH_BLAKE2S: SignatureScheme = SignatureScheme::SlhBlake2s128s;
 /// pins these same addresses: a change that fails this test changes the wallet's accounts too.
 #[rustfmt::skip]
 const PINNED_FUNDED_ADDRESSES: &[(u64, SignatureScheme, u64, &str)] = &[
-    (1, ML_DSA, 0, "f8162cb9c72ba3bd309d27d31282cea47ef0de441f996728e5759984e13063b0"),
-    (1, ML_DSA, 1, "a01081c0134b0edc0c4745299b66cef1d67877c7b1db4afed485c44bd9d8675a"),
-    (1, ML_DSA, 2, "6057b3400cd3b962c59ce617e9effa8cd9e037da63eeb9cc5f2cca311a4045d0"),
-    (1, ML_DSA, 448, "e1a5b7588868d4542a8b251161ded96da17b3ae974b190bb7d24a25386a2fde8"),
-    (1, ML_DSA, 500, "b5db405362ecdf6f80bae60f1477b901cff6c70b5e6117cde70479d56be162aa"),
-    (1, ML_DSA, 511, "350ad300eed114d5ec875788276c2b8169c737af30dfce46a50f2c80c92782dd"),
-    (7, ML_DSA, 0, "35050e1918e965e8259ff6de54f04d38542c8c7af54052c7c612b90dee81bdab"),
-    (7, ML_DSA, 1, "971be55043c458b4bac6b6c0300aaa9371668f5165e90c6966bfceda577e1132"),
     (1, SLH_SHA2, 0, "226b2db38968ce2e5b653e8595c052f822900ef2e2a043cdf74cbda6b5798006"),
     (1, SLH_SHA2, 1, "eb325ddd226f84374c3b4e4b8387c456e1fd5dbe125f25bf23ea4dc06596dcfc"),
     (1, SLH_SHA2, 2, "c1da43a15d861cf6befea055fda3096ae3490367ebba19ab46f36812b41fc115"),
@@ -88,6 +80,8 @@ const PINNED_FUNDED_ADDRESSES: &[(u64, SignatureScheme, u64, &str)] = &[
     (1, SLH_BLAKE2S, 2, "cd6ca6f6d1f65c53d3907e638f13d46730a5d1c3557774e2bcbabc46ef605187"),
     (1, SLH_BLAKE2S, 500, "0f9450c47841801ab60e943a4e83c59e47a5cb464eea3dd132104df8ef1492d3"),
     (1, SLH_BLAKE2S, 511, "1a4eafcf6e443b78b953e13bab5146287aab9320f9cb070975f867b705a7315c"),
+    (7, SLH_BLAKE2S, 0, "905a3f0e9e3225e200d506acb4192011dd57020410f1fcfe2614c755bc295042"),
+    (7, SLH_BLAKE2S, 1, "0e8d933c88893aae1f551f16580c49ca3fbf4a680df3ad95f3ff0027cbf814ba"),
 ];
 
 #[test]
@@ -181,7 +175,7 @@ fn node_config_validates_for_a_relay_node_and_a_producer() {
     assert!(!wallet.relay_txs);
     assert_eq!(relay.genesis, params(7, 10).genesis());
     assert_eq!(relay.genesis_accounts, accounts.genesis_accounts());
-    assert_eq!(relay.signature_scheme, SignatureScheme::MlDsa44);
+    assert_eq!(relay.signature_scheme, SignatureScheme::SlhBlake2s128s);
     assert_eq!(relay.block_gas_limit, BLOCK_GAS_LIMIT);
     assert_eq!(relay.gas_max, GAS_MAX);
 
@@ -214,9 +208,12 @@ fn the_number_of_funded_accounts_is_the_network_s_and_keeps_each_account() {
     };
     let few = with_accounts(2);
     let default = with_accounts(32);
-    // More accounts than any machine has cores, and not a multiple of their number.
-    let many = with_accounts(301);
-    assert_eq!((few.len(), default.len(), many.len()), (2, 32, 301));
+    // The keys are derived on every core, each thread taking every n-th account. 67 is more
+    // than the cores of a development machine or a CI runner, so every thread derives several,
+    // and it is prime, so it is a multiple of no smaller number of threads and the threads
+    // derive unequal shares. Each key costs hundreds of thousands of hashes, so no more.
+    let many = with_accounts(67);
+    assert_eq!((few.len(), default.len(), many.len()), (2, 32, 67));
     // Account `index` is the same account in each, in the same place.
     for index in 0..2 {
         assert_eq!(few.address(index), many.address(index));
@@ -225,14 +222,14 @@ fn the_number_of_funded_accounts_is_the_network_s_and_keeps_each_account() {
         assert_eq!(default.address(index), many.address(index));
     }
     let addresses: std::collections::HashSet<_> =
-        (0..301).map(|index| many.address(index)).collect();
-    assert_eq!(addresses.len(), 301);
+        (0..67).map(|index| many.address(index)).collect();
+    assert_eq!(addresses.len(), 67);
     // Each is the key of its own seed, whichever thread derived it.
     let params = ChainParams {
-        num_funded_accounts: 301,
+        num_funded_accounts: 67,
         ..params(7, 10)
     };
-    for index in [0, 1, 150, 299, 300] {
+    for index in [0, 1, 33, 65, 66] {
         let key = SigningKey::from_seed(params.scheme, &params.funded_seed(index)).unwrap();
         assert_eq!(many.address(index as usize), key.address());
     }
@@ -262,7 +259,7 @@ fn a_stored_chain_is_bound_to_its_difficulty_adjustment() {
     let fixed = network_params(&config, None);
     // A chain of a fixed difficulty is bound as before there was an adjustment.
     assert!(fixed.starts_with(&format!(
-        "genesis={} scheme=ML-DSA-44 genesis-accounts=",
+        "genesis={} scheme=SLH-BLAKE2s-128s genesis-accounts=",
         config.genesis.hash()
     )));
     assert!(!fixed.contains("difficulty-period-blocks"));
@@ -282,7 +279,7 @@ fn a_stored_chain_is_bound_to_its_difficulty_adjustment() {
     assert_ne!(network_params(&config, adjustment(60, 30)), minute);
     // So is another number of funded accounts.
     let more_accounts = FundedAccounts::new(&ChainParams {
-        num_funded_accounts: 33,
+        num_funded_accounts: 9,
         ..params(7, 10)
     });
     let more = params(7, 10).node_config(more_accounts.genesis_accounts(), true, None);

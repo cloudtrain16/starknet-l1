@@ -67,9 +67,11 @@ fn relay_config() -> DevnetConfig {
         params: ChainParams {
             network: NetworkId(77),
             difficulty: 100_000,
-            // The fastest scheme to derive the funded accounts' keys with.
-            scheme: SignatureScheme::MlDsa44,
-            num_funded_accounts: 32,
+            // The scheme the devnet runs by default.
+            scheme: SignatureScheme::SlhBlake2s128s,
+            // The fewest a network may fund: nothing here pays, and every process derives the
+            // funded accounts' keys when it starts.
+            num_funded_accounts: 2,
             block_interval_secs: 10,
             difficulty_period_blocks: None,
         },
@@ -132,7 +134,7 @@ async fn scrape_a_relay_at_genesis(printed: Printed) {
     assert_eq!(
         sample(
             exposition,
-            "spq_info{network=\"77\",scheme=\"ML-DSA-44\",role=\"relay\"}"
+            "spq_info{network=\"77\",scheme=\"SLH-BLAKE2s-128s\",role=\"relay\"}"
         ),
         "1"
     );
@@ -303,7 +305,7 @@ async fn a_process_built_on_the_devnet_adds_its_role_its_lines_and_its_task() {
     assert_eq!(
         sample(
             &exposition,
-            "spq_info{network=\"77\",scheme=\"ML-DSA-44\",role=\"prover\"}"
+            "spq_info{network=\"77\",scheme=\"SLH-BLAKE2s-128s\",role=\"prover\"}"
         ),
         "1"
     );
@@ -496,7 +498,7 @@ async fn scrape_a_producer_on_disk(
     assert_eq!(
         sample(
             &exposition,
-            "spq_info{network=\"77\",scheme=\"ML-DSA-44\",role=\"producer\"}"
+            "spq_info{network=\"77\",scheme=\"SLH-BLAKE2s-128s\",role=\"producer\"}"
         ),
         "1"
     );

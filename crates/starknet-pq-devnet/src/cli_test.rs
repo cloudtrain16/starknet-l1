@@ -46,7 +46,7 @@ fn every_flag_applies() {
         "--difficulty",
         "1000",
         "--scheme",
-        "ml-dsa-44",
+        "slh-dsa-sha2-128s",
         "--network",
         "42",
         "--status-secs",
@@ -75,7 +75,7 @@ fn every_flag_applies() {
             params: ChainParams {
                 network: NetworkId(42),
                 difficulty: 1000,
-                scheme: SignatureScheme::MlDsa44,
+                scheme: SignatureScheme::SlhDsaSha2_128s,
                 num_funded_accounts: 300,
                 block_interval_secs: 60,
                 difficulty_period_blocks: None,

@@ -148,17 +148,17 @@ fn test_a_proof_pushed_as_transactions_arrive_is_the_same_proof_and_another_conf
         })
     );
     proof.push(&signatures[0]).expect("authorized");
-    let ml_dsa = TxSignature::of_transaction(
-        &FakeTxGenerator::with_scheme(12, SignatureScheme::MlDsa44)
+    let slh_dsa_sha2 = TxSignature::of_transaction(
+        &FakeTxGenerator::with_scheme(12, SignatureScheme::SlhDsaSha2_128s)
             .transaction()
             .expect("signs")
             .transaction,
     );
     assert_eq!(
-        proof.push(&ml_dsa),
+        proof.push(&slh_dsa_sha2),
         Err(ProveError::UnsupportedScheme {
             signature_index: 1,
-            scheme: SignatureScheme::MlDsa44,
+            scheme: SignatureScheme::SlhDsaSha2_128s,
         })
     );
     for signature in &signatures[1..] {

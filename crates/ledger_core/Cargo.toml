@@ -9,7 +9,9 @@ license.workspace = true
 
 [dependencies]
 blake2.workspace = true
-ml-dsa.workspace = true
+# Named only for its feature: `zeroize` makes SHA-256's hasher wipe its state and block buffer
+# when dropped. slh-dsa hashes the signing seed with it and does not enable the feature itself.
+sha2 = { workspace = true, features = ["zeroize"] }
 slh-dsa.workspace = true
 zeroize.workspace = true
 

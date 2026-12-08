@@ -31,8 +31,9 @@ fn request(transfers: &[(u8, &str)]) -> TransferRequest {
     }
 }
 
-fn ml_dsa_key() -> SigningKey {
-    SigningKey::from_seed(SignatureScheme::MlDsa44, &[7; 32]).expect("32 bytes is ML-DSA-44's seed")
+fn slh_sha2_key() -> SigningKey {
+    SigningKey::from_seed(SignatureScheme::SlhDsaSha2_128s, &[7; 48])
+        .expect("48 bytes is SLH-DSA-SHA2-128s's seed")
 }
 
 #[test]
@@ -157,7 +158,7 @@ fn refuses_a_transfer_whose_amount_and_fee_do_not_fit_a_u128() {
 
 #[test]
 fn signs_a_transaction_the_node_decodes_and_verifies() {
-    let key = ml_dsa_key();
+    let key = slh_sha2_key();
     let body = transfer_body(key.address(), &request(&[(2, "250000")])).unwrap();
     let expected_hash = body.tx_hash();
     let signed = sign_transfer(&key, body.clone()).unwrap();
@@ -186,7 +187,7 @@ fn signs_under_the_devnet_scheme() {
 
 #[test]
 fn a_body_signed_for_another_sender_does_not_verify() {
-    let key = ml_dsa_key();
+    let key = slh_sha2_key();
     let body = transfer_body(address(1), &request(&[(2, "1")])).unwrap();
     let signed = sign_transfer(&key, body).unwrap();
     let transaction: Transaction = decode_exact(&from_hex(&signed.raw).unwrap()).unwrap();

@@ -4,7 +4,7 @@ use super::*;
 use crate::account_definition::{
     AccountDeclaration, AccountDefinition, DefinitionChange, SALT_BYTES, Salt,
 };
-use crate::authorization::{Signature, SignatureScheme, SigningKey};
+use crate::authorization::{PublicKey, Signature, SignatureScheme, SigningKey};
 use crate::encoding::decode_exact;
 use crate::hash::{Digest, DomainTag};
 use crate::transaction::Transfer;
@@ -16,9 +16,9 @@ fn digest(byte: u8) -> Digest {
     Digest([byte; 32])
 }
 
-/// A key of the fastest scheme, derived from `seed_byte`.
+/// A key of the scheme the devnet runs by default, derived from `seed_byte`.
 fn key(seed_byte: u8) -> SigningKey {
-    let scheme = SignatureScheme::MlDsa44;
+    let scheme = SignatureScheme::SlhBlake2s128s;
     SigningKey::from_seed(scheme, &vec![seed_byte; scheme.seed_bytes()])
         .expect("a seed of the scheme's length")
 }
@@ -1345,8 +1345,8 @@ fn co_signed_cancel(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
     }
 }
 
-/// `authorization` with the first byte of its signature flipped: for ML-DSA-44 its challenge
-/// hash, which still decodes, so the signature is invalid rather than malformed.
+/// `authorization` with the first byte of its signature flipped: a byte of SLH-DSA's
+/// randomizer R, so the signature is of another message.
 fn tampered(authorization: &Authorization) -> Authorization {
     let mut signature_bytes = authorization.signature().as_bytes().to_vec();
     signature_bytes[0] ^= 1;
@@ -1355,9 +1355,9 @@ fn tampered(authorization: &Authorization) -> Authorization {
     Authorization::new(authorization.public_key().clone(), signature).expect("the same scheme")
 }
 
-/// `authorization` with every byte of its signature set to all ones: for ML-DSA-44 not a
-/// signature encoding, so the signature is malformed.
-fn malformed(authorization: &Authorization) -> Authorization {
+/// `authorization` with every byte of its signature set to all ones: still a signature
+/// encoding, as every byte string of the scheme's length is, of no message.
+fn all_ones(authorization: &Authorization) -> Authorization {
     let signature_bytes = vec![0xff; authorization.signature().as_bytes().len()];
     let signature =
         Signature::new(authorization.scheme(), &signature_bytes).expect("the same length");
@@ -1476,7 +1476,7 @@ fn verifying_the_signatures_gives_the_keys_that_signed() {
 }
 
 #[test]
-fn a_signature_that_does_not_verify_is_refused_owners_first() {
+fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     let signer = key(1);
     let guardian = key(2);
     let invalid = Err(VerifyError::Authorization(
@@ -1533,25 +1533,24 @@ fn a_signature_that_does_not_verify_is_refused_owners_first() {
         body: Box::new(crossed_body),
     };
     assert_eq!(crossed.verify_signatures(), invalid);
-    // Both bad, one malformed and the other invalid: the owner's is the one reported.
-    let malformed_signature = Err(VerifyError::Authorization(
-        AuthorizationError::MalformedSignature,
-    ));
-    let mut malformed_owner = tampered_custody;
-    let Transaction::Action { authorization, .. } = &mut malformed_owner else {
+    // Both bad. No byte string of a signature's length is refused as malformed, so all ones
+    // is an invalid signature like any other, the owner's or the custody guardian's.
+    let mut all_ones_owner = tampered_custody;
+    let Transaction::Action { authorization, .. } = &mut all_ones_owner else {
         unreachable!("built as an action");
     };
-    authorization.owner = malformed(&authorization.owner);
-    assert_eq!(malformed_owner.verify_signatures(), malformed_signature);
-    let mut malformed_custody = co_signed_action(&signer, &guardian);
-    let Transaction::Action { authorization, .. } = &mut malformed_custody else {
+    authorization.owner = all_ones(&authorization.owner);
+    assert_eq!(all_ones_owner.verify_signatures(), invalid);
+    let mut all_ones_custody = co_signed_action(&signer, &guardian);
+    let Transaction::Action { authorization, .. } = &mut all_ones_custody else {
         unreachable!("built as an action");
     };
     let custody = authorization.custody.as_mut().expect("a co-signed action");
-    *custody = malformed(custody);
-    assert_eq!(malformed_custody.verify_signatures(), malformed_signature);
-    tamper_with_owner_signature(&mut malformed_custody);
-    assert_eq!(malformed_custody.verify_signatures(), invalid);
+    *custody = all_ones(custody);
+    assert_eq!(all_ones_custody.check_signer_keys(), Ok(()));
+    assert_eq!(all_ones_custody.verify_signatures(), invalid);
+    tamper_with_owner_signature(&mut all_ones_custody);
+    assert_eq!(all_ones_custody.verify_signatures(), invalid);
 }
 
 /// Tampers with the owner's signature of `transaction`, an action or a cancel.
@@ -1796,7 +1795,7 @@ fn truncated_and_padded_encodings_are_rejected() {
     // then the read that fails as (bytes needed, bytes left). After the kind byte alone, the
     // version does not fit. An action and a cancel end with their custody tag, after the
     // owner's signature, and an execute with the pending hash.
-    let signature_bytes = SignatureScheme::MlDsa44.signature_bytes();
+    let signature_bytes = SignatureScheme::SlhBlake2s128s.signature_bytes();
     let short_ends = [
         [(1, 1, 0), (1 + signature_bytes, signature_bytes, 0)],
         [(1, 1, 0), (1 + signature_bytes, signature_bytes, 0)],
@@ -1891,17 +1890,37 @@ fn arb_transfers() -> impl Strategy<Value = Transfers> {
     })
 }
 
-/// A declaration of one key, chosen from two, with a random salt and maybe a custodian: enough
-/// to vary the encoding.
+/// An authorization of either scheme whose key and signature are random bytes of the scheme's
+/// lengths. It encodes, decodes and names its key like a signed one, and verifies for nothing:
+/// for the tests whose subject verifies no signature.
+fn arb_authorization() -> impl Strategy<Value = Authorization> {
+    prop::sample::select(SignatureScheme::ALL.to_vec())
+        .prop_flat_map(|scheme| {
+            (
+                Just(scheme),
+                prop::collection::vec(any::<u8>(), scheme.public_key_bytes()),
+                prop::collection::vec(any::<u8>(), scheme.signature_bytes()),
+            )
+        })
+        .prop_map(|(scheme, key_bytes, signature_bytes)| {
+            let public_key = PublicKey::new(scheme, &key_bytes).expect("the scheme's key length");
+            let signature =
+                Signature::new(scheme, &signature_bytes).expect("the scheme's signature length");
+            Authorization::new(public_key, signature).expect("one scheme")
+        })
+}
+
+/// A declaration of one key, with a random key hash and salt and maybe a custodian: enough to
+/// vary the encoding. A key hash is any 32 bytes; no key is derived for it.
 fn arb_declaration() -> impl Strategy<Value = AccountDeclaration> {
     (
-        1..=2u8,
+        any::<[u8; 32]>(),
         any::<[u8; SALT_BYTES]>(),
         prop::option::of(arb_address()),
     )
-        .prop_map(|(seed, salt, custody_guardian)| AccountDeclaration {
+        .prop_map(|(key_hash, salt, custody_guardian)| AccountDeclaration {
             definition: AccountDefinition::new(
-                vec![key(seed).public_key().key_hash()],
+                vec![KeyHash(Digest(key_hash))],
                 1,
                 0,
                 vec![],
@@ -2104,18 +2123,20 @@ proptest! {
         prop_assert_eq!(decode_exact::<ActionBody>(&body.encode()), Ok(body));
     }
 
-    /// The authorization bytes need not verify for the encoding to round-trip: one signature
-    /// serves every body, and the custody guardian when one co-signs.
+    /// The authorization bytes need not verify for the encoding to round-trip, so they are
+    /// random bytes of either scheme: one pair serves every body, the custody guardian's when
+    /// one co-signs.
     #[test]
     fn transactions_round_trip(
         action in arb_action_body(),
         cancel in arb_cancel_body(),
         execute in arb_execute_body(),
+        owner in arb_authorization(),
+        custody in arb_authorization(),
     ) {
-        let authorization = key(1).authorize_tx(&cancel.cancel_hash()).expect("signs");
         let authorization_of = |signed_with_custodian: bool| AccountAuthorization {
-            owner: authorization.clone(),
-            custody: signed_with_custodian.then(|| authorization.clone()),
+            owner: owner.clone(),
+            custody: signed_with_custodian.then(|| custody.clone()),
         };
         for transaction in [
             Transaction::Action {
@@ -2135,18 +2156,20 @@ proptest! {
     }
 
     /// What a transaction's accessors read agrees with its encoding and its body, on bodies of
-    /// every shape, with and without the custody guardian's authorization.
+    /// every shape, with and without the custody guardian's authorization. No accessor
+    /// verifies a signature, so the authorizations are random bytes of either scheme, the
+    /// owner's and the custody guardian's apart.
     #[test]
     fn the_accessors_agree_with_the_encoding_and_the_body(
         action in arb_action_body(),
         cancel in arb_cancel_body(),
         execute in arb_execute_body(),
+        owner in arb_authorization(),
+        custody in arb_authorization(),
     ) {
-        let authorization = key(1).authorize_tx(&cancel.cancel_hash()).expect("signs");
-        let key_hash = authorization.public_key().key_hash();
         let authorization_of = |signed_with_custodian: bool| AccountAuthorization {
-            owner: authorization.clone(),
-            custody: signed_with_custodian.then(|| authorization.clone()),
+            owner: owner.clone(),
+            custody: signed_with_custodian.then(|| custody.clone()),
         };
         for transaction in [
             Transaction::Action {
@@ -2174,13 +2197,13 @@ proptest! {
             prop_assert_eq!(transaction.num_signatures(), num_signatures);
             prop_assert_eq!(
                 transaction.sole_signature(),
-                (num_signatures == 1).then_some(&authorization)
+                (num_signatures == 1).then_some(&owner)
             );
             prop_assert_eq!(
                 transaction.signer_key_hashes(),
                 SignerKeyHashes {
-                    owner: (num_signatures > 0).then_some(key_hash),
-                    custodian: (num_signatures == 2).then_some(key_hash),
+                    owner: (num_signatures > 0).then(|| owner.public_key().key_hash()),
+                    custodian: (num_signatures == 2).then(|| custody.public_key().key_hash()),
                 }
             );
         }

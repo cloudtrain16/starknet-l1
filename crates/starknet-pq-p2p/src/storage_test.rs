@@ -379,7 +379,10 @@ fn delayed_actions_and_their_slots_are_rows_of_their_own_tables() {
 #[test]
 fn account_configs_are_rows_of_their_own_table() {
     let mut storage = MemoryStorage::new();
-    let (first, second) = (address(1), address(2));
+    // Named in address order, the order the rows of a table read back in.
+    let mut addresses = [address(1), address(2)];
+    addresses.sort();
+    let [first, second] = addresses;
     assert_eq!(storage.account_config(first), None);
     let record = |balance: u128, nonce: u64| AccountRecord {
         balance: Amount(balance),

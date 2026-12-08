@@ -193,8 +193,10 @@ fn test_a_prover_does_not_mine_and_needs_the_scheme_the_proofs_cover() {
         Err(ProverCliError::ProverMines)
     );
     assert_eq!(
-        parse(&[&["prove"][..], &listen, &["--scheme", "ml-dsa-44"]].concat()),
-        Err(ProverCliError::SchemeNotProven(SignatureScheme::MlDsa44))
+        parse(&[&["prove"][..], &listen, &["--scheme", "slh-dsa-sha2-128s"]].concat()),
+        Err(ProverCliError::SchemeNotProven(
+            SignatureScheme::SlhDsaSha2_128s
+        ))
     );
     // A flag the node does not know is the node's parser's to refuse.
     assert!(matches!(

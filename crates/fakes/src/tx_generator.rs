@@ -87,9 +87,10 @@ pub struct FakeTxGenerator {
 }
 
 impl FakeTxGenerator {
-    /// A generator seeded with `seed`, whose accounts sign with ML-DSA-44.
+    /// A generator seeded with `seed`, whose accounts sign with SLH-BLAKE2s-128s, the
+    /// scheme the devnet runs by default.
     pub fn new(seed: u64) -> Self {
-        Self::with_scheme(seed, SignatureScheme::MlDsa44)
+        Self::with_scheme(seed, SignatureScheme::SlhBlake2s128s)
     }
 
     /// A generator like [`Self::new`] whose accounts sign with `scheme`.
