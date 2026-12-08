@@ -7,13 +7,14 @@ use crate::account_definition::{
     AccountDeclaration, AccountDefinition, DefinitionChange, MAX_ACCOUNT_DEFINITION_BYTES,
     MAX_DELAY_SECONDS, SALT_BYTES, Salt,
 };
+use crate::delayed_transfer::DelayedTransfer;
 use crate::encoding::{BoundedVec, Encode};
 use crate::gas::{
     BALANCE_CHANGE_GAS, BLOCK_GAS_LIMIT, BODY_BYTE_GAS, DEFINITION_BYTE_GAS, DELAYED_ROW_GAS,
-    Effect, GAS_MAX, GasEffect, KIND_GAS_MAX, NumRequiredSignatures, RECORD_CREATE_GAS,
-    SIGNATURE_VERIFICATION_GAS, action_gas, action_max_cost, action_max_gas, cancel_gas, least_gas,
-    num_created_records, num_new_recipients, num_required_signatures, release_gas, tx_debit,
-    tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
+    Effect, GAS_MAX, GasEffect, KIND_GAS_MAX, MAX_DELAYED_TRANSFER_WEIGHT, NumRequiredSignatures,
+    RECORD_CREATE_GAS, SIGNATURE_VERIFICATION_GAS, action_gas, action_max_cost, action_max_gas,
+    cancel_gas, delayed_transfer_weight, least_gas, num_created_records, num_new_recipients,
+    num_required_signatures, release_gas, tx_debit, tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
 };
 use crate::transaction::{KeyHash, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, TxHash};
 use crate::transaction_kinds::{
@@ -210,6 +211,46 @@ fn transfers(num_transfers: usize) -> Transfers {
 #[test]
 fn test_a_waiting_row_costs_what_a_new_record_costs() {
     assert_eq!(DELAYED_ROW_GAS, 20_000);
+}
+
+/// A transfer that waits in the queue, of `num_transfers` transfers, whose request paid to
+/// create `num_records_paid_for` records.
+fn queued_transfer(num_transfers: usize, num_records_paid_for: u8) -> DelayedTransfer {
+    DelayedTransfer::new(
+        TxHash(Digest([7; 32])),
+        Address(Digest([0xa1; 32])),
+        1_000,
+        0,
+        num_records_paid_for,
+        transfers(num_transfers),
+    )
+    .expect("no more records than transfers")
+}
+
+#[test]
+fn test_the_weight_of_a_delayed_transfer_is_its_row_its_credits_and_its_new_records() {
+    // One recipient that has a record, and one that has none.
+    assert_eq!(delayed_transfer_weight(&queued_transfer(1, 0)), 20_500);
+    assert_eq!(delayed_transfer_weight(&queued_transfer(1, 1)), 40_500);
+    // Each transfer adds a balance change, and each record paid for a record.
+    assert_eq!(delayed_transfer_weight(&queued_transfer(3, 0)), 21_500);
+    assert_eq!(delayed_transfer_weight(&queued_transfer(3, 2)), 61_500);
+    // A row with no transfer weighs its row.
+    assert_eq!(delayed_transfer_weight(&queued_transfer(0, 0)), 20_000);
+}
+
+#[test]
+fn test_the_heaviest_delayed_transfer_creates_a_record_for_each_of_the_most_recipients() {
+    assert_eq!(MAX_DELAYED_TRANSFER_WEIGHT, 348_000);
+    assert_eq!(
+        delayed_transfer_weight(&queued_transfer(MAX_RECIPIENTS, 16)),
+        MAX_DELAYED_TRANSFER_WEIGHT
+    );
+    // One record fewer is lighter by a record.
+    assert_eq!(
+        delayed_transfer_weight(&queued_transfer(MAX_RECIPIENTS, 15)),
+        328_000
+    );
 }
 
 #[test]
@@ -944,6 +985,23 @@ proptest! {
         );
         prop_assert_eq!(least_gas(&cancel_body(signed_with_custodian)), cancel_gas(fewest));
         prop_assert!(least_gas(&execute_body()) <= release_gas(effect));
+    }
+
+    /// The weight of every row is its formula, within the heaviest, and a record more is
+    /// heavier by a record.
+    #[test]
+    fn test_no_delayed_transfer_is_heavier_than_the_heaviest(
+        num_transfers in 0..=MAX_RECIPIENTS,
+        num_records in any::<prop::sample::Index>(),
+    ) {
+        let num_records_paid_for =
+            u8::try_from(num_records.index(num_transfers + 1)).expect("at most the recipients");
+        let weight = delayed_transfer_weight(&queued_transfer(num_transfers, num_records_paid_for));
+        prop_assert_eq!(
+            weight,
+            20_000 + 500 * num_transfers as u64 + 20_000 * u64::from(num_records_paid_for)
+        );
+        prop_assert!(weight <= MAX_DELAYED_TRANSFER_WEIGHT);
     }
 
     /// The records a list of transfers creates, against a count over the set of its

@@ -17,6 +17,7 @@
 //! Gas costs and limits are provisional.
 
 use crate::account_definition::{AccountDefinition, MAX_ACCOUNT_DEFINITION_BYTES, MAX_KEYS};
+use crate::delayed_transfer::DelayedTransfer;
 use crate::fee::{fee_in_block, max_fee};
 use crate::transaction::{
     Address, Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, Transfer, Transfers,
@@ -110,6 +111,26 @@ pub fn tx_debit(body: &TxBody, gas: u64, base_price: u128) -> Option<Amount> {
 /// State-diff gas per row a request that waits adds to `delayed_actions`
 /// (`docs/agents/WORKING_DESIGN.md`, item 30). Set to the gas of creating an account record.
 pub const DELAYED_ROW_GAS: u64 = 20_000;
+
+/// The weight of `delayed_transfer` (`docs/agents/ACCOUNT_TX_DESIGN.md`, 4.2): what examining
+/// it costs the block that reads it as ready, and what its request pays for beside the gas of
+/// being included. It is the row the request adds to the queue, a balance change per transfer,
+/// and a record for each recipient the request paid to create: [`DELAYED_ROW_GAS`] and
+/// [`BALANCE_CHANGE_GAS`] for one recipient that has a record, and [`RECORD_CREATE_GAS`] more
+/// for one that has none. At most [`MAX_DELAYED_TRANSFER_WEIGHT`]. No rule charges it yet.
+pub fn delayed_transfer_weight(delayed_transfer: &DelayedTransfer) -> u64 {
+    // Exact: at most `MAX_RECIPIENTS` transfers, and no more records than transfers.
+    DELAYED_ROW_GAS
+        + delayed_transfer.transfers().len() as u64 * BALANCE_CHANGE_GAS
+        + delayed_transfer.num_records_paid_for() as u64 * RECORD_CREATE_GAS
+}
+
+/// The weight of the heaviest delayed transfer ([`delayed_transfer_weight`]):
+/// [`MAX_RECIPIENTS`] transfers, each to a recipient the request paid to create. A network's
+/// limit on the weight a block releases is at least this, so that every transfer can be
+/// released.
+pub const MAX_DELAYED_TRANSFER_WEIGHT: u64 =
+    DELAYED_ROW_GAS + MAX_RECIPIENTS as u64 * (BALANCE_CHANGE_GAS + RECORD_CREATE_GAS);
 
 /// The gas of the dearest [`GasEffect`]: the larger of a waiting row, a full list of transfers
 /// that each create a record, and the longest definition written.
