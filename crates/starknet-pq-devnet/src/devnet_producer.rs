@@ -234,24 +234,20 @@ pub async fn launch(config: &DevnetConfig) -> Result<DevnetProducer, RunError> {
         peers: config.peers.clone(),
         peer_names: config.peer_names.clone(),
     };
+    let verifier = config
+        .proof_format
+        .map(|format| Box::new(FormatVerifier::new(format)) as _);
     let producer = match &config.data_dir {
-        None => launch_on_storage(node_config, MemoryStorage::new(), rules, &run).await?,
+        None => launch_on_storage(node_config, MemoryStorage::new(), rules, verifier, &run).await?,
         Some(data_dir) => {
             let storage = open_storage(
                 data_dir,
                 &node_config,
                 config.params.difficulty_adjustment(),
             )?;
-            launch_on_storage(node_config, storage, rules, &run).await?
+            launch_on_storage(node_config, storage, rules, verifier, &run).await?
         }
     };
-    if let Some(proof_format) = config.proof_format {
-        producer
-            .handle
-            .set_proof_verifier(Box::new(FormatVerifier::new(proof_format)))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-    }
     let wallet = payers
         .zip(config.payment_interval)
         .map(|(payers, payment_interval)| {
