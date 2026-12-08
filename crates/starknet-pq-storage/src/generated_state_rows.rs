@@ -1,13 +1,14 @@
-//! Rows of the state tables `account_configs`, `delayed_actions` and `delayed_by_account` for
-//! the tests of this crate: fixed ones, and generators that cover every shape a row takes.
+//! Rows of the state tables `account_configs`, `delayed_actions`, `delayed_by_account` and
+//! `delayed_transfers` for the tests of this crate: fixed ones, and generators that cover every
+//! shape a row takes.
 
 use std::num::NonZeroU64;
 
-use ledger_core::transaction::{Transfer, Transfers};
+use ledger_core::transaction::{MAX_RECIPIENTS, Transfer, Transfers};
 use ledger_core::{
     AccountConfig, AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction,
-    DelayedSlot, DelayedSlots, Digest, KeyHash, MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS,
-    PendingChange, SignerSet,
+    DelayedSlot, DelayedSlots, DelayedTransfer, DelayedTransferKey, Digest, KeyHash,
+    MAX_DELAY_SECONDS, MAX_GUARDIANS, MAX_KEYS, PendingChange, SignerSet,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
@@ -216,4 +217,81 @@ pub fn generated_slots() -> impl Strategy<Value = DelayedSlots> {
                 .expect("lists that end at a used slot, with distinct hashes above zero")
         },
     )
+}
+
+/// The key of the queued transfer that is released at second `release_time` and took
+/// `sequence_number`.
+pub const fn queue_key(release_time: u64, sequence_number: u64) -> DelayedTransferKey {
+    DelayedTransferKey {
+        release_time,
+        sequence_number,
+    }
+}
+
+/// A transfer of 500 that account `sender_byte` requested at second 1,000, which waits in the
+/// queue; it paid to create its recipient's record.
+pub fn queued_transfer(sender_byte: u8) -> DelayedTransfer {
+    DelayedTransfer::new(
+        TxHash::from([sender_byte; 32]),
+        Address(Digest([sender_byte; 32])),
+        1_000,
+        u64::from(sender_byte),
+        1,
+        Transfers::new(vec![Transfer {
+            recipient: Address(Digest([0xee; 32])),
+            amount: Amount(500),
+        }])
+        .expect("one transfer is a list of transfers"),
+    )
+    .expect("one record for one transfer")
+}
+
+/// The release times and the sequence numbers of the generated keys: the least, the greatest
+/// and two between, so that generated writes meet on the same rows and the ends of the key
+/// space are among them.
+pub const GENERATED_KEY_PARTS: [u64; 4] = [0, 1, 1 << 40, u64::MAX];
+
+/// A key of the queue with each part from [`GENERATED_KEY_PARTS`].
+pub fn generated_queue_key() -> impl Strategy<Value = DelayedTransferKey> {
+    (
+        proptest::sample::select(GENERATED_KEY_PARTS.to_vec()),
+        proptest::sample::select(GENERATED_KEY_PARTS.to_vec()),
+    )
+        .prop_map(|(release_time, sequence_number)| queue_key(release_time, sequence_number))
+}
+
+/// A queued transfer in every shape a row takes: any request and sender, any time and cancel
+/// count, from no transfer to the most, and any number of records paid for that they allow.
+pub fn generated_queued_transfer() -> impl Strategy<Value = DelayedTransfer> {
+    (
+        any::<[u8; 32]>(),
+        any::<[u8; 32]>(),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::collection::vec((any::<[u8; 32]>(), 1_u128..), 0..=MAX_RECIPIENTS),
+        any::<proptest::sample::Index>(),
+    )
+        .prop_map(
+            |(tx_id, sender, requested_at, cancel_count, transfers, num_records)| {
+                let transfers: Vec<Transfer> = transfers
+                    .into_iter()
+                    .map(|(recipient, amount)| Transfer {
+                        recipient: Address(Digest(recipient)),
+                        amount: Amount(amount),
+                    })
+                    .collect();
+                // Any count from none to one per transfer.
+                let num_records_paid_for = u8::try_from(num_records.index(transfers.len() + 1))
+                    .expect("at most MAX_RECIPIENTS, which fits a byte");
+                DelayedTransfer::new(
+                    TxHash::from(tx_id),
+                    Address(Digest(sender)),
+                    requested_at,
+                    cancel_count,
+                    num_records_paid_for,
+                    Transfers::new(transfers).expect("at most MAX_RECIPIENTS transfers"),
+                )
+                .expect("no more records than transfers")
+            },
+        )
 }

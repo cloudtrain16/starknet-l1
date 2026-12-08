@@ -40,6 +40,23 @@ impl DelayedTransferKey {
         bytes
     }
 
+    /// The least key above this one: the next sequence number at the same release time, or
+    /// sequence number 0 at the next release time when this one has the last. `None` for the
+    /// greatest key, which has none above it. A reader that walks the queue asks for the
+    /// first row at or after this.
+    pub fn successor(self) -> Option<Self> {
+        match self.sequence_number.checked_add(1) {
+            Some(sequence_number) => Some(Self {
+                release_time: self.release_time,
+                sequence_number,
+            }),
+            None => Some(Self {
+                release_time: self.release_time.checked_add(1)?,
+                sequence_number: 0,
+            }),
+        }
+    }
+
     /// The key that [`Self::to_bytes`] gives `bytes` for. Every 16 bytes are a key.
     pub fn from_bytes(bytes: [u8; DELAYED_TRANSFER_KEY_BYTES]) -> Self {
         let (release_time, sequence_number) = bytes.split_at(8);

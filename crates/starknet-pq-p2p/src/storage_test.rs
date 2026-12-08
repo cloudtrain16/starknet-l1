@@ -469,6 +469,12 @@ fn state_row_keys_order_by_table_then_by_key() {
         StateRowKey::DelayedAction(TxHash::from(high)),
         StateRowKey::DelayedByAccount(Address::from(low)),
         StateRowKey::DelayedByAccount(Address::from(high)),
+        // The queue's rows by release time, then by sequence number.
+        StateRowKey::DelayedTransfer(queue_key(0, 0)),
+        StateRowKey::DelayedTransfer(queue_key(0, u64::MAX)),
+        StateRowKey::DelayedTransfer(queue_key(1, 0)),
+        StateRowKey::DelayedTransfer(queue_key(u64::MAX, u64::MAX)),
+        StateRowKey::DelayedSequence,
     ];
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
     assert_eq!(
@@ -483,6 +489,130 @@ fn state_row_keys_order_by_table_then_by_key() {
         StateRow::DelayedByAccount(Address::from(high), DelayedSlots::default()).key(),
         keys[7]
     );
+    assert_eq!(
+        StateRow::DelayedTransfer(queue_key(1, 0), None).key(),
+        keys[10]
+    );
+    assert_eq!(StateRow::DelayedSequence(9).key(), keys[12]);
+}
+
+fn queue_key(release_time: u64, sequence_number: u64) -> DelayedTransferKey {
+    DelayedTransferKey {
+        release_time,
+        sequence_number,
+    }
+}
+
+/// A transfer of 500 that the account of `sender_byte` requested, which waits.
+fn queued_transfer(sender_byte: u8) -> DelayedTransfer {
+    DelayedTransfer::new(
+        TxHash::from([sender_byte; 32]),
+        address(sender_byte),
+        1_000,
+        0,
+        1,
+        ledger_core::Transfers::new(vec![ledger_core::Transfer {
+            recipient: address(0xee),
+            amount: Amount(500),
+        }])
+        .expect("one transfer is a list of transfers"),
+    )
+    .expect("one record for one transfer")
+}
+
+#[test]
+fn test_the_queue_of_delayed_transfers_reads_in_key_order_from_any_key() {
+    let mut storage = MemoryStorage::new();
+    let head = queue_key(0, 0);
+    assert_eq!(storage.first_delayed_transfer(head), None);
+    assert_eq!(storage.next_delayed_sequence_number(), 0);
+
+    // Written out of order: two transfers of one release time, and one of a later time that
+    // took its sequence number before them.
+    let rows = [
+        StateRow::DelayedTransfer(queue_key(120, 2), Some(queued_transfer(3))),
+        StateRow::DelayedTransfer(queue_key(180, 0), Some(queued_transfer(1))),
+        StateRow::DelayedTransfer(queue_key(120, 1), Some(queued_transfer(2))),
+        StateRow::DelayedSequence(3),
+    ];
+    assert!(rows.iter().all(|row| !row.is_absent()));
+    storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
+    assert_eq!(storage.next_delayed_sequence_number(), 3);
+    // The head is the earliest release time's lowest sequence number.
+    assert_eq!(
+        storage.first_delayed_transfer(head),
+        Some((queue_key(120, 1), queued_transfer(2)))
+    );
+    // A read at a key gives its row; one past it gives the next row, across release times.
+    for (from, first) in [
+        (queue_key(120, 1), Some(queue_key(120, 1))),
+        (queue_key(120, 2), Some(queue_key(120, 2))),
+        (queue_key(120, 3), Some(queue_key(180, 0))),
+        (queue_key(121, 0), Some(queue_key(180, 0))),
+        (queue_key(180, 0), Some(queue_key(180, 0))),
+        (queue_key(180, 1), None),
+        (queue_key(u64::MAX, u64::MAX), None),
+    ] {
+        assert_eq!(
+            storage.first_delayed_transfer(from).map(|(key, _)| key),
+            first,
+            "the first row at or after {from:?}"
+        );
+    }
+    // Rows read by table, then by key: the queue in its order, then its counter.
+    assert_eq!(
+        storage.state_rows(),
+        vec![
+            StateRow::DelayedTransfer(queue_key(120, 1), Some(queued_transfer(2))),
+            StateRow::DelayedTransfer(queue_key(120, 2), Some(queued_transfer(3))),
+            StateRow::DelayedTransfer(queue_key(180, 0), Some(queued_transfer(1))),
+            StateRow::DelayedSequence(3),
+        ]
+    );
+
+    // The absent value deletes a row and nothing else, and the counter back at 0 is no row.
+    let absent = StateRow::DelayedTransfer(queue_key(120, 1), None);
+    assert!(absent.is_absent());
+    assert!(StateRow::DelayedSequence(0).is_absent());
+    for _ in 0..2 {
+        storage.write(vec![
+            WriteOp::PutStateRow(absent.clone()),
+            WriteOp::PutStateRow(StateRow::DelayedSequence(0)),
+        ]);
+        assert_eq!(
+            storage.first_delayed_transfer(head),
+            Some((queue_key(120, 2), queued_transfer(3)))
+        );
+        assert_eq!(storage.next_delayed_sequence_number(), 0);
+        assert_eq!(
+            storage.state_rows(),
+            vec![
+                StateRow::DelayedTransfer(queue_key(120, 2), Some(queued_transfer(3))),
+                StateRow::DelayedTransfer(queue_key(180, 0), Some(queued_transfer(1))),
+            ]
+        );
+    }
+    // A write replaces the row under its key, and the greatest key and number are rows as any.
+    storage.write(vec![
+        WriteOp::PutStateRow(StateRow::DelayedTransfer(
+            queue_key(120, 2),
+            Some(queued_transfer(9)),
+        )),
+        WriteOp::PutStateRow(StateRow::DelayedTransfer(
+            queue_key(u64::MAX, u64::MAX),
+            Some(queued_transfer(4)),
+        )),
+        WriteOp::PutStateRow(StateRow::DelayedSequence(u64::MAX)),
+    ]);
+    assert_eq!(
+        storage.first_delayed_transfer(head),
+        Some((queue_key(120, 2), queued_transfer(9)))
+    );
+    assert_eq!(
+        storage.first_delayed_transfer(queue_key(180, 1)),
+        Some((queue_key(u64::MAX, u64::MAX), queued_transfer(4)))
+    );
+    assert_eq!(storage.next_delayed_sequence_number(), u64::MAX);
 }
 
 #[test]

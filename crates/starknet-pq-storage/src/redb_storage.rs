@@ -20,7 +20,10 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
-use ledger_core::{AccountConfig, AccountRecord, DelayedAction, DelayedSlots, Transaction, TxBody};
+use ledger_core::{
+    AccountConfig, AccountRecord, DELAYED_TRANSFER_KEY_BYTES, DelayedAction, DelayedSlots,
+    DelayedTransfer, DelayedTransferKey, Transaction, TxBody,
+};
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
 };
@@ -64,6 +67,16 @@ const DELAYED_ACTIONS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("d
 /// account with none used. A file written before it gains it empty.
 const DELAYED_BY_ACCOUNT: TableDefinition<HashKey, &[u8]> =
     TableDefinition::new("delayed_by_account");
+/// The key of a delayed transfer, its release time then its sequence number, each big-endian →
+/// the encoded transfer that waits in the queue (`docs/agents/ACCOUNT_TX_DESIGN.md`, 2.1). The
+/// table's order is the order of its key bytes, which is the queue's.
+const DELAYED_TRANSFERS: TableDefinition<&[u8; DELAYED_TRANSFER_KEY_BYTES], &[u8]> =
+    TableDefinition::new("delayed_transfers");
+/// The one row of the queue's counter, under [`NEXT_SEQUENCE_NUMBER_KEY`]; no row while it is
+/// 0.
+const DELAYED_META: TableDefinition<&str, u64> = TableDefinition::new("delayed_meta");
+/// The `delayed_meta` row of the sequence number that the next transfer put in the queue takes.
+const NEXT_SEQUENCE_NUMBER_KEY: &str = "next_sequence_number";
 const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
@@ -92,10 +105,10 @@ const LATEST_CHAIN_PROOF_KEY: &str = "latest_chain_proof";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-/// Version 6 holds the time an alert was raised in a row of `accounts` and in the undo records,
-/// after the alert level. A file of version 5 holds rows that end with the level, which do not
-/// decode as these.
-pub const FORMAT_VERSION: u64 = 6;
+/// Version 7 holds the queue of delayed transfers: the tables `delayed_transfers` and
+/// `delayed_meta`, and their rows in the undo records, which a build of version 6 does not
+/// decode. Version 6 put the time an alert was raised at the end of a row of `accounts`.
+pub const FORMAT_VERSION: u64 = 7;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]
@@ -137,6 +150,9 @@ pub struct OtherNetwork {
 pub struct RedbStorage {
     database: Database,
 }
+
+/// A row of `delayed_transfers` as the file holds it: the key bytes and the row bytes.
+type DelayedTransferRowBytes = ([u8; DELAYED_TRANSFER_KEY_BYTES], Vec<u8>);
 
 impl RedbStorage {
     /// Opens the database file at `path`, creating it with empty tables if it does not exist.
@@ -212,6 +228,8 @@ impl RedbStorage {
             transaction.open_table(ACCOUNT_CONFIGS)?;
             transaction.open_table(DELAYED_ACTIONS)?;
             transaction.open_table(DELAYED_BY_ACCOUNT)?;
+            transaction.open_table(DELAYED_TRANSFERS)?;
+            transaction.open_table(DELAYED_META)?;
             transaction.open_table(BLOCK_UNDO)?;
             transaction.open_table(BANS)?;
             transaction.open_table(PROVEN_RANGES)?;
@@ -254,6 +272,8 @@ impl RedbStorage {
             let mut account_configs = transaction.open_table(ACCOUNT_CONFIGS)?;
             let mut delayed_actions = transaction.open_table(DELAYED_ACTIONS)?;
             let mut delayed_by_account = transaction.open_table(DELAYED_BY_ACCOUNT)?;
+            let mut delayed_transfers = transaction.open_table(DELAYED_TRANSFERS)?;
+            let mut delayed_meta = transaction.open_table(DELAYED_META)?;
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
             let mut bans = transaction.open_table(BANS)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
@@ -361,6 +381,22 @@ impl RedbStorage {
                                 delayed_by_account
                                     .insert(address.as_bytes(), slots.encode().as_slice())?;
                             }
+                            StateRow::DelayedTransfer(key, None) => {
+                                delayed_transfers.remove(&key.to_bytes())?;
+                            }
+                            StateRow::DelayedTransfer(key, Some(delayed_transfer)) => {
+                                delayed_transfers.insert(
+                                    &key.to_bytes(),
+                                    delayed_transfer.encode().as_slice(),
+                                )?;
+                            }
+                            StateRow::DelayedSequence(_) if absent => {
+                                delayed_meta.remove(NEXT_SEQUENCE_NUMBER_KEY)?;
+                            }
+                            StateRow::DelayedSequence(next_sequence_number) => {
+                                delayed_meta
+                                    .insert(NEXT_SEQUENCE_NUMBER_KEY, next_sequence_number)?;
+                            }
                         }
                     }
                     WriteOp::PutBlockUndo { block_hash, undo } => {
@@ -443,6 +479,28 @@ impl RedbStorage {
             rows.push(table.get(&key)?.map(|row| row.value().to_vec()));
         }
         Ok(rows)
+    }
+
+    /// The first row of `delayed_transfers` whose key is `from` or after it, as its bytes.
+    fn try_first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Result<Option<DelayedTransferRowBytes>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(DELAYED_TRANSFERS)?;
+        // The table is ordered by its key bytes, which order as the keys do.
+        let mut rows = table.range::<&[u8; DELAYED_TRANSFER_KEY_BYTES]>(&from.to_bytes()..)?;
+        Ok(match rows.next() {
+            None => None,
+            Some(row) => {
+                let (key, delayed_transfer) = row?;
+                Some((*key.value(), delayed_transfer.value().to_vec()))
+            }
+        })
+    }
+
+    fn try_next_delayed_sequence_number(&self) -> Result<Option<u64>, redb::Error> {
+        let table = self.database.begin_read()?.open_table(DELAYED_META)?;
+        Ok(table.get(NEXT_SEQUENCE_NUMBER_KEY)?.map(|row| row.value()))
     }
 
     /// The body of each of `tx_ids`, from `txs` or from `tx_bodies`, in one read transaction.
@@ -652,6 +710,24 @@ impl StateStorage for RedbStorage {
             DelayedSlots::decode_from,
         )
         .unwrap_or_default()
+    }
+
+    fn first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+        or_abort("delayed_transfers", self.try_first_delayed_transfer(from)).map(|(key, row)| {
+            (
+                DelayedTransferKey::from_bytes(key),
+                decoded("delayed_transfers", &row, DelayedTransfer::decode_from),
+            )
+        })
+    }
+
+    fn next_delayed_sequence_number(&self) -> u64 {
+        // The counter with no row is 0, where it starts: that is the rule, and no substitute
+        // for a missing value.
+        or_abort("delayed_meta", self.try_next_delayed_sequence_number()).unwrap_or(0)
     }
 }
 

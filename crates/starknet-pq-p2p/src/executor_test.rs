@@ -10,8 +10,8 @@ use crate::config::test_support::delay_params;
 use crate::hash::{BlockHash, TxHash};
 use crate::rules::test_support::rules;
 use crate::storage::{
-    AccountConfig, AccountDefinition, AlertLevel, DelayedAction, DelayedSlots, MemoryStorage,
-    Storage,
+    AccountConfig, AccountDefinition, AlertLevel, DelayedAction, DelayedSlots, DelayedTransfer,
+    DelayedTransferKey, MemoryStorage, Storage,
 };
 use crate::transaction::{Amount, Nonce, Transfer, Transfers};
 use crate::tx_execution::{ExecutionParams, SignerRole, Signers, TxFailure, TxOutcome};
@@ -845,6 +845,15 @@ impl StateStorage for AccountsOnly {
     fn delayed_by_account(&self, _address: Address) -> DelayedSlots {
         DelayedSlots::default()
     }
+    fn first_delayed_transfer(
+        &self,
+        _from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+        None
+    }
+    fn next_delayed_sequence_number(&self) -> u64 {
+        0
+    }
 }
 
 #[test]
@@ -1042,7 +1051,9 @@ fn total_balance(storage: &MemoryStorage) -> u128 {
             // release and cancel a delayed action.
             StateRow::AccountConfig(..)
             | StateRow::DelayedAction(..)
-            | StateRow::DelayedByAccount(..) => 0,
+            | StateRow::DelayedByAccount(..)
+            | StateRow::DelayedTransfer(..)
+            | StateRow::DelayedSequence(_) => 0,
         })
         .sum()
 }

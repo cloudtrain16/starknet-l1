@@ -78,6 +78,24 @@ fn test_keys_order_by_release_time_then_by_sequence_number() {
 }
 
 #[test]
+fn test_the_successor_of_a_key_is_the_least_key_above_it() {
+    let key = |release_time, sequence_number| DelayedTransferKey {
+        release_time,
+        sequence_number,
+    };
+    assert_eq!(key(5, 0).successor(), Some(key(5, 1)));
+    assert_eq!(key(5, u64::MAX - 1).successor(), Some(key(5, u64::MAX)));
+    // The last sequence number of a release time is followed by the next release time.
+    assert_eq!(key(5, u64::MAX).successor(), Some(key(6, 0)));
+    assert_eq!(
+        key(u64::MAX, u64::MAX - 1).successor(),
+        Some(key(u64::MAX, u64::MAX))
+    );
+    // The greatest key has none above it.
+    assert_eq!(key(u64::MAX, u64::MAX).successor(), None);
+}
+
+#[test]
 fn test_a_delayed_transfer_encodes_as_its_fields_then_the_transfers() {
     let transfers = transfers_to(1);
     let delayed = delayed_transfer(1, transfers.clone()).unwrap();
@@ -215,6 +233,18 @@ proptest! {
     #[test]
     fn test_every_key_round_trips(key in arbitrary_key()) {
         prop_assert_eq!(DelayedTransferKey::from_bytes(key.to_bytes()), key);
+    }
+
+    /// No key lies between a key and its successor.
+    #[test]
+    fn test_no_key_is_between_a_key_and_its_successor(key in arbitrary_key(), other in arbitrary_key()) {
+        match key.successor() {
+            Some(successor) => {
+                prop_assert!(key < successor);
+                prop_assert!(other <= key || successor <= other);
+            }
+            None => prop_assert!(other <= key),
+        }
     }
 
     /// The table is read in the order of its key bytes, so that order must be the keys'.

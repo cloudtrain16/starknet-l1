@@ -22,7 +22,9 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::generated_state_rows::{
-    account_config, generated_account_config, generated_delayed_action, generated_slots, slots_of,
+    GENERATED_KEY_PARTS, account_config, generated_account_config, generated_delayed_action,
+    generated_queue_key, generated_queued_transfer, generated_slots, queue_key, queued_transfer,
+    slots_of,
 };
 
 /// A payment of account `sender` at `nonce`. Storage writes a transaction and reads it back
@@ -150,6 +152,21 @@ fn writes() -> Vec<Vec<WriteOp>> {
             )),
             WriteOp::PutStateRow(StateRow::DelayedByAccount(address_a, slots_of(&[1, 2]))),
             WriteOp::PutStateRow(StateRow::DelayedByAccount(address_b, slots_of(&[3]))),
+            // Three transfers wait in the queue, written out of key order: two of one release
+            // time, and one of a later time that took its sequence number before them.
+            WriteOp::PutStateRow(StateRow::DelayedTransfer(
+                queue_key(120, 2),
+                Some(queued_transfer(3)),
+            )),
+            WriteOp::PutStateRow(StateRow::DelayedTransfer(
+                queue_key(180, 0),
+                Some(queued_transfer(1)),
+            )),
+            WriteOp::PutStateRow(StateRow::DelayedTransfer(
+                queue_key(120, 1),
+                Some(queued_transfer(2)),
+            )),
+            WriteOp::PutStateRow(StateRow::DelayedSequence(3)),
         ],
         vec![
             WriteOp::PutTx { transaction: tx_a },
@@ -210,6 +227,13 @@ fn writes() -> Vec<Vec<WriteOp>> {
                 address_b,
                 DelayedSlots::default(),
             )),
+            // The head of the queue left it, and a transfer that is released last joined.
+            WriteOp::PutStateRow(StateRow::DelayedTransfer(queue_key(120, 1), None)),
+            WriteOp::PutStateRow(StateRow::DelayedTransfer(
+                queue_key(u64::MAX, 3),
+                Some(queued_transfer(4)),
+            )),
+            WriteOp::PutStateRow(StateRow::DelayedSequence(4)),
             WriteOp::PutBlockUndo {
                 block_hash: first_hash,
                 undo: {
@@ -228,6 +252,9 @@ fn writes() -> Vec<Vec<WriteOp>> {
                         StateRow::DelayedAction(request_hash(9), None),
                         StateRow::DelayedByAccount(address_a, slots_of(&[1, 2])),
                         StateRow::DelayedByAccount(address_b, slots_of(&[3])),
+                        StateRow::DelayedTransfer(queue_key(120, 1), Some(queued_transfer(2))),
+                        StateRow::DelayedTransfer(queue_key(u64::MAX, 3), None),
+                        StateRow::DelayedSequence(3),
                     ];
                     rows_before.sort_by_key(StateRow::key);
                     BlockUndo { rows_before }
@@ -331,7 +358,26 @@ struct Contents {
     delayed_actions: Vec<Option<DelayedAction>>,
     /// The slots of each account the script uses.
     delayed_slots: Vec<DelayedSlots>,
+    /// The queue of delayed transfers, from its head to its end.
+    queued_transfers: Vec<(DelayedTransferKey, DelayedTransfer)>,
+    next_delayed_sequence_number: u64,
     bans: Vec<(IpAddr, u64)>,
+}
+
+/// Every row of the queue of delayed transfers, in the order the storage reads them: each
+/// read starts at the least key above the row before, and the first at the least key.
+fn queue_rows(storage: &impl Storage) -> Vec<(DelayedTransferKey, DelayedTransfer)> {
+    let mut rows = Vec::new();
+    let mut from = Some(queue_key(0, 0));
+    while let Some(key) = from {
+        let Some((found_key, delayed_transfer)) = storage.first_delayed_transfer(key) else {
+            break;
+        };
+        assert!(found_key >= key, "{found_key:?} is below {key:?}");
+        rows.push((found_key, delayed_transfer));
+        from = found_key.successor();
+    }
+    rows
 }
 
 fn contents(storage: &impl Storage) -> Contents {
@@ -408,6 +454,8 @@ fn contents(storage: &impl Storage) -> Contents {
             .iter()
             .map(|transaction| storage.delayed_by_account(transaction.body.sender))
             .collect(),
+        queued_transfers: queue_rows(storage),
+        next_delayed_sequence_number: storage.next_delayed_sequence_number(),
         bans,
     }
 }
@@ -681,6 +729,17 @@ fn every_write_reads_back_as_from_the_memory_storage() {
     assert_eq!(end.main_chain.iter().flatten().count(), 2);
     assert_eq!(end.blocks.len(), 4);
     assert_eq!(end.bans.len(), 2);
+    // The queue reads in key order whatever the order of the writes, and its end is the
+    // greatest release time.
+    assert_eq!(
+        end.queued_transfers,
+        vec![
+            (queue_key(120, 2), queued_transfer(3)),
+            (queue_key(180, 0), queued_transfer(1)),
+            (queue_key(u64::MAX, 3), queued_transfer(4)),
+        ]
+    );
+    assert_eq!(end.next_delayed_sequence_number, 4);
     // The first transaction stays held as its body alone, the second was verified by its
     // signature, the third is deleted.
     let (genesis_hash, _) = block(BlockHash::default(), 0, 0);
@@ -825,12 +884,14 @@ fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    assert_eq!(FORMAT_VERSION, 6);
+    assert_eq!(FORMAT_VERSION, 7);
     // Version 2 had the proof of work in the header row and no `seals` table. Version 3 had
     // undo records of overwritten records and created addresses, which do not decode as the
     // rows of version 4. Version 4 had a miner address in each seal. Version 5 had rows of
     // `accounts` that end with the alert level, without the time the alert was raised.
-    for other_version in [1_u64, 2, 3, 4, 5, 7] {
+    // Version 6 had no queue of delayed transfers: neither its tables nor its rows in an undo
+    // record.
+    for other_version in [1_u64, 2, 3, 4, 5, 6, 8] {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("chain.redb");
         {
@@ -996,6 +1057,44 @@ fn a_file_written_before_the_delayed_tables_opens_with_them_empty_and_its_state_
 }
 
 #[test]
+fn test_a_file_written_before_the_queue_s_tables_opens_with_them_empty_and_its_state_kept() {
+    let directory = TempDir::new().unwrap();
+    let address = Address::from([0xa1; 32]);
+    {
+        let mut on_disk = open(&directory);
+        on_disk.write(vec![WriteOp::PutStateRow(StateRow::Account(
+            address,
+            account(1_000, 3),
+        ))]);
+        // A file of this format version from before the queue has neither of its tables.
+        let transaction = on_disk.database.begin_write().unwrap();
+        assert!(transaction.delete_table(DELAYED_TRANSFERS).unwrap());
+        assert!(transaction.delete_table(DELAYED_META).unwrap());
+        transaction.commit().unwrap();
+    }
+    let mut reopened = open(&directory);
+    assert_eq!(reopened.account(address), account(1_000, 3));
+    assert_eq!(reopened.first_delayed_transfer(queue_key(0, 0)), None);
+    assert_eq!(reopened.next_delayed_sequence_number(), 0);
+    // The tables it gained take writes.
+    reopened.write(vec![
+        WriteOp::PutStateRow(StateRow::DelayedTransfer(
+            queue_key(120, 0),
+            Some(queued_transfer(1)),
+        )),
+        WriteOp::PutStateRow(StateRow::DelayedSequence(1)),
+    ]);
+    drop(reopened);
+    let reopened = open(&directory);
+    assert_eq!(
+        reopened.first_delayed_transfer(queue_key(0, 0)),
+        Some((queue_key(120, 0), queued_transfer(1)))
+    );
+    assert_eq!(reopened.next_delayed_sequence_number(), 1);
+    assert_eq!(reopened.account(address), account(1_000, 3));
+}
+
+#[test]
 fn a_file_written_before_the_account_configs_table_opens_with_it_empty_and_its_state_kept() {
     let directory = TempDir::new().unwrap();
     let (address_a, address_b) = (Address::from([0xa1; 32]), Address::from([0xa2; 32]));
@@ -1098,6 +1197,13 @@ fn generated_state_row() -> impl proptest::strategy::Strategy<Value = StateRow> 
         (0..NUM_GENERATED_ACCOUNTS, generated_slots()).prop_map(|(index, delayed_slots)| {
             StateRow::DelayedByAccount(generated_address(index), delayed_slots)
         }),
+        (
+            generated_queue_key(),
+            proptest::option::weighted(0.75, generated_queued_transfer())
+        )
+            .prop_map(|(key, delayed_transfer)| StateRow::DelayedTransfer(key, delayed_transfer)),
+        // No transfer was ever queued, which is no row, or any number of them were.
+        prop_oneof![1 => Just(0), 3 => any::<u64>()].prop_map(StateRow::DelayedSequence),
     ]
 }
 
@@ -1153,25 +1259,80 @@ fn accounts_table_bytes(storage: &RedbStorage) -> TableBytes {
     table_bytes(storage, ACCOUNTS)
 }
 
-/// The rows of the four state tables that hold `in_memory`'s state: one per row, none for
-/// an absent one, each table in key order, which is the table's.
-fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> [TableBytes; 4] {
-    let mut tables: [TableBytes; 4] = Default::default();
+/// The rows of the state tables, as key and value bytes, each table in its own order.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StateTablesBytes {
+    /// `accounts`, `account_configs`, `delayed_actions` and `delayed_by_account`.
+    keyed_by_32_bytes: [TableBytes; 4],
+    delayed_transfers: Vec<([u8; DELAYED_TRANSFER_KEY_BYTES], Vec<u8>)>,
+    /// The rows of `delayed_meta`: the next sequence number, or none.
+    delayed_meta: Vec<(String, u64)>,
+}
+
+/// The rows of the state tables as the file holds them.
+fn state_tables_bytes(storage: &RedbStorage) -> StateTablesBytes {
+    let read = storage.database.begin_read().unwrap();
+    StateTablesBytes {
+        keyed_by_32_bytes: [
+            table_bytes(storage, ACCOUNTS),
+            table_bytes(storage, ACCOUNT_CONFIGS),
+            table_bytes(storage, DELAYED_ACTIONS),
+            table_bytes(storage, DELAYED_BY_ACCOUNT),
+        ],
+        delayed_transfers: read
+            .open_table(DELAYED_TRANSFERS)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (*key.value(), value.value().to_vec())
+            })
+            .collect(),
+        delayed_meta: read
+            .open_table(DELAYED_META)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().to_owned(), value.value())
+            })
+            .collect(),
+    }
+}
+
+/// The rows of the state tables that hold `in_memory`'s state: one per row, none for an
+/// absent one, each table in key order, which is the table's.
+fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> StateTablesBytes {
+    let mut tables = StateTablesBytes::default();
     for row in in_memory.state_rows() {
         match row {
             StateRow::Account(address, record) => {
-                tables[0].push((*address.as_bytes(), encode_account(&record)));
+                tables.keyed_by_32_bytes[0].push((*address.as_bytes(), encode_account(&record)));
             }
             StateRow::AccountConfig(address, definition) => {
                 let definition = definition.expect("a row that is there is not absent");
-                tables[1].push((*address.as_bytes(), definition.encode()));
+                tables.keyed_by_32_bytes[1].push((*address.as_bytes(), definition.encode()));
             }
             StateRow::DelayedAction(request_hash, delayed_action) => {
                 let delayed_action = delayed_action.expect("a row that is there is not absent");
-                tables[2].push((*request_hash.as_bytes(), delayed_action.encode()));
+                tables.keyed_by_32_bytes[2]
+                    .push((*request_hash.as_bytes(), delayed_action.encode()));
             }
             StateRow::DelayedByAccount(address, slots) => {
-                tables[3].push((*address.as_bytes(), slots.encode()));
+                tables.keyed_by_32_bytes[3].push((*address.as_bytes(), slots.encode()));
+            }
+            StateRow::DelayedTransfer(key, delayed_transfer) => {
+                let delayed_transfer = delayed_transfer.expect("a row that is there is not absent");
+                tables
+                    .delayed_transfers
+                    .push((key.to_bytes(), delayed_transfer.encode()));
+            }
+            StateRow::DelayedSequence(next_sequence_number) => {
+                tables
+                    .delayed_meta
+                    .push((NEXT_SEQUENCE_NUMBER_KEY.to_owned(), next_sequence_number));
             }
         }
     }
@@ -1179,7 +1340,7 @@ fn expected_state_tables_bytes(in_memory: &MemoryStorage) -> [TableBytes; 4] {
 }
 
 /// Checks that the two storages read the same state and the same undo records, and that the
-/// file's four state tables are the memory storage's state, row for row and byte for byte.
+/// file's state tables are the memory storage's state, row for row and byte for byte.
 fn assert_same_state_and_undo_records(
     on_disk: &RedbStorage,
     in_memory: &MemoryStorage,
@@ -1210,6 +1371,23 @@ fn assert_same_state_and_undo_records(
             "the delayed action under request {byte}"
         );
     }
+    // The ordered read, from every generated key: one that holds a row, one between rows, and
+    // one past the last.
+    for release_time in GENERATED_KEY_PARTS {
+        for sequence_number in GENERATED_KEY_PARTS {
+            let from = queue_key(release_time, sequence_number);
+            assert_eq!(
+                on_disk.first_delayed_transfer(from),
+                in_memory.first_delayed_transfer(from),
+                "the first queued transfer from {from:?}"
+            );
+        }
+    }
+    assert_eq!(queue_rows(on_disk), queue_rows(in_memory));
+    assert_eq!(
+        on_disk.next_delayed_sequence_number(),
+        in_memory.next_delayed_sequence_number()
+    );
     for block_hash in block_hashes {
         assert_eq!(
             on_disk.block_undo(*block_hash),
@@ -1218,12 +1396,7 @@ fn assert_same_state_and_undo_records(
         );
     }
     assert_eq!(
-        [
-            table_bytes(on_disk, ACCOUNTS),
-            table_bytes(on_disk, ACCOUNT_CONFIGS),
-            table_bytes(on_disk, DELAYED_ACTIONS),
-            table_bytes(on_disk, DELAYED_BY_ACCOUNT),
-        ],
+        state_tables_bytes(on_disk),
         expected_state_tables_bytes(in_memory)
     );
 }
@@ -1282,7 +1455,7 @@ proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
 
     /// Differential: after any writes of state rows and undo records, the file reads as the
-    /// memory storage does, its three state tables hold that state byte for byte, with no
+    /// memory storage does, its state tables hold that state byte for byte, with no
     /// row for an absent value, and it reads the same once reopened.
     #[test]
     fn any_writes_of_state_rows_and_undo_records_read_back_as_from_the_memory_storage(

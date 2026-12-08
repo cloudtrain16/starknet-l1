@@ -13,7 +13,8 @@ use crate::proven_range::ProvenRange;
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
 use crate::storage::{
-    AccountConfig, BlockUndo, DelayedAction, DelayedSlots, MemoryStorage, StateStorage,
+    AccountConfig, BlockUndo, DelayedAction, DelayedSlots, DelayedTransfer, DelayedTransferKey,
+    MemoryStorage, StateStorage,
 };
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
@@ -1941,6 +1942,15 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn delayed_by_account(&self, address: Address) -> DelayedSlots {
             self.0.delayed_by_account(address)
         }
+        fn first_delayed_transfer(
+            &self,
+            from: DelayedTransferKey,
+        ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+            self.0.first_delayed_transfer(from)
+        }
+        fn next_delayed_sequence_number(&self) -> u64 {
+            self.0.next_delayed_sequence_number()
+        }
     }
     impl Storage for NoUndoStorage {
         fn write(&mut self, ops: Vec<WriteOp>) {
@@ -2059,6 +2069,15 @@ impl StateStorage for CountingStorage {
     }
     fn delayed_by_account(&self, address: Address) -> DelayedSlots {
         self.inner.delayed_by_account(address)
+    }
+    fn first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+        self.inner.first_delayed_transfer(from)
+    }
+    fn next_delayed_sequence_number(&self) -> u64 {
+        self.inner.next_delayed_sequence_number()
     }
 }
 
@@ -4708,6 +4727,15 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn delayed_by_account(&self, address: Address) -> DelayedSlots {
             self.inner.delayed_by_account(address)
+        }
+        fn first_delayed_transfer(
+            &self,
+            from: DelayedTransferKey,
+        ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+            self.inner.first_delayed_transfer(from)
+        }
+        fn next_delayed_sequence_number(&self) -> u64 {
+            self.inner.next_delayed_sequence_number()
         }
     }
     impl Storage for CrashingStorage {

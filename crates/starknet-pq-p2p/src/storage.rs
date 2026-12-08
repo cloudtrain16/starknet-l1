@@ -1,8 +1,8 @@
 //! The node's tables (design §5.1) behind a general trait, with an in-memory implementation.
 //!
 //! The tables are two groups. The execution state is what the rules read when a block is
-//! applied: the tables `accounts`, `account_configs`, `delayed_actions` and `delayed_by_account`,
-//! read through
+//! applied: the tables `accounts`, `account_configs`, `delayed_actions`, `delayed_by_account`,
+//! `delayed_transfers` and `delayed_meta`, read through
 //! [`StateStorage`], which is all the executor is given. Node storage is every other table,
 //! read through [`Storage`], which extends it.
 //!
@@ -21,6 +21,7 @@ use std::net::IpAddr;
 
 pub use ledger_core::{
     AccountConfig, AccountDefinition, AccountRecord, AlertLevel, DelayedAction, DelayedSlots,
+    DelayedTransfer, DelayedTransferKey,
 };
 
 use crate::authorization_record::AuthorizationRecord;
@@ -79,6 +80,14 @@ pub enum StateRow {
     /// passed too, until the next request of its kind takes it or a definition change clears
     /// the row. The slots with none used are the absent row.
     DelayedByAccount(Address, DelayedSlots),
+    /// `delayed_transfers[key] = delayed_transfer`: a transfer that waits in the queue of
+    /// delayed transfers, under its release time and its sequence number
+    /// (`docs/agents/ACCOUNT_TX_DESIGN.md`, 2.1). `None` is the absent row. No rule writes
+    /// one yet.
+    DelayedTransfer(DelayedTransferKey, Option<DelayedTransfer>),
+    /// `delayed_meta.next_sequence_number = number`: the sequence number that the next
+    /// transfer put in the queue takes. 0 is the absent row: the counter starts there.
+    DelayedSequence(u64),
 }
 
 impl StateRow {
@@ -89,6 +98,8 @@ impl StateRow {
             Self::AccountConfig(address, _) => StateRowKey::AccountConfig(*address),
             Self::DelayedAction(request_hash, _) => StateRowKey::DelayedAction(*request_hash),
             Self::DelayedByAccount(address, _) => StateRowKey::DelayedByAccount(*address),
+            Self::DelayedTransfer(key, _) => StateRowKey::DelayedTransfer(*key),
+            Self::DelayedSequence(_) => StateRowKey::DelayedSequence,
         }
     }
 
@@ -99,6 +110,8 @@ impl StateRow {
             Self::AccountConfig(_, config) => config.is_none(),
             Self::DelayedAction(_, delayed_action) => delayed_action.is_none(),
             Self::DelayedByAccount(_, slots) => slots.is_empty(),
+            Self::DelayedTransfer(_, delayed_transfer) => delayed_transfer.is_none(),
+            Self::DelayedSequence(next_sequence_number) => *next_sequence_number == 0,
         }
     }
 }
@@ -116,6 +129,11 @@ pub enum StateRowKey {
     DelayedAction(TxHash),
     /// The row of `delayed_by_account` at this address.
     DelayedByAccount(Address),
+    /// The row of `delayed_transfers` under this key. The rows of the table are in the order
+    /// of their keys: by release time, then by sequence number.
+    DelayedTransfer(DelayedTransferKey),
+    /// The one row of `delayed_meta`: the next sequence number.
+    DelayedSequence,
 }
 
 /// What a block of the current chain did to the execution state, kept so that the block can
@@ -253,6 +271,18 @@ pub trait StateStorage {
     /// actions that wait, with the time of each request, and those of its canceled actions,
     /// which the rate limit reads. The slots with none used for an account with no row.
     fn delayed_by_account(&self, address: Address) -> DelayedSlots;
+
+    /// The first row of the queue of delayed transfers at or after `from`, with its key: the
+    /// row of the least key that is not below `from`. `None` when the queue holds no row
+    /// there. The head of the queue is the first row at or after the least key, release time
+    /// 0 and sequence number 0.
+    fn first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)>;
+
+    /// The sequence number that the next transfer put in the queue takes; 0 before any was.
+    fn next_delayed_sequence_number(&self) -> u64;
 }
 
 /// The node's tables (design §5.1): the execution state, and node storage, which holds what
@@ -365,6 +395,9 @@ pub struct MemoryStorage {
     account_configs: HashMap<Address, AccountConfig>,
     delayed_actions: HashMap<TxHash, DelayedAction>,
     delayed_by_account: HashMap<Address, DelayedSlots>,
+    /// The queue of delayed transfers, in the order of its keys.
+    delayed_transfers: BTreeMap<DelayedTransferKey, DelayedTransfer>,
+    next_delayed_sequence_number: u64,
     block_undo: HashMap<BlockHash, BlockUndo>,
     bans: HashMap<IpAddr, u64>,
 }
@@ -405,6 +438,17 @@ impl MemoryStorage {
                         StateRow::DelayedByAccount(*address, slots.clone())
                     }),
                 )
+                .chain(
+                    self.delayed_transfers
+                        .iter()
+                        .map(|(key, delayed_transfer)| {
+                            StateRow::DelayedTransfer(*key, Some(delayed_transfer.clone()))
+                        }),
+                )
+                .chain(
+                    (self.next_delayed_sequence_number != 0)
+                        .then_some(StateRow::DelayedSequence(self.next_delayed_sequence_number)),
+                )
                 .collect();
         rows.sort_by_key(StateRow::key);
         rows
@@ -434,6 +478,20 @@ impl StateStorage for MemoryStorage {
             .get(&address)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+        self.delayed_transfers
+            .range(from..)
+            .next()
+            .map(|(key, delayed_transfer)| (*key, delayed_transfer.clone()))
+    }
+
+    fn next_delayed_sequence_number(&self) -> u64 {
+        self.next_delayed_sequence_number
     }
 }
 
@@ -518,6 +576,16 @@ impl Storage for MemoryStorage {
                         }
                         StateRow::DelayedByAccount(address, slots) => {
                             self.delayed_by_account.insert(address, slots);
+                        }
+                        StateRow::DelayedTransfer(key, None) => {
+                            self.delayed_transfers.remove(&key);
+                        }
+                        StateRow::DelayedTransfer(key, Some(delayed_transfer)) => {
+                            self.delayed_transfers.insert(key, delayed_transfer);
+                        }
+                        // The absent value is 0, where the counter starts.
+                        StateRow::DelayedSequence(next_sequence_number) => {
+                            self.next_delayed_sequence_number = next_sequence_number;
                         }
                     }
                 }

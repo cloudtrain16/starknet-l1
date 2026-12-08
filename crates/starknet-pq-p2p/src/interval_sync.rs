@@ -13,7 +13,7 @@
 //! One interval is synced at a time, from one peer: the peer that sent the records sent the
 //! proof, so a failure is that peer's.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::repeat_n;
 
 use crate::authorization_record::AuthorizationRecord;
@@ -35,8 +35,9 @@ use crate::proven_ranges_reply::{ProvenRangesReply, RangeListing};
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
 use crate::storage::{
-    AccountConfig, AccountRecord, BlockStatus, ChainTip, DelayedAction, DelayedSlots, StateRow,
-    StateRowKey, StateStorage, Storage, StoredHeader, WriteOp,
+    AccountConfig, AccountRecord, BlockStatus, ChainTip, DelayedAction, DelayedSlots,
+    DelayedTransfer, DelayedTransferKey, StateRow, StateRowKey, StateStorage, Storage,
+    StoredHeader, WriteOp,
 };
 use crate::transaction::{Transaction, TxBody};
 use crate::units::PeerId;
@@ -156,7 +157,9 @@ enum IntervalEnd {
 /// over the node's state.
 struct IntervalState<'a, S> {
     base: &'a S,
-    rows: HashMap<StateRowKey, StateRow>,
+    /// In key order, so that the rows of the queue of delayed transfers are read in the
+    /// queue's order.
+    rows: BTreeMap<StateRowKey, StateRow>,
 }
 
 impl<S: StateStorage> StateStorage for IntervalState<'_, S> {
@@ -185,6 +188,51 @@ impl<S: StateStorage> StateStorage for IntervalState<'_, S> {
         match self.rows.get(&StateRowKey::DelayedByAccount(address)) {
             Some(StateRow::DelayedByAccount(_, slots)) => slots.clone(),
             _ => self.base.delayed_by_account(address),
+        }
+    }
+
+    fn first_delayed_transfer(
+        &self,
+        from: DelayedTransferKey,
+    ) -> Option<(DelayedTransferKey, DelayedTransfer)> {
+        // The first row the interval's blocks wrote at or after `from` and left in the queue.
+        let first_written = self
+            .rows
+            .range(StateRowKey::DelayedTransfer(from)..)
+            .map_while(|(_, row)| match row {
+                StateRow::DelayedTransfer(key, delayed_transfer) => Some((key, delayed_transfer)),
+                _ => None,
+            })
+            .find_map(|(key, delayed_transfer)| Some((*key, delayed_transfer.clone()?)));
+        // The first row of the node's state at or after `from` that the interval's blocks
+        // neither deleted nor wrote over: a row they wrote is read above.
+        let mut base_from = Some(from);
+        let mut first_at_base = None;
+        while let Some(next_from) = base_from {
+            let Some((key, delayed_transfer)) = self.base.first_delayed_transfer(next_from) else {
+                break;
+            };
+            if self.rows.contains_key(&StateRowKey::DelayedTransfer(key)) {
+                base_from = key.successor();
+            } else {
+                first_at_base = Some((key, delayed_transfer));
+                break;
+            }
+        }
+        match (first_written, first_at_base) {
+            (Some(written), Some(at_base)) => Some(if written.0 < at_base.0 {
+                written
+            } else {
+                at_base
+            }),
+            (written, at_base) => written.or(at_base),
+        }
+    }
+
+    fn next_delayed_sequence_number(&self) -> u64 {
+        match self.rows.get(&StateRowKey::DelayedSequence) {
+            Some(StateRow::DelayedSequence(next_sequence_number)) => *next_sequence_number,
+            _ => self.base.next_delayed_sequence_number(),
         }
     }
 }
@@ -764,7 +812,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         let mut state = IntervalState {
             base: &self.storage,
-            rows: HashMap::new(),
+            rows: BTreeMap::new(),
         };
         let mut executor = Executor::new(self.config.account_cache_size);
         let mut block_writes: Vec<Vec<WriteOp>> = Vec::with_capacity(sync.blocks.len());

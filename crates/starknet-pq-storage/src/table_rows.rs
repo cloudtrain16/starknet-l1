@@ -9,7 +9,8 @@ use ledger_core::encoding::{
     Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
 };
 use ledger_core::{
-    AccountConfig, AccountRecord, AlertLevel, Amount, DelayedAction, DelayedSlots, Nonce,
+    AccountConfig, AccountRecord, AlertLevel, Amount, DELAYED_TRANSFER_KEY_BYTES, DelayedAction,
+    DelayedSlots, DelayedTransfer, DelayedTransferKey, Nonce,
 };
 use starknet_pq_p2p::authorization_record::AuthorizationRecord;
 use starknet_pq_p2p::block::BlockHeader;
@@ -28,6 +29,10 @@ const STATE_TABLE_ACCOUNT_CONFIGS: u8 = 1;
 const STATE_TABLE_DELAYED_ACTIONS: u8 = 2;
 /// The tag of the `delayed_by_account` table in a `block_undo` entry.
 const STATE_TABLE_DELAYED_BY_ACCOUNT: u8 = 3;
+/// The tag of the `delayed_transfers` table in a `block_undo` entry.
+const STATE_TABLE_DELAYED_TRANSFERS: u8 = 4;
+/// The tag of the `delayed_meta` table in a `block_undo` entry.
+const STATE_TABLE_DELAYED_META: u8 = 5;
 /// The mark of a `block_undo` entry whose row did not exist before the block.
 const ROW_ABSENT: u8 = 0;
 /// The mark of a `block_undo` entry whose row existed before the block; the row follows.
@@ -168,38 +173,54 @@ impl From<DecodeError> for BlockUndoDecodeError {
 
 /// A `block_undo` row: a `u32` count of entries, then each entry of
 /// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`, 1 for
-/// `account_configs`, 2 for `delayed_actions`, 3 for `delayed_by_account`), its key in that
-/// table (an address or a request hash), and its earlier value: the byte 0 for a row that was absent, or the byte 1
+/// `account_configs`, 2 for `delayed_actions`, 3 for `delayed_by_account`, 4 for
+/// `delayed_transfers`, 5 for `delayed_meta`), its key in that table (an address or a request
+/// hash of 32 bytes, the 16 bytes of a delayed transfer's key, or nothing for the one row of
+/// `delayed_meta`), and its earlier value: the byte 0 for a row that was absent, or the byte 1
 /// and the length-prefixed row of the table.
 pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
     let mut out = Vec::new();
     encode_len(undo.rows_before.len(), &mut out);
     for row_before in &undo.rows_before {
+        let delayed_transfer_key: [u8; DELAYED_TRANSFER_KEY_BYTES];
         // The table's tag, the row's key in it, and the row as the table holds it.
         let (table, key, row) = match row_before {
             StateRow::Account(address, record) => (
                 STATE_TABLE_ACCOUNTS,
-                address.0,
+                address.as_bytes().as_slice(),
                 Some(encode_account(record)),
             ),
             StateRow::AccountConfig(address, config) => (
                 STATE_TABLE_ACCOUNT_CONFIGS,
-                address.0,
+                address.as_bytes().as_slice(),
                 config.as_ref().map(AccountConfig::encode),
             ),
             StateRow::DelayedAction(request_hash, delayed_action) => (
                 STATE_TABLE_DELAYED_ACTIONS,
-                request_hash.0,
+                request_hash.as_bytes().as_slice(),
                 delayed_action.as_ref().map(DelayedAction::encode),
             ),
             StateRow::DelayedByAccount(address, slots) => (
                 STATE_TABLE_DELAYED_BY_ACCOUNT,
-                address.0,
+                address.as_bytes().as_slice(),
                 Some(slots.encode()),
+            ),
+            StateRow::DelayedTransfer(key, delayed_transfer) => {
+                delayed_transfer_key = key.to_bytes();
+                (
+                    STATE_TABLE_DELAYED_TRANSFERS,
+                    delayed_transfer_key.as_slice(),
+                    delayed_transfer.as_ref().map(DelayedTransfer::encode),
+                )
+            }
+            StateRow::DelayedSequence(next_sequence_number) => (
+                STATE_TABLE_DELAYED_META,
+                [].as_slice(),
+                Some(next_sequence_number.encode()),
             ),
         };
         out.push(table);
-        key.encode_to(&mut out);
+        out.extend_from_slice(key);
         // A row that was absent is the absent mark, whatever value stands for it.
         let row = row.filter(|_| !row_before.is_absent());
         match row {
@@ -287,6 +308,27 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
                 let was_present = delayed_slots.is_some();
                 (
                     StateRow::DelayedByAccount(address, delayed_slots.unwrap_or_default()),
+                    was_present,
+                )
+            }
+            STATE_TABLE_DELAYED_TRANSFERS => {
+                let key = DelayedTransferKey::from_bytes(reader.take_array()?);
+                let delayed_transfer =
+                    decode_row_before(reader, "DelayedTransfer row", DelayedTransfer::decode_from)?;
+                let was_present = delayed_transfer.is_some();
+                (
+                    StateRow::DelayedTransfer(key, delayed_transfer),
+                    was_present,
+                )
+            }
+            STATE_TABLE_DELAYED_META => {
+                let next_sequence_number =
+                    decode_row_before(reader, "next sequence number row", |row| row.read_u64())?;
+                let was_present = next_sequence_number.is_some();
+                // The counter with no row is 0, where it starts: that is the rule, and no
+                // substitute for a missing value.
+                (
+                    StateRow::DelayedSequence(next_sequence_number.unwrap_or(0)),
                     was_present,
                 )
             }

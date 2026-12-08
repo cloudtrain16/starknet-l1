@@ -14,13 +14,16 @@ use crate::node::fast_sync::fast_sync_test::{
     HashingVerifier, SIGNED, digest, extend_by_one_range, fold, four_digests, full, listing,
     node_on_blocks_with_transactions, stored_range,
 };
+use crate::node::interval_sync::IntervalState;
 use crate::node::tests::{
     FUNDS, NOW, TestNode, announce, balance, block_on, connect_with_work, deliver, disconnects,
     funded, messages_to, node_with, pool_peer,
 };
 use crate::node::{Action, DisconnectReason, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS};
 use crate::proven_ranges_reply::ProvenRangesReply;
-use crate::storage::{Storage, WriteOp};
+use crate::storage::{
+    DelayedTransfer, DelayedTransferKey, MemoryStorage, StateRow, StateStorage, Storage, WriteOp,
+};
 use crate::transaction::Transaction;
 use crate::transaction::test_support::transaction;
 use crate::units::{Height, PeerId};
@@ -639,4 +642,94 @@ fn a_covered_transaction_the_node_holds_in_memory_with_its_signature_is_written_
     assert_eq!(syncer.storage.proven_by(txs[0].tx_hash()), None);
     assert!(!syncer.waiting().contains(txs[0].tx_hash()));
     assert_eq!(syncer.proven_tip().end, hashes[1]);
+}
+
+fn queue_key(release_time: u64, sequence_number: u64) -> DelayedTransferKey {
+    DelayedTransferKey {
+        release_time,
+        sequence_number,
+    }
+}
+
+/// A transfer of 500 that waits, told from the others by `tx_byte`.
+fn queued_transfer(tx_byte: u8) -> DelayedTransfer {
+    DelayedTransfer::new(
+        crate::hash::TxHash::from([tx_byte; 32]),
+        crate::hash::Address::from([1; 32]),
+        1_000,
+        0,
+        1,
+        ledger_core::Transfers::new(vec![ledger_core::Transfer {
+            recipient: crate::hash::Address::from([0xee; 32]),
+            amount: ledger_core::Amount(500),
+        }])
+        .expect("one transfer is a list of transfers"),
+    )
+    .expect("one record for one transfer")
+}
+
+#[test]
+fn test_the_interval_state_reads_the_queue_through_the_rows_its_blocks_wrote() {
+    // The node's state holds four rows of the queue and a counter of 4.
+    let mut storage = MemoryStorage::new();
+    storage.write(
+        [(10, 0, 1), (10, 1, 2), (20, 2, 3), (30, 3, 4)]
+            .into_iter()
+            .map(|(release_time, sequence_number, tx_byte)| {
+                StateRow::DelayedTransfer(
+                    queue_key(release_time, sequence_number),
+                    Some(queued_transfer(tx_byte)),
+                )
+            })
+            .chain([StateRow::DelayedSequence(4)])
+            .map(WriteOp::PutStateRow)
+            .collect(),
+    );
+    // With no row written, the interval's state reads the node's.
+    let mut state = IntervalState {
+        base: &storage,
+        rows: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        state.first_delayed_transfer(queue_key(0, 0)),
+        Some((queue_key(10, 0), queued_transfer(1)))
+    );
+    assert_eq!(state.next_delayed_sequence_number(), 4);
+
+    // The interval's blocks delete the first two rows, write over the third, and add one
+    // before it, one between the node's last two and one after them.
+    for row in [
+        StateRow::DelayedTransfer(queue_key(10, 0), None),
+        StateRow::DelayedTransfer(queue_key(10, 1), None),
+        StateRow::DelayedTransfer(queue_key(20, 2), Some(queued_transfer(13))),
+        StateRow::DelayedTransfer(queue_key(15, 4), Some(queued_transfer(5))),
+        StateRow::DelayedTransfer(queue_key(25, 5), Some(queued_transfer(6))),
+        StateRow::DelayedTransfer(queue_key(40, 6), Some(queued_transfer(7))),
+        StateRow::DelayedSequence(7),
+    ] {
+        state.rows.insert(row.key(), row);
+    }
+    assert_eq!(state.next_delayed_sequence_number(), 7);
+    let queue = [
+        (queue_key(15, 4), queued_transfer(5)),
+        (queue_key(20, 2), queued_transfer(13)),
+        (queue_key(25, 5), queued_transfer(6)),
+        (queue_key(30, 3), queued_transfer(4)),
+        (queue_key(40, 6), queued_transfer(7)),
+    ];
+    // From every key around the rows, the read is the first row of the merged queue there.
+    for release_time in 0..=41 {
+        for sequence_number in 0..=7 {
+            let from = queue_key(release_time, sequence_number);
+            assert_eq!(
+                state.first_delayed_transfer(from),
+                queue.iter().find(|(key, _)| *key >= from).cloned(),
+                "from {from:?}"
+            );
+        }
+    }
+    assert_eq!(
+        state.first_delayed_transfer(queue_key(u64::MAX, u64::MAX)),
+        None
+    );
 }
