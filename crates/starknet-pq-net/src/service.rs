@@ -3,7 +3,8 @@
 //! node to the rest of the process through a [`NodeHandle`].
 
 use core::fmt;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -758,6 +759,7 @@ where
         links_rx,
         listener,
         message_stats: Arc::clone(&message_stats),
+        delayed_tx_requests: BinaryHeap::new(),
     };
     let task = tokio::spawn(service.run());
     Ok((
@@ -786,6 +788,9 @@ struct Service<S, R, A> {
     links_rx: mpsc::Receiver<LinkEvent>,
     listener: Option<TcpListener>,
     message_stats: Arc<MessageStats>,
+    /// The node's batches of delayed transaction requests, each with the time its delay ends,
+    /// the earliest first.
+    delayed_tx_requests: BinaryHeap<Reverse<(tokio::time::Instant, u64)>>,
 }
 
 impl<S, R, A> Service<S, R, A>
@@ -827,6 +832,10 @@ where
                 }
                 (stream, addr) = accept(self.listener.as_ref()) => {
                     self.on_inbound(stream, addr);
+                    None
+                }
+                batch = next_due(&mut self.delayed_tx_requests) => {
+                    self.node.delayed_tx_requests_due(batch, now_secs());
                     None
                 }
                 _ = ticker.tick() => {
@@ -1227,9 +1236,27 @@ where
                 Action::BlockCandidates(candidates) => {
                     let _ = self.events.send(NodeEvent::BlockCandidates(candidates));
                 }
+                Action::DelayTxRequests {
+                    batch,
+                    delay_millis,
+                } => {
+                    let due = tokio::time::Instant::now() + Duration::from_millis(delay_millis);
+                    self.delayed_tx_requests.push(Reverse((due, batch)));
+                }
             }
         }
     }
+}
+
+/// The batch whose delay ends first, once it has ended; pending forever with no batch (so
+/// `select!` skips it).
+async fn next_due(delayed: &mut BinaryHeap<Reverse<(tokio::time::Instant, u64)>>) -> u64 {
+    let Some(Reverse((due, batch))) = delayed.peek().copied() else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep_until(due).await;
+    delayed.pop();
+    batch
 }
 
 /// `listener.accept()`, or pending forever without a listener (so `select!` skips it).
@@ -1422,6 +1449,25 @@ mod tests {
             .await
             .expect("timed out")
             .expect("closed")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_batches_are_due_in_the_order_of_their_times_and_not_before() {
+        let start = tokio::time::Instant::now();
+        let mut delayed = BinaryHeap::new();
+        delayed.push(Reverse((start + Duration::from_millis(300), 7)));
+        delayed.push(Reverse((start + Duration::from_millis(100), 8)));
+
+        assert_eq!(next_due(&mut delayed).await, 8);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert_eq!(next_due(&mut delayed).await, 7);
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+        // With no batch it never completes.
+        assert!(
+            tokio::time::timeout(WAIT, next_due(&mut delayed))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

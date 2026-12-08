@@ -139,6 +139,12 @@ pub enum Action {
     /// A miner's block candidates changed: these are all it may seal now, one per peer, in
     /// peer-ID order. Empty when the tip changed.
     BlockCandidates(Vec<(PeerId, BlockHeader)>),
+    /// Call [`Node::delayed_tx_requests_due`] with `batch` once `delay_millis` have passed.
+    /// The node's clock counts whole seconds, so the transport keeps this time.
+    DelayTxRequests {
+        batch: u64,
+        delay_millis: u64,
+    },
 }
 
 /// Counters the design asks for or that tests read.
@@ -344,6 +350,13 @@ pub struct Node<S, R> {
     /// the node is caught up (design §3.6) and never twice.
     announced: RecentSet<BlockHash>,
     in_flight: HashMap<TxHash, InFlightRequest>,
+    /// Transactions inbound peers announced that the node may not ask them for yet, with
+    /// those announcers, first announcer first (design §2.2 step 3).
+    delayed_requests: HashMap<TxHash, Vec<PeerId>>,
+    /// The transactions of `delayed_requests` by the [`Action::DelayTxRequests`] that ends
+    /// their delay. Each is in one batch.
+    delayed_batches: HashMap<u64, Vec<TxHash>>,
+    next_delayed_batch: u64,
     peers: HashMap<PeerId, Peer>,
     /// IP → `banned_at` (design §5.1, `bans`).
     bans: HashMap<IpAddr, u64>,
@@ -469,6 +482,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             relay: HashMap::new(),
             announced: RecentSet::new(FIRST_SEEN_RETENTION as usize),
             in_flight: HashMap::new(),
+            delayed_requests: HashMap::new(),
+            delayed_batches: HashMap::new(),
+            next_delayed_batch: 0,
             peers: HashMap::new(),
             bans,
             returning: Vec::new(),
@@ -1205,7 +1221,43 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// What memory knows is asked first, so that an announcement of a transaction in the pool,
     /// in `waiting` or in flight reads no storage. A transaction none of them has costs one
     /// read, which says whether it is stored.
+    ///
+    /// A transaction to fetch is asked of an outbound peer at once, and of an inbound peer
+    /// only `inbound_tx_request_delay_millis` after it announced (design §2.2 step 3). Any
+    /// address can connect inbound and announce every transaction first; asked at once and
+    /// silent, it would hold each one back by `request_timeout_secs`.
     fn on_tx_announce(&mut self, peer: PeerId, tx_ids: &[TxHash], now: u64) {
+        let is_delayed = self.config.inbound_tx_request_delay_millis > 0
+            && self
+                .peers
+                .get(&peer)
+                .is_some_and(|state| state.direction == Direction::Inbound);
+        self.handle_tx_announce(peer, tx_ids, is_delayed, now);
+    }
+
+    /// The delay of `batch` ended ([`Action::DelayTxRequests`]): each of its transactions is
+    /// handled as if its inbound announcers, those still connected, announced it now, in the
+    /// order they did. The first is asked unless the transaction arrived or was requested
+    /// meanwhile, and the others are its fallbacks.
+    pub fn delayed_tx_requests_due(&mut self, batch: u64, now: u64) {
+        let Some(tx_ids) = self.delayed_batches.remove(&batch) else {
+            return;
+        };
+        for tx_id in tx_ids {
+            let Some(announcers) = self.delayed_requests.remove(&tx_id) else {
+                continue;
+            };
+            for announcer in announcers {
+                if self.peers.contains_key(&announcer) {
+                    self.handle_tx_announce(announcer, &[tx_id], false, now);
+                }
+            }
+        }
+    }
+
+    /// [`Self::on_tx_announce`]. With `is_delayed`, the transactions to fetch are not asked
+    /// for: they wait in `delayed_requests`.
+    fn handle_tx_announce(&mut self, peer: PeerId, tx_ids: &[TxHash], is_delayed: bool, now: u64) {
         let mut not_held_tx_ids = Vec::new();
         for tx_id in tx_ids {
             let tx_id = *tx_id;
@@ -1219,6 +1271,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             if let Some(request) = self.in_flight.get_mut(&tx_id) {
                 request.add_fallback(peer);
+                continue;
+            }
+            if is_delayed && let Some(announcers) = self.delayed_requests.get_mut(&tx_id) {
+                if !announcers.contains(&peer) {
+                    announcers.push(peer);
+                }
                 continue;
             }
             if !self.is_stored_or_held(tx_id) {
@@ -1253,7 +1311,41 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 not_held_tx_ids.push(tx_id);
             }
         }
-        self.request_txs_not_held(peer, not_held_tx_ids, now);
+        if is_delayed {
+            self.delay_tx_requests(peer, not_held_tx_ids);
+        } else {
+            self.request_txs_not_held(peer, not_held_tx_ids, now);
+        }
+    }
+
+    /// Holds the requests for `tx_ids`, which the inbound `peer` announced, in one batch, and
+    /// has the transport end its delay. One whose request is held already stays in its batch:
+    /// a peer that repeats its announcement does not put the request off.
+    fn delay_tx_requests(&mut self, peer: PeerId, tx_ids: Vec<TxHash>) {
+        let mut batch_tx_ids = Vec::new();
+        for tx_id in tx_ids {
+            match self.delayed_requests.entry(tx_id) {
+                Entry::Occupied(mut delayed) => {
+                    if !delayed.get().contains(&peer) {
+                        delayed.get_mut().push(peer);
+                    }
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(vec![peer]);
+                    batch_tx_ids.push(tx_id);
+                }
+            }
+        }
+        if batch_tx_ids.is_empty() {
+            return;
+        }
+        let batch = self.next_delayed_batch;
+        self.next_delayed_batch += 1;
+        self.delayed_batches.insert(batch, batch_tx_ids);
+        self.actions.push(Action::DelayTxRequests {
+            batch,
+            delay_millis: self.config.inbound_tx_request_delay_millis,
+        });
     }
 
     /// Design §2.3: every verified transaction the node holds, from `txs`, from the pending

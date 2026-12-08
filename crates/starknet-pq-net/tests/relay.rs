@@ -99,6 +99,7 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
         account_cache_size: 1_024,
         ban_duration_secs: 3_600,
         request_timeout_secs: 5,
+        inbound_tx_request_delay_millis: 300,
         invalid_cache_size: 64,
         known_inventory_size: 256,
         producer: producer.then_some(ProducerConfig {

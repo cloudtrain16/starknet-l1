@@ -1277,6 +1277,139 @@ fn requests_handed_to_a_fallback_together_go_in_full_messages() {
     assert_eq!(requested, tx_ids.into_iter().collect::<HashSet<_>>());
 }
 
+/// Connects a pool peer that opened the connection itself.
+fn inbound_pool_peer(node: &mut TestNode, id: u64) -> PeerId {
+    let peer = PeerId(id);
+    node.peer_connected(peer, ip(id), Direction::Inbound, NOW);
+    node.handle_message(peer, handshake(node, true, Work(1)), NOW);
+    node.drain_actions();
+    peer
+}
+
+fn delay_of(batch: u64) -> Action {
+    Action::DelayTxRequests {
+        batch,
+        delay_millis: 300,
+    }
+}
+
+#[test]
+fn an_inbound_announcer_is_asked_only_once_its_delay_ended() {
+    let mut node = new_node();
+    let inbound = inbound_pool_peer(&mut node, 1);
+    let tx_ids = vec![synthetic_tx_id(0), synthetic_tx_id(1)];
+    node.handle_message(inbound, Message::TxAnnounce(tx_ids.clone()), NOW);
+    assert_eq!(node.drain_actions(), vec![delay_of(0)]);
+    // Repeating the announcement neither asks nor starts another delay.
+    node.handle_message(inbound, Message::TxAnnounce(tx_ids.clone()), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    node.delayed_tx_requests_due(0, NOW);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: inbound,
+            message: Message::GetTxs(tx_ids)
+        }]
+    );
+    node.delayed_tx_requests_due(0, NOW);
+    assert_eq!(node.drain_actions(), vec![], "a batch is due once");
+}
+
+#[test]
+fn an_outbound_announcer_is_asked_while_an_inbound_one_waits() {
+    let mut node = new_node();
+    let (inbound, outbound) = (inbound_pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    node.handle_message(inbound, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    assert_eq!(node.drain_actions(), vec![delay_of(0)]);
+    node.handle_message(outbound, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: outbound,
+            message: Message::GetTxs(vec![tx.tx_hash()])
+        }]
+    );
+
+    // Its delay over, the inbound announcer is the fallback of the request in flight.
+    node.delayed_tx_requests_due(0, NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+    node.handle_message(outbound, not_found(&tx), NOW);
+    assert_eq!(
+        messages_to(&node.drain_actions(), inbound),
+        vec![Message::GetTxs(vec![tx.tx_hash()])]
+    );
+}
+
+#[test]
+fn a_delayed_transaction_that_arrived_meanwhile_is_not_asked_for() {
+    let mut node = new_node();
+    let (inbound, outbound) = (inbound_pool_peer(&mut node, 1), pool_peer(&mut node, 2));
+    let tx = transaction(1, 0, 2, 2, 100);
+    node.handle_message(inbound, Message::TxAnnounce(vec![tx.tx_hash()]), NOW);
+    node.drain_actions();
+    deliver(&mut node, outbound, &tx);
+    assert!(node.pool().contains(tx.tx_hash()));
+
+    node.delayed_tx_requests_due(0, NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+}
+
+#[test]
+fn inbound_announcers_of_one_transaction_are_asked_in_the_order_they_announced() {
+    let mut node = new_node();
+    let peers: Vec<PeerId> = (1..=3).map(|id| inbound_pool_peer(&mut node, id)).collect();
+    let (early, late) = (synthetic_tx_id(0), synthetic_tx_id(1));
+    node.handle_message(peers[0], Message::TxAnnounce(vec![early]), NOW);
+    assert_eq!(node.drain_actions(), vec![delay_of(0)]);
+    // A later announcer of the same transaction does not get a delay of its own for it: only
+    // the transaction that is new waits in the second batch.
+    node.handle_message(peers[1], Message::TxAnnounce(vec![early, late]), NOW);
+    assert_eq!(node.drain_actions(), vec![delay_of(1)]);
+    node.handle_message(peers[2], Message::TxAnnounce(vec![early]), NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+
+    // The first announcer left: the second is asked, and the third is its fallback.
+    node.peer_disconnected(peers[0], NOW);
+    node.delayed_tx_requests_due(0, NOW);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: peers[1],
+            message: Message::GetTxs(vec![early])
+        }]
+    );
+    node.peer_disconnected(peers[1], NOW);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: peers[2],
+            message: Message::GetTxs(vec![early])
+        }]
+    );
+    // The second batch is due with its only announcer gone.
+    node.delayed_tx_requests_due(1, NOW);
+    assert_eq!(node.drain_actions(), vec![]);
+}
+
+#[test]
+fn with_no_delay_an_inbound_announcer_is_asked_at_once() {
+    let mut config = funded(&[(1, FUNDS)]);
+    config.inbound_tx_request_delay_millis = 0;
+    let mut node = node_with(config);
+    let inbound = inbound_pool_peer(&mut node, 1);
+    let tx_id = synthetic_tx_id(0);
+    node.handle_message(inbound, Message::TxAnnounce(vec![tx_id]), NOW);
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: inbound,
+            message: Message::GetTxs(vec![tx_id])
+        }]
+    );
+}
+
 #[test]
 fn consecutive_announcements_and_requests_to_a_peer_join_up_to_their_limits_in_order() {
     let mut node = new_node();

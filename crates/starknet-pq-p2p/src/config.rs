@@ -100,6 +100,10 @@ pub struct NodeConfig {
     /// After this long without a reply, a transaction request moves to the next announcer,
     /// and a peer that owes headers or transaction-ID lists is disconnected (design §3.7).
     pub request_timeout_secs: u64,
+    /// How long after an inbound peer announced a transaction the node may first ask it for
+    /// the transaction; an outbound peer is asked at once (design §2.2 step 3). Zero asks an
+    /// inbound peer at once too.
+    pub inbound_tx_request_delay_millis: u64,
     /// Capacity of the `invalid_signatures` and `invalid_blocks` caches.
     pub invalid_cache_size: usize,
     /// Capacity of each peer's `known_inventory`.
@@ -281,6 +285,7 @@ pub(crate) mod test_support {
             account_cache_size: 1_024,
             ban_duration_secs: 3_600,
             request_timeout_secs: 5,
+            inbound_tx_request_delay_millis: 300,
             invalid_cache_size: 16,
             known_inventory_size: 64,
             producer: None,

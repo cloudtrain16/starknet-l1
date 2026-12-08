@@ -93,6 +93,9 @@ pub const WAITING_MAX_TXS: usize = 10_000;
 /// A transaction stays in the waiting cache for this many block intervals: a few.
 pub const WAITING_TTL_INTERVALS: u64 = 3;
 pub const ACCOUNT_CACHE_SIZE: usize = 100_000;
+/// An inbound peer is asked for a transaction this long after it announced it (design §2.2
+/// step 3). A placeholder: Bitcoin waits 2 seconds.
+pub const INBOUND_TX_REQUEST_DELAY_MILLIS: u64 = 300;
 /// Transactions enter a template as soon as they arrive.
 pub const MATURITY_SECS: u64 = 0;
 pub const REBUILD_INTERVAL_SECS: u64 = 1;
@@ -353,6 +356,7 @@ impl ChainParams {
             account_cache_size: ACCOUNT_CACHE_SIZE,
             ban_duration_secs: 3_600,
             request_timeout_secs: 5,
+            inbound_tx_request_delay_millis: INBOUND_TX_REQUEST_DELAY_MILLIS,
             invalid_cache_size: 1_024,
             known_inventory_size: 4_096,
             producer,
