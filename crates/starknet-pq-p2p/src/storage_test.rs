@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 
 use ledger_core::{
-    Action, DefinitionChange, DelayedSlot, Digest, KeyHash, PendingChange, SignerSet,
+    AccountDelays, Action, DefinitionChange, DelayedSlot, Digest, KeyHash, PendingChange, SignerSet,
 };
 
 use super::*;
@@ -27,7 +27,7 @@ fn account_definition(key_byte: u8, delay_seconds: u64) -> AccountDefinition {
     AccountDefinition::new(
         vec![KeyHash(Digest([key_byte; 32]))],
         1,
-        delay_seconds,
+        AccountDelays::without_recovery(delay_seconds).unwrap(),
         vec![],
         None,
     )

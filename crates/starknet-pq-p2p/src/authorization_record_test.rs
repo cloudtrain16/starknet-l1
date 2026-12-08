@@ -1,4 +1,6 @@
-use ledger_core::{AccountDefinition, DecodeError, Digest, Encode, KeyHash, TxHash, decode_exact};
+use ledger_core::{
+    AccountDefinition, AccountDelays, DecodeError, Digest, Encode, KeyHash, TxHash, decode_exact,
+};
 use proptest::prelude::*;
 
 use crate::authorization_proof::AuthorizationEntry;
@@ -16,7 +18,14 @@ fn key_hash(byte: u8) -> KeyHash {
 /// A definition with the keys `bytes`, which must be increasing, and a threshold of 1.
 fn definition(bytes: &[u8]) -> AccountDefinition {
     let key_hashes = bytes.iter().copied().map(key_hash).collect();
-    AccountDefinition::new(key_hashes, 1, 0, vec![], None).expect("a valid definition")
+    AccountDefinition::new(
+        key_hashes,
+        1,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("a valid definition")
 }
 
 fn covered(owner_byte: u8, custody_byte: u8) -> AuthorizationRecord {

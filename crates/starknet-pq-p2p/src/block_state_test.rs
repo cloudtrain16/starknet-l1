@@ -1,3 +1,5 @@
+use ledger_core::AccountDelays;
+
 use super::*;
 use crate::storage::MemoryStorage;
 
@@ -122,7 +124,7 @@ fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() 
     let definition = AccountDefinition::new(
         vec![ledger_core::KeyHash(crate::hash::Digest([9; 32]))],
         1,
-        0,
+        AccountDelays::without_recovery(0).unwrap(),
         vec![],
         None,
     )
@@ -201,7 +203,7 @@ fn test_a_definition_written_into_a_config_row_keeps_the_rows_other_fields() {
         AccountDefinition::new(
             vec![ledger_core::KeyHash(crate::hash::Digest([9; 32]))],
             1,
-            delay_seconds,
+            AccountDelays::without_recovery(delay_seconds).unwrap(),
             vec![],
             None,
         )

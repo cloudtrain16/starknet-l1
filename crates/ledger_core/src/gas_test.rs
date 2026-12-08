@@ -5,8 +5,10 @@ use proptest::prelude::*;
 
 use crate::account_definition::{
     AccountDeclaration, AccountDefinition, DefinitionChange, MAX_ACCOUNT_DEFINITION_BYTES,
-    MAX_DELAY_SECONDS, SALT_BYTES, Salt,
+    SALT_BYTES, Salt,
 };
+use crate::account_delays::{AccountDelays, RecoveryDelay};
+use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
 use crate::delayed_transfer::DelayedTransfer;
 use crate::encoding::{BoundedVec, Encode};
 use crate::gas::{
@@ -170,13 +172,19 @@ fn body(num_transfers: usize, num_definition_bytes: usize) -> TxBody {
 // item 30, each case with its value worked out by hand.
 
 /// A definition with `num_keys` key hashes, of which `threshold` sign, and no watchtowers or
-/// guardian: 50 bytes with one key.
+/// guardian: 59 bytes with one key.
 fn definition(num_keys: u8, threshold: u8) -> AccountDefinition {
     let key_hashes = (1..=num_keys)
         .map(|index| KeyHash(Digest([index; 32])))
         .collect();
-    AccountDefinition::new(key_hashes, threshold, 0, vec![], None)
-        .expect("sorted key hashes and a threshold within them")
+    AccountDefinition::new(
+        key_hashes,
+        threshold,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("sorted key hashes and a threshold within them")
 }
 
 /// The body of an action of an account that is declared already: 84 bytes and the action's
@@ -355,17 +363,19 @@ fn test_a_request_that_waits_pays_for_its_row_whatever_it_asks_for() {
         action_gas(&lowering, ONE_SIGNATURE, GasEffect::WAITS),
         51_860 + 20_000
     );
-    // A change of the delay alone: a payload of five tags and eight bytes, a body of 97.
+    // A change of the delay alone: a payload of seven tags and the two
+    // delays of eight bytes each, a body of 107.
     let change = action_body(Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     }));
-    assert_eq!(change.encoded_len(), 97);
+    assert_eq!(change.encoded_len(), 107);
     assert_eq!(
         action_gas(&change, ONE_SIGNATURE, GasEffect::WAITS),
-        50_000 + 97 * 16 + 500 + 20_000
+        50_000 + 107 * 16 + 500 + 20_000
     );
-    assert_eq!(action_gas(&change, ONE_SIGNATURE, GasEffect::WAITS), 72_052);
+    assert_eq!(action_gas(&change, ONE_SIGNATURE, GasEffect::WAITS), 72_212);
     // Its credits and records are paid for when it is released, not while it waits: a waiting
     // transfer of 16 costs no more than a waiting transfer of one, but for its bytes.
     let sixteen = action_body(Action::Transfers(transfers(16)));
@@ -378,38 +388,39 @@ fn test_a_request_that_waits_pays_for_its_row_whatever_it_asks_for() {
 
 #[test]
 fn test_a_definition_that_is_written_pays_for_its_bytes() {
-    // A definition of one key and no watchtowers or guardian is 50 bytes.
+    // A definition of one key and no watchtowers or guardian is 59 bytes.
     let one_key = definition(1, 1);
-    assert_eq!(one_key.encoded_len(), 50);
+    assert_eq!(one_key.encoded_len(), 59);
     assert_eq!(
         GasEffect::writes(&one_key),
         GasEffect(Effect::WritesDefinition {
-            num_definition_bytes: 50
+            num_definition_bytes: 59
         })
     );
-    // A change at once: the body of 97 bytes and the 50 bytes of the definition it gives.
+    // A change at once: the body of 107 bytes and the 59 bytes of the definition it gives.
     let change = action_body(Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     }));
     assert_eq!(
         action_gas(&change, ONE_SIGNATURE, GasEffect::writes(&one_key)),
-        50_000 + 97 * 16 + 500 + 50 * 64
+        50_000 + 107 * 16 + 500 + 59 * 64
     );
     assert_eq!(
         action_gas(&change, ONE_SIGNATURE, GasEffect::writes(&one_key)),
-        55_252
+        55_988
     );
     // The release of a change writes it then.
-    assert_eq!(release_gas(GasEffect::writes(&one_key)), 1_156 + 50 * 64);
+    assert_eq!(release_gas(GasEffect::writes(&one_key)), 1_156 + 59 * 64);
     // Three keys: 64 bytes more.
     assert_eq!(
         release_gas(GasEffect::writes(&definition(3, 2))),
-        1_156 + 114 * 64
+        1_156 + 123 * 64
     );
 
     // An account's first action declares its definition, which is written whether the action
-    // takes effect or waits: the declaration's 82 bytes in the body, and the definition's 50
+    // takes effect or waits: the declaration's 91 bytes in the body, and the definition's 59
     // in the state.
     let first = ActionBody {
         nonce: Nonce(0),
@@ -419,9 +430,9 @@ fn test_a_definition_that_is_written_pays_for_its_bytes() {
         }),
         ..action_body(Action::Transfers(transfers(1)))
     };
-    assert_eq!(first.encoded_len(), 218);
-    let base = 50_000 + 218 * 16 + 500 + 50 * 64;
-    assert_eq!(base, 57_188);
+    assert_eq!(first.encoded_len(), 227);
+    let base = 50_000 + 227 * 16 + 500 + 59 * 64;
+    assert_eq!(base, 57_908);
     assert_eq!(
         action_gas(&first, ONE_SIGNATURE, GasEffect::WAITS),
         base + 20_000
@@ -440,15 +451,16 @@ fn test_a_definition_that_is_written_pays_for_its_bytes() {
     // A first action that changes the declared definition at once writes two.
     let first_change = ActionBody {
         action: Action::ChangeDefinition(DefinitionChange {
-            delay_seconds: Some(3_600),
+            transfer_delay_seconds: Some(3_600),
+            owner_delay_seconds: Some(3_600),
             ..DefinitionChange::default()
         }),
         ..first
     };
-    assert_eq!(first_change.encoded_len(), 179);
+    assert_eq!(first_change.encoded_len(), 198);
     assert_eq!(
         action_gas(&first_change, ONE_SIGNATURE, GasEffect::writes(&one_key)),
-        50_000 + 179 * 16 + 500 + 50 * 64 + 50 * 64
+        50_000 + 198 * 16 + 500 + 59 * 64 + 59 * 64
     );
 }
 
@@ -503,7 +515,12 @@ fn largest_action_body() -> ActionBody {
     let definition = AccountDefinition::new(
         (1..=8).map(|index| KeyHash(Digest([index; 32]))).collect(),
         8,
-        MAX_DELAY_SECONDS,
+        AccountDelays::new(
+            MAX_DELAY_BOUND_SECONDS,
+            MAX_DELAY_BOUND_SECONDS,
+            RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS),
+        )
+        .expect("every delay at the ceiling"),
         addresses(0xa0),
         Some(Address(Digest([0xc5; 32]))),
     )
@@ -522,12 +539,12 @@ fn largest_action_body() -> ActionBody {
 
 #[test]
 fn test_the_gas_max_of_the_kinds_is_the_gas_of_the_largest_action() {
-    // Eight signatures of the account and eight of its guardian, a body of 1,450
-    // bytes, the payer's balance change, a declared definition of 562 bytes, and 16 credits
+    // Eight signatures of the account and eight of its guardian, a body of 1,467
+    // bytes, the payer's balance change, a declared definition of 579 bytes, and 16 credits
     // that each create a record.
     let body = largest_action_body();
     assert_eq!(body.encoded_len(), MAX_ACTION_BODY_BYTES);
-    assert_eq!(MAX_ACTION_BODY_BYTES, 1_450);
+    assert_eq!(MAX_ACTION_BODY_BYTES, 1_467);
     let Action::Transfers(sixteen) = &body.action else {
         unreachable!("the body was built with transfers");
     };
@@ -538,10 +555,10 @@ fn test_the_gas_max_of_the_kinds_is_the_gas_of_the_largest_action() {
     );
     assert_eq!(
         gas,
-        16 * 50_000 + 1_450 * 16 + 500 + 562 * 64 + 16 * (500 + 20_000)
+        16 * 50_000 + 1_467 * 16 + 500 + 579 * 64 + 16 * (500 + 20_000)
     );
-    assert_eq!(gas, 1_187_668);
-    assert_eq!(KIND_GAS_MAX, 1_187_668);
+    assert_eq!(gas, 1_189_028);
+    assert_eq!(KIND_GAS_MAX, 1_189_028);
     // The other kinds are far under it, with as many signatures.
     assert!(cancel_gas(NumRequiredSignatures(16)) < KIND_GAS_MAX);
     assert!(release_gas(GasEffect::pays(sixteen, |_| false)) < KIND_GAS_MAX);
@@ -620,24 +637,24 @@ fn test_the_least_gas_of_a_transfer_is_its_gas_where_every_recipient_has_a_recor
     );
     assert_eq!(action_gas(&later, ONE_SIGNATURE, GasEffect::WAITS), 72_676);
 
-    // An account's first transfer: the declaration's 82 bytes in a body of 218, and the
-    // definition's 50 bytes written.
+    // An account's first transfer: the declaration's 91 bytes in a body of 227, and the
+    // definition's 59 bytes written.
     let first = first_transfer(definition(1, 1));
-    assert_eq!(first.encoded_len(), 218);
+    assert_eq!(first.encoded_len(), 227);
     assert_eq!(
         least_gas(&of_any_kind(&first)),
-        50_000 + 218 * 16 + 500 + 50 * 64 + 500
+        50_000 + 227 * 16 + 500 + 59 * 64 + 500
     );
-    assert_eq!(least_gas(&of_any_kind(&first)), 57_688);
-    // A declaration that asks for two of three keys: two signatures, a definition of 114
-    // bytes, and a body of 282.
+    assert_eq!(least_gas(&of_any_kind(&first)), 58_408);
+    // A declaration that asks for two of three keys: two signatures, a definition of 123
+    // bytes, and a body of 291.
     let two_of_three = first_transfer(definition(3, 2));
-    assert_eq!(two_of_three.encoded_len(), 282);
+    assert_eq!(two_of_three.encoded_len(), 291);
     assert_eq!(
         least_gas(&of_any_kind(&two_of_three)),
-        2 * 50_000 + 282 * 16 + 500 + 114 * 64 + 500
+        2 * 50_000 + 291 * 16 + 500 + 123 * 64 + 500
     );
-    assert_eq!(least_gas(&of_any_kind(&two_of_three)), 112_808);
+    assert_eq!(least_gas(&of_any_kind(&two_of_three)), 113_528);
     // Signed with the custodian: one signature more, the fewest its guardian's
     // definition can ask for.
     let co_signed = ActionBody {
@@ -667,19 +684,20 @@ fn test_the_least_gas_of_a_transfer_is_its_gas_where_every_recipient_has_a_recor
 
 #[test]
 fn test_the_least_gas_of_a_change_an_alert_a_cancel_and_an_execute() {
-    // A definition change is counted with no effect: below the 50 bytes or more of the
+    // A definition change is counted with no effect: below the 59 bytes or more of the
     // definition it writes when it takes effect, and below the row it adds when it waits.
     let change = action_body(Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     }));
-    assert_eq!(least_gas(&of_any_kind(&change)), 50_000 + 97 * 16 + 500);
-    assert_eq!(least_gas(&of_any_kind(&change)), 52_052);
+    assert_eq!(least_gas(&of_any_kind(&change)), 50_000 + 107 * 16 + 500);
+    assert_eq!(least_gas(&of_any_kind(&change)), 52_212);
     assert_eq!(
         action_gas(&change, ONE_SIGNATURE, GasEffect::writes(&definition(1, 1))),
-        55_252
+        55_988
     );
-    assert_eq!(action_gas(&change, ONE_SIGNATURE, GasEffect::WAITS), 72_052);
+    assert_eq!(action_gas(&change, ONE_SIGNATURE, GasEffect::WAITS), 72_212);
     // An alert: a raise, which does nothing more.
     let alert = action_body(Action::Alert(AlertLevel::High));
     assert_eq!(least_gas(&of_any_kind(&alert)), 50_000 + 85 * 16 + 500);
@@ -724,16 +742,17 @@ fn test_the_max_gas_of_an_action_counts_its_dearest_effect() {
         50_000 + 232 * 16 + 500 + 3 * 500 + 2 * 20_000
     );
     assert_eq!(action_max_gas(&repeated, ONE_SIGNATURE), 95_712);
-    // A change: writing the longest definition, of 562 bytes, is dearer than waiting.
+    // A change: writing the longest definition, of 579 bytes, is dearer than waiting.
     let change = action_body(Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     }));
     assert_eq!(
         action_max_gas(&change, ONE_SIGNATURE),
-        50_000 + 97 * 16 + 500 + 562 * 64
+        50_000 + 107 * 16 + 500 + 579 * 64
     );
-    assert_eq!(action_max_gas(&change, ONE_SIGNATURE), 88_020);
+    assert_eq!(action_max_gas(&change, ONE_SIGNATURE), 89_268);
     // An alert: waiting, which is dearer than a raise.
     let alert = action_body(Action::Alert(AlertLevel::High));
     assert_eq!(
@@ -741,10 +760,10 @@ fn test_the_max_gas_of_an_action_counts_its_dearest_effect() {
         50_000 + 85 * 16 + 500 + 20_000
     );
     assert_eq!(action_max_gas(&alert, ONE_SIGNATURE), 71_860);
-    // An account's first transfer writes its declared definition of 50 bytes too.
+    // An account's first transfer writes its declared definition of 59 bytes too.
     let first = first_transfer(definition(1, 1));
-    assert_eq!(action_max_gas(&first, ONE_SIGNATURE), 57_188 + 500 + 20_000);
-    assert_eq!(action_max_gas(&first, ONE_SIGNATURE), 77_688);
+    assert_eq!(action_max_gas(&first, ONE_SIGNATURE), 57_908 + 500 + 20_000);
+    assert_eq!(action_max_gas(&first, ONE_SIGNATURE), 78_408);
     // The largest action, with every signature the state can ask for, is the gas max of the
     // kinds.
     assert_eq!(
@@ -766,7 +785,8 @@ fn test_the_max_cost_of_an_action_is_its_transfers_and_its_gas_at_its_price() {
     assert_eq!(action_max_cost(&two, gas), Some(Amount(472_223)));
     // A change and an alert move nothing: the gas at the price.
     let change = action_body(Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     }));
     assert_eq!(action_max_cost(&change, 1_000), Some(Amount(5_000)));
@@ -855,7 +875,9 @@ fn arb_action_and_effect() -> impl Strategy<Value = (ActionBody, GasEffect)> {
                             .expect("at most eight")
                     }),
                     threshold,
-                    delay_seconds: Some(MAX_DELAY_SECONDS),
+                    transfer_delay_seconds: Some(MAX_DELAY_BOUND_SECONDS),
+                    owner_delay_seconds: Some(MAX_DELAY_BOUND_SECONDS),
+                    recovery_delay: Some(RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS)),
                     watchtowers: num_watchtowers.map(|count| {
                         BoundedVec::new(digests(count).map(Address).collect())
                             .expect("at most eight")

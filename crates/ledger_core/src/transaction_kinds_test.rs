@@ -4,6 +4,7 @@ use super::*;
 use crate::account_definition::{
     AccountDeclaration, AccountDefinition, DefinitionChange, SALT_BYTES, Salt,
 };
+use crate::account_delays::AccountDelays;
 use crate::authorization::{PublicKey, Signature, SignatureScheme, SigningKey};
 use crate::encoding::decode_exact;
 use crate::hash::{Digest, DomainTag};
@@ -26,7 +27,14 @@ fn key(seed_byte: u8) -> SigningKey {
 /// The definition of a single-key account of `signer`, with no delay, no
 /// watchtowers and no guardian.
 fn definition_of(signer: &SigningKey) -> AccountDefinition {
-    AccountDefinition::new(vec![signer.public_key().key_hash()], 1, 0, vec![], None).expect("valid")
+    AccountDefinition::new(
+        vec![signer.public_key().key_hash()],
+        1,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("valid")
 }
 
 /// The definition of a single-key account of `signer` whose guardian is `guardian`.
@@ -34,7 +42,7 @@ fn definition_with_custodian(signer: &SigningKey, guardian: Address) -> AccountD
     AccountDefinition::new(
         vec![signer.public_key().key_hash()],
         1,
-        0,
+        AccountDelays::without_recovery(0).unwrap(),
         vec![],
         Some(guardian),
     )
@@ -200,7 +208,8 @@ fn an_action_body_encodes_its_fields_then_its_declaration_and_action() {
 
     // A change of one field.
     let change = DefinitionChange {
-        delay_seconds: Some(60),
+        transfer_delay_seconds: Some(60),
+        owner_delay_seconds: Some(60),
         ..DefinitionChange::default()
     };
     let change_body = ActionBody {
@@ -478,8 +487,8 @@ fn a_body_of_any_kind_is_its_transaction_without_the_authorization() {
         assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body.clone()));
         assert_eq!(transaction.into_body(), body);
     }
-    // The kind byte and the longest action body, of 1,450 bytes.
-    assert_eq!(TransactionBody::MAX_ENCODED_BYTES, 1_451);
+    // The kind byte and the longest action body, of 1,467 bytes.
+    assert_eq!(TransactionBody::MAX_ENCODED_BYTES, 1_468);
     // A body of one kind is no body of another, with the same bytes after the kind byte.
     let cancel = TransactionBody::Cancel(sample_cancel_body());
     let mut as_execute = cancel.encode();
@@ -1139,7 +1148,14 @@ fn a_definition_that_asks_for_two_signatures_is_refused() {
         key(2).public_key().key_hash(),
     ];
     key_hashes.sort();
-    let two_of_two = AccountDefinition::new(key_hashes, 2, 0, vec![], None).expect("valid");
+    let two_of_two = AccountDefinition::new(
+        key_hashes,
+        2,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("valid");
     let [action, cancel, execute]: [Transaction; 3] =
         one_of_each().try_into().expect("one of each kind");
     assert_eq!(
@@ -1794,7 +1810,14 @@ fn a_first_action_is_signed_by_a_key_its_declaration_lists() {
     ];
     key_hashes.sort();
     let two_of_two = AccountDeclaration {
-        definition: AccountDefinition::new(key_hashes, 2, 0, vec![], None).expect("valid"),
+        definition: AccountDefinition::new(
+            key_hashes,
+            2,
+            AccountDelays::without_recovery(0).unwrap(),
+            vec![],
+            None,
+        )
+        .expect("valid"),
         salt: Salt([0; SALT_BYTES]),
     };
     let two_of_two_body = ActionBody {
@@ -2047,7 +2070,7 @@ fn arb_declaration() -> impl Strategy<Value = AccountDeclaration> {
             definition: AccountDefinition::new(
                 vec![KeyHash(Digest(key_hash))],
                 1,
-                0,
+                AccountDelays::without_recovery(0).unwrap(),
                 vec![],
                 guardian,
             )

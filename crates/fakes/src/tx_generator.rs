@@ -82,8 +82,8 @@ pub fn funded_action_record(
 /// The shape of a generated action of the account design ([`Self::action_body`]): for
 /// [`FAKE_NETWORK`], not signed with the custodian, with the same nonces, prices and
 /// priorities, and the account's declaration exactly at nonce 0. One time in eight it changes
-/// the account's delay to 16 to 128 seconds; otherwise it holds zero to three transfers of 1
-/// to 10,000 to random addresses.
+/// the account's transfer delay and owner delay, both to the same 16 to 128 seconds; otherwise
+/// it holds zero to three transfers of 1 to 10,000 to random addresses.
 #[derive(Clone, Debug)]
 pub struct FakeTxGenerator {
     rng: FakeRng,
@@ -141,8 +141,10 @@ impl FakeTxGenerator {
     /// A random action of the account design from `account`'s declared account.
     pub fn action_body(&mut self, account: &FakeAccount) -> ActionBody {
         let action = if self.rng.below(8) == 0 {
+            let delay_seconds = 16 + self.rng.below(113);
             Action::ChangeDefinition(DefinitionChange {
-                delay_seconds: Some(16 + self.rng.below(113)),
+                transfer_delay_seconds: Some(delay_seconds),
+                owner_delay_seconds: Some(delay_seconds),
                 ..DefinitionChange::default()
             })
         } else {

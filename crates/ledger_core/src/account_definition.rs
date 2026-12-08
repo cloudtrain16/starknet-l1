@@ -16,17 +16,22 @@
 //! A definition keeps the rules of the field table by construction: [`AccountDefinition::new`]
 //! and decoding refuse anything else, so a value of the type is a valid definition. Its list of
 //! key hashes and its list of watchtowers are sorted with no repeats, so every definition has one
-//! encoding. One rule of the table is not the type's: the shortest delay an account may set is
-//! a parameter of the network, so a definition is to be held to it where it enters a
-//! network's state ([`DelayParams::allows`](crate::DelayParams::allows)). The executor's rules
-//! for the transaction kinds do; the node does not call them yet.
+//! encoding. Its three delays are in the order `docs/agents/ACCOUNT_TX_DESIGN.md` (3.1) gives
+//! them ([`AccountDelays`]). One rule of the table is not the type's: the shortest delay an
+//! account may set is a parameter of the network, so a definition is to be held to it where
+//! it enters a network's state ([`DelayParams::allows`](crate::DelayParams::allows)). The
+//! executor's rules for the transaction kinds do; the node does not call them yet.
 //!
-//! The bounds `MAX_KEYS`, `MAX_WATCHTOWERS` and `MAX_DELAY_SECONDS` are the requirements'
-//! parameters; their values here are placeholders.
+//! The bounds `MAX_KEYS` and `MAX_WATCHTOWERS` are the requirements' parameters; their values
+//! here are placeholders.
 
 use core::fmt;
 
 use crate::LedgerHasher;
+use crate::account_delays::{
+    AccountDelays, AccountDelaysError, MAX_ACCOUNT_DELAYS_BYTES, MAX_RECOVERY_DELAY_BYTES,
+    RecoveryDelay,
+};
 use crate::encoding::{BoundedVec, Decode, DecodeError, Encode, Reader, decode_list, encode_list};
 use crate::hash::{DIGEST_LEN, DomainTag, LedgerHash};
 use crate::transaction::{Address, KeyHash};
@@ -35,22 +40,26 @@ use crate::transaction::{Address, KeyHash};
 pub const MAX_KEYS: usize = 8;
 /// Most watchtowers in a definition (AS-N-08). Placeholder.
 pub const MAX_WATCHTOWERS: usize = 8;
-/// Longest delay an account may set, in seconds of block time (AS-N-07). Placeholder.
-pub const MAX_DELAY_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// Bytes of a [`Salt`].
 pub const SALT_BYTES: usize = 32;
 /// Domain tag of an account's address: H(`DEFINITION_ADDRESS_TAG`, encoding of its
 /// declaration). Distinct from the default definition's `ADDRESS_TAG` over a key.
 pub const DEFINITION_ADDRESS_TAG: DomainTag = DomainTag::new("SNPQ/ACCOUNT/v0");
 
-/// Longest encoded [`AccountDefinition`], in bytes: every list full and a guardian. Every field is
-/// capped, so no definition encodes longer.
-pub const MAX_ACCOUNT_DEFINITION_BYTES: usize =
-    4 + MAX_KEYS * DIGEST_LEN + 1 + 8 + 4 + MAX_WATCHTOWERS * DIGEST_LEN + 1 + DIGEST_LEN;
+/// Longest encoded [`AccountDefinition`], in bytes: every list full, a recovery delay and a
+/// guardian. Every field is capped, so no definition encodes longer.
+pub const MAX_ACCOUNT_DEFINITION_BYTES: usize = 4
+    + MAX_KEYS * DIGEST_LEN
+    + 1
+    + MAX_ACCOUNT_DELAYS_BYTES
+    + 4
+    + MAX_WATCHTOWERS * DIGEST_LEN
+    + 1
+    + DIGEST_LEN;
 /// Longest encoded [`AccountDeclaration`], in bytes: the longest definition and the salt.
 pub const MAX_ACCOUNT_DECLARATION_BYTES: usize = MAX_ACCOUNT_DEFINITION_BYTES + SALT_BYTES;
-/// Longest encoded [`DefinitionChange`], in bytes: every field present, every list full, and a
-/// guardian set.
+/// Longest encoded [`DefinitionChange`], in bytes: every field present, every list full, a
+/// recovery delay and a guardian set.
 pub const MAX_DEFINITION_CHANGE_BYTES: usize = 1
     + 4
     + MAX_KEYS * DIGEST_LEN
@@ -58,6 +67,10 @@ pub const MAX_DEFINITION_CHANGE_BYTES: usize = 1
     + 1
     + 1
     + 8
+    + 1
+    + 8
+    + 1
+    + MAX_RECOVERY_DELAY_BYTES
     + 1
     + 4
     + MAX_WATCHTOWERS * DIGEST_LEN
@@ -108,12 +121,15 @@ pub enum AccountDefinitionError {
     KeysNotSorted,
     /// The threshold is 1 to the number of keys.
     ThresholdOutOfRange { threshold: u8, num_keys: usize },
-    /// The delay is at most [`MAX_DELAY_SECONDS`].
-    DelayTooLong { delay_seconds: u64 },
+    /// The three delays are not in order ([`AccountDelays::new`]). A definition change gets
+    /// it; a definition's own delays are in order by their type.
+    Delays(AccountDelaysError),
     /// At most [`MAX_WATCHTOWERS`] watchtowers.
     TooManyWatchtowers { num_watchtowers: usize },
     /// Watchtowers are sorted, with no address twice.
     WatchtowersNotSorted,
+    /// A definition with no guardian has no recovery delay: nobody would recover it.
+    RecoveryDelayWithoutGuardian { recovery_delay_seconds: u64 },
 }
 
 impl AccountDefinitionError {
@@ -123,9 +139,10 @@ impl AccountDefinitionError {
             Self::NumKeysOutOfRange { .. } => "the number of keys is out of range",
             Self::KeysNotSorted => "the keys are not sorted without repeats",
             Self::ThresholdOutOfRange { .. } => "the threshold is out of range",
-            Self::DelayTooLong { .. } => "the delay is too long",
+            Self::Delays(error) => error.reason(),
             Self::TooManyWatchtowers { .. } => "too many watchtowers",
             Self::WatchtowersNotSorted => "the watchtowers are not sorted without repeats",
+            Self::RecoveryDelayWithoutGuardian { .. } => "a recovery delay with no guardian",
         }
     }
 }
@@ -146,9 +163,12 @@ impl fmt::Display for AccountDefinitionError {
                 formatter,
                 "threshold {threshold} is not 1 to the {num_keys} keys"
             ),
-            Self::DelayTooLong { delay_seconds } => write!(
+            Self::Delays(error) => write!(formatter, "{error}"),
+            Self::RecoveryDelayWithoutGuardian {
+                recovery_delay_seconds,
+            } => write!(
                 formatter,
-                "delay {delay_seconds} s is above {MAX_DELAY_SECONDS}"
+                "recovery delay {recovery_delay_seconds} s with no guardian"
             ),
             Self::TooManyWatchtowers { num_watchtowers } => write!(
                 formatter,
@@ -165,27 +185,29 @@ impl std::error::Error for AccountDefinitionError {}
 /// values, with at most one guardian. What the state holds for a declared account.
 /// Built only through [`Self::new`] or decoding, which check the fields.
 ///
-/// Each key that may sign is held as its hash, so the encoding is 18 bytes and 32 for each key
-/// hash, watchtower and guardian.
+/// Each key that may sign is held as its hash, so the encoding is 27 bytes, 8 more with a
+/// recovery delay, and 32 for each key hash, watchtower and guardian.
 ///
 /// Encoded as its fields in declaration order: a `u32` count then the key hashes, the threshold as
-/// one byte, the delay as a `u64`, a `u32` count then the watchtowers, and the
-/// guardian as one byte (0 absent, 1 present) then the address when present.
+/// one byte, the delays ([`AccountDelays`]: the transfer delay and the owner delay as a `u64`
+/// each, then the recovery delay as one byte, 0 never or 1 followed by a `u64`), a `u32`
+/// count then the watchtowers, and the guardian as one byte (0 absent, 1 present) then the
+/// address when present.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AccountDefinition {
     key_hashes: Vec<KeyHash>,
     threshold: u8,
-    delay_seconds: u64,
+    delays: AccountDelays,
     watchtowers: Vec<Address>,
     guardian: Option<Address>,
 }
 
 impl AccountDefinition {
     /// A definition from its fields, if they keep the rules of the field table: 1 to
-    /// [`MAX_KEYS`] key hashes in increasing order, a threshold of 1 to their number, a delay
-    /// of at most [`MAX_DELAY_SECONDS`], and at most [`MAX_WATCHTOWERS`] watchtowers in
-    /// increasing order. The shortest delay a network allows is not checked here
-    /// ([`DelayParams::allows`](crate::DelayParams::allows)).
+    /// [`MAX_KEYS`] key hashes in increasing order, a threshold of 1 to their number, at most
+    /// [`MAX_WATCHTOWERS`] watchtowers in increasing order, and a recovery delay only with a
+    /// guardian. `delays` are in order by their type. The shortest delay a network allows is
+    /// not checked here ([`DelayParams::allows`](crate::DelayParams::allows)).
     ///
     /// # Errors
     ///
@@ -193,26 +215,11 @@ impl AccountDefinition {
     pub fn new(
         key_hashes: Vec<KeyHash>,
         threshold: u8,
-        delay_seconds: u64,
+        delays: AccountDelays,
         watchtowers: Vec<Address>,
         guardian: Option<Address>,
     ) -> Result<Self, AccountDefinitionError> {
-        let num_keys = key_hashes.len();
-        if num_keys == 0 || num_keys > MAX_KEYS {
-            return Err(AccountDefinitionError::NumKeysOutOfRange { num_keys });
-        }
-        if !is_strictly_sorted(&key_hashes) {
-            return Err(AccountDefinitionError::KeysNotSorted);
-        }
-        if threshold == 0 || usize::from(threshold) > num_keys {
-            return Err(AccountDefinitionError::ThresholdOutOfRange {
-                threshold,
-                num_keys,
-            });
-        }
-        if delay_seconds > MAX_DELAY_SECONDS {
-            return Err(AccountDefinitionError::DelayTooLong { delay_seconds });
-        }
+        check_keys(&key_hashes, threshold)?;
         if watchtowers.len() > MAX_WATCHTOWERS {
             return Err(AccountDefinitionError::TooManyWatchtowers {
                 num_watchtowers: watchtowers.len(),
@@ -221,27 +228,34 @@ impl AccountDefinition {
         if !is_strictly_sorted(&watchtowers) {
             return Err(AccountDefinitionError::WatchtowersNotSorted);
         }
+        if let (None, RecoveryDelay::After(recovery_delay_seconds)) =
+            (guardian, delays.recovery_delay())
+        {
+            return Err(AccountDefinitionError::RecoveryDelayWithoutGuardian {
+                recovery_delay_seconds,
+            });
+        }
         Ok(Self {
             key_hashes,
             threshold,
-            delay_seconds,
+            delays,
             watchtowers,
             guardian,
         })
     }
 
     /// The definition of a single-key account: the key whose hash is `key_hash` signs alone
-    /// (threshold 1), with no delay, no watchtowers and no guardian. It is the
-    /// definition [`Self::new`] gives for those fields, and encodes in 50 bytes. A delay of 0
-    /// is allowed by every network ([`DelayParams::allows`](crate::DelayParams::allows)).
+    /// (threshold 1), with no delay, no watchtowers and no guardian. It is the definition
+    /// [`Self::new`] gives for those fields, and encodes in 59 bytes. A delay of 0 is allowed
+    /// by every network ([`DelayParams::allows`](crate::DelayParams::allows)).
     pub fn single_key(key_hash: KeyHash) -> Self {
         // Keeps every rule of `new`: one key is 1 to `MAX_KEYS` keys and sorted, a threshold
-        // of 1 is within them, no delay is within `MAX_DELAY_SECONDS`, and no watchtowers are
-        // within `MAX_WATCHTOWERS` and sorted.
+        // of 1 is within them, no watchtowers are within `MAX_WATCHTOWERS` and sorted, and
+        // there is no recovery delay.
         Self {
             key_hashes: vec![key_hash],
             threshold: 1,
-            delay_seconds: 0,
+            delays: AccountDelays::NONE,
             watchtowers: Vec::new(),
             guardian: None,
         }
@@ -265,13 +279,30 @@ impl AccountDefinition {
     ///
     /// The first rule the changed fields break, in the fields' order.
     pub fn with_change(&self, change: &DefinitionChange) -> Result<Self, AccountDefinitionError> {
+        let key_hashes = change.key_hashes.as_ref().map_or_else(
+            || self.key_hashes.clone(),
+            |key_hashes| key_hashes.as_slice().to_vec(),
+        );
+        let threshold = change.threshold.unwrap_or(self.threshold);
+        // The keys come before the delays in the fields' order, so their rules are checked
+        // before the delays are built.
+        check_keys(&key_hashes, threshold)?;
+        let delays = AccountDelays::new(
+            change
+                .transfer_delay_seconds
+                .unwrap_or(self.delays.transfer_delay_seconds()),
+            change
+                .owner_delay_seconds
+                .unwrap_or(self.delays.owner_delay_seconds()),
+            change
+                .recovery_delay
+                .unwrap_or(self.delays.recovery_delay()),
+        )
+        .map_err(AccountDefinitionError::Delays)?;
         Self::new(
-            change.key_hashes.as_ref().map_or_else(
-                || self.key_hashes.clone(),
-                |key_hashes| key_hashes.as_slice().to_vec(),
-            ),
-            change.threshold.unwrap_or(self.threshold),
-            change.delay_seconds.unwrap_or(self.delay_seconds),
+            key_hashes,
+            threshold,
+            delays,
             change.watchtowers.as_ref().map_or_else(
                 || self.watchtowers.clone(),
                 |watchtowers| watchtowers.as_slice().to_vec(),
@@ -280,10 +311,28 @@ impl AccountDefinition {
         )
     }
 
-    /// The delay a transaction waits before it executes, in seconds of block time; 0 for none
-    /// (AS-N-07).
-    pub fn delay_seconds(&self) -> u64 {
-        self.delay_seconds
+    /// The account's three delays.
+    pub fn delays(&self) -> AccountDelays {
+        self.delays
+    }
+
+    /// The delay a transfer or a definition change the owner signs alone waits before it
+    /// takes effect, in seconds of block time; 0 for none (AS-N-07). It is the one delay
+    /// today's rules read.
+    pub fn transfer_delay_seconds(&self) -> u64 {
+        self.delays.transfer_delay_seconds()
+    }
+
+    /// The owner delay, in seconds of block time: at least the transfer delay. Checked and
+    /// stored; no rule reads it yet.
+    pub fn owner_delay_seconds(&self) -> u64 {
+        self.delays.owner_delay_seconds()
+    }
+
+    /// The recovery delay: never, or at least the owner delay, and never without a guardian.
+    /// Checked and stored; no rule reads it yet.
+    pub fn recovery_delay(&self) -> RecoveryDelay {
+        self.delays.recovery_delay()
     }
 
     /// Accounts whose alerts lengthen this account's delay, sorted (AS-N-08, AS-N-11).
@@ -301,7 +350,7 @@ impl AccountDefinition {
     pub fn encoded_len(&self) -> usize {
         4 + self.key_hashes.len() * DIGEST_LEN
             + 1
-            + 8
+            + self.delays.encoded_len()
             + 4
             + self.watchtowers.len() * DIGEST_LEN
             + 1
@@ -351,6 +400,25 @@ impl Decode for AccountDeclaration {
     }
 }
 
+/// The rules of a definition's keys: 1 to [`MAX_KEYS`] key hashes in increasing order, and a
+/// threshold of 1 to their number.
+fn check_keys(key_hashes: &[KeyHash], threshold: u8) -> Result<(), AccountDefinitionError> {
+    let num_keys = key_hashes.len();
+    if num_keys == 0 || num_keys > MAX_KEYS {
+        return Err(AccountDefinitionError::NumKeysOutOfRange { num_keys });
+    }
+    if !is_strictly_sorted(key_hashes) {
+        return Err(AccountDefinitionError::KeysNotSorted);
+    }
+    if threshold == 0 || usize::from(threshold) > num_keys {
+        return Err(AccountDefinitionError::ThresholdOutOfRange {
+            threshold,
+            num_keys,
+        });
+    }
+    Ok(())
+}
+
 /// Whether `items` are in strictly increasing order, which also says no item repeats.
 fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
     items.windows(2).all(|pair| pair[0] < pair[1])
@@ -360,7 +428,7 @@ impl Encode for AccountDefinition {
     fn encode_to(&self, out: &mut Vec<u8>) {
         encode_list(&self.key_hashes, out);
         out.push(self.threshold);
-        self.delay_seconds.encode_to(out);
+        self.delays.encode_to(out);
         encode_list(&self.watchtowers, out);
         match &self.guardian {
             None => out.push(CUSTODY_ABSENT),
@@ -376,7 +444,7 @@ impl Decode for AccountDefinition {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let key_hashes = decode_list(reader, "AccountDefinition.key_hashes", MAX_KEYS)?;
         let threshold = reader.read_u8()?;
-        let delay_seconds = reader.read_u64()?;
+        let delays = AccountDelays::decode_from(reader)?;
         let watchtowers = decode_list(reader, "AccountDefinition.watchtowers", MAX_WATCHTOWERS)?;
         let guardian = match reader.read_u8()? {
             CUSTODY_ABSENT => None,
@@ -388,7 +456,7 @@ impl Decode for AccountDefinition {
                 });
             }
         };
-        Self::new(key_hashes, threshold, delay_seconds, watchtowers, guardian).map_err(|error| {
+        Self::new(key_hashes, threshold, delays, watchtowers, guardian).map_err(|error| {
             DecodeError::Invalid {
                 type_name: "AccountDefinition",
                 reason: error.reason(),
@@ -419,7 +487,12 @@ pub struct DefinitionChange {
     /// The hashes of the keys that sign from the change on.
     pub key_hashes: Option<BoundedVec<KeyHash, MAX_KEYS>>,
     pub threshold: Option<u8>,
-    pub delay_seconds: Option<u64>,
+    /// The transfer delay from the change on, in seconds.
+    pub transfer_delay_seconds: Option<u64>,
+    /// The owner delay from the change on, in seconds.
+    pub owner_delay_seconds: Option<u64>,
+    /// The recovery delay from the change on.
+    pub recovery_delay: Option<RecoveryDelay>,
     pub watchtowers: Option<BoundedVec<Address, MAX_WATCHTOWERS>>,
     /// `Some(None)` clears the guardian; `Some(Some(address))` sets it.
     pub guardian: Option<Option<Address>>,
@@ -435,7 +508,11 @@ impl DefinitionChange {
             + 1
             + self.threshold.map_or(0, |_| 1)
             + 1
-            + self.delay_seconds.map_or(0, |_| 8)
+            + self.transfer_delay_seconds.map_or(0, |_| 8)
+            + 1
+            + self.owner_delay_seconds.map_or(0, |_| 8)
+            + 1
+            + self.recovery_delay.map_or(0, RecoveryDelay::encoded_len)
             + 1
             + self
                 .watchtowers
@@ -487,7 +564,13 @@ impl Encode for DefinitionChange {
         encode_field(self.threshold.as_ref(), out, |threshold, out| {
             out.push(*threshold)
         });
-        encode_field(self.delay_seconds.as_ref(), out, |delay, out| {
+        encode_field(self.transfer_delay_seconds.as_ref(), out, |delay, out| {
+            delay.encode_to(out)
+        });
+        encode_field(self.owner_delay_seconds.as_ref(), out, |delay, out| {
+            delay.encode_to(out)
+        });
+        encode_field(self.recovery_delay.as_ref(), out, |delay, out| {
             delay.encode_to(out)
         });
         encode_field(self.watchtowers.as_ref(), out, |watchtowers, out| {
@@ -514,9 +597,20 @@ impl Decode for DefinitionChange {
         let threshold = decode_field(reader, "DefinitionChange.threshold", |reader| {
             reader.read_u8()
         })?;
-        let delay_seconds = decode_field(reader, "DefinitionChange.delay_seconds", |reader| {
-            reader.read_u64()
-        })?;
+        let transfer_delay_seconds = decode_field(
+            reader,
+            "DefinitionChange.transfer_delay_seconds",
+            |reader| reader.read_u64(),
+        )?;
+        let owner_delay_seconds =
+            decode_field(reader, "DefinitionChange.owner_delay_seconds", |reader| {
+                reader.read_u64()
+            })?;
+        let recovery_delay = decode_field(
+            reader,
+            "DefinitionChange.recovery_delay",
+            RecoveryDelay::decode_from,
+        )?;
         let watchtowers = decode_field(reader, "DefinitionChange.watchtowers", |reader| {
             decode_list(reader, "DefinitionChange.watchtowers", MAX_WATCHTOWERS).map(
                 |watchtowers| {
@@ -539,7 +633,9 @@ impl Decode for DefinitionChange {
         Ok(Self {
             key_hashes,
             threshold,
-            delay_seconds,
+            transfer_delay_seconds,
+            owner_delay_seconds,
+            recovery_delay,
             watchtowers,
             guardian,
         })

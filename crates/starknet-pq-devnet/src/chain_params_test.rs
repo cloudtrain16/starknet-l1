@@ -129,7 +129,7 @@ fn a_funded_account_declares_its_key_alone_under_a_salt_of_its_network_and_index
         [accounts.key(3).public_key().key_hash()]
     );
     assert_eq!(definition.threshold(), 1);
-    assert_eq!(definition.delay_seconds(), 0);
+    assert_eq!(definition.transfer_delay_seconds(), 0);
     assert!(definition.watchtowers().is_empty());
     assert_eq!(definition.guardian(), None);
     // The salt differs per index and per network, and repeats for the same two.

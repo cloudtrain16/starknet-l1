@@ -1,7 +1,8 @@
 use ledger_core::gas::RECORD_CREATE_GAS;
 use ledger_core::{
-    AccountDeclaration, Action, ActionBody, BLOCK_GAS_LIMIT, Digest, GasEffect, KIND_GAS_MAX,
-    KeyHash, NetworkId, Salt, SignerSet, TransactionVersion, action_gas, num_required_signatures,
+    AccountDeclaration, AccountDelays, Action, ActionBody, BLOCK_GAS_LIMIT, Digest, GasEffect,
+    KIND_GAS_MAX, KeyHash, NetworkId, Salt, SignerSet, TransactionVersion, action_gas,
+    num_required_signatures,
 };
 
 use super::*;
@@ -1190,7 +1191,14 @@ fn revert_writes_back_the_rows_of_every_state_table() {
     .unwrap();
     // One key, a delay of an hour, no watchtowers or guardian.
     let config = AccountConfig::new(
-        AccountDefinition::new(vec![KeyHash(Digest([8; 32]))], 1, 3_600, vec![], None).unwrap(),
+        AccountDefinition::new(
+            vec![KeyHash(Digest([8; 32]))],
+            1,
+            AccountDelays::without_recovery(3_600).unwrap(),
+            vec![],
+            None,
+        )
+        .unwrap(),
     );
     // What a block that released one action and requested another would leave behind: the
     // account as it was, its definition as it was, the definition of an account that set its

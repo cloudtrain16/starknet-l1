@@ -1,9 +1,9 @@
 use proptest::prelude::*;
 
 use crate::account_config::AccountConfig;
-use crate::account_definition::{
-    AccountDefinition, DefinitionChange, MAX_DELAY_SECONDS, MAX_KEYS, MAX_WATCHTOWERS,
-};
+use crate::account_definition::{AccountDefinition, DefinitionChange, MAX_KEYS, MAX_WATCHTOWERS};
+use crate::account_delays::{AccountDelays, RecoveryDelay};
+use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
 use crate::encoding::{DecodeError, Encode, decode_exact};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::pending_change::PendingChange;
@@ -23,7 +23,7 @@ fn guarded() -> AccountDefinition {
     AccountDefinition::new(
         vec![key_hash(1), key_hash(2)],
         2,
-        3_600,
+        AccountDelays::without_recovery(3_600).unwrap(),
         vec![address(0xa1)],
         Some(address(0xc1)),
     )
@@ -138,7 +138,7 @@ fn arbitrary_definition() -> impl Strategy<Value = AccountDefinition> {
         proptest::collection::btree_set(any::<u8>(), 1..=MAX_KEYS),
         proptest::collection::btree_set(any::<u8>(), 0..=MAX_WATCHTOWERS),
         proptest::option::of(any::<u8>()),
-        0..=MAX_DELAY_SECONDS,
+        0..=MAX_DELAY_BOUND_SECONDS,
         any::<proptest::sample::Index>(),
     )
         .prop_map(|(keys, watchtowers, guardian, delay_seconds, threshold)| {
@@ -148,7 +148,7 @@ fn arbitrary_definition() -> impl Strategy<Value = AccountDefinition> {
             AccountDefinition::new(
                 key_hashes,
                 threshold,
-                delay_seconds,
+                AccountDelays::without_recovery(delay_seconds).unwrap(),
                 watchtowers.into_iter().map(address).collect(),
                 guardian.map(address),
             )
@@ -159,16 +159,31 @@ fn arbitrary_definition() -> impl Strategy<Value = AccountDefinition> {
 fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
     (
         proptest::option::of(any::<u8>()),
-        proptest::option::of(any::<u64>()),
+        (
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(prop_oneof![
+                Just(RecoveryDelay::Never),
+                any::<u64>().prop_map(RecoveryDelay::After),
+            ]),
+        ),
         proptest::option::of(proptest::option::of(any::<u8>())),
         proptest::sample::select(SignerSet::ALL.to_vec()),
         any::<u64>(),
     )
         .prop_map(
-            |(threshold, delay_seconds, guardian, signer_set, requested_at)| PendingChange {
+            |(
+                threshold,
+                (transfer_delay_seconds, owner_delay_seconds, recovery_delay),
+                guardian,
+                signer_set,
+                requested_at,
+            )| PendingChange {
                 change: DefinitionChange {
                     threshold,
-                    delay_seconds,
+                    transfer_delay_seconds,
+                    owner_delay_seconds,
+                    recovery_delay,
                     guardian: guardian.map(|guardian| guardian.map(address)),
                     ..DefinitionChange::default()
                 },

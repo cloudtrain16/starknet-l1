@@ -109,9 +109,9 @@ pub enum TxFailure {
     NoDelayedAction,
     /// An action's nonce is not its sender's.
     Nonce { expected: u64, found: u64 },
-    /// A definition has a delay of `delay_seconds`, which is neither none nor at least the
-    /// network's shortest: the one an account's first action declares, or the one a definition
-    /// change gives, at its request.
+    /// A definition has a transfer delay of `delay_seconds`, which is neither none nor at least
+    /// the network's shortest: the one an account's first action declares, or the one a
+    /// definition change gives, at its request.
     DelayNotAllowed { delay_seconds: u64 },
     /// The payer set no definition: for an action, an account past its first action that
     /// never declared one; for a cancel or an execute, the state breaks its own rule, since an
@@ -451,7 +451,7 @@ fn execute_action(
             let definition = &declaration.definition;
             if !params.delay_params.allows(definition) {
                 return Err(TxFailure::DelayNotAllowed {
-                    delay_seconds: definition.delay_seconds(),
+                    delay_seconds: definition.transfer_delay_seconds(),
                 });
             }
             state.set_account_definition(body.sender, definition.clone());
@@ -633,7 +633,7 @@ fn changed_definition(
         .map_err(TxFailure::ChangeInvalid)?;
     if !params.delay_params.allows(&changed) {
         return Err(TxFailure::DelayNotAllowed {
-            delay_seconds: changed.delay_seconds(),
+            delay_seconds: changed.transfer_delay_seconds(),
         });
     }
     if changed == *definition {

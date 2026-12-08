@@ -21,12 +21,12 @@ use crate::transaction_kinds::AlertLevel;
 
 /// The delay of its own that a transfer or a definition change of the account with
 /// `definition` has, in seconds: none when the guardian signed the request beside the
-/// account's keys (`signed_with_custodian`), otherwise the account's delay.
+/// account's keys (`signed_with_custodian`), otherwise the account's transfer delay.
 pub fn own_delay_seconds(definition: &AccountDefinition, signed_with_custodian: bool) -> u64 {
     if signed_with_custodian {
         0
     } else {
-        definition.delay_seconds()
+        definition.transfer_delay_seconds()
     }
 }
 
@@ -63,15 +63,16 @@ pub const fn lowering_wait_seconds(alert_delays: &AlertDelays, current_level: Al
 
 /// The longest a transfer or a definition change of the account with `definition` can wait
 /// from its request, and its slot stay taken once it is canceled, in seconds, whatever the
-/// alert levels of the account's watchtowers do meanwhile: the longer of the account's delay
-/// and the delay of the highest alert level. The definition cannot change in that time: a
-/// change that takes effect drops every delayed action of the account and frees all its slots.
+/// alert levels of the account's watchtowers do meanwhile: the longer of the account's transfer
+/// delay and the delay of the highest alert level. The definition cannot change in that time:
+/// a change that takes effect drops every delayed action of the account and frees all its
+/// slots.
 pub fn longest_action_wait_seconds(
     definition: &AccountDefinition,
     alert_delays: &AlertDelays,
 ) -> u64 {
     definition
-        .delay_seconds()
+        .transfer_delay_seconds()
         .max(alert_delays.highest_delay_seconds())
 }
 

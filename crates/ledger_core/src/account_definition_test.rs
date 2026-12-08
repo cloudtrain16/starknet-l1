@@ -1,6 +1,8 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::account_delays::{AccountDelays, AccountDelaysError, RecoveryDelay};
+use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
 use crate::encoding::{OverCapError, decode_exact};
 use crate::hash::{Digest, DomainTag};
 
@@ -39,18 +41,23 @@ fn salt(byte: u8) -> Salt {
 
 /// One key, threshold 1, no delay, no watchtowers or guardian: a single-key account.
 fn single_key() -> AccountDefinition {
-    AccountDefinition::new(vec![key_hash(1)], 1, 0, vec![], None).expect("valid")
+    AccountDefinition::new(
+        vec![key_hash(1)],
+        1,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("valid")
 }
 
-/// The delay of [`guarded`], in seconds.
-const GUARDED_DELAY_SECONDS: u64 = 60;
-
-/// Two keys at threshold 2, a delay, two watchtowers and a guardian.
+/// Two keys at threshold 2, a transfer delay of 60 s, an owner delay of 90 s, a recovery delay
+/// of 120 s, two watchtowers and a guardian.
 fn guarded() -> AccountDefinition {
     AccountDefinition::new(
         sorted_key_hashes(&[1, 2]),
         2,
-        GUARDED_DELAY_SECONDS,
+        AccountDelays::new(60, 90, RecoveryDelay::After(120)).unwrap(),
         sorted_addresses(&[0xa1, 0xa2]),
         Some(address(0xc1)),
     )
@@ -73,7 +80,13 @@ fn the_fields_are_read_back() {
         sorted_key_hashes(&[1, 2]).as_slice()
     );
     assert_eq!(definition.threshold(), 2);
-    assert_eq!(definition.delay_seconds(), 60);
+    assert_eq!(definition.transfer_delay_seconds(), 60);
+    assert_eq!(definition.owner_delay_seconds(), 90);
+    assert_eq!(definition.recovery_delay(), RecoveryDelay::After(120));
+    assert_eq!(
+        definition.delays(),
+        AccountDelays::new(60, 90, RecoveryDelay::After(120)).unwrap()
+    );
     assert_eq!(definition.watchtowers(), sorted_addresses(&[0xa1, 0xa2]));
     assert_eq!(definition.guardian(), Some(address(0xc1)));
     assert_eq!(single_key().guardian(), None);
@@ -81,9 +94,16 @@ fn the_fields_are_read_back() {
 
 #[test]
 fn every_rule_of_the_field_table_is_checked() {
-    let valid = |keys: Vec<KeyHash>, threshold: u8, delay: u64, ai: Vec<Address>| {
-        AccountDefinition::new(keys, threshold, delay, ai, None)
-    };
+    let valid =
+        |keys: Vec<KeyHash>, threshold: u8, delay_seconds: u64, watchtowers: Vec<Address>| {
+            AccountDefinition::new(
+                keys,
+                threshold,
+                AccountDelays::without_recovery(delay_seconds).unwrap(),
+                watchtowers,
+                None,
+            )
+        };
     let one_key = || vec![key_hash(1)];
 
     assert_eq!(
@@ -116,22 +136,14 @@ fn every_rule_of_the_field_table_is_checked() {
             })
         );
     }
-    for delay_seconds in [MAX_DELAY_SECONDS + 1, u64::MAX] {
-        assert_eq!(
-            valid(one_key(), 1, delay_seconds, vec![]),
-            Err(AccountDefinitionError::DelayTooLong { delay_seconds })
-        );
+    // The delays arrive checked (`AccountDelays::new`), so any up to the ceiling is held as
+    // given. The shortest delay is the network's to set.
+    for delay_seconds in [0, 1, 59, 60, MAX_DELAY_BOUND_SECONDS] {
+        let definition = valid(one_key(), 1, delay_seconds, vec![]).unwrap();
+        assert_eq!(definition.transfer_delay_seconds(), delay_seconds);
+        assert_eq!(definition.owner_delay_seconds(), delay_seconds);
+        assert_eq!(definition.recovery_delay(), RecoveryDelay::Never);
     }
-    // The shortest delay is the network's to set, so the type allows any up to the longest.
-    for delay_seconds in [0, 1, 59, 60, MAX_DELAY_SECONDS] {
-        assert_eq!(
-            valid(one_key(), 1, delay_seconds, vec![])
-                .unwrap()
-                .delay_seconds(),
-            delay_seconds
-        );
-    }
-    assert_eq!(MAX_DELAY_SECONDS, 2_592_000);
     let many: Vec<u8> = (1..=u8::try_from(MAX_WATCHTOWERS + 1).expect("small")).collect();
     assert_eq!(
         valid(one_key(), 1, 0, sorted_addresses(&many)),
@@ -149,7 +161,14 @@ fn every_rule_of_the_field_table_is_checked() {
     );
     // The guardian may also be a watchtower.
     assert!(
-        AccountDefinition::new(one_key(), 1, 0, sorted_addresses(&[1]), Some(address(1))).is_ok()
+        AccountDefinition::new(
+            one_key(),
+            1,
+            AccountDelays::without_recovery(0).unwrap(),
+            sorted_addresses(&[1]),
+            Some(address(1))
+        )
+        .is_ok()
     );
 }
 
@@ -163,6 +182,9 @@ fn the_encoding_is_the_fields_in_order() {
     }
     expected.push(2);
     expected.extend(60u64.to_le_bytes());
+    expected.extend(90u64.to_le_bytes());
+    expected.push(1);
+    expected.extend(120u64.to_le_bytes());
     expected.extend(2u32.to_le_bytes());
     for watchtower in sorted_addresses(&[0xa1, 0xa2]) {
         expected.extend(watchtower.encode());
@@ -203,7 +225,12 @@ fn the_fullest_definition_fits_the_cap() {
     let fullest = AccountDefinition::new(
         sorted_key_hashes(&keys),
         u8::try_from(MAX_KEYS).expect("small"),
-        MAX_DELAY_SECONDS,
+        AccountDelays::new(
+            MAX_DELAY_BOUND_SECONDS,
+            MAX_DELAY_BOUND_SECONDS,
+            RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS),
+        )
+        .unwrap(),
         sorted_addresses(&watchtowers),
         Some(address(0xc1)),
     )
@@ -216,23 +243,25 @@ fn the_fullest_definition_fits_the_cap() {
 }
 
 #[test]
-fn a_definition_is_18_bytes_and_32_per_key_hash_or_address() {
+fn a_definition_is_27_bytes_and_32_per_key_hash_or_address() {
     // A key is held as its hash, so the size does not depend on the keys' scheme: the sizes
     // the storage layout gives for the row of `account_configs`.
     let two_of_three = AccountDefinition::new(
         sorted_key_hashes(&[1, 2, 3]),
         2,
-        0,
+        AccountDelays::without_recovery(0).unwrap(),
         vec![address(0xa1)],
         None,
     )
     .expect("valid");
-    assert_eq!(two_of_three.encode().len(), 146);
-    assert_eq!(single_key().encode().len(), 50);
-    assert_eq!(MAX_ACCOUNT_DEFINITION_BYTES, 562);
-    // A change that sets every field: five presence bytes more than the definition, less the
-    // guardian's byte, which is its presence byte.
-    assert_eq!(MAX_DEFINITION_CHANGE_BYTES, 566);
+    assert_eq!(two_of_three.encode().len(), 155);
+    assert_eq!(single_key().encode().len(), 59);
+    // A recovery delay adds its 8 bytes of seconds.
+    assert_eq!(guarded().encode().len(), 27 + 8 + 5 * 32);
+    assert_eq!(MAX_ACCOUNT_DEFINITION_BYTES, 579);
+    // A change that sets every field: seven presence bytes more than the definition, less
+    // the guardian's byte, which is its presence byte.
+    assert_eq!(MAX_DEFINITION_CHANGE_BYTES, 585);
 }
 
 #[test]
@@ -240,25 +269,36 @@ fn a_single_key_definition_is_the_one_new_gives_for_one_key_alone() {
     let only_key = key_hash(1);
     let single = AccountDefinition::single_key(only_key);
     assert_eq!(
-        AccountDefinition::new(vec![only_key], 1, 0, vec![], None),
+        AccountDefinition::new(
+            vec![only_key],
+            1,
+            AccountDelays::without_recovery(0).unwrap(),
+            vec![],
+            None
+        ),
         Ok(single.clone())
     );
     assert_eq!(single.key_hashes(), [only_key].as_slice());
     assert_eq!(single.threshold(), 1);
-    assert_eq!(single.delay_seconds(), 0);
+    assert_eq!(single.delays(), AccountDelays::NONE);
+    assert_eq!(single.transfer_delay_seconds(), 0);
+    assert_eq!(single.owner_delay_seconds(), 0);
+    assert_eq!(single.recovery_delay(), RecoveryDelay::Never);
     assert_eq!(single.watchtowers(), [].as_slice());
     assert_eq!(single.guardian(), None);
-    // The key count, the key hash, the threshold, the delay, the watchtower count and the
-    // guardian's tag.
+    // The key count, the key hash, the threshold, the transfer delay, the owner delay, the
+    // recovery delay's tag, the watchtower count and the guardian's tag.
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(only_key.as_bytes());
     expected.push(1);
     expected.extend(0u64.to_le_bytes());
+    expected.extend(0u64.to_le_bytes());
+    expected.push(0);
     expected.extend(0u32.to_le_bytes());
     expected.push(0);
-    assert_eq!(expected.len(), 50);
+    assert_eq!(expected.len(), 59);
     assert_eq!(single.encode(), expected);
-    assert_eq!(single.encoded_len(), 50);
+    assert_eq!(single.encoded_len(), 59);
     // Decoding, which checks every rule `new` checks, gives it back.
     assert_eq!(decode_exact::<AccountDefinition>(&expected), Ok(single));
 }
@@ -266,7 +306,7 @@ fn a_single_key_definition_is_the_one_new_gives_for_one_key_alone() {
 #[test]
 fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     // The tag and the preimage spelled out, independently of the constants and encoders under
-    // test: the keys, the threshold, the delay, the watchtowers, the guardian, the salt.
+    // test: the keys, the threshold, the three delays, the watchtowers, the guardian, the salt.
     let declaration = declared(guarded(), 7);
     let mut preimage = Vec::new();
     preimage.extend(2u32.to_le_bytes());
@@ -275,6 +315,9 @@ fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
     }
     preimage.push(2);
     preimage.extend(60u64.to_le_bytes());
+    preimage.extend(90u64.to_le_bytes());
+    preimage.push(1);
+    preimage.extend(120u64.to_le_bytes());
     preimage.extend(2u32.to_le_bytes());
     for watchtower in sorted_addresses(&[0xa1, 0xa2]) {
         preimage.extend(watchtower.as_bytes());
@@ -289,6 +332,31 @@ fn the_address_is_the_hash_of_the_declaration_under_its_tag() {
             &preimage
         ))
     );
+    // Every delay is part of the address: definitions that differ in one delay alone are
+    // different accounts.
+    let with_delays = |delays: AccountDelays| {
+        declared(
+            AccountDefinition::new(
+                sorted_key_hashes(&[1, 2]),
+                2,
+                delays,
+                sorted_addresses(&[0xa1, 0xa2]),
+                Some(address(0xc1)),
+            )
+            .unwrap(),
+            7,
+        )
+        .address()
+    };
+    let addresses = [
+        declaration.address(),
+        with_delays(AccountDelays::new(59, 90, RecoveryDelay::After(120)).unwrap()),
+        with_delays(AccountDelays::new(60, 91, RecoveryDelay::After(120)).unwrap()),
+        with_delays(AccountDelays::new(60, 90, RecoveryDelay::After(121)).unwrap()),
+        with_delays(AccountDelays::new(60, 90, RecoveryDelay::Never).unwrap()),
+    ];
+    let distinct: std::collections::BTreeSet<Address> = addresses.into_iter().collect();
+    assert_eq!(distinct.len(), 5);
     // The same definition under another salt is another account.
     assert_ne!(declaration.address(), declared(guarded(), 8).address());
     // Not the default definition's address of its one key, which is the key's hash.
@@ -346,6 +414,43 @@ fn decoding_refuses_fields_that_are_not_a_definition() {
         })
     );
 
+    // The delays are checked as `AccountDelays::new` checks them: a transfer delay above the
+    // owner delay. The transfer delay follows the count, the key hash and the threshold.
+    let mut transfer_above_owner = single_key().encode();
+    transfer_above_owner[4 + key_bytes + 1] = 1;
+    assert_eq!(
+        decode_exact::<AccountDefinition>(&transfer_above_owner),
+        Err(DecodeError::Invalid {
+            type_name: "AccountDelays",
+            reason: "the transfer delay is above the owner delay",
+        })
+    );
+    // An unknown tag of the recovery delay, which follows the two delays.
+    let mut unknown_recovery = single_key().encode();
+    unknown_recovery[4 + key_bytes + 1 + 16] = 2;
+    assert_eq!(
+        decode_exact::<AccountDefinition>(&unknown_recovery),
+        Err(DecodeError::UnknownTag {
+            type_name: "RecoveryDelay",
+            tag: 2,
+        })
+    );
+    // A recovery delay and no guardian: the bytes of the single-key definition with the
+    // tag set and eight bytes of seconds put in.
+    let mut recovery_without_guardian = single_key().encode();
+    recovery_without_guardian[4 + key_bytes + 1 + 16] = 1;
+    recovery_without_guardian.splice(
+        4 + key_bytes + 1 + 17..4 + key_bytes + 1 + 17,
+        0u64.to_le_bytes(),
+    );
+    assert_eq!(
+        decode_exact::<AccountDefinition>(&recovery_without_guardian),
+        Err(DecodeError::Invalid {
+            type_name: "AccountDefinition",
+            reason: "a recovery delay with no guardian",
+        })
+    );
+
     // Cut short, the read that does not fit says so: the key count, the first key hash, and
     // the guardian's address with none and with all but one of its bytes.
     let encoded = guarded().encode();
@@ -384,13 +489,242 @@ fn errors_display_their_rule() {
         "the keys are not sorted without repeats"
     );
     assert_eq!(
-        DecodeError::Invalid {
-            type_name: "AccountDefinition",
-            reason: "the delay is too long"
+        AccountDefinitionError::Delays(AccountDelaysError::OwnerDelayTooLong {
+            owner_delay_seconds: MAX_DELAY_BOUND_SECONDS + 1
+        })
+        .to_string(),
+        AccountDelaysError::OwnerDelayTooLong {
+            owner_delay_seconds: MAX_DELAY_BOUND_SECONDS + 1
+        }
+        .to_string()
+    );
+    assert_eq!(
+        AccountDefinitionError::RecoveryDelayWithoutGuardian {
+            recovery_delay_seconds: 120
         }
         .to_string(),
-        "invalid AccountDefinition: the delay is too long"
+        "recovery delay 120 s with no guardian"
     );
+    assert_eq!(
+        DecodeError::Invalid {
+            type_name: "AccountDefinition",
+            reason: "a recovery delay with no guardian"
+        }
+        .to_string(),
+        "invalid AccountDefinition: a recovery delay with no guardian"
+    );
+}
+
+#[test]
+fn test_a_recovery_delay_needs_a_guardian() {
+    // The shortest recovery delay there is, with and without a guardian.
+    let delays = AccountDelays::new(0, 0, RecoveryDelay::After(0)).unwrap();
+    assert_eq!(
+        AccountDefinition::new(vec![key_hash(1)], 1, delays, vec![address(1)], None),
+        Err(AccountDefinitionError::RecoveryDelayWithoutGuardian {
+            recovery_delay_seconds: 0
+        })
+    );
+    let recoverable =
+        AccountDefinition::new(vec![key_hash(1)], 1, delays, vec![], Some(address(1))).unwrap();
+    assert_eq!(recoverable.recovery_delay(), RecoveryDelay::After(0));
+    // A guardian with no recovery delay is an account the guardian cannot recover.
+    let unrecoverable = AccountDefinition::new(
+        vec![key_hash(1)],
+        1,
+        AccountDelays::NONE,
+        vec![],
+        Some(address(1)),
+    )
+    .unwrap();
+    assert_eq!(unrecoverable.recovery_delay(), RecoveryDelay::Never);
+
+    // A change that removes the guardian of an account with a recovery delay is refused,
+    // unless it also removes the recovery delay.
+    assert_eq!(
+        guarded().with_change(&DefinitionChange {
+            guardian: Some(None),
+            ..DefinitionChange::default()
+        }),
+        Err(AccountDefinitionError::RecoveryDelayWithoutGuardian {
+            recovery_delay_seconds: 120
+        })
+    );
+    let unguarded = guarded()
+        .with_change(&DefinitionChange {
+            recovery_delay: Some(RecoveryDelay::Never),
+            guardian: Some(None),
+            ..DefinitionChange::default()
+        })
+        .unwrap();
+    assert_eq!(unguarded.guardian(), None);
+    assert_eq!(unguarded.recovery_delay(), RecoveryDelay::Never);
+    // And one that gives a recovery delay to an account with no guardian.
+    assert_eq!(
+        single_key().with_change(&DefinitionChange {
+            recovery_delay: Some(RecoveryDelay::After(7)),
+            ..DefinitionChange::default()
+        }),
+        Err(AccountDefinitionError::RecoveryDelayWithoutGuardian {
+            recovery_delay_seconds: 7
+        })
+    );
+}
+
+#[test]
+fn test_a_change_of_one_delay_is_checked_against_the_delays_it_leaves() {
+    // `guarded` has delays of 60 s, 90 s and 120 s.
+    let change_of = |transfer: Option<u64>, owner: Option<u64>, recovery: Option<RecoveryDelay>| {
+        guarded().with_change(&DefinitionChange {
+            transfer_delay_seconds: transfer,
+            owner_delay_seconds: owner,
+            recovery_delay: recovery,
+            ..DefinitionChange::default()
+        })
+    };
+    // The transfer delay alone: up to the owner delay.
+    assert_eq!(
+        change_of(Some(90), None, None)
+            .unwrap()
+            .transfer_delay_seconds(),
+        90
+    );
+    assert_eq!(
+        change_of(Some(91), None, None),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::TransferDelayAboveOwnerDelay {
+                transfer_delay_seconds: 91,
+                owner_delay_seconds: 90
+            }
+        ))
+    );
+    // The owner delay alone: from the transfer delay to the recovery delay.
+    assert_eq!(
+        change_of(None, Some(60), None)
+            .unwrap()
+            .owner_delay_seconds(),
+        60
+    );
+    assert_eq!(
+        change_of(None, Some(59), None),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::TransferDelayAboveOwnerDelay {
+                transfer_delay_seconds: 60,
+                owner_delay_seconds: 59
+            }
+        ))
+    );
+    assert_eq!(
+        change_of(None, Some(120), None)
+            .unwrap()
+            .owner_delay_seconds(),
+        120
+    );
+    assert_eq!(
+        change_of(None, Some(121), None),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::RecoveryDelayBelowOwnerDelay {
+                owner_delay_seconds: 121,
+                recovery_delay_seconds: 120
+            }
+        ))
+    );
+    // The recovery delay alone: from the owner delay to the ceiling.
+    assert_eq!(
+        change_of(None, None, Some(RecoveryDelay::After(90)))
+            .unwrap()
+            .recovery_delay(),
+        RecoveryDelay::After(90)
+    );
+    assert_eq!(
+        change_of(None, None, Some(RecoveryDelay::After(89))),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::RecoveryDelayBelowOwnerDelay {
+                owner_delay_seconds: 90,
+                recovery_delay_seconds: 89
+            }
+        ))
+    );
+    assert_eq!(
+        change_of(
+            None,
+            None,
+            Some(RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS))
+        )
+        .unwrap()
+        .recovery_delay(),
+        RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS)
+    );
+    assert_eq!(
+        change_of(
+            None,
+            None,
+            Some(RecoveryDelay::After(MAX_DELAY_BOUND_SECONDS + 1))
+        ),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::RecoveryDelayTooLong {
+                recovery_delay_seconds: MAX_DELAY_BOUND_SECONDS + 1
+            }
+        ))
+    );
+    // The owner delay to the ceiling, with the recovery delay out of its way.
+    assert_eq!(
+        change_of(
+            None,
+            Some(MAX_DELAY_BOUND_SECONDS),
+            Some(RecoveryDelay::Never)
+        )
+        .unwrap()
+        .owner_delay_seconds(),
+        MAX_DELAY_BOUND_SECONDS
+    );
+    assert_eq!(
+        change_of(
+            None,
+            Some(MAX_DELAY_BOUND_SECONDS + 1),
+            Some(RecoveryDelay::Never)
+        ),
+        Err(AccountDefinitionError::Delays(
+            AccountDelaysError::OwnerDelayTooLong {
+                owner_delay_seconds: MAX_DELAY_BOUND_SECONDS + 1
+            }
+        ))
+    );
+    // The keys come before the delays in the fields' order, so a change that breaks both
+    // gets the keys' error.
+    assert_eq!(
+        guarded().with_change(&DefinitionChange {
+            threshold: Some(3),
+            transfer_delay_seconds: Some(91),
+            ..DefinitionChange::default()
+        }),
+        Err(AccountDefinitionError::ThresholdOutOfRange {
+            threshold: 3,
+            num_keys: 2
+        })
+    );
+}
+
+/// Delays within the rules: transfer at most owner, owner at most the ceiling, and the
+/// recovery delay never or from the owner delay to the ceiling.
+fn arb_delays() -> impl Strategy<Value = AccountDelays> {
+    (0..=MAX_DELAY_BOUND_SECONDS)
+        .prop_flat_map(|owner_delay_seconds| {
+            (
+                0..=owner_delay_seconds,
+                Just(owner_delay_seconds),
+                prop_oneof![
+                    Just(RecoveryDelay::Never),
+                    (owner_delay_seconds..=MAX_DELAY_BOUND_SECONDS).prop_map(RecoveryDelay::After),
+                ],
+            )
+        })
+        .prop_map(
+            |(transfer_delay_seconds, owner_delay_seconds, recovery_delay)| {
+                AccountDelays::new(transfer_delay_seconds, owner_delay_seconds, recovery_delay)
+                    .expect("built within the rules")
+            },
+        )
 }
 
 fn arb_definition() -> impl Strategy<Value = AccountDefinition> {
@@ -398,17 +732,28 @@ fn arb_definition() -> impl Strategy<Value = AccountDefinition> {
         prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS),
         prop::collection::btree_set(any::<u8>(), 0..=MAX_WATCHTOWERS),
         prop::option::of(any::<u8>()),
-        prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS],
+        arb_delays(),
         any::<u8>(),
     )
         .prop_map(
-            |(key_seeds, watchtower_seeds, guardian_seed, delay_seconds, threshold_pick)| {
+            |(key_seeds, watchtower_seeds, guardian_seed, delays, threshold_pick)| {
                 let keys = sorted_key_hashes(&key_seeds.into_iter().collect::<Vec<_>>());
                 let num_keys = u8::try_from(keys.len()).expect("small");
+                // Only an account with a guardian has a recovery delay.
+                let delays = if guardian_seed.is_some() {
+                    delays
+                } else {
+                    AccountDelays::new(
+                        delays.transfer_delay_seconds(),
+                        delays.owner_delay_seconds(),
+                        RecoveryDelay::Never,
+                    )
+                    .expect("the same delays without the recovery delay")
+                };
                 AccountDefinition::new(
                     keys,
                     1 + threshold_pick % num_keys,
-                    delay_seconds,
+                    delays,
                     sorted_addresses(&watchtower_seeds.into_iter().collect::<Vec<_>>()),
                     guardian_seed.map(address),
                 )
@@ -438,7 +783,9 @@ fn a_change_replaces_only_the_fields_it_names() {
         .with_change(&DefinitionChange {
             key_hashes: Some(bounded(sorted_key_hashes(&[1, 2, 3]))),
             threshold: Some(3),
-            delay_seconds: Some(MAX_DELAY_SECONDS),
+            transfer_delay_seconds: Some(MAX_DELAY_BOUND_SECONDS - 1),
+            owner_delay_seconds: Some(MAX_DELAY_BOUND_SECONDS),
+            recovery_delay: Some(RecoveryDelay::Never),
             watchtowers: Some(bounded(vec![])),
             guardian: Some(None),
         })
@@ -448,7 +795,12 @@ fn a_change_replaces_only_the_fields_it_names() {
         sorted_key_hashes(&[1, 2, 3]).as_slice()
     );
     assert_eq!(changed.threshold(), 3);
-    assert_eq!(changed.delay_seconds(), MAX_DELAY_SECONDS);
+    assert_eq!(
+        changed.transfer_delay_seconds(),
+        MAX_DELAY_BOUND_SECONDS - 1
+    );
+    assert_eq!(changed.owner_delay_seconds(), MAX_DELAY_BOUND_SECONDS);
+    assert_eq!(changed.recovery_delay(), RecoveryDelay::Never);
     assert!(changed.watchtowers().is_empty());
     assert_eq!(changed.guardian(), None);
 
@@ -509,11 +861,13 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
     let change = DefinitionChange {
         key_hashes: None,
         threshold: Some(2),
-        delay_seconds: None,
+        transfer_delay_seconds: None,
+        owner_delay_seconds: None,
+        recovery_delay: None,
         watchtowers: Some(bounded(sorted_addresses(&[0xa1]))),
         guardian: Some(Some(address(0xc1))),
     };
-    let mut expected = vec![0, 1, 2, 0, 1];
+    let mut expected = vec![0, 1, 2, 0, 0, 0, 1];
     expected.extend(1u32.to_le_bytes());
     expected.extend([0xa1; 32]);
     expected.push(2);
@@ -522,15 +876,45 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
     assert_eq!(change.encoded_len(), expected.len());
     assert_eq!(decode_exact::<DefinitionChange>(&expected), Ok(change));
 
-    assert_eq!(DefinitionChange::default().encode(), vec![0; 5]);
+    assert_eq!(DefinitionChange::default().encode(), vec![0; 7]);
     let cleared = DefinitionChange {
         guardian: Some(None),
         ..DefinitionChange::default()
     };
-    assert_eq!(cleared.encode(), vec![0, 0, 0, 0, 1]);
+    assert_eq!(cleared.encode(), vec![0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(
-        decode_exact::<DefinitionChange>(&[0, 0, 0, 0, 1]),
+        decode_exact::<DefinitionChange>(&[0, 0, 0, 0, 0, 0, 1]),
         Ok(cleared)
+    );
+
+    // The three delays, each behind its presence byte, the recovery delay with its own tag.
+    let delays_changed = DefinitionChange {
+        transfer_delay_seconds: Some(3),
+        owner_delay_seconds: Some(4),
+        recovery_delay: Some(RecoveryDelay::After(5)),
+        ..DefinitionChange::default()
+    };
+    let mut expected = vec![0, 0, 1];
+    expected.extend(3u64.to_le_bytes());
+    expected.push(1);
+    expected.extend(4u64.to_le_bytes());
+    expected.extend([1, 1]);
+    expected.extend(5u64.to_le_bytes());
+    expected.extend([0, 0]);
+    assert_eq!(delays_changed.encode(), expected);
+    assert_eq!(delays_changed.encoded_len(), expected.len());
+    assert_eq!(
+        decode_exact::<DefinitionChange>(&expected),
+        Ok(delays_changed)
+    );
+    let recovery_removed = DefinitionChange {
+        recovery_delay: Some(RecoveryDelay::Never),
+        ..DefinitionChange::default()
+    };
+    assert_eq!(recovery_removed.encode(), vec![0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        decode_exact::<DefinitionChange>(&[0, 0, 0, 0, 1, 0, 0, 0]),
+        Ok(recovery_removed)
     );
 
     let fullest = DefinitionChange {
@@ -538,7 +922,9 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
             &(1..=u8::try_from(MAX_KEYS).expect("small")).collect::<Vec<_>>(),
         ))),
         threshold: Some(1),
-        delay_seconds: Some(0),
+        transfer_delay_seconds: Some(0),
+        owner_delay_seconds: Some(0),
+        recovery_delay: Some(RecoveryDelay::After(0)),
         watchtowers: Some(bounded(sorted_addresses(
             &(1..=u8::try_from(MAX_WATCHTOWERS).expect("small")).collect::<Vec<_>>(),
         ))),
@@ -549,9 +935,12 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
     for (bytes, type_name) in [
         (vec![2u8], "DefinitionChange.key_hashes"),
         (vec![0, 2], "DefinitionChange.threshold"),
-        (vec![0, 0, 2], "DefinitionChange.delay_seconds"),
-        (vec![0, 0, 0, 2], "DefinitionChange.watchtowers"),
-        (vec![0, 0, 0, 0, 3], "DefinitionChange.guardian"),
+        (vec![0, 0, 2], "DefinitionChange.transfer_delay_seconds"),
+        (vec![0, 0, 0, 2], "DefinitionChange.owner_delay_seconds"),
+        (vec![0, 0, 0, 0, 2], "DefinitionChange.recovery_delay"),
+        (vec![0, 0, 0, 0, 1, 2], "RecoveryDelay"),
+        (vec![0, 0, 0, 0, 0, 2], "DefinitionChange.watchtowers"),
+        (vec![0, 0, 0, 0, 0, 0, 3], "DefinitionChange.guardian"),
     ] {
         assert_eq!(
             decode_exact::<DefinitionChange>(&bytes),
@@ -561,14 +950,31 @@ fn a_change_encodes_each_field_behind_a_presence_byte() {
             })
         );
     }
-    assert!(decode_exact::<DefinitionChange>(&[0, 0, 0, 0]).is_err());
+    assert_eq!(
+        decode_exact::<DefinitionChange>(&[0, 0, 0, 0, 0, 0]),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 1,
+            remaining: 0
+        })
+    );
+    assert_eq!(
+        decode_exact::<DefinitionChange>(&[0, 0, 0, 0, 0, 0, 0, 0]),
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
+    );
 }
 
 fn arb_change() -> impl Strategy<Value = DefinitionChange> {
     (
         prop::option::of(prop::collection::btree_set(1..=8u8, 1..=MAX_KEYS)),
         prop::option::of(1..=u8::try_from(MAX_KEYS).expect("small")),
-        prop::option::of(prop_oneof![Just(0u64), 1..=MAX_DELAY_SECONDS]),
+        (
+            prop::option::of(prop_oneof![Just(0u64), 1..=MAX_DELAY_BOUND_SECONDS]),
+            prop::option::of(prop_oneof![Just(0u64), 1..=MAX_DELAY_BOUND_SECONDS]),
+            proptest::option::of(prop_oneof![
+                Just(RecoveryDelay::Never),
+                any::<u64>().prop_map(RecoveryDelay::After),
+            ]),
+        ),
         prop::option::of(prop::collection::btree_set(
             any::<u8>(),
             0..=MAX_WATCHTOWERS,
@@ -576,12 +982,20 @@ fn arb_change() -> impl Strategy<Value = DefinitionChange> {
         prop::option::of(prop::option::of(any::<u8>())),
     )
         .prop_map(
-            |(keys, threshold, delay_seconds, watchtowers, custody)| DefinitionChange {
+            |(
+                keys,
+                threshold,
+                (transfer_delay_seconds, owner_delay_seconds, recovery_delay),
+                watchtowers,
+                custody,
+            )| DefinitionChange {
                 key_hashes: keys.map(|seeds| {
                     bounded(sorted_key_hashes(&seeds.into_iter().collect::<Vec<_>>()))
                 }),
                 threshold,
-                delay_seconds,
+                transfer_delay_seconds,
+                owner_delay_seconds,
+                recovery_delay,
                 watchtowers: watchtowers
                     .map(|seeds| bounded(sorted_addresses(&seeds.into_iter().collect::<Vec<_>>()))),
                 guardian: custody.map(|seed| seed.map(address)),
@@ -626,7 +1040,9 @@ proptest! {
         let back = DefinitionChange {
             key_hashes: Some(bounded(definition.key_hashes().to_vec())),
             threshold: Some(definition.threshold()),
-            delay_seconds: Some(definition.delay_seconds()),
+            transfer_delay_seconds: Some(definition.transfer_delay_seconds()),
+            owner_delay_seconds: Some(definition.owner_delay_seconds()),
+            recovery_delay: Some(definition.recovery_delay()),
             watchtowers: Some(bounded(definition.watchtowers().to_vec())),
             guardian: Some(definition.guardian()),
         };

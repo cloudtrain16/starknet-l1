@@ -1,4 +1,4 @@
-use ledger_core::{Digest, MAX_ALERT_LEVEL, MAX_DELAY_SECONDS};
+use ledger_core::{Digest, MAX_ALERT_LEVEL, MAX_DELAY_BOUND_SECONDS};
 use starknet_pq_p2p::hash::Address;
 use starknet_pq_p2p::units::Target;
 
@@ -662,11 +662,15 @@ fn a_block_undo_holds_rows_of_the_account_configs_table_under_its_own_tag() {
         ],
     };
     // The row is the config row's own encoding. First the definition: two key hashes, the
-    // threshold, the delay, one watchtower and the guardian, 18 bytes and 32 for each
-    // hash or address. Then the cancel count, and the pending change behind its byte: five
-    // presence bytes, the delay, the signer set and the time of the request.
-    assert_eq!(config.definition.encode().len(), 18 + 4 * 32);
-    assert_eq!(config.encode().len(), 18 + 4 * 32 + 8 + 1 + 5 + 8 + 1 + 8);
+    // threshold, the transfer delay, the owner delay, no recovery delay, one watchtower and the
+    // guardian, 27 bytes and 32 for each hash or address. Then the cancel count, and the
+    // pending change behind its byte: seven presence bytes, the transfer delay and the owner
+    // delay, the signer set and the time of the request.
+    assert_eq!(config.definition.encode().len(), 27 + 4 * 32);
+    assert_eq!(
+        config.encode().len(),
+        27 + 4 * 32 + 8 + 1 + 7 + 2 * 8 + 1 + 8
+    );
     let expected = block_undo_bytes(&[
         present_entry_of(ACCOUNT_CONFIGS, 0xd1, &config.encode()),
         absent_entry_of(ACCOUNT_CONFIGS, 0xd2),
@@ -708,10 +712,41 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
         entry_error(&threshold_above_the_keys),
         invalid("the threshold is out of range")
     );
-    // The delay follows: a second past the longest a delay can be.
-    let mut long_delay = row.clone();
-    long_delay[69..77].copy_from_slice(&(MAX_DELAY_SECONDS + 1).to_le_bytes());
-    assert_eq!(entry_error(&long_delay), invalid("the delay is too long"));
+    // The delays follow, and are refused as delays: the transfer delay and the owner delay,
+    // which are an hour each, then the recovery delay's tag.
+    let invalid_delays = |reason: &'static str| {
+        Err(BlockUndoDecodeError::Encoding(DecodeError::Invalid {
+            type_name: "AccountDelays",
+            reason,
+        }))
+    };
+    assert_eq!(row[69..77], 3_600u64.to_le_bytes());
+    assert_eq!(row[77..85], 3_600u64.to_le_bytes());
+    assert_eq!(row[85], 0);
+    // A transfer delay a second above the owner delay.
+    let mut transfer_above_owner = row.clone();
+    transfer_above_owner[69..77].copy_from_slice(&3_601u64.to_le_bytes());
+    assert_eq!(
+        entry_error(&transfer_above_owner),
+        invalid_delays("the transfer delay is above the owner delay")
+    );
+    // An owner delay a second past the longest a delay can be.
+    let mut long_owner_delay = row.clone();
+    long_owner_delay[77..85].copy_from_slice(&(MAX_DELAY_BOUND_SECONDS + 1).to_le_bytes());
+    assert_eq!(
+        entry_error(&long_owner_delay),
+        invalid_delays("the owner delay is too long")
+    );
+    // A tag of the recovery delay that names neither "never" nor a delay.
+    let mut unknown_recovery_tag = row.clone();
+    unknown_recovery_tag[85] = 2;
+    assert_eq!(
+        entry_error(&unknown_recovery_tag),
+        Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
+            type_name: "RecoveryDelay",
+            tag: 2,
+        }))
+    );
     let mut long_row = row.clone();
     long_row.push(0);
     assert_eq!(
@@ -730,7 +765,7 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
     );
     // The byte of the pending change follows the definition and the cancel count: neither none
     // nor some.
-    let pending_change_at = 18 + 4 * 32 + 8;
+    let pending_change_at = 27 + 4 * 32 + 8;
     let mut unknown_pending_change = row.clone();
     assert_eq!(unknown_pending_change[pending_change_at], 1);
     unknown_pending_change[pending_change_at] = 2;
@@ -743,7 +778,7 @@ fn a_block_undo_entry_whose_account_config_is_malformed_is_refused() {
     );
     // A row that ends where the definition does has no cancel count.
     assert_eq!(
-        entry_error(&row[..18 + 4 * 32]),
+        entry_error(&row[..27 + 4 * 32]),
         Err(BlockUndoDecodeError::Encoding(DecodeError::UnexpectedEnd {
             needed: 8,
             remaining: 0

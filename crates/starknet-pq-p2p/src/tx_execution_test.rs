@@ -1,6 +1,7 @@
 use ledger_core::{
-    AccountDeclaration, AccountDefinitionError, AlertDelays, DefinitionChange, DelayedSlot,
-    DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_SECONDS, Salt, SignerSet, TransactionVersion,
+    AccountDeclaration, AccountDefinitionError, AccountDelays, AccountDelaysError, AlertDelays,
+    DefinitionChange, DelayedSlot, DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_BOUND_SECONDS,
+    Salt, SignerSet, TransactionVersion,
 };
 
 use super::*;
@@ -73,7 +74,7 @@ fn account(
     let definition = AccountDefinition::new(
         vec![key_hash(seed)],
         1,
-        delay_seconds,
+        AccountDelays::without_recovery(delay_seconds).unwrap(),
         watchtowers,
         guardian,
     )
@@ -468,11 +469,11 @@ fn a_first_action_declares_its_account_and_pays() {
     let applied = world
         .apply(START, &[first_transfer(&alice, &[(recipient, 700)])])
         .unwrap();
-    // One signature, a body of 136 bytes and the declaration's 82, the sender's balance
-    // change, the declared definition's 50 bytes, one credit and one new record.
-    let gas = 50_000 + 218 * 16 + 500 + 50 * 64 + 500 + 20_000;
+    // One signature, a body of 136 bytes and the declaration's 91, the sender's balance
+    // change, the declared definition's 59 bytes, one credit and one new record.
+    let gas = 50_000 + 227 * 16 + 500 + 59 * 64 + 500 + 20_000;
     assert_eq!(applied.gas, vec![gas]);
-    assert_eq!(gas, 77_688);
+    assert_eq!(gas, 78_408);
     assert_eq!(world.balance(alice.address), FUNDS - 700 - fee(gas));
     assert_eq!(world.nonce(alice.address), 1);
     assert_eq!(world.record(recipient), record(700, 0));
@@ -511,11 +512,11 @@ fn a_first_action_that_waits_still_writes_the_definition_it_declares() {
     world.fund(newcomer.address);
     let first = first_transfer(&newcomer, &[(recipient, 700)]);
     let applied = world.apply(START, core::slice::from_ref(&first)).unwrap();
-    // One signature, a body of 136 bytes and the declaration's 82, the sender's balance
-    // change, the declared definition's 50 bytes, and the delayed row: the declared delay holds
+    // One signature, a body of 136 bytes and the declaration's 91, the sender's balance
+    // change, the declared definition's 59 bytes, and the delayed row: the declared delay holds
     // it, under the definition the same action writes.
-    let gas = 50_000 + 218 * 16 + 500 + 50 * 64 + 20_000;
-    assert_eq!(gas, 77_188);
+    let gas = 50_000 + 227 * 16 + 500 + 59 * 64 + 20_000;
+    assert_eq!(gas, 77_908);
     assert_eq!(applied.gas, vec![gas]);
     assert_eq!(
         world.definition(newcomer.address),
@@ -703,9 +704,14 @@ fn the_nonce_is_the_senders_and_a_definition_must_be_one_the_network_allows() {
 
 /// An account of two keys, of which `threshold` sign.
 fn two_key_account(threshold: u8) -> TestAccount {
-    let definition =
-        AccountDefinition::new(vec![key_hash(1), key_hash(2)], threshold, 0, vec![], None)
-            .expect("two sorted keys");
+    let definition = AccountDefinition::new(
+        vec![key_hash(1), key_hash(2)],
+        threshold,
+        AccountDelays::without_recovery(0).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("two sorted keys");
     let declaration = AccountDeclaration {
         definition,
         salt: Salt([threshold; 32]),
@@ -860,7 +866,7 @@ fn two_of_three_custodian() -> TestAccount {
     let definition = AccountDefinition::new(
         vec![key_hash(21), key_hash(22), key_hash(23)],
         2,
-        0,
+        AccountDelays::without_recovery(0).unwrap(),
         vec![],
         None,
     )
@@ -988,7 +994,7 @@ fn a_custodian_declared_earlier_in_the_block_signs_for_the_transactions_after() 
     assert_eq!(
         applied.gas,
         vec![
-            50_000 + 218 * 16 + 500 + 50 * 64 + 500 + 20_000,
+            50_000 + 227 * 16 + 500 + 59 * 64 + 500 + 20_000,
             2 * 50_000 + 136 * 16 + 500 + 20_000,
             CANCEL_GAS + 50_000,
         ]
@@ -2151,8 +2157,14 @@ fn a_delayed_change_that_no_longer_applies_is_a_broken_state() {
         .apply(START, core::slice::from_ref(&rotation))
         .unwrap();
     // Two keys of which two sign: the one key the rotation leaves is under the threshold.
-    let two_of_two = AccountDefinition::new(vec![key_hash(1), key_hash(2)], 2, 100, vec![], None)
-        .expect("two sorted keys");
+    let two_of_two = AccountDefinition::new(
+        vec![key_hash(1), key_hash(2)],
+        2,
+        AccountDelays::without_recovery(100).unwrap(),
+        vec![],
+        None,
+    )
+    .expect("two sorted keys");
     world.seed(vec![StateRow::AccountConfig(
         delayed.address,
         Some(AccountConfig::new(two_of_two)),
@@ -2397,14 +2409,15 @@ const fn table_gas(num_signatures: u64, body_bytes: u64, effect: u64) -> u64 {
 }
 
 /// The bytes of a definition of `num_keys` keys, `num_watchtowers` watchtowers and, when
-/// `has_custodian`, a guardian: 18 and 32 for each.
+/// `has_custodian`, a guardian, with no recovery delay: 27 and 32 for each.
 const fn definition_bytes(num_keys: u64, num_watchtowers: u64, has_custodian: bool) -> u64 {
-    18 + 32 * (num_keys + num_watchtowers + if has_custodian { 1 } else { 0 })
+    27 + 32 * (num_keys + num_watchtowers + if has_custodian { 1 } else { 0 })
 }
 
-/// The body of an alert's action is 85 bytes, and of a change of the delay alone 97.
+/// The body of an alert's action is 85 bytes, and of a change of the transfer delay and
+/// the owner delay alone 107.
 const ALERT_BODY_BYTES: u64 = 85;
-const DELAY_CHANGE_BODY_BYTES: u64 = 97;
+const DELAY_CHANGE_BODY_BYTES: u64 = 107;
 
 fn change_body(sender: &TestAccount, nonce: u64, change: DefinitionChange) -> ActionBody {
     ActionBody {
@@ -2444,7 +2457,8 @@ fn alert(sender: &TestAccount, nonce: u64, level: AlertLevel) -> Tx {
 /// A change of the delay alone.
 fn delay_change(delay_seconds: u64) -> DefinitionChange {
     DefinitionChange {
-        delay_seconds: Some(delay_seconds),
+        transfer_delay_seconds: Some(delay_seconds),
+        owner_delay_seconds: Some(delay_seconds),
         ..DefinitionChange::default()
     }
 }
@@ -2526,11 +2540,13 @@ fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_reque
     assert_eq!(
         world.failure(
             START,
-            &change(&delayed, 1, delay_change(MAX_DELAY_SECONDS + 1))
+            &change(&delayed, 1, delay_change(MAX_DELAY_BOUND_SECONDS + 1))
         ),
-        TxFailure::ChangeInvalid(AccountDefinitionError::DelayTooLong {
-            delay_seconds: MAX_DELAY_SECONDS + 1
-        })
+        TxFailure::ChangeInvalid(AccountDefinitionError::Delays(
+            AccountDelaysError::OwnerDelayTooLong {
+                owner_delay_seconds: MAX_DELAY_BOUND_SECONDS + 1
+            }
+        ))
     );
     for delay_seconds in [1, 59] {
         assert_eq!(
@@ -2561,7 +2577,7 @@ fn a_change_that_does_not_give_an_allowed_new_definition_is_invalid_at_its_reque
     assert_eq!(world.slots(delayed.address), DelayedSlots::default());
 
     // A delay of none, of the shortest, and of the longest are all allowed.
-    for (nonce, delay_seconds) in [(1, 0), (2, 60), (3, MAX_DELAY_SECONDS)] {
+    for (nonce, delay_seconds) in [(1, 0), (2, 60), (3, MAX_DELAY_BOUND_SECONDS)] {
         world
             .apply(
                 START,
@@ -2677,8 +2693,8 @@ fn a_change_at_once_replaces_the_definition_and_drops_every_delayed_action() {
             )],
         )
         .unwrap();
-    // Two signatures, a body of 84 and the change's 41 bytes, and the new definition's 114.
-    let gas = table_gas(2, 84 + 41, definition_bytes(1, 1, true) * 64);
+    // Two signatures, a body of 84 and the change's 43 bytes, and the new definition's 123.
+    let gas = table_gas(2, 84 + 43, definition_bytes(1, 1, true) * 64);
     assert_eq!(applied.gas, vec![gas]);
     assert_eq!(
         world.definition(custodial.address),
@@ -2824,7 +2840,7 @@ fn a_co_signed_change_executes_with_no_alert_and_waits_under_one() {
             let released = world
                 .apply(START + 24 * HOUR, &[release(tx.tx_hash())])
                 .unwrap();
-            // An execute's 41 bytes and the new definition's 114: no signature.
+            // An execute's 41 bytes and the new definition's 123: no signature.
             assert_eq!(
                 released.gas,
                 vec![table_gas(0, 41, definition_bytes(1, 1, true) * 64)]
@@ -2929,7 +2945,7 @@ fn the_release_of_a_change_drops_every_other_action_and_pays_from_what_returns()
         }
     );
     let gas = table_gas(0, 41, definition_bytes(1, 0, false) * 64);
-    assert_eq!(gas, 4_356);
+    assert_eq!(gas, 4_932);
     let applied = world
         .apply(START + 101, &[release(rotation.tx_hash())])
         .unwrap();
@@ -2965,11 +2981,11 @@ fn a_first_action_may_change_the_definition_it_declares() {
         declaration: Some(newcomer.declaration.clone()),
         ..change_body(&newcomer, 0, delay_change(60))
     };
-    assert_eq!(body.encoded_len(), 179);
+    assert_eq!(body.encoded_len(), 198);
     let applied = world.apply(START, &[action(&newcomer, body)]).unwrap();
     // The declared definition and the changed one are both written, and paid for.
-    let gas = table_gas(1, 179, 50 * 64 + 50 * 64);
-    assert_eq!(gas, 59_764);
+    let gas = table_gas(1, 198, 59 * 64 + 59 * 64);
+    assert_eq!(gas, 61_220);
     assert_eq!(applied.gas, vec![gas]);
     assert_eq!(
         world.definition(newcomer.address),
@@ -3614,7 +3630,7 @@ mod model {
             address: Address,
         ) -> Option<AccountDefinition> {
             let changed = definition.with_change(change).ok()?;
-            let delay = changed.delay_seconds();
+            let delay = changed.transfer_delay_seconds();
             let allowed = delay == 0 || delay >= MIN_DELAY;
             (allowed && changed != *definition && changed.guardian() != Some(address))
                 .then_some(changed)
@@ -3678,7 +3694,7 @@ mod model {
             }
             let mut num_declared_bytes = 0;
             if let Some(declaration) = &body.declaration {
-                let delay = declaration.definition.delay_seconds();
+                let delay = declaration.definition.transfer_delay_seconds();
                 if declaration.address() != body.sender || (delay != 0 && delay < MIN_DELAY) {
                     return None;
                 }
@@ -3690,7 +3706,7 @@ mod model {
             let num_signatures =
                 self.num_signatures(&definition, body.signed_with_custodian(), tx)?;
             let alert_delay = self.alert_delay(&definition);
-            let account_delay = u128::from(definition.delay_seconds());
+            let account_delay = u128::from(definition.transfer_delay_seconds());
             let own_delay = if body.signed_with_custodian() {
                 0
             } else {
@@ -3871,7 +3887,7 @@ mod model {
                     let own_delay = if waiting.co_signed {
                         0
                     } else {
-                        u128::from(definition.delay_seconds())
+                        u128::from(definition.transfer_delay_seconds())
                     };
                     own_delay.max(self.alert_delay(&definition))
                 }
@@ -4121,7 +4137,7 @@ mod generated {
         prop_oneof![
             4 => (any::<Index>(), any::<bool>()).prop_map(|(keys, two)| ChangeSpec::Keys(keys, two)),
             1 => Just(ChangeSpec::ThresholdTwo),
-            4 => prop::sample::select(vec![0u64, 1, 60, 100, 200, MAX_DELAY_SECONDS + 1])
+            4 => prop::sample::select(vec![0u64, 1, 60, 100, 200, MAX_DELAY_BOUND_SECONDS + 1])
                 .prop_map(ChangeSpec::Delay),
             2 => any::<bool>().prop_map(ChangeSpec::Watchtowers),
             2 => any::<bool>().prop_map(ChangeSpec::Custodian),

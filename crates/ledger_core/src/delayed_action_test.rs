@@ -2,6 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::account_definition::DefinitionChange;
+use crate::account_delays::RecoveryDelay;
 use crate::encoding::{BoundedVec, decode_exact};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::transaction::{Transfer, Transfers};
@@ -23,7 +24,8 @@ fn one_transfer() -> Action {
 
 fn delay_change() -> Action {
     Action::ChangeDefinition(DefinitionChange {
-        delay_seconds: Some(3_600),
+        transfer_delay_seconds: Some(3_600),
+        owner_delay_seconds: Some(3_600),
         ..DefinitionChange::default()
     })
 }
@@ -180,20 +182,35 @@ fn arbitrary_action() -> impl Strategy<Value = Action> {
     });
     let change = (
         proptest::option::of(any::<u8>()),
-        proptest::option::of(any::<u64>()),
+        (
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(prop_oneof![
+                Just(RecoveryDelay::Never),
+                any::<u64>().prop_map(RecoveryDelay::After),
+            ]),
+        ),
         proptest::option::of(proptest::collection::vec(any::<u8>(), 0..4)),
     )
-        .prop_map(|(threshold, delay_seconds, watchtowers)| {
-            Action::ChangeDefinition(DefinitionChange {
+        .prop_map(
+            |(
                 threshold,
-                delay_seconds,
-                watchtowers: watchtowers.map(|watchtowers| {
-                    BoundedVec::new(watchtowers.into_iter().map(address).collect())
-                        .expect("fewer than four watchtowers are under the cap")
-                }),
-                ..DefinitionChange::default()
-            })
-        });
+                (transfer_delay_seconds, owner_delay_seconds, recovery_delay),
+                watchtowers,
+            )| {
+                Action::ChangeDefinition(DefinitionChange {
+                    threshold,
+                    transfer_delay_seconds,
+                    owner_delay_seconds,
+                    recovery_delay,
+                    watchtowers: watchtowers.map(|watchtowers| {
+                        BoundedVec::new(watchtowers.into_iter().map(address).collect())
+                            .expect("fewer than four watchtowers are under the cap")
+                    }),
+                    ..DefinitionChange::default()
+                })
+            },
+        );
     let alert = proptest::sample::select(AlertLevel::ALL.to_vec()).prop_map(Action::Alert);
     prop_oneof![transfers, change, alert]
 }

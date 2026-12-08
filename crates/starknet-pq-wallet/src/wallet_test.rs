@@ -1,4 +1,4 @@
-use ledger_core::{AccountDefinition, AlertLevel, Salt, Transfer, tx_max_gas};
+use ledger_core::{AccountDefinition, AccountDelays, AlertLevel, Salt, Transfer, tx_max_gas};
 
 use super::*;
 
@@ -74,8 +74,14 @@ fn an_account_is_a_key_and_a_declaration_the_key_signs_for_alone() {
     ];
     key_hashes.sort();
     let two_of_two = AccountDeclaration {
-        definition: AccountDefinition::new(key_hashes.clone(), 2, 0, Vec::new(), None)
-            .expect("two sorted keys and a threshold of two"),
+        definition: AccountDefinition::new(
+            key_hashes.clone(),
+            2,
+            AccountDelays::without_recovery(0).unwrap(),
+            Vec::new(),
+            None,
+        )
+        .expect("two sorted keys and a threshold of two"),
         salt: Salt([1; 32]),
     };
     assert_eq!(
@@ -84,8 +90,14 @@ fn an_account_is_a_key_and_a_declaration_the_key_signs_for_alone() {
     );
     // One of two keys signs alone: the wallet can pay from it.
     let one_of_two = AccountDeclaration {
-        definition: AccountDefinition::new(key_hashes, 1, 0, Vec::new(), None)
-            .expect("two sorted keys and a threshold of one"),
+        definition: AccountDefinition::new(
+            key_hashes,
+            1,
+            AccountDelays::without_recovery(0).unwrap(),
+            Vec::new(),
+            None,
+        )
+        .expect("two sorted keys and a threshold of one"),
         salt: Salt([1; 32]),
     };
     assert!(WalletAccount::new(key(1), one_of_two).is_ok());

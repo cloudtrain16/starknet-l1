@@ -6,9 +6,9 @@ use std::num::NonZeroU64;
 
 use ledger_core::transaction::{MAX_RECIPIENTS, Transfer, Transfers};
 use ledger_core::{
-    AccountConfig, AccountDefinition, Action, AlertLevel, Amount, DefinitionChange, DelayedAction,
-    DelayedSlot, DelayedSlots, DelayedTransfer, DelayedTransferKey, Digest, KeyHash,
-    MAX_DELAY_SECONDS, MAX_KEYS, MAX_WATCHTOWERS, PendingChange, SignerSet,
+    AccountConfig, AccountDefinition, AccountDelays, Action, AlertLevel, Amount, DefinitionChange,
+    DelayedAction, DelayedSlot, DelayedSlots, DelayedTransfer, DelayedTransferKey, Digest, KeyHash,
+    MAX_DELAY_BOUND_SECONDS, MAX_KEYS, MAX_WATCHTOWERS, PendingChange, RecoveryDelay, SignerSet,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
@@ -22,44 +22,75 @@ pub fn account_definition(key_byte: u8) -> AccountDefinition {
             KeyHash(Digest([key_byte + 1; 32])),
         ],
         1,
-        3_600,
+        AccountDelays::without_recovery(3_600).unwrap(),
         vec![Address(Digest([0xa1; 32]))],
         Some(Address(Digest([0xc5; 32]))),
     )
     .expect("two sorted keys with a threshold of one are a definition")
 }
 
+/// Delays within a definition's rules: a transfer delay at most the owner delay, an owner delay
+/// at most the longest, and a recovery delay of never or from the owner delay to the longest.
+fn generated_delays() -> impl Strategy<Value = AccountDelays> {
+    (0..=MAX_DELAY_BOUND_SECONDS)
+        .prop_flat_map(|owner_delay_seconds| {
+            (
+                0..=owner_delay_seconds,
+                Just(owner_delay_seconds),
+                prop_oneof![
+                    Just(RecoveryDelay::Never),
+                    (owner_delay_seconds..=MAX_DELAY_BOUND_SECONDS).prop_map(RecoveryDelay::After),
+                ],
+            )
+        })
+        .prop_map(
+            |(transfer_delay_seconds, owner_delay_seconds, recovery_delay)| {
+                AccountDelays::new(transfer_delay_seconds, owner_delay_seconds, recovery_delay)
+                    .expect("generated within the rules")
+            },
+        )
+}
+
 /// A definition in every shape a row takes: from one key to the most, any threshold they
-/// allow, no delay or one up to the longest, from no watchtower to the most, with or without a
-/// guardian.
+/// allow, delays from none to the longest in every order the rules allow, from no watchtower to
+/// the most, with or without a guardian, which has a recovery delay or none.
 pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition> {
     (
         proptest::collection::btree_set(any::<[u8; 32]>(), 1..=MAX_KEYS),
         any::<proptest::sample::Index>(),
-        prop_oneof![Just(0), 1..=MAX_DELAY_SECONDS],
+        generated_delays(),
         proptest::collection::btree_set(any::<[u8; 32]>(), 0..=MAX_WATCHTOWERS),
         proptest::option::of(any::<[u8; 32]>()),
     )
-        .prop_map(
-            |(key_hashes, threshold, delay_seconds, watchtowers, guardian)| {
-                let threshold = u8::try_from(threshold.index(key_hashes.len()) + 1)
-                    .expect("at most MAX_KEYS, which fits a byte");
-                AccountDefinition::new(
-                    key_hashes
-                        .into_iter()
-                        .map(|hash| KeyHash(Digest(hash)))
-                        .collect(),
-                    threshold,
-                    delay_seconds,
-                    watchtowers
-                        .into_iter()
-                        .map(|address| Address(Digest(address)))
-                        .collect(),
-                    guardian.map(|address| Address(Digest(address))),
+        .prop_map(|(key_hashes, threshold, delays, watchtowers, guardian)| {
+            let threshold = u8::try_from(threshold.index(key_hashes.len()) + 1)
+                .expect("at most MAX_KEYS, which fits a byte");
+            // Only an account with a guardian has a recovery delay.
+            let delays = if guardian.is_some() {
+                delays
+            } else {
+                AccountDelays::new(
+                    delays.transfer_delay_seconds(),
+                    delays.owner_delay_seconds(),
+                    RecoveryDelay::Never,
                 )
-                .expect("sorted sets within the bounds, a threshold within the keys")
-            },
-        )
+                .expect("the same delays without the recovery delay")
+            };
+            AccountDefinition::new(
+                key_hashes
+                    .into_iter()
+                    .map(|hash| KeyHash(Digest(hash)))
+                    .collect(),
+                threshold,
+                delays,
+                watchtowers
+                    .into_iter()
+                    .map(|address| Address(Digest(address)))
+                    .collect(),
+                guardian.map(|address| Address(Digest(address))),
+            )
+            .expect("sorted sets within the bounds, a threshold within the keys")
+        })
 }
 
 /// The config row of an account that set [`account_definition`] of `key_byte`: its delayed
@@ -71,7 +102,8 @@ pub fn account_config(key_byte: u8) -> AccountConfig {
         cancel_count: u64::from(key_byte),
         pending_change: Some(PendingChange {
             change: DefinitionChange {
-                delay_seconds: Some(7_200),
+                transfer_delay_seconds: Some(7_200),
+                owner_delay_seconds: Some(7_200),
                 ..DefinitionChange::default()
             },
             signer_set: SignerSet::Owner,
@@ -84,15 +116,29 @@ pub fn account_config(key_byte: u8) -> AccountConfig {
 /// change or one of any signer set that names no field, the delay, or the guardian.
 pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
     let pending_change = (
-        proptest::option::of(any::<u64>()),
+        (
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(prop_oneof![
+                Just(RecoveryDelay::Never),
+                any::<u64>().prop_map(RecoveryDelay::After),
+            ]),
+        ),
         proptest::option::of(proptest::option::of(any::<[u8; 32]>())),
         proptest::sample::select(SignerSet::ALL.to_vec()),
         any::<u64>(),
     )
         .prop_map(
-            |(delay_seconds, guardian, signer_set, requested_at)| PendingChange {
+            |(
+                (transfer_delay_seconds, owner_delay_seconds, recovery_delay),
+                guardian,
+                signer_set,
+                requested_at,
+            )| PendingChange {
                 change: DefinitionChange {
-                    delay_seconds,
+                    transfer_delay_seconds,
+                    owner_delay_seconds,
+                    recovery_delay,
                     guardian: guardian
                         .map(|guardian| guardian.map(|address| Address(Digest(address)))),
                     ..DefinitionChange::default()
@@ -158,7 +204,8 @@ pub fn generated_delayed_action() -> impl Strategy<Value = DelayedAction> {
         proptest::sample::select(AlertLevel::ALL.to_vec()).prop_map(Action::Alert),
         any::<u64>().prop_map(|delay_seconds| {
             Action::ChangeDefinition(DefinitionChange {
-                delay_seconds: Some(delay_seconds),
+                transfer_delay_seconds: Some(delay_seconds),
+                owner_delay_seconds: Some(delay_seconds),
                 ..DefinitionChange::default()
             })
         }),

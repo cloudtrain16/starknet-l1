@@ -269,13 +269,16 @@ fn test_generated_bodies_stay_within_the_documented_ranges_kinds() {
                 }
             }
             Action::ChangeDefinition(change) => {
-                let delay_seconds = change.delay_seconds.expect("the change sets the delay");
+                let delay_seconds = change
+                    .transfer_delay_seconds
+                    .expect("the change sets the delay");
                 assert!((16..=128).contains(&delay_seconds), "{change:?}");
                 // The delay is all it changes.
                 assert_eq!(
                     *change,
                     DefinitionChange {
-                        delay_seconds: Some(delay_seconds),
+                        transfer_delay_seconds: Some(delay_seconds),
+                        owner_delay_seconds: Some(delay_seconds),
                         ..DefinitionChange::default()
                     }
                 );

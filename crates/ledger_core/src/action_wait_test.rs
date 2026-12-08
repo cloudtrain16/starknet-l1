@@ -1,8 +1,9 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::account_definition::MAX_DELAY_SECONDS;
+use crate::account_delays::AccountDelays;
 use crate::alert_delays::NUM_ALERT_LEVELS;
+use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
 use crate::delayed_slots::{DelayedSlot, TakeSlotError};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::transaction::KeyHash;
@@ -22,7 +23,7 @@ fn definition(delay_seconds: u64) -> AccountDefinition {
     AccountDefinition::new(
         vec![KeyHash(Digest([1; DIGEST_LEN]))],
         1,
-        delay_seconds,
+        AccountDelays::without_recovery(delay_seconds).unwrap(),
         Vec::new(),
         None,
     )
@@ -39,7 +40,7 @@ fn any_level() -> impl Strategy<Value = AlertLevel> {
 
 /// A delay a definition may hold: none, or one up to the longest.
 fn any_delay_seconds() -> impl Strategy<Value = u64> {
-    prop_oneof![Just(0), 1..=MAX_DELAY_SECONDS]
+    prop_oneof![Just(0), 1..=MAX_DELAY_BOUND_SECONDS]
 }
 
 /// The release point, in hours after the request, of a transfer of an account with a delay of

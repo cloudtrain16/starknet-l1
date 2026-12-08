@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 
 use crate::account_definition::{DefinitionChange, MAX_KEYS, MAX_WATCHTOWERS};
+use crate::account_delays::RecoveryDelay;
 use crate::encoding::{BoundedVec, DecodeError, Encode, decode_exact};
 use crate::hash::{DIGEST_LEN, Digest};
 use crate::pending_change::PendingChange;
@@ -15,7 +16,8 @@ fn address(byte: u8) -> Address {
 fn delay_change() -> PendingChange {
     PendingChange {
         change: DefinitionChange {
-            delay_seconds: Some(3_600),
+            transfer_delay_seconds: Some(3_600),
+            owner_delay_seconds: Some(3_600),
             ..DefinitionChange::default()
         },
         signer_set: SignerSet::Owner,
@@ -31,8 +33,8 @@ fn test_a_pending_change_encodes_as_the_change_the_signer_set_and_the_time() {
     expected.extend_from_slice(&1_700_000_000_u64.to_le_bytes());
     let bytes = pending_change.encode();
     assert_eq!(bytes, expected);
-    // Five presence bytes and the delay, then the signer set and the time.
-    assert_eq!(bytes.len(), 5 + 8 + 1 + 8);
+    // Seven presence bytes and the two delays, then the signer set and the time.
+    assert_eq!(bytes.len(), 7 + 2 * 8 + 1 + 8);
     assert_eq!(decode_exact::<PendingChange>(&bytes), Ok(pending_change));
 }
 
@@ -43,7 +45,7 @@ fn test_the_trivial_change_stores_no_field() {
         signer_set: SignerSet::Both,
         requested_at: 7,
     };
-    let mut expected = vec![0; 5];
+    let mut expected = vec![0; 7];
     expected.push(1);
     expected.extend_from_slice(&7_u64.to_le_bytes());
     assert_eq!(trivial.encode(), expected);
@@ -58,8 +60,8 @@ fn test_each_signer_set_is_stored_as_its_byte() {
             ..delay_change()
         };
         let bytes = pending_change.encode();
-        // The byte follows the change's 13 bytes.
-        assert_eq!(bytes[13..14], signer_set.encode());
+        // The byte follows the change's 23 bytes.
+        assert_eq!(bytes[23..24], signer_set.encode());
         assert_eq!(decode_exact::<PendingChange>(&bytes), Ok(pending_change));
     }
 }
@@ -68,7 +70,7 @@ fn test_each_signer_set_is_stored_as_its_byte() {
 fn test_a_signer_set_byte_that_names_none_is_rejected() {
     let mut bytes = delay_change().encode();
     for tag in [3, u8::MAX] {
-        bytes[13] = tag;
+        bytes[23] = tag;
         assert_eq!(
             decode_exact::<PendingChange>(&bytes),
             Err(DecodeError::UnknownTag {
@@ -103,14 +105,29 @@ fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
     (
         proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=MAX_KEYS)),
         proptest::option::of(any::<u8>()),
-        proptest::option::of(any::<u64>()),
+        (
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(prop_oneof![
+                Just(RecoveryDelay::Never),
+                any::<u64>().prop_map(RecoveryDelay::After),
+            ]),
+        ),
         proptest::option::of(proptest::collection::vec(any::<u8>(), 0..=MAX_WATCHTOWERS)),
         proptest::option::of(proptest::option::of(any::<u8>())),
         proptest::sample::select(SignerSet::ALL.to_vec()),
         any::<u64>(),
     )
         .prop_map(
-            |(keys, threshold, delay_seconds, watchtowers, custody, signer_set, requested_at)| {
+            |(
+                keys,
+                threshold,
+                (transfer_delay_seconds, owner_delay_seconds, recovery_delay),
+                watchtowers,
+                custody,
+                signer_set,
+                requested_at,
+            )| {
                 PendingChange {
                     change: DefinitionChange {
                         key_hashes: keys.map(|keys| {
@@ -121,7 +138,9 @@ fn arbitrary_pending_change() -> impl Strategy<Value = PendingChange> {
                             BoundedVec::new(key_hashes).expect("at most MAX_KEYS")
                         }),
                         threshold,
-                        delay_seconds,
+                        transfer_delay_seconds,
+                        owner_delay_seconds,
+                        recovery_delay,
                         watchtowers: watchtowers.map(|watchtowers| {
                             BoundedVec::new(watchtowers.into_iter().map(address).collect())
                                 .expect("at most MAX_WATCHTOWERS")
