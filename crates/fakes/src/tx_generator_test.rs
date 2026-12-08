@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use ledger_core::{
     Action, Address, AlertLevel, Amount, DefinitionChange, Digest, Nonce, SignatureScheme,
-    SignerKeyHashes, TransactionVersion, action_max_cost, action_max_gas, num_required_signatures,
-    tx_max_cost, tx_max_gas,
+    SignerKeyHashes, SignerSet, TransactionVersion, action_max_cost, action_max_gas,
+    num_required_signatures, tx_max_cost, tx_max_gas,
 };
 
 use crate::{
@@ -240,10 +240,10 @@ fn test_generated_bodies_stay_within_the_documented_ranges_kinds() {
     let account = generator.account();
     for _ in 0..200 {
         let body = generator.action_body(&account);
-        assert_eq!(body.version, TransactionVersion::V0);
+        assert_eq!(body.version, TransactionVersion::V1);
         assert_eq!(body.network, FAKE_NETWORK);
         assert_eq!(body.sender, account.declaration().address());
-        assert!(!body.signed_with_custodian);
+        assert_eq!(body.signer_set, SignerSet::Owner);
         assert!(*body.nonce <= 3, "nonce {}", body.nonce);
         // The declaration is present exactly at nonce 0, and is the account's.
         assert_eq!(

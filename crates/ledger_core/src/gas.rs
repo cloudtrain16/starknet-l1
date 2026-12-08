@@ -422,7 +422,7 @@ pub fn least_gas(body: &TransactionBody) -> u64 {
                 .as_ref()
                 .map(|declaration| &declaration.definition);
             let num_signatures =
-                NumRequiredSignatures::fewest(declared, action.signed_with_custodian);
+                NumRequiredSignatures::fewest(declared, action.signed_with_custodian());
             let effect = match &action.action {
                 Action::Transfers(transfers) => {
                     GasEffect::pays(transfers, |_| true).cheaper(GasEffect::WAITS)

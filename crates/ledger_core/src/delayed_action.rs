@@ -126,8 +126,8 @@ impl DelayedAction {
     }
 
     /// Whether the account's custody guardian signed the request beside the account's keys:
-    /// the request body's `signed_with_custodian`. A transfer or a definition change can have
-    /// it; an alert never does.
+    /// the request body names the signer set `both`. A transfer or a definition change can
+    /// have it; an alert never does.
     pub const fn signed_with_custodian(&self) -> bool {
         self.signed_with_custodian
     }

@@ -1,10 +1,11 @@
 //! The signer set of an action: which of an account's signers signed it.
 //!
 //! An account has two signers: its owner, which is its own keys at their threshold, and its
-//! guardian, an account its config names (`docs/agents/ACCOUNT_TX_DESIGN.md`, part 1). Nothing
-//! reads a signer set yet but a pending config change
-//! ([`PendingChange`](crate::PendingChange)); the action body names one from the design's
-//! stage 2.
+//! guardian, an account its config names (`docs/agents/ACCOUNT_TX_DESIGN.md`, part 1). An
+//! action's body names its signer set ([`ActionBody`](crate::ActionBody)), and so does a
+//! pending config change ([`PendingChange`](crate::PendingChange)).
+
+use core::fmt;
 
 use crate::encoding::{Decode, DecodeError, Encode, Reader};
 
@@ -39,6 +40,16 @@ impl SignerSet {
             Self::Owner => 2,
             Self::Both => 3,
         }
+    }
+}
+
+impl fmt::Display for SignerSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Owner => "owner",
+            Self::Both => "both",
+            Self::Guardian => "guardian",
+        })
     }
 }
 

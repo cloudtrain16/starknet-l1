@@ -464,7 +464,7 @@ fn execute_action(
             .ok_or(TxFailure::NoDefinition)?,
     };
     let custodian_definition =
-        check_signers(state, &definition, body.signed_with_custodian, signers)?;
+        check_signers(state, &definition, body.signed_with_custodian(), signers)?;
     let num_signatures = num_required_signatures(&definition, custodian_definition.as_ref());
     sender.nonce = Nonce(sender.nonce.checked_add(1).ok_or(TxFailure::Overflow)?);
     let action = CheckedAction {
@@ -498,7 +498,7 @@ fn request_transfers(
     let alert_delay_seconds = alert_delay_seconds(state, params, &action.definition);
     let wait_seconds = action_wait_seconds(
         &action.definition,
-        action.body.signed_with_custodian,
+        action.body.signed_with_custodian(),
         alert_delay_seconds,
     );
     let total = total_of(transfers)?;
@@ -544,7 +544,7 @@ fn request_change(
     let alert_delay_seconds = alert_delay_seconds(state, params, &action.definition);
     let wait_seconds = action_wait_seconds(
         &action.definition,
-        action.body.signed_with_custodian,
+        action.body.signed_with_custodian(),
         alert_delay_seconds,
     );
     if wait_seconds == 0 {
@@ -691,7 +691,7 @@ fn write_request(
     let request_hash = body.action_hash();
     let delayed_action = DelayedAction::new(
         body.sender,
-        body.signed_with_custodian,
+        body.signed_with_custodian(),
         body.price,
         body.priority,
         body.action.clone(),

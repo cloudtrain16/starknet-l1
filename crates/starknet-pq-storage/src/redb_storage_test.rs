@@ -4,7 +4,7 @@ use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{
     AccountDefinition, Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization,
     BLOCK_GAS_LIMIT, DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce, PublicKey,
-    Signature, SignatureScheme, TransactionBody, TransactionVersion,
+    Signature, SignatureScheme, SignerSet, TransactionBody, TransactionVersion,
 };
 use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
 use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
@@ -1426,13 +1426,13 @@ fn generated_txs(
             let nonce = *executor.view(on_disk, generated_address(*sender)).nonce + *sent;
             *sent += 1;
             let body = ActionBody {
-                version: TransactionVersion::V0,
+                version: TransactionVersion::V1,
                 network: NetworkId(1),
                 sender: generated_address(*sender),
                 nonce: Nonce(nonce),
                 price: Amount(4),
                 priority: Amount(1),
-                signed_with_custodian: false,
+                signer_set: SignerSet::Owner,
                 declaration: None,
                 action: Action::Transfers(
                     Transfers::new(vec![Transfer {

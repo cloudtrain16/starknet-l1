@@ -16,6 +16,7 @@ use crate::gas::{
     cancel_gas, delayed_transfer_weight, least_gas, num_created_records, num_new_recipients,
     num_required_signatures, release_gas, tx_debit, tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
 };
+use crate::signer_set::SignerSet;
 use crate::transaction::{KeyHash, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, TxHash};
 use crate::transaction_kinds::{
     Action, ActionBody, AlertLevel, CancelBody, ExecuteBody, MAX_ACTION_BODY_BYTES, NetworkId,
@@ -182,13 +183,13 @@ fn definition(num_keys: u8, threshold: u8) -> AccountDefinition {
 /// payload.
 fn action_body(action: Action) -> ActionBody {
     ActionBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NetworkId(9),
         sender: Address(Digest([0x11; 32])),
         nonce: Nonce(7),
         price: Amount(5),
         priority: Amount(3),
-        signed_with_custodian: false,
+        signer_set: SignerSet::Owner,
         declaration: None,
         action,
     }
@@ -510,7 +511,7 @@ fn largest_action_body() -> ActionBody {
     assert_eq!(definition.encoded_len(), MAX_ACCOUNT_DEFINITION_BYTES);
     ActionBody {
         nonce: Nonce(0),
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         declaration: Some(AccountDeclaration {
             definition,
             salt: Salt([7; SALT_BYTES]),
@@ -569,7 +570,7 @@ fn first_transfer(definition: AccountDefinition) -> ActionBody {
 /// A cancel's body, signed with the custodian exactly when `signed_with_custodian`.
 fn cancel_body(signed_with_custodian: bool) -> TransactionBody {
     TransactionBody::Cancel(CancelBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NetworkId(9),
         pending: TxHash(Digest([0x77; 32])),
         price: Amount(5),
@@ -581,7 +582,7 @@ fn cancel_body(signed_with_custodian: bool) -> TransactionBody {
 /// An execute's body.
 fn execute_body() -> TransactionBody {
     TransactionBody::Execute(ExecuteBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NetworkId(9),
         pending: TxHash(Digest([0x77; 32])),
     })
@@ -640,7 +641,7 @@ fn test_the_least_gas_of_a_transfer_is_its_gas_where_every_recipient_has_a_recor
     // Signed with the custodian: one signature more, the fewest its custody guardian's
     // definition can ask for.
     let co_signed = ActionBody {
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         ..later
     };
     assert_eq!(
@@ -864,12 +865,17 @@ fn arb_action_and_effect() -> impl Strategy<Value = (ActionBody, GasEffect)> {
             }),
         prop::sample::select(AlertLevel::ALL.to_vec()).prop_map(Action::Alert),
     ];
-    (action, any::<bool>(), 1..=8u8, any::<bool>()).prop_flat_map(
-        |(action, declares, num_declared_keys, signed_with_custodian)| {
+    (
+        action,
+        any::<bool>(),
+        1..=8u8,
+        prop::sample::select(vec![SignerSet::Owner, SignerSet::Both]),
+    )
+        .prop_flat_map(|(action, declares, num_declared_keys, signer_set)| {
             let effect = arb_effect_of(&action);
             (1..=num_declared_keys, effect).prop_map(move |(threshold, effect)| {
                 let body = ActionBody {
-                    signed_with_custodian,
+                    signer_set,
                     ..action_body(action.clone())
                 };
                 let body = if declares {
@@ -886,8 +892,7 @@ fn arb_action_and_effect() -> impl Strategy<Value = (ActionBody, GasEffect)> {
                 };
                 (body, effect)
             })
-        },
-    )
+        })
 }
 
 proptest! {
@@ -941,7 +946,7 @@ proptest! {
         num_more_signatures in 0u16..=15,
     ) {
         let declared = body.declaration.as_ref().map(|declaration| &declaration.definition);
-        let fewest = NumRequiredSignatures::fewest(declared, body.signed_with_custodian);
+        let fewest = NumRequiredSignatures::fewest(declared, body.signed_with_custodian());
         // From the fewest up to the cap of 16.
         let num_signatures =
             NumRequiredSignatures(fewest.0 + num_more_signatures % (17 - fewest.0));
@@ -956,7 +961,7 @@ proptest! {
         // existing records and a waiting row. Some state gives it exactly this.
         if let Action::Transfers(transfers) = &body.action {
             let fewest_signatures = u64::from(declared.map_or(1, AccountDefinition::threshold))
-                + u64::from(body.signed_with_custodian);
+                + u64::from(body.signed_with_custodian());
             let declared_bytes = declared.map_or(0, |definition| definition.encode().len() as u64);
             let credits = transfers.len() as u64 * 500;
             prop_assert_eq!(

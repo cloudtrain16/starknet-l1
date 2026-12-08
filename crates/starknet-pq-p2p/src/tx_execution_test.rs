@@ -1,6 +1,6 @@
 use ledger_core::{
     AccountDeclaration, AccountDefinitionError, AlertDelays, DefinitionChange, DelayedSlot,
-    DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_SECONDS, Salt, TransactionVersion,
+    DelayedSlots, Digest, KIND_GAS_MAX, MAX_DELAY_SECONDS, Salt, SignerSet, TransactionVersion,
 };
 
 use super::*;
@@ -146,13 +146,13 @@ fn transfers(list: &[(Address, u128)]) -> Transfers {
 /// not signed with the custodian.
 fn transfer_body(sender: &TestAccount, nonce: u64, list: &[(Address, u128)]) -> ActionBody {
     ActionBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NETWORK,
         sender: sender.address,
         nonce: Nonce(nonce),
         price: Amount(PRICE),
         priority: Amount(PRIORITY),
-        signed_with_custodian: false,
+        signer_set: SignerSet::Owner,
         declaration: None,
         action: Action::Transfers(transfers(list)),
     }
@@ -180,7 +180,7 @@ fn co_signed_transfer(
     list: &[(Address, u128)],
 ) -> Tx {
     let body = ActionBody {
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         ..transfer_body(sender, nonce, list)
     };
     action(sender, body).with_custodian_signers(&[custodian.key_hash])
@@ -199,7 +199,7 @@ fn first_transfer(sender: &TestAccount, list: &[(Address, u128)]) -> Tx {
 fn cancel(owner: &TestAccount, pending: TxHash) -> Tx {
     Tx {
         body: TransactionBody::Cancel(CancelBody {
-            version: TransactionVersion::V0,
+            version: TransactionVersion::V1,
             network: NETWORK,
             pending,
             price: Amount(PRICE),
@@ -230,7 +230,7 @@ fn co_signed_cancel(owner: &TestAccount, custodian: &TestAccount, pending: TxHas
 fn release(pending: TxHash) -> Tx {
     Tx {
         body: TransactionBody::Execute(ExecuteBody {
-            version: TransactionVersion::V0,
+            version: TransactionVersion::V1,
             network: NETWORK,
             pending,
         }),
@@ -627,7 +627,7 @@ fn a_body_that_breaks_its_own_rules_is_invalid_in_a_block() {
     // An alert signed with the custodian, who has no part in an alert. The body's rules come
     // before the kind is looked at.
     let co_signed_alert = ActionBody {
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         action: Action::Alert(AlertLevel::Low),
         ..transfer_body(&bob, 1, &[(fresh(0x51), 1)])
     };
@@ -2426,7 +2426,7 @@ fn co_signed_change(
     change: DefinitionChange,
 ) -> Tx {
     let body = ActionBody {
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         ..change_body(sender, nonce, change)
     };
     action(sender, body).with_custodian_signers(&[custodian.key_hash])
@@ -3060,7 +3060,7 @@ fn a_raise_takes_effect_in_its_block_and_an_alert_at_the_current_level_is_invali
     );
     // The custodian has no part in an alert.
     let body = ActionBody {
-        signed_with_custodian: true,
+        signer_set: SignerSet::Both,
         action: Action::Alert(AlertLevel::High),
         ..transfer_body(&custodial, 2, &[])
     };
@@ -3666,7 +3666,7 @@ mod model {
             {
                 return None;
             }
-            if matches!(body.action, Action::Alert(_)) && body.signed_with_custodian {
+            if matches!(body.action, Action::Alert(_)) && body.signed_with_custodian() {
                 return None;
             }
             let (balance, nonce, level) = self.account(body.sender);
@@ -3685,10 +3685,10 @@ mod model {
             }
             let definition = self.definitions.get(&body.sender)?.clone();
             let num_signatures =
-                self.num_signatures(&definition, body.signed_with_custodian, tx)?;
+                self.num_signatures(&definition, body.signed_with_custodian(), tx)?;
             let alert_delay = self.alert_delay(&definition);
             let account_delay = u128::from(definition.delay_seconds());
-            let own_delay = if body.signed_with_custodian {
+            let own_delay = if body.signed_with_custodian() {
                 0
             } else {
                 account_delay
@@ -3703,7 +3703,7 @@ mod model {
             let request_hash = body.action_hash();
             let request = |effect| Waiting {
                 account: body.sender,
-                co_signed: body.signed_with_custodian,
+                co_signed: body.signed_with_custodian(),
                 price,
                 priority,
                 effect,
@@ -4372,7 +4372,11 @@ mod generated {
         // The body of an action of `sender` at its nonce, with its declaration at nonce 0.
         let action_body =
             |sender: &TestAccount, nonce: u64, action: Action, co_signed: bool| ActionBody {
-                signed_with_custodian: co_signed,
+                signer_set: if co_signed {
+                    SignerSet::Both
+                } else {
+                    SignerSet::Owner
+                },
                 declaration: (nonce == 0).then(|| sender.declaration.clone()),
                 action,
                 ..transfer_body(sender, nonce, &[])

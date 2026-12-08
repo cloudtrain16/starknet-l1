@@ -1,7 +1,7 @@
 use ledger_core::{
     AccountDeclaration, AccountDefinition, Action, ActionBody, Address, Amount, AuthorizationError,
     Digest, LedgerHash, LedgerHasher, NetworkId, Nonce, Salt, SchemeLengthError, SignatureScheme,
-    SignerKeyHashes, SigningKey, TransactionVersion, Transfers, TxBody, VerifyError,
+    SignerKeyHashes, SignerSet, SigningKey, TransactionVersion, Transfers, TxBody, VerifyError,
 };
 
 use crate::{FAKE_SALT_TAG, FakeAccount};
@@ -159,13 +159,13 @@ fn account() -> FakeAccount {
 /// declaration is `declared`'s at nonce 0.
 fn action_body(declared: &FakeAccount, sender: Address, nonce: u64) -> ActionBody {
     ActionBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NetworkId(1),
         sender,
         nonce: Nonce(nonce),
         price: Amount(1),
         priority: Amount(0),
-        signed_with_custodian: false,
+        signer_set: SignerSet::Owner,
         declaration: (nonce == 0).then(|| declared.declaration().clone()),
         action: Action::Transfers(Transfers::new(Vec::new()).expect("empty")),
     }

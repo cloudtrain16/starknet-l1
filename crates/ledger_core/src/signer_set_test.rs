@@ -51,3 +51,10 @@ fn test_both_is_stronger_than_the_owner_which_is_stronger_than_the_guardian() {
         [SignerSet::Guardian, SignerSet::Owner, SignerSet::Both]
     );
 }
+
+#[test]
+fn test_a_signer_set_displays_as_its_name() {
+    assert_eq!(SignerSet::Owner.to_string(), "owner");
+    assert_eq!(SignerSet::Both.to_string(), "both");
+    assert_eq!(SignerSet::Guardian.to_string(), "guardian");
+}

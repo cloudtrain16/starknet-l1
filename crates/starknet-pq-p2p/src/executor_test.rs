@@ -1,7 +1,7 @@
 use ledger_core::gas::RECORD_CREATE_GAS;
 use ledger_core::{
     AccountDeclaration, Action, ActionBody, BLOCK_GAS_LIMIT, Digest, GasEffect, KIND_GAS_MAX,
-    KeyHash, NetworkId, Salt, TransactionVersion, action_gas, num_required_signatures,
+    KeyHash, NetworkId, Salt, SignerSet, TransactionVersion, action_gas, num_required_signatures,
 };
 
 use super::*;
@@ -90,13 +90,13 @@ fn transfer_body(
         })
         .collect();
     ActionBody {
-        version: TransactionVersion::V0,
+        version: TransactionVersion::V1,
         network: NETWORK,
         sender,
         nonce: Nonce(nonce),
         price: Amount(MAX_BASE_PRICE + priority),
         priority: Amount(priority),
-        signed_with_custodian: false,
+        signer_set: SignerSet::Owner,
         declaration: None,
         action: Action::Transfers(Transfers::new(transfers).expect("within the cap")),
     }

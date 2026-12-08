@@ -3,7 +3,7 @@
 use ledger_core::transaction_kinds;
 use ledger_core::{
     AccountDefinition, AccountRecord, Action, ActionBody, Address, AlertLevel, Amount, Definition,
-    DefinitionChange, NetworkId, Nonce, SignatureScheme, SigningError, Transaction,
+    DefinitionChange, NetworkId, Nonce, SignatureScheme, SignerSet, SigningError, Transaction,
     TransactionVersion, Transfer, Transfers, TxBody, action_max_cost, action_max_gas,
     num_required_signatures, tx_max_cost, tx_max_gas,
 };
@@ -154,13 +154,13 @@ impl FakeTxGenerator {
         };
         let nonce = Nonce(self.rng.below(4));
         ActionBody {
-            version: TransactionVersion::V0,
+            version: TransactionVersion::V1,
             network: FAKE_NETWORK,
             sender: account.declaration().address(),
             nonce,
             price: Amount(*MIN_FAKE_PRICE + u128::from(self.rng.below(10))),
             priority: Amount(u128::from(self.rng.below(10))),
-            signed_with_custodian: false,
+            signer_set: SignerSet::Owner,
             declaration: (*nonce == 0).then(|| account.declaration().clone()),
             action,
         }
