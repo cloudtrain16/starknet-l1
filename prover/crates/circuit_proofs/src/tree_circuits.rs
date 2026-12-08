@@ -3,12 +3,16 @@
 //! are padded to the config's target sizes, and must then have the one preprocessed layout the
 //! fold expects of its children; this is the proving repo's homogeneous recursion (its
 //! `CanonicalCircuit`).
+//!
+//! A prover commits to both once ([`TreeCircuits::commit`]): every proof of a circuit opens the
+//! same commitment to its preprocessed trace, so no proof makes it again.
 
 use core::fmt;
 
 use circuit_common::finalize::{ComponentSizes, raw_component_sizes};
 use circuit_common::preprocessed::{PreprocessedCircuit, layout_and_pcs_config};
 use circuit_multiverifier::verify::{SharedConfig, shared_config};
+use circuit_prover::prover::{BaseColumnPool, SimdBackend};
 use circuits::context::FinalizedContext;
 use circuits::ivalue::NoValue;
 use circuits_stark_verifier::order_hash_map::OrderedHashMap;
@@ -16,10 +20,13 @@ use starknet_pq_proof_verifier::authorization_tree::TreeHashes;
 use starknet_pq_proof_verifier::{AuthorizationProofConfig, CircuitKeys};
 use stwo::core::pcs::PcsConfig;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
+use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 
 use crate::authorization_circuit::leaf_shape;
-use crate::stwo_backend::{circuit_hash_and_root, fold_shape, pad_and_preprocess};
+use crate::stwo_backend::{
+    CommittedCircuit, commit_circuit, fold_shape, pad_and_preprocess, precompute_twiddles,
+};
 
 /// One of the tree's two circuits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +76,7 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-/// Both circuits of a tree, padded and preprocessed: what the prover proves against.
+/// Both circuits of a tree, padded and preprocessed, not yet committed to.
 pub(crate) struct TreeCircuits {
     pub config: AuthorizationProofConfig,
     /// The layout and commitment config of every proof of the tree, as the fold verifies them.
@@ -113,22 +120,51 @@ impl TreeCircuits {
         })
     }
 
-    /// What proving and verifying need of the circuits: their roots and hashes, and the layout.
-    /// Computing the roots commits to both preprocessed traces, the costly part of setup.
+    /// Commits to both circuits' preprocessed traces, the costly part of setup: what a prover
+    /// proves against. The twiddles are computed here too. Both are made once, and every proof
+    /// borrows them.
+    pub(crate) fn commit(self, base_column_pool: &BaseColumnPool<SimdBackend>) -> CommittedTree {
+        let pcs_config = &self.shared_config.pcs_config;
+        // Both circuits have the shared layout (`padded`), so one trace size.
+        let twiddles = precompute_twiddles(self.leaf.trace_log_size(), pcs_config);
+        let leaf = commit_circuit(self.leaf, &twiddles, base_column_pool, pcs_config);
+        let fold = commit_circuit(self.fold, &twiddles, base_column_pool, pcs_config);
+        CommittedTree {
+            config: self.config,
+            shared_config: self.shared_config,
+            twiddles,
+            leaf,
+            fold,
+        }
+    }
+}
+
+/// Both circuits of a tree with the commitments to their preprocessed traces, and the twiddles
+/// of their one trace size: everything about proving a node that does not depend on what the
+/// node proves. Under [`AuthorizationProofConfig::STANDARD`] the two commitments are about
+/// 2.8 GB, kept as long as the prover.
+pub(crate) struct CommittedTree {
+    pub config: AuthorizationProofConfig,
+    /// The layout and commitment config of every proof of the tree, as the fold verifies them.
+    pub shared_config: SharedConfig,
+    pub twiddles: TwiddleTree<SimdBackend>,
+    pub leaf: CommittedCircuit,
+    pub fold: CommittedCircuit,
+}
+
+impl CommittedTree {
+    /// What proving and verifying need of the circuits: their hashes, the fold's root, and the
+    /// layout.
     pub(crate) fn keys(&self) -> TreeKeys {
-        let log_blowup_factor = self.config.fri_config.log_blowup_factor;
-        let (leaf_circuit_hash, leaf_root) = circuit_hash_and_root(&self.leaf, log_blowup_factor);
-        let (fold_circuit_hash, fold_root) = circuit_hash_and_root(&self.fold, log_blowup_factor);
         TreeKeys {
             hashes: TreeHashes {
                 leaf_signatures: self.config.leaf_signatures,
-                leaf_circuit_hash: leaf_circuit_hash.0,
-                fold_circuit_hash: fold_circuit_hash.0,
+                leaf_circuit_hash: self.leaf.circuit_hash.0,
+                fold_circuit_hash: self.fold.circuit_hash.0,
             },
             preprocessed_column_log_sizes: self.shared_config.preprocessed_column_log_sizes.clone(),
             pcs_config: self.shared_config.pcs_config,
-            leaf_root,
-            fold_root,
+            fold_root: self.fold.preprocessed_root,
         }
     }
 }
@@ -138,7 +174,6 @@ pub(crate) struct TreeKeys {
     pub hashes: TreeHashes,
     pub preprocessed_column_log_sizes: OrderedHashMap<PreProcessedColumnId, u32>,
     pub pcs_config: PcsConfig,
-    pub leaf_root: Blake2sHash,
     pub fold_root: Blake2sHash,
 }
 
@@ -161,7 +196,26 @@ impl TreeKeys {
 ///
 /// The [`SetupError`] of a config whose circuits do not fit its target.
 pub fn circuit_keys(config: &AuthorizationProofConfig) -> Result<CircuitKeys, SetupError> {
-    Ok(TreeCircuits::build(config)?.keys().circuit_keys())
+    let TreeCircuits {
+        shared_config,
+        leaf,
+        fold,
+        ..
+    } = TreeCircuits::build(config)?;
+    let pcs_config = &shared_config.pcs_config;
+    let base_column_pool = BaseColumnPool::new();
+    let twiddles = precompute_twiddles(leaf.trace_log_size(), pcs_config);
+    // One commitment at a time: only the hashes are kept, so the leaf's is dropped before the
+    // fold's is made.
+    let leaf_circuit_hash = commit_circuit(leaf, &twiddles, &base_column_pool, pcs_config)
+        .circuit_hash
+        .0;
+    let fold = commit_circuit(fold, &twiddles, &base_column_pool, pcs_config);
+    Ok(CircuitKeys {
+        leaf_circuit_hash,
+        fold_circuit_hash: fold.circuit_hash.0,
+        fold_root: fold.preprocessed_root.0,
+    })
 }
 
 /// `context` padded to the target and preprocessed, once it is checked to fit the target and to

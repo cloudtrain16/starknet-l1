@@ -30,7 +30,7 @@ scheme must be SLH-BLAKE2s-128s, the one the proofs cover. The prover's own proc
 nothing: without a worker, nothing is proven.
 
 `work` runs a proving worker: a process without a node that connects to a prover, proves the
-ranges it is given and sends the proofs back. It takes about 13 GB of memory and every core.
+ranges it is given and sends the proofs back. It takes about 14.5 GB of memory and every core.
 The connection is not authenticated or encrypted; the prover's node verifies every proof.
 
   --workers-listen ADDR  (prove) the address its proving workers connect to
@@ -46,7 +46,7 @@ The connection is not authenticated or encrypted; the prover's node verifies eve
                          name is resolved at every dial
   --insecure-test-proofs make and check proofs of the insecure test format: one signature per
                          leaf, a small trace and 4 queries, so no security at all, in about
-                         3.5 GB. For tests and local runs only. A prover and its workers must
+                         3.8 GB. For tests and local runs only. A prover and its workers must
                          agree
 
 The other flags of `prove` are those of `spq-devnet run`; see `spq-devnet --help`.";

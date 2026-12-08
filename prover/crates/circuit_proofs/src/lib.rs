@@ -23,7 +23,8 @@
 //!   entries and the digest of a list of them are the peer protocol's
 //!   (`starknet_pq_p2p::authorization_proof`).
 //! - `authorization_circuit`: the leaf circuit.
-//! - `tree_circuits`: building and checking the leaf and fold circuits of a config.
+//! - `tree_circuits`: building and checking the leaf and fold circuits of a config, and
+//!   committing to them once, for all the proofs a prover makes to borrow.
 //! - `authorization_prover`: [`AuthorizationProver`], and [`ProofInProgress`] for signatures
 //!   that arrive over time.
 //! - The tree's shape, the config, the formats and the verifier are the stable workspace's

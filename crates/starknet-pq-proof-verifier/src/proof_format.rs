@@ -16,11 +16,12 @@ pub const INSECURE_TEST_PROOF_FORMAT: u8 = 255;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofFormat {
     /// [`AuthorizationProofConfig::STANDARD`]: 96 bits of security, a 173,300-byte proof, about
-    /// 13 GB to prove.
+    /// 14.5 GB to prove.
     Standard,
     /// One signature per leaf, a 2^19-row trace and 4 FRI queries with 10 bits of grinding: **no
-    /// security at all**. The same circuits and tree, a prover in 3.4 GB at its peak
-    /// (measured on 2026-11-18), for tests and local runs on a laptop; never for a network that
+    /// security at all**. The same circuits and tree, a prover in up to 3.8 GB at its peak
+    /// (measured on 2026-12-07 on lists of 1, 4 and 8 signatures, the prover holding both
+    /// circuits' commitments), for tests and local runs on a laptop; never for a network that
     /// settles anything. It is no faster per signature than the standard format, and its proof
     /// is 33,056 bytes.
     InsecureTest,

@@ -26,8 +26,10 @@ impl AuthorizationProofConfig {
     ///   8, the proving repo's config for its own recursive proofs. The higher the blowup, the
     ///   fewer the queries, so the smaller the proof and the circuit that verifies it.
     /// - Target: a 2^20-row trace. A signature is 338,480 BLAKE2s G-gate rows, so 3 fill 97% of
-    ///   that component; the fold, which verifies two proofs at this FRI config, needs 827,840
-    ///   of them. A larger target fits more signatures per leaf but pads every fold to it too:
+    ///   that component; the fold, which verifies two proofs at this FRI config, needs 772,320
+    ///   of them. The fold's 558,503 rows of `qm31_ops` and 141,762 of `m31_to_u32` are what
+    ///   those components' targets, 2^20 and 2^18, are sized for; the leaf needs fewer of
+    ///   both. A larger target fits more signatures per leaf but pads every fold to it too:
     ///   the work per signature stays the same and the prover's memory doubles.
     pub const STANDARD: Self = Self {
         leaf_signatures: 3,

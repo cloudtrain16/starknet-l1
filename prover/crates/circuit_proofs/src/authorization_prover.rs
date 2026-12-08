@@ -13,7 +13,7 @@ use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
 use crate::stwo_backend::{
     ProvenNode, deserialize_proof, fold_with_witness, output_value, prove_padded, serialize_proof,
 };
-use crate::tree_circuits::{SetupError, TreeCircuits, TreeKeys};
+use crate::tree_circuits::{CommittedTree, SetupError, TreeCircuits, TreeKeys};
 use crate::tx_signature::TxSignature;
 
 /// Why no authorization proof was made.
@@ -92,10 +92,11 @@ impl fmt::Display for ProveError {
 
 impl std::error::Error for ProveError {}
 
-/// Makes authorization proofs under one config. Holds both circuits' preprocessed traces, a few
-/// hundred megabytes under [`AuthorizationProofConfig::STANDARD`].
+/// Makes authorization proofs under one config. Holds both circuits' preprocessed traces and the
+/// commitments to them, which every proof borrows: about 3.3 GB under
+/// [`AuthorizationProofConfig::STANDARD`], 2.8 GB of it the commitments.
 pub struct AuthorizationProver {
-    circuits: TreeCircuits,
+    circuits: CommittedTree,
     keys: TreeKeys,
     /// The verifier of this tree's proofs, which checks a proof given to combine.
     verifier: AuthorizationVerifier,
@@ -109,7 +110,8 @@ impl AuthorizationProver {
     ///
     /// The [`SetupError`] of a config whose circuits do not fit its target.
     pub fn new(config: &AuthorizationProofConfig) -> Result<Self, SetupError> {
-        let circuits = TreeCircuits::build(config)?;
+        let base_column_pool = BaseColumnPool::new();
+        let circuits = TreeCircuits::build(config)?.commit(&base_column_pool);
         let keys = circuits.keys();
         // The circuits were built, so the config has at least one signature a leaf.
         let verifier = AuthorizationVerifier::new(config, &keys.circuit_keys())
@@ -118,7 +120,7 @@ impl AuthorizationProver {
             circuits,
             keys,
             verifier,
-            base_column_pool: BaseColumnPool::new(),
+            base_column_pool,
         })
     }
 
@@ -242,7 +244,7 @@ impl AuthorizationProver {
             context,
             &self.circuits.config.target_sizes,
             &self.circuits.leaf,
-            self.keys.leaf_root,
+            &self.circuits.twiddles,
             &self.base_column_pool,
             self.circuits.shared_config.pcs_config,
         )
@@ -260,7 +262,7 @@ impl AuthorizationProver {
             context,
             &self.circuits.config.target_sizes,
             &self.circuits.fold,
-            self.keys.fold_root,
+            &self.circuits.twiddles,
             &self.base_column_pool,
             self.circuits.shared_config.pcs_config,
         )
