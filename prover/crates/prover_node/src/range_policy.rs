@@ -13,17 +13,16 @@ pub const MAX_RANGE_BLOCKS: usize = 1_024;
 /// fewer signatures than this, so a range of one block fits.
 pub const MAX_RANGE_SIGNATURES: usize = MAX_TXS_PER_BLOCK_WIRE;
 
-/// A prover's settings for closing ranges: `N`, `K` and `D` of design §8.9.
+/// A prover's settings for closing ranges (design §8.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangePolicy {
-    /// `N`: a range closes once it holds this many signatures, 1 to
-    /// [`MAX_RANGE_SIGNATURES`].
+    /// A range closes once it holds this many signatures, 1 to [`MAX_RANGE_SIGNATURES`].
     pub max_signatures: usize,
-    /// `K`: a range that holds a signature closes once it spans this many blocks, 1 to
+    /// A range that holds a signature closes once it spans this many blocks, 1 to
     /// [`MAX_RANGE_BLOCKS`].
     pub max_blocks: usize,
-    /// `D`: a block joins a range only once this many blocks are above it on the current chain,
-    /// so that a reorg rarely reverts a proven block.
+    /// A block joins a range only once this many blocks are above it on the current chain, so
+    /// that a reorg rarely reverts a proven block.
     pub depth: u64,
 }
 

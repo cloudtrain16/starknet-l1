@@ -29,16 +29,6 @@ pub struct ChainProofWindow {
 }
 
 impl ChainProofWindow {
-    /// The number of proofs held.
-    pub fn len(&self) -> usize {
-        self.proofs.len()
-    }
-
-    /// Whether no proof is held.
-    pub fn is_empty(&self) -> bool {
-        self.proofs.is_empty()
-    }
-
     /// The heights of the range ends a proof is held at, rising.
     pub fn heights(&self) -> impl Iterator<Item = Height> + '_ {
         self.proofs.iter().map(|proof| proof.last_height)
@@ -91,11 +81,6 @@ impl ChainProofWindow {
         {
             self.proofs.pop_front();
         }
-    }
-
-    /// Forgets every proof.
-    pub fn clear(&mut self) {
-        self.proofs.clear();
     }
 }
 

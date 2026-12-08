@@ -1,11 +1,6 @@
-# The prover is stwo's SIMD backend, which compiles its AVX2 and AVX-512 code for the field and
-# the FFT only when the target has them. An x86-64 build without a target CPU has neither, and a
-# proof then takes about 1.8 times as long (measured on the test format, 2026-12-07).
-#
-# x86-64-v3 is AVX2, which x86 machines have had since 2013; a binary built with it does not
-# start on one without. On a machine with AVX-512, `RUSTFLAGS="-C target-cpu=native"` takes a
-# further fifth off a proof's time, for a binary that runs only on that kind of CPU. The
-# `RUSTFLAGS` environment variable replaces these flags, and CI sets the same ones with it
-# (`.github/workflows/ci.yml`). An aarch64 build needs nothing: NEON is part of its baseline.
+# stwo's SIMD backend compiles its AVX2 code only when the target has AVX2, and a proof takes
+# about 1.8 times as long without. x86-64-v3 has it; a binary built so does not start on a CPU
+# without. The `RUSTFLAGS` environment variable replaces these flags, and CI sets the same
+# ones with it (`.github/workflows/ci.yml`).
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -64,7 +64,7 @@ fn test_going_back_drops_the_proofs_of_reverted_ranges_and_says_if_the_end_s_pro
     let mut window = window_at(&[10, 20, 30, 40]);
     // The proven chain went back to the range end at 20: the proof there is the latest.
     assert!(window.go_back_to(block(20, 0), Height(20)));
-    assert_eq!(window.len(), 2);
+    assert_eq!(window.heights().count(), 2);
     assert_eq!(window.latest(), Some(&proof_at(20, 0)));
     // It can then go forward on the new branch.
     window.push(proof_at(25, 7));
@@ -87,7 +87,7 @@ fn test_going_back_drops_the_proofs_of_reverted_ranges_and_says_if_the_end_s_pro
     // An end above everything held: nothing goes, and its proof is not held.
     let mut window = window_at(&[10, 20]);
     assert!(!window.go_back_to(block(30, 0), Height(30)));
-    assert_eq!(window.len(), 2);
+    assert_eq!(window.heights().count(), 2);
 }
 
 #[test]

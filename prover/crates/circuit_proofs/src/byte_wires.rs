@@ -7,7 +7,7 @@
 use circuits::blake::{HashValue, blake2s_u32s};
 use circuits::context::{Context, Var};
 use circuits::ivalue::{IValue, qm31_from_u32s};
-use circuits::ops::{Guess, add, eq, guess, mul, sub};
+use circuits::ops::{Guess, add, eq, guess, mul};
 use circuits::wrappers::{U16Wrapper, U32Wrapper};
 use stwo::core::fields::qm31::QM31;
 
@@ -154,28 +154,6 @@ pub fn word_from_bits<Value: IValue>(context: &mut Context<Value>, bits: &[Var])
     pack_limbs(context, low, high)
 }
 
-/// The four bytes of `word`, little-endian, guessed as range-checked wires and constrained to pack
-/// back into `word`.
-pub fn word_bytes<Value: IValue>(context: &mut Context<Value>, word: Word) -> Vec<Byte> {
-    let value = Value::unpack_u32(&context.get(*word.raw()));
-    let bytes = guess_bytes(context, &value.to_le_bytes());
-    let packed = word_from_bytes(context, bytes.clone().try_into().expect("four bytes"));
-    eq(context, *packed.raw(), *word.raw());
-    bytes
-}
-
-/// The 32 bytes of a digest, little-endian word by word.
-pub fn digest_bytes<Value: IValue>(
-    context: &mut Context<Value>,
-    digest: &HashValue<Var>,
-) -> Vec<Byte> {
-    digest
-        .0
-        .iter()
-        .flat_map(|word| word_bytes(context, *word))
-        .collect()
-}
-
 /// Packs `bytes` into little-endian 32-bit words, the last zero-padded.
 pub fn words<Value: IValue>(context: &mut Context<Value>, bytes: &[Byte]) -> Vec<Word> {
     bytes
@@ -288,50 +266,6 @@ pub fn assert_equal_words<Value: IValue>(
     for (left_word, right_word) in left.iter().zip(right) {
         eq(context, *left_word.raw(), *right_word.raw());
     }
-}
-
-/// Constrains `left` and `right`, words of equal length, to differ in at least one word: the
-/// prover guesses which, as a one-hot selector, and shows the difference there has an inverse.
-pub fn assert_distinct_words<Value: IValue>(
-    context: &mut Context<Value>,
-    left: &[Word],
-    right: &[Word],
-) {
-    assert_eq!(left.len(), right.len(), "words compared pairwise");
-    let first_difference = left
-        .iter()
-        .zip(right)
-        .position(|(left_word, right_word)| {
-            context.get(*left_word.raw()) != context.get(*right_word.raw())
-        })
-        .unwrap_or(0);
-    let mut selected = context.zero();
-    let mut num_selected = context.zero();
-    for (position, (left_word, right_word)) in left.iter().zip(right).enumerate() {
-        let selector_value = u32::from(position == first_difference);
-        let selector = guess(
-            context,
-            Value::from_qm31(qm31_from_u32s(selector_value, 0, 0, 0)),
-        );
-        assert_bit(context, selector);
-        num_selected = add(context, num_selected, selector);
-        let difference = sub(context, *left_word.raw(), *right_word.raw());
-        let term = mul(context, selector, difference);
-        selected = add(context, selected, term);
-    }
-    let one = context.one();
-    eq(context, num_selected, one);
-    // A zero difference has no inverse: guess zero, which fails the constraint.
-    let selected_value = context.get(selected);
-    let zero = Value::from_qm31(QM31::from(0));
-    let inverse_value = if selected_value == zero {
-        zero
-    } else {
-        context.get(one) / selected_value
-    };
-    let inverse = guess(context, inverse_value);
-    let product = mul(context, selected, inverse);
-    eq(context, product, one);
 }
 
 #[cfg(test)]

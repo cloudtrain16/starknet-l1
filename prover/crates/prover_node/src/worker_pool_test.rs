@@ -141,22 +141,16 @@ async fn test_proofs_to_combine_go_to_a_worker_ahead_of_the_ranges_that_wait() {
             signatures: ranges[0].clone()
         }
     );
-    // Proofs to combine: a few folds, so they do not wait behind the ranges.
+    // Proofs to combine: one fold, so they do not wait behind the ranges.
     let first = ProofToCombine {
         proof_bytes: vec![1, 2],
         output: [3; 32],
     };
-    let next = vec![
-        ProofToCombine {
-            proof_bytes: vec![4],
-            output: [5; 32],
-        },
-        ProofToCombine {
-            proof_bytes: vec![6],
-            output: [7; 32],
-        },
-    ];
-    let combined = pool.combiner().combine(first.clone(), next.clone());
+    let next = ProofToCombine {
+        proof_bytes: vec![4],
+        output: [5; 32],
+    };
+    let combined = pool.combine(first.clone(), next.clone());
     write_message(&mut worker, &proven(JobId(0), &[9]))
         .await
         .expect("written");
@@ -211,11 +205,11 @@ async fn test_a_range_put_back_after_its_worker_fails_goes_behind_the_proofs_to_
         proof_bytes: vec![1],
         output: [2; 32],
     };
-    let next = vec![ProofToCombine {
+    let next = ProofToCombine {
         proof_bytes: vec![3],
         output: [4; 32],
-    }];
-    let _combined = pool.combiner().combine(first.clone(), next.clone());
+    };
+    let _combined = pool.combine(first.clone(), next.clone());
     drop(failing);
     wait_for_workers(&pool, 0).await;
     // The next worker gets the combine first, then the range that was put back.

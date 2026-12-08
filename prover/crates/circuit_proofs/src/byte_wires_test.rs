@@ -1,5 +1,5 @@
-//! The byte, word and bit gadgets: range checks, packing, decompositions, the mixed message
-//! builder and the distinct-words check, each against native values.
+//! The byte, word and bit gadgets: range checks, packing, decompositions and the mixed message
+//! builder, each against native values.
 
 use blake2::{Blake2s256, Digest as _};
 use circuit_common::N_RESERVED;
@@ -12,8 +12,8 @@ use stwo::core::fields::m31::M31;
 use stwo::core::fields::qm31::QM31;
 
 use crate::byte_wires::{
-    Byte, MAX_FIELD_BITS, Message, assert_distinct_words, bits, constant_bytes, digest_bytes,
-    from_bits, guess_bytes, guess_words, hash_bytes, word_bits, word_limbs, words,
+    Byte, MAX_FIELD_BITS, Message, bits, constant_bytes, from_bits, guess_bytes, guess_words,
+    hash_bytes, word_bits, word_limbs, words,
 };
 
 #[test]
@@ -152,24 +152,6 @@ fn test_a_value_past_its_bits_fails_the_circuit() {
 }
 
 #[test]
-fn test_digest_bytes_are_the_digest_little_endian_word_by_word() {
-    let mut context = Context::<QM31>::new(0);
-    let data = guess_bytes(&mut context, b"some bytes to hash");
-    let digest = hash_bytes(&mut context, &data);
-    let bytes = digest_bytes(&mut context, &digest);
-    let values: Vec<u8> = bytes
-        .iter()
-        .map(|byte| match byte {
-            Byte::Wire(var) => u8::try_from(QM31::unpack_u32(&context.get(*var))).expect("a byte"),
-            Byte::Constant(value) => *value,
-        })
-        .collect();
-    let expected: [u8; 32] = Blake2s256::digest(b"some bytes to hash").into();
-    assert_eq!(values, expected);
-    assert!(context.finalize(false).is_circuit_valid());
-}
-
-#[test]
 fn test_a_message_of_bytes_and_words_hashes_like_its_bytes() {
     let mut context = Context::<QM31>::new(0);
     let words_part = guess_words(&mut context, &[0x0403_0201, 0x0807_0605]);
@@ -200,21 +182,6 @@ fn test_words_after_a_partial_word_are_refused() {
     let mut message = Message::new();
     message.push_bytes(&mut context, &constant_bytes(&[1, 2]));
     message.push_words(&words_part);
-}
-
-#[test]
-fn test_distinct_words_pass_and_equal_words_fail() {
-    for (right, distinct) in [([1u32, 2, 4], true), ([1, 2, 3], false), ([9, 2, 3], true)] {
-        let mut context = Context::<QM31>::new(0);
-        let left = guess_words(&mut context, &[1, 2, 3]);
-        let right_words = guess_words(&mut context, &right);
-        assert_distinct_words(&mut context, &left, &right_words);
-        assert_eq!(
-            context.finalize(false).is_circuit_valid(),
-            distinct,
-            "{right:?}"
-        );
-    }
 }
 
 #[test]

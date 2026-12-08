@@ -14,18 +14,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(ProverCommand::Prove(config)) => {
-            tracing_subscriber::fmt()
-                .with_max_level(Level::INFO)
-                .with_writer(std::io::stderr)
-                .init();
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("runtime failed to start: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        Ok(ProverCommand::Prove(config)) => on_runtime(|runtime| {
             match runtime.block_on(prover_process::run(&config, &mut std::io::stdout())) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -33,27 +22,31 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
-        }
-        Ok(ProverCommand::Work(config)) => {
-            tracing_subscriber::fmt()
-                .with_max_level(Level::INFO)
-                .with_writer(std::io::stderr)
-                .init();
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("runtime failed to start: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        }),
+        Ok(ProverCommand::Work(config)) => on_runtime(|runtime| {
             // A worker runs until it is stopped; it returns only on a fault.
             let error = runtime.block_on(run_worker(&config));
             eprintln!("proving worker failed: {error}");
             ExitCode::FAILURE
-        }
+        }),
         Err(error) => {
             eprintln!("{error}\n\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Runs `process` on a new runtime, with its logs on stderr.
+fn on_runtime(process: impl FnOnce(&tokio::runtime::Runtime) -> ExitCode) -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .with_writer(std::io::stderr)
+        .init();
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => process(&runtime),
+        Err(error) => {
+            eprintln!("runtime failed to start: {error}");
+            ExitCode::FAILURE
         }
     }
 }

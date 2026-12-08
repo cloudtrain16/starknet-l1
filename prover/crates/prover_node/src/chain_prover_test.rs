@@ -148,11 +148,11 @@ async fn test_a_proof_the_node_holds_at_its_proven_end_replaces_the_window() {
         .push(held(&chain_proof(FORMAT.tag(), 9, 5)));
     assert_eq!(prover.holds_chain_proof_at(&mut work, end).await, Ok(true));
     // The node's proof is the window now, alone.
-    assert_eq!(work.chain_proofs.len(), 1);
+    assert_eq!(work.chain_proofs.heights().count(), 1);
     assert_eq!(work.chain_proofs.latest(), Some(&held(&latest)));
     // Asked again, the window answers: the node's proven chain is as it was.
     assert_eq!(prover.holds_chain_proof_at(&mut work, end).await, Ok(true));
-    assert_eq!(work.chain_proofs.len(), 1);
+    assert_eq!(work.chain_proofs.heights().count(), 1);
     assert_eq!(proven_tip(&prover.handle).await.end, end.0);
 }
 
@@ -170,7 +170,7 @@ async fn test_a_proof_the_window_holds_at_the_proven_end_is_used_without_the_nod
     assert_eq!(prover.holds_chain_proof_at(&mut work, end).await, Ok(true));
     // The proof above the end is dropped and the one at it is the latest; the node, which
     // has none there, was not sent back.
-    assert_eq!(work.chain_proofs.len(), 1);
+    assert_eq!(work.chain_proofs.heights().count(), 1);
     assert_eq!(work.chain_proofs.latest(), Some(&kept));
     assert_eq!(proven_tip(&prover.handle).await.end, end.0);
 }
@@ -253,7 +253,7 @@ async fn test_with_no_proof_at_the_proven_end_the_node_goes_back_to_its_last_che
             .await,
         Ok(true)
     );
-    assert_eq!(work.chain_proofs.len(), 1);
+    assert_eq!(work.chain_proofs.heights().count(), 1);
     assert_eq!(work.chain_proofs.latest(), Some(&held(&checkpoint)));
 }
 

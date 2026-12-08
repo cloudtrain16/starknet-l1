@@ -161,7 +161,7 @@ async fn test_a_worker_proves_one_range_at_a_time_cancels_and_proves_a_lost_rang
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "proves: minutes on a CI runner, so only the merge queue runs it"]
-async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_its_output() {
+async fn test_a_worker_combines_two_proofs_in_order_and_refuses_one_that_is_not_of_its_output() {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("a free port");
@@ -175,8 +175,8 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
     let verifier = AuthorizationVerifier::of_format(FORMAT);
     let mut prover = accept(&listener).await;
 
-    // Three ranges of one signature each, proven by the worker one after the other.
-    let ranges: Vec<Vec<TxSignature>> = signatures(3)
+    // Two ranges of one signature each, proven by the worker one after the other.
+    let ranges: Vec<Vec<TxSignature>> = signatures(2)
         .into_iter()
         .map(|signature| vec![signature])
         .collect();
@@ -212,13 +212,13 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
     }
     let outputs: Vec<Digest> = proofs.iter().map(|proof| Digest(proof.output)).collect();
 
-    // The three combined in order, two folds in one job: one proof of the three ranges.
+    // The two combined in order: one proof of both ranges.
     write_message(
         &mut prover,
         &ProverMessage::Combine {
             job: JobId(10),
             first: proofs[0].clone(),
-            next: proofs[1..].to_vec(),
+            next: proofs[1].clone(),
         },
     )
     .await
@@ -232,11 +232,10 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
         }
         other => panic!("expected the combined proof, got {other:?}"),
     };
-    let chain_output = verifier.chain_output(&outputs).expect("three outputs");
+    let chain_output = verifier.combined_output(&outputs[0], &outputs[1]);
     assert_eq!(verifier.verify_output(&combined, &chain_output), Ok(()));
     // It is the proof of the ranges in that order, and of no other.
-    let reversed: Vec<Digest> = outputs.iter().rev().copied().collect();
-    let reversed_output = verifier.chain_output(&reversed).expect("three outputs");
+    let reversed_output = verifier.combined_output(&outputs[1], &outputs[0]);
     assert_eq!(
         verifier.verify_output(&combined, &reversed_output),
         Err(VerifyError::Rejected)
@@ -249,10 +248,10 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
         &ProverMessage::Combine {
             job: JobId(11),
             first: proofs[0].clone(),
-            next: vec![ProofToCombine {
+            next: ProofToCombine {
                 proof_bytes: proofs[1].proof_bytes.clone(),
-                output: proofs[2].output,
-            }],
+                output: proofs[0].output,
+            },
         },
     )
     .await
@@ -269,7 +268,7 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
         &ProverMessage::Combine {
             job: JobId(12),
             first: proofs[0].clone(),
-            next: vec![proofs[1].clone()],
+            next: proofs[1].clone(),
         },
     )
     .await
@@ -279,10 +278,9 @@ async fn test_a_worker_combines_proofs_in_order_and_refuses_one_that_is_not_of_i
             job, proof_bytes, ..
         } => {
             assert_eq!(job, JobId(12));
-            let two = verifier.chain_output(&outputs[..2]).expect("two outputs");
-            assert_eq!(verifier.verify_output(&proof_bytes, &two), Ok(()));
+            assert_eq!(verifier.verify_output(&proof_bytes, &chain_output), Ok(()));
         }
-        other => panic!("expected the proof of the first two, got {other:?}"),
+        other => panic!("expected the combined proof again, got {other:?}"),
     }
     worker.abort();
 }

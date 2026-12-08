@@ -7,9 +7,8 @@ use ledger_core::{DecodeError, Encode, SignatureScheme, decode_exact};
 use starknet_pq_p2p::authorization_proof::MAX_AUTHORIZATION_PROOF_BYTES;
 
 use crate::worker_protocol::{
-    JobId, MAX_PROOFS_PER_COMBINE, MAX_PROVER_MESSAGE_BYTES, MAX_WORKER_MESSAGE_BYTES,
-    NotProvenReason, ProofToCombine, ProtocolError, ProverMessage, WorkerMessage, read_message,
-    write_message,
+    JobId, MAX_PROVER_MESSAGE_BYTES, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine,
+    ProtocolError, ProverMessage, WorkerMessage, read_message, write_message,
 };
 
 fn signatures(count: usize) -> Vec<TxSignature> {
@@ -42,13 +41,10 @@ fn test_every_message_round_trips() {
                 proof_bytes: vec![1, 2, 3],
                 output: [4; 32],
             },
-            next: vec![
-                ProofToCombine {
-                    proof_bytes: vec![5; MAX_AUTHORIZATION_PROOF_BYTES],
-                    output: [6; 32],
-                };
-                MAX_PROOFS_PER_COMBINE
-            ],
+            next: ProofToCombine {
+                proof_bytes: vec![5; MAX_AUTHORIZATION_PROOF_BYTES],
+                output: [6; 32],
+            },
         },
     ];
     for message in prover_messages {
@@ -185,45 +181,21 @@ fn test_a_combine_message_is_its_job_then_each_proof_with_its_output_and_refuses
             proof_bytes: vec![0xaa, 0xbb],
             output: [1; 32],
         },
-        next: vec![ProofToCombine {
+        next: ProofToCombine {
             proof_bytes: vec![0xcc],
             output: [2; 32],
-        }],
+        },
     };
     let mut expected = vec![2];
     expected.extend(3u64.to_le_bytes());
     expected.extend(2u32.to_le_bytes());
     expected.extend([0xaa, 0xbb]);
     expected.extend([1; 32]);
-    // One proof to combine onto the first.
-    expected.extend(1u32.to_le_bytes());
     expected.extend(1u32.to_le_bytes());
     expected.extend([0xcc]);
     expected.extend([2; 32]);
     assert_eq!(message.encode(), expected);
     assert_eq!(decode_exact::<ProverMessage>(&expected), Ok(message));
-
-    // Nothing to combine onto the first, and more than a combine takes, are refused.
-    let mut first_alone = vec![2];
-    first_alone.extend(3u64.to_le_bytes());
-    first_alone.extend(2u32.to_le_bytes());
-    first_alone.extend([0xaa, 0xbb]);
-    first_alone.extend([1; 32]);
-    let mut none_next = first_alone.clone();
-    none_next.extend(0u32.to_le_bytes());
-    assert_eq!(
-        decode_exact::<ProverMessage>(&none_next),
-        Err(DecodeError::Empty {
-            type_name: "ProverMessage.next"
-        })
-    );
-    let mut too_many = first_alone;
-    too_many.extend(
-        u32::try_from(MAX_PROOFS_PER_COMBINE + 1)
-            .unwrap()
-            .to_le_bytes(),
-    );
-    assert!(decode_exact::<ProverMessage>(&too_many).is_err());
 
     // A proof without bytes, one over the cap, and a message cut short are refused.
     let mut empty = vec![2];
@@ -243,7 +215,8 @@ fn test_a_combine_message_is_its_job_then_each_proof_with_its_output_and_refuses
             .to_le_bytes(),
     );
     assert!(decode_exact::<ProverMessage>(&over).is_err());
-    for num_bytes in [1, 9, 13, 15, 47, 51, 55, expected.len() - 1] {
+    // At 47 bytes the message is cut after the first proof, with nothing to combine onto it.
+    for num_bytes in [1, 9, 13, 15, 47, 51, 52, expected.len() - 1] {
         assert!(
             decode_exact::<ProverMessage>(&expected[..num_bytes]).is_err(),
             "{num_bytes} bytes"

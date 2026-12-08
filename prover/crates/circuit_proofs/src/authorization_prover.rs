@@ -6,7 +6,7 @@ use core::fmt;
 
 use circuit_prover::prover::{BaseColumnPool, SimdBackend};
 use ledger_core::{AuthorizationError, Digest, SignatureScheme};
-use starknet_pq_proof_verifier::authorization_tree::{TreeBuilder, combined_output};
+use starknet_pq_proof_verifier::authorization_tree::TreeBuilder;
 use starknet_pq_proof_verifier::{AuthorizationProofConfig, AuthorizationVerifier, VerifyError};
 
 use crate::authorization_circuit::{AuthorizationWitness, leaf_with_witness};
@@ -192,18 +192,6 @@ impl AuthorizationProver {
         let right = self.fold_proof(CombinedSide::Right, right_proof, right_output)?;
         let combined = self.prove_fold(&left, &right)?;
         Ok(serialize_proof(&combined.proof))
-    }
-
-    /// A verifier of this prover's proofs, made with the keys of the circuits it built.
-    pub fn verifier(&self) -> AuthorizationVerifier {
-        self.verifier.clone()
-    }
-
-    /// The public output of the proof [`Self::combine`] makes of proofs with outputs `left` and
-    /// `right`, in this order: [`crate::AuthorizationVerifier::combined_output`], for a prover
-    /// that combines onto its own result.
-    pub fn combined_output(&self, left: &Digest, right: &Digest) -> Digest {
-        combined_output(left, right, &self.keys.hashes)
     }
 
     /// `proof_bytes` as a node the fold verifies, once it is checked to be a proof of the fold

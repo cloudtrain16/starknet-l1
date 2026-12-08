@@ -46,14 +46,10 @@ The connection is not authenticated or encrypted; the prover's node verifies eve
                          10000 (default 6)
   --ranges-in-flight M   (prove) closed ranges that wait for their proofs at once, 1 to 1024
                          (default 16): at least the number of workers
-  --reorg-depth R        (prove) keep the chain proof at every range end of the last R
-                         blocks, and at the last one at or before them, 0 to 10000 (default
-                         100). The proofs are kept in memory: the one the prover last read
-                         from its node, and those it made since. After a reorg the prover resumes from where its node's
-                         proven chain then ends: from the proof it holds there, or the one
-                         its node holds there, and otherwise from the node's last
-                         checkpoint, or from genesis without one, proving the ranges after
-                         it again
+  --reorg-depth R        (prove) keep in memory the chain proof at every range end of the
+                         last R blocks, and at the last one at or before them, to resume
+                         from after a reorg, 0 to 10000 (default 100). Without the proof
+                         to resume from, the prover goes back to its node's last checkpoint
   --prover HOST:PORT     (work) the --workers-listen address of the prover to work for; the
                          name is resolved at every dial
   --insecure-test-proofs make and check proofs of the insecure test format: one signature per
@@ -87,7 +83,7 @@ pub enum ProverCliError {
     ProverMines,
     /// `prove` on a network whose scheme the proofs do not cover.
     SchemeNotProven(SignatureScheme),
-    /// A flag of `prove` or of the devnet node has no value, or a wrong one.
+    /// A flag of `prove`, of `work` or of the devnet node has no value, or a wrong one.
     Flag(CliError),
     /// A flag `work` does not take, given to it.
     NotForWork(String),
@@ -95,14 +91,6 @@ pub enum ProverCliError {
     NotForProve(String),
     /// `work` without `--prover`.
     MissingProver,
-    /// `flag` is the last argument and takes a value.
-    MissingValue {
-        flag: String,
-    },
-    /// An argument is not UTF-8; `lossy` is its text with the invalid bytes replaced.
-    NotUnicode {
-        lossy: String,
-    },
 }
 
 impl fmt::Display for ProverCliError {
@@ -124,8 +112,6 @@ impl fmt::Display for ProverCliError {
             Self::NotForWork(flag) => write!(formatter, "`work` does not take `{flag}`"),
             Self::NotForProve(flag) => write!(formatter, "`prove` does not take `{flag}`"),
             Self::MissingProver => write!(formatter, "`work` needs `--prover HOST:PORT`"),
-            Self::MissingValue { flag } => write!(formatter, "`{flag}` needs a value"),
-            Self::NotUnicode { lossy } => write!(formatter, "`{lossy}` is not UTF-8"),
         }
     }
 }
@@ -258,8 +244,8 @@ fn parse_work_args(
             "--prover" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| ProverCliError::MissingValue { flag: flag.clone() })?;
-                let value = value.to_str().ok_or_else(|| ProverCliError::NotUnicode {
+                    .ok_or_else(|| CliError::MissingValue { flag: flag.clone() })?;
+                let value = value.to_str().ok_or_else(|| CliError::NotUnicode {
                     lossy: value.to_string_lossy().into_owned(),
                 })?;
                 prover = Some(value.to_string());

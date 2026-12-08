@@ -60,7 +60,7 @@ enum JobWork {
     /// One proof out of two (design §8.4).
     Combine {
         first: ProofToCombine,
-        next: Vec<ProofToCombine>,
+        next: ProofToCombine,
     },
 }
 
@@ -256,27 +256,6 @@ async fn serve(
     ended
 }
 
-/// Combines `first`, then each of `next` onto the result, in order: one fold each.
-///
-/// # Errors
-///
-/// The [`ProveError`] of the first fold that fails. Its side is the left for the proof
-/// combined so far, which for the first fold is `first`, and the right for the one of `next`.
-fn combine_in_order(
-    prover: &AuthorizationProver,
-    first: &ProofToCombine,
-    next: &[ProofToCombine],
-) -> Result<Vec<u8>, ProveError> {
-    let mut proof_bytes = first.proof_bytes.clone();
-    let mut output = Digest(first.output);
-    for proof in next {
-        let next_output = Digest(proof.output);
-        proof_bytes = prover.combine(&proof_bytes, &output, &proof.proof_bytes, &next_output)?;
-        output = prover.combined_output(&output, &next_output);
-    }
-    Ok(proof_bytes)
-}
-
 /// Does `job`'s work: proves a range's signatures, stopping between two of them if the job
 /// is cancelled, or combines two proofs.
 fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
@@ -291,7 +270,12 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
             if job.is_cancelled.load(Ordering::Acquire) {
                 return not_proven(NotProvenReason::Cancelled);
             }
-            let combined = combine_in_order(prover, first, next);
+            let combined = prover.combine(
+                &first.proof_bytes,
+                &Digest(first.output),
+                &next.proof_bytes,
+                &Digest(next.output),
+            );
             return match combined {
                 Ok(proof_bytes) => WorkerMessage::Proven {
                     job: job.id,

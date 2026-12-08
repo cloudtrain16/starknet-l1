@@ -56,9 +56,9 @@ fn test_a_worker_takes_its_prover_and_the_proof_format_and_nothing_else() {
     assert_eq!(parse(&["work"]), Err(ProverCliError::MissingProver));
     assert_eq!(
         parse(&["work", "--prover"]),
-        Err(ProverCliError::MissingValue {
+        Err(ProverCliError::Flag(CliError::MissingValue {
             flag: "--prover".to_string()
-        })
+        }))
     );
     // A worker is not a node: it takes none of a node's flags.
     assert_eq!(
@@ -85,9 +85,9 @@ fn test_a_prover_address_that_is_not_utf8_is_refused() {
     ];
     assert_eq!(
         parse_args(args),
-        Err(ProverCliError::NotUnicode {
+        Err(ProverCliError::Flag(CliError::NotUnicode {
             lossy: "f\u{fffd}".to_string()
-        })
+        }))
     );
 }
 

@@ -64,7 +64,7 @@ enum JobWork {
     Range(Vec<TxSignature>),
     Combine {
         first: ProofToCombine,
-        next: Vec<ProofToCombine>,
+        next: ProofToCombine,
     },
 }
 
@@ -93,7 +93,7 @@ struct Shared {
 
 impl Shared {
     /// Queues a job for the next free worker: a range behind those that wait, proofs to
-    /// combine ahead of them. A combine is a few folds, and the chain proof would otherwise
+    /// combine ahead of them. A combine is one fold, and the chain proof would otherwise
     /// trail every range already waiting, each of which takes many more.
     fn submit(
         &self,
@@ -236,12 +236,16 @@ impl WorkerPool {
         self.shared.submit(job, JobWork::Range(signatures))
     }
 
-    /// A handle that queues proofs to combine on this pool's workers, for a task other than
-    /// the one that gives it ranges.
-    pub fn combiner(&self) -> PoolCombiner {
-        PoolCombiner {
-            shared: Arc::clone(&self.shared),
-        }
+    /// Queues `first` and `next` for the next free worker to combine, in this order (design
+    /// §8.4). The receiver gets the combined proof, or why there is none.
+    pub fn combine(
+        &self,
+        first: ProofToCombine,
+        next: ProofToCombine,
+    ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
+        let job = self.shared.next_combine_job.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .submit(JobId(job), JobWork::Combine { first, next })
     }
 
     /// Abandons every job numbered below `first_live_job`: one waiting is dropped, one on a
@@ -251,26 +255,6 @@ impl WorkerPool {
         self.shared
             .waiting()
             .retain(|job| job.id.0 >= first_live_job.0);
-    }
-}
-
-/// Queues proofs to combine on a pool's workers (design §8.4).
-#[derive(Clone)]
-pub struct PoolCombiner {
-    shared: Arc<Shared>,
-}
-
-impl PoolCombiner {
-    /// Queues `first` and `next` for the next free worker to combine, in this order. The
-    /// receiver gets the combined proof, or why there is none.
-    pub fn combine(
-        &self,
-        first: ProofToCombine,
-        next: Vec<ProofToCombine>,
-    ) -> oneshot::Receiver<Result<FinishedProof, NotProvenReason>> {
-        let job = self.shared.next_combine_job.fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .submit(JobId(job), JobWork::Combine { first, next })
     }
 }
 
@@ -344,7 +328,7 @@ async fn give_jobs(
         if job.id.0 < *first_live_job.borrow_and_update() {
             continue;
         }
-        // A few folds, for proofs to combine: the base alone.
+        // One fold, for proofs to combine: the base alone.
         let (prove, time_given) = match job.work.as_ref() {
             JobWork::Range(signatures) => (
                 ProverMessage::Prove {

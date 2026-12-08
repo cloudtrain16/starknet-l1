@@ -42,10 +42,7 @@ pub const DEFAULT_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 pub const DEFAULT_RANGES_IN_FLIGHT: usize = 16;
 /// Most closed ranges a prover lets wait for their proofs at once.
 pub const MAX_RANGES_IN_FLIGHT: usize = 1_024;
-/// `PROVER_REORG_DEPTH` of design §8.10 when a prover does not say: blocks back from the tip
-/// for which it keeps the chain proof at every range end (and the last one at or before
-/// them), of the proofs it holds: the one it last read from its node, and those it made
-/// since. They are kept in memory.
+/// `PROVER_REORG_DEPTH` of design §8.10 when a prover does not say.
 pub const DEFAULT_REORG_DEPTH: u64 = 100;
 
 /// A prover on a node: what [`ChainProver::run`] needs.
@@ -59,12 +56,9 @@ pub struct ChainProver {
     pub format: ProofFormat,
     /// Closed ranges that wait for their proofs at once, at least 1.
     pub max_ranges_in_flight: usize,
-    /// Blocks back from the tip for which the prover keeps the chain proof at every range
-    /// end (and the last one at or before them), to resume from after a reorg (design
-    /// §8.6). They are the proof the prover last read from its node, and those it made
-    /// since. It reads one where the node's proven chain ends and it holds none there: at a
-    /// start, after a reorg that took the proven chain back to a checkpoint, and after it
-    /// had its node go back to one. A proof it reads replaces those it held.
+    /// Blocks back from the tip for which the prover keeps, in memory, the chain proof at
+    /// every range end, and the last one at or before them, to resume from after a reorg
+    /// (design §8.6).
     pub reorg_depth: u64,
     /// The time between two looks at the chain.
     pub poll_interval: Duration,
@@ -503,13 +497,10 @@ impl ChainProver {
     }
 
     /// Whether the prover holds the chain proof that ends at `end`, the end of the node's
-    /// proven chain, as the latest of its window. It does at genesis, where there is none to
-    /// hold, and after a reorg that took the proven chain back to a range end it kept the
-    /// proof of (design §8.6). Otherwise it reads the proof from the node: after a start,
-    /// and where the node's proven chain ends at a checkpoint. Where the node has none
-    /// either, which is after a reorg to a range end whose proof the prover does not hold, the prover
-    /// has its node take the proven chain back to its last checkpoint, and returns `false`:
-    /// the next step goes on from there, and proves the ranges after it again.
+    /// proven chain, as the latest of its window (design §8.6). It does at genesis, where
+    /// there is none to hold. Where its window has none it reads the node's, which replaces
+    /// the window. Where the node has none either, the prover has it take the proven chain
+    /// back to its last checkpoint and returns `false`: the next step goes on from there.
     async fn holds_chain_proof_at(
         &self,
         work: &mut Work,
@@ -528,7 +519,7 @@ impl ChainProver {
                 });
             }
             // What the window holds below is of a chain the prover did not follow to here.
-            work.chain_proofs.clear();
+            work.chain_proofs = ChainProofWindow::default();
             work.chain_proofs.push(HeldChainProof {
                 last: chain_proof.last,
                 last_height: chain_proof.last_height,
@@ -664,15 +655,15 @@ impl ChainProver {
                 // it keeps the fold, goes on watching the chain, and comes back to it.
                 let mut fold = match range.fold.take() {
                     Some(fold) => fold,
-                    None => self.pool.combiner().combine(
+                    None => self.pool.combine(
                         ProofToCombine {
                             proof_bytes: held.proof_bytes,
                             output: held.output,
                         },
-                        vec![ProofToCombine {
+                        ProofToCombine {
                             proof_bytes: range_proof.proof_bytes.clone(),
                             output: digest.0,
-                        }],
+                        },
                     ),
                 };
                 let folded = match tokio::time::timeout(self.poll_interval, &mut fold).await {
