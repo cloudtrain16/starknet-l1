@@ -4,7 +4,7 @@
 //! covers the entries those bits give (design §8.3).
 //!
 //! Nothing here verifies anything. Whether the keys a record names are enough is execution's
-//! check, on [`Signers`]; whether they did sign is the proof's, on the entries.
+//! check; whether they did sign is the proof's, on the entries.
 
 use core::fmt;
 
@@ -14,7 +14,6 @@ use ledger_core::{
 
 use crate::authorization_proof::AuthorizationEntry;
 use crate::transaction::{SignatureScheme, Transaction, TxBody};
-use crate::tx_execution::Signers;
 
 // One byte holds a bit per key of any definition.
 const _: () = assert!(MAX_KEYS <= u8::BITS as usize);
@@ -67,24 +66,6 @@ impl KeyBits {
     /// The number of keys the bits name.
     pub const fn num_keys(self) -> u32 {
         self.0.count_ones()
-    }
-
-    /// The bits of the keys of `definition` whose hashes are `signers`, in any order; `None`
-    /// if one of `signers` is not a key of `definition`, or is given twice.
-    pub fn of_signers(definition: &AccountDefinition, signers: &[KeyHash]) -> Option<Self> {
-        let mut bits = 0u8;
-        for signer in signers {
-            let index = definition
-                .key_hashes()
-                .iter()
-                .position(|key_hash| key_hash == signer)?;
-            let bit = 1u8 << index;
-            if bits & bit != 0 {
-                return None;
-            }
-            bits |= bit;
-        }
-        Some(Self(bits))
     }
 
     /// The hashes of the keys the bits name under `definition`, in the definition's order.
@@ -222,8 +203,7 @@ impl fmt::Display for RecordError {
 impl std::error::Error for RecordError {}
 
 /// The keys a covered record says signed a transaction, as their hashes: what execution
-/// checks against the definitions ([`Self::signers`]), and what the proof must cover
-/// ([`Self::entries`]).
+/// checks against the definitions, and what the proof must cover ([`Self::entries`]).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RecordSigners {
     /// The account's keys that signed, in its definition's order.
@@ -260,14 +240,6 @@ impl RecordSigners {
             None => return Err(RecordError::UnexpectedCustodianKeys),
         };
         Ok(Self { owner, custodian })
-    }
-
-    /// The signers as execution takes them.
-    pub fn signers(&self) -> Signers<'_> {
-        Signers {
-            owner: &self.owner,
-            custodian: &self.custodian,
-        }
     }
 
     /// The entries the proof must cover for the transaction `tx_id`: one per key, the

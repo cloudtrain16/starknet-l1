@@ -4,19 +4,9 @@ use starknet_pq_p2p::authorization_proof::STANDARD_PROOF_FORMAT;
 use crate::proof_format::{INSECURE_TEST_PROOF_FORMAT, ProofFormat, digest_of_hex};
 
 #[test]
-fn test_each_format_round_trips_through_its_tag() {
+fn test_each_format_has_its_tag() {
     assert_eq!(ProofFormat::Standard.tag(), STANDARD_PROOF_FORMAT);
     assert_eq!(ProofFormat::InsecureTest.tag(), INSECURE_TEST_PROOF_FORMAT);
-    for format in [ProofFormat::Standard, ProofFormat::InsecureTest] {
-        assert_eq!(ProofFormat::from_tag(format.tag()), Some(format));
-    }
-}
-
-#[test]
-fn test_a_tag_of_no_format_is_unknown() {
-    for tag in (0..=u8::MAX).filter(|tag| ![0, 255].contains(tag)) {
-        assert_eq!(ProofFormat::from_tag(tag), None, "tag {tag}");
-    }
 }
 
 #[test]

@@ -39,15 +39,6 @@ impl ProofFormat {
         }
     }
 
-    /// The format a tag names; `None` for a tag this build does not know.
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            STANDARD_PROOF_FORMAT => Some(Self::Standard),
-            INSECURE_TEST_PROOF_FORMAT => Some(Self::InsecureTest),
-            _ => None,
-        }
-    }
-
     /// The parameters proofs of this format are made and checked with.
     pub fn config(self) -> AuthorizationProofConfig {
         match self {

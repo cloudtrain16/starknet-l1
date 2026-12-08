@@ -8,7 +8,6 @@ use crate::authorization_record::{
 };
 use crate::transaction::SignatureScheme;
 use crate::transaction::test_support::{TEST_SCHEME, transaction};
-use crate::tx_execution::Signers;
 
 fn key_hash(byte: u8) -> KeyHash {
     KeyHash(Digest([byte; 32]))
@@ -98,23 +97,7 @@ fn bits_name_the_keys_of_a_definition_in_its_order() {
 }
 
 #[test]
-fn the_bits_of_signers_are_those_of_keys_of_the_definition_each_once() {
-    let three_keys = definition(&[10, 20, 30]);
-    assert_eq!(KeyBits::of_signers(&three_keys, &[]), Some(KeyBits::NONE));
-    // The order the signers come in does not matter.
-    assert_eq!(
-        KeyBits::of_signers(&three_keys, &[key_hash(30), key_hash(10)]),
-        Some(KeyBits::from_byte(0b101))
-    );
-    assert_eq!(KeyBits::of_signers(&three_keys, &[key_hash(11)]), None);
-    assert_eq!(
-        KeyBits::of_signers(&three_keys, &[key_hash(20), key_hash(20)]),
-        None
-    );
-}
-
-#[test]
-fn a_record_gives_execution_its_signers_and_the_proof_its_entries_owner_first() {
+fn a_record_names_its_signers_and_gives_the_proof_its_entries_owner_first() {
     let (account, custodian) = (definition(&[10, 20, 30]), definition(&[5, 6]));
     let signers = RecordSigners::of_covered(
         KeyBits::from_byte(0b110),
@@ -124,10 +107,10 @@ fn a_record_gives_execution_its_signers_and_the_proof_its_entries_owner_first() 
     )
     .expect("keys of the definitions");
     assert_eq!(
-        signers.signers(),
-        Signers {
-            owner: &[key_hash(20), key_hash(30)],
-            custodian: &[key_hash(5)],
+        signers,
+        RecordSigners {
+            owner: vec![key_hash(20), key_hash(30)],
+            custodian: vec![key_hash(5)],
         }
     );
     let tx_id = TxHash(Digest([7; 32]));
@@ -219,16 +202,21 @@ proptest! {
         }
     }
 
-    /// The bits of a definition's keys name those keys, and the keys give back the bits.
+    /// The bits of a definition's keys name exactly the keys at the set bits, in its order.
     #[test]
-    fn bits_and_the_keys_they_name_are_each_other_s(num_keys in 1usize..=8, byte in any::<u8>()) {
+    fn bits_name_the_keys_at_the_set_bits(num_keys in 1usize..=8, byte in any::<u8>()) {
         let keys: Vec<u8> = (1..=num_keys).map(|index| u8::try_from(index * 10).unwrap()).collect();
         let definition = definition(&keys);
         let bits = KeyBits::from_byte(byte);
         match bits.key_hashes(&definition) {
             Ok(named) => {
-                prop_assert_eq!(named.len(), bits.num_keys() as usize);
-                prop_assert_eq!(KeyBits::of_signers(&definition, &named), Some(bits));
+                let keys_at_set_bits: Vec<KeyHash> = keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| byte >> index & 1 == 1)
+                    .map(|(_, key)| key_hash(*key))
+                    .collect();
+                prop_assert_eq!(named, keys_at_set_bits);
             }
             Err(error) => {
                 prop_assert_eq!(error.num_keys, num_keys);
