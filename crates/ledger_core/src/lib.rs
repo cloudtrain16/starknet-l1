@@ -12,6 +12,7 @@ pub mod authorization;
 pub mod delay_params;
 pub mod delayed_action;
 pub mod delayed_slots;
+pub mod delayed_transfer;
 pub mod encoding;
 pub mod fee;
 pub mod gas;
@@ -41,6 +42,9 @@ pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
 pub use delayed_slots::{
     DELAYED_SLOT_BYTES, DelayedSlot, DelayedSlots, DelayedSlotsError, MAX_DELAYED_TRANSFER_SLOTS,
     MAX_PENDING_CHANGES, SlotOfRequest, TakeSlotError,
+};
+pub use delayed_transfer::{
+    DELAYED_TRANSFER_KEY_BYTES, DelayedTransfer, DelayedTransferError, DelayedTransferKey,
 };
 pub use encoding::{
     BoundedBytes, BoundedVec, Decode, DecodeError, Encode, OverCapError, Reader, decode_exact,
