@@ -18,20 +18,23 @@ ignore = [
     # crypto-bigint 0.5, via starknet-crypto in stwo. Timing leaks matter for secrets; this
     # workspace's circuits hash and prove public data only.
     { id = "RUSTSEC-2026-0387", reason = "timing variability, via starknet-crypto; no secrets here" },
-    # serde_json before 1.0.157: two advisories, one fix, both about JSON from an untrusted
-    # source. No crate of this workspace depends on serde_json: it comes with the proving
-    # repo's dependency tree alone (cairo-air, cairo-vm, stwo-cairo-adapter and
-    # stwo-cairo-prover, and through them lambdaworks-math, schemars and serde_with). What
-    # reaches the prover from outside is signatures and the binary frames of its workers,
-    # proofs among them, none of it JSON. The fixed release removed
+    # serde_json before 1.0.157: three advisories, all about JSON from an untrusted source. The
+    # releases that fix them (1.0.156 for -0659, 1.0.157 for the other two) removed
     # `Number::from_string_unchecked`, which cairo-vm 3.2.0 calls (circuit-prover →
-    # stwo-cairo-prover → stwo-cairo-adapter), so this workspace cannot build with it. The
+    # stwo-cairo-prover → stwo-cairo-adapter), so this workspace cannot build with them. The
     # root workspace is on the fixed release.
-    # Revisit both when the proving revision moves to a cairo-vm that builds with the fix, and
-    # before this workspace links anything that parses JSON from outside, such as the node's
-    # JSON-RPC API: from then the advisories are reachable here.
-    { id = "RUSTSEC-2026-0649", reason = "serde_json RawValue from a map; no untrusted JSON here, and the fix does not build with cairo-vm 3.2.0" },
-    { id = "RUSTSEC-2026-0650", reason = "serde_json Value from deep input; no untrusted JSON here, and the fix does not build with cairo-vm 3.2.0" },
+    # JSON from outside reaches this workspace in one place: a prover started with
+    # `--api-listen` serves its node's JSON-RPC API (starknet-pq-api, on jsonrpsee's server).
+    # That reads a request from its text into typed parameters. Neither crate reads a
+    # `RawValue` from a `Map` (-0649), parses a request into a `Value` (-0650), or
+    # deserializes a map keyed by `bool` (-0659); their sources were searched for each. What
+    # the proving repo's own dependencies do with serde_json (cairo-air, cairo-vm,
+    # stwo-cairo-adapter, stwo-cairo-prover) is not called on anything from outside.
+    # Revisit all three when the proving revision moves to a cairo-vm that builds with the fix,
+    # and before the API takes a parameter that is a `Value`, a `RawValue` or a map.
+    { id = "RUSTSEC-2026-0649", reason = "serde_json RawValue from a Map; none is read here, and the fix does not build with cairo-vm 3.2.0" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json Value from deep input; no request is parsed into a Value here, and the fix does not build with cairo-vm 3.2.0" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json map keyed by bool; none is deserialized here, and the fix does not build with cairo-vm 3.2.0" },
     # Unmaintained, with no known vulnerability.
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, via cairo-air" },
     { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained, a proc macro via ark-ff" },
