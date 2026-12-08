@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tracing::{error, info};
 
+use crate::chain_proof_window::{ChainProofWindow, HeldChainProof};
 use crate::range_policy::{NextBlock, RangePolicy, RecordsRoom, records_room};
 use crate::worker_pool::{FinishedProof, WorkerPool};
 use crate::worker_protocol::{JobId, NotProvenReason, ProofToCombine};
@@ -41,6 +42,11 @@ pub const DEFAULT_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 pub const DEFAULT_RANGES_IN_FLIGHT: usize = 16;
 /// Most closed ranges a prover lets wait for their proofs at once.
 pub const MAX_RANGES_IN_FLIGHT: usize = 1_024;
+/// `PROVER_REORG_DEPTH` of design §8.10 when a prover does not say: blocks back from the tip
+/// for which it keeps the chain proof at every range end (and the last one at or before
+/// them), of the proofs it holds: the one it last read from its node, and those it made
+/// since. They are kept in memory.
+pub const DEFAULT_REORG_DEPTH: u64 = 100;
 
 /// A prover on a node: what [`ChainProver::run`] needs.
 pub struct ChainProver {
@@ -53,6 +59,13 @@ pub struct ChainProver {
     pub format: ProofFormat,
     /// Closed ranges that wait for their proofs at once, at least 1.
     pub max_ranges_in_flight: usize,
+    /// Blocks back from the tip for which the prover keeps the chain proof at every range
+    /// end (and the last one at or before them), to resume from after a reorg (design
+    /// §8.6). They are the proof the prover last read from its node, and those it made
+    /// since. It reads one where the node's proven chain ends and it holds none there: at a
+    /// start, after a reorg that took the proven chain back to a checkpoint, and after it
+    /// had its node go back to one. A proof it reads replaces those it held.
+    pub reorg_depth: u64,
     /// The time between two looks at the chain.
     pub poll_interval: Duration,
     /// The wait before a range that was not proven, or a fold that failed, is given to the
@@ -196,14 +209,6 @@ impl RangeProof {
     }
 }
 
-/// A chain proof the prover holds: the one that ends at `last`.
-#[derive(Clone)]
-struct HeldChainProof {
-    last: BlockHash,
-    proof_bytes: Vec<u8>,
-    output: [u8; 32],
-}
-
 /// What the loop works on, in chain order: each range starts where the one before ends, and
 /// the first where the node's proven chain ends.
 #[derive(Default)]
@@ -213,13 +218,14 @@ struct Work {
     /// The number of the next range given to the workers. It only rises, so that abandoning
     /// every range so far is abandoning the jobs below it.
     next_job: u64,
-    /// The chain proof that ends where the node's proven chain does, once the prover made
-    /// it or read it from the node.
-    chain_proof: Option<HeldChainProof>,
+    /// The chain proofs the prover holds to fold onto: the latest ends where the node's
+    /// proven chain does once [`ChainProver::holds_chain_proof_at`] said so, and those
+    /// before it are what a reorg can take the proven chain back to.
+    chain_proofs: ChainProofWindow,
     /// The block at which the prover last reported that it cannot go on, so that it reports
     /// each once: the next block of the chain, where the node holds it without its
     /// signatures, or the end of the node's proven chain, where that is off the current
-    /// chain or has no chain proof.
+    /// chain.
     reported_stuck_at: Option<BlockHash>,
 }
 
@@ -370,7 +376,6 @@ impl ChainProver {
                 .expect("the range whose proof was just taken");
             let range_end = (closed.last, closed.last_height);
             match self.deliver(work, &mut closed, made).await? {
-                Delivered::Kept => end = range_end,
                 Delivered::Folding => {
                     work.closed.push_front(closed);
                     break;
@@ -379,6 +384,14 @@ impl ChainProver {
                     closed.not_before = Some(Instant::now() + self.failure_backoff);
                     work.closed.push_front(closed);
                     break;
+                }
+                Delivered::Kept => {
+                    end = range_end;
+                    // The tip as it is now: the fold and the node's check took time, and a
+                    // reorg meanwhile may have left a tip below the one this step began with.
+                    let tip_now = self.handle.tip().await?;
+                    work.chain_proofs
+                        .forget_below(tip_now.height, self.reorg_depth);
                 }
                 Delivered::Abandoned => {
                     self.abandon(work);
@@ -490,56 +503,49 @@ impl ChainProver {
     }
 
     /// Whether the prover holds the chain proof that ends at `end`, the end of the node's
-    /// proven chain, reading it from the node if it does not: after a start, or once the
-    /// node's proven chain changed by other means than this loop. At genesis there is none
-    /// to hold. `false` when the node has none that ends there, so that no range can be
-    /// folded on: reported once.
+    /// proven chain, as the latest of its window. It does at genesis, where there is none to
+    /// hold, and after a reorg that took the proven chain back to a range end it kept the
+    /// proof of (design §8.6). Otherwise it reads the proof from the node: after a start,
+    /// and where the node's proven chain ends at a checkpoint. Where the node has none
+    /// either, which is after a reorg to a range end whose proof the prover does not hold, the prover
+    /// has its node take the proven chain back to its last checkpoint, and returns `false`:
+    /// the next step goes on from there, and proves the ranges after it again.
     async fn holds_chain_proof_at(
         &self,
         work: &mut Work,
         end: (BlockHash, Height),
     ) -> Result<bool, ProverStopped> {
+        if work.chain_proofs.go_back_to(end.0, end.1) {
+            return Ok(true);
+        }
         if end.1 == Height::GENESIS {
-            work.chain_proof = None;
             return Ok(true);
         }
-        if work
-            .chain_proof
-            .as_ref()
-            .is_some_and(|held| held.last == end.0)
-        {
-            return Ok(true);
-        }
-        let at_end = self
-            .handle
-            .chain_proof()
-            .await?
-            .filter(|chain_proof| chain_proof.last == end.0);
-        if let Some(chain_proof) = &at_end
-            && chain_proof.format != self.format.tag()
-        {
-            return Err(ProverStopped::OtherFormat {
-                found: chain_proof.format,
+        if let Some(chain_proof) = self.handle.proven_end_proof().await? {
+            if chain_proof.format != self.format.tag() {
+                return Err(ProverStopped::OtherFormat {
+                    found: chain_proof.format,
+                });
+            }
+            // What the window holds below is of a chain the prover did not follow to here.
+            work.chain_proofs.clear();
+            work.chain_proofs.push(HeldChainProof {
+                last: chain_proof.last,
+                last_height: chain_proof.last_height,
+                proof_bytes: chain_proof.proof.as_slice().to_vec(),
+                output: chain_proof.output.0,
             });
-        }
-        work.chain_proof = at_end.map(|chain_proof| HeldChainProof {
-            last: chain_proof.last,
-            proof_bytes: chain_proof.proof.as_slice().to_vec(),
-            output: chain_proof.output.0,
-        });
-        if work.chain_proof.is_some() {
-            return Ok(true);
-        }
-        if work.reported_stuck_at != Some(end.0) {
-            work.reported_stuck_at = Some(end.0);
-            error!(
-                target: "prover",
-                end_height = end.1.0,
-                "the node's proven chain ends where neither it nor the prover holds a chain \
-                 proof; the prover cannot fold the next range onto it"
-            );
+            return Ok(chain_proof.last == end.0);
         }
         self.abandon(work);
+        let rewound = self.handle.rewind_proven_chain_to_last_checkpoint().await?;
+        info!(
+            target: "prover",
+            from_height = end.1.0,
+            to_height = rewound.end_height.0,
+            "no chain proof is held where the node's proven chain ended; the prover goes back \
+             to the node's last checkpoint and proves the ranges after it again"
+        );
         Ok(false)
     }
 
@@ -644,9 +650,10 @@ impl ChainProver {
             }
         };
         // The chain proof that ends at the first range is that range's proof.
-        let chain_proof = match work.chain_proof.clone() {
+        let chain_proof = match work.chain_proofs.latest().cloned() {
             None => HeldChainProof {
                 last: range.last,
+                last_height: range.last_height,
                 proof_bytes: range_proof.proof_bytes.clone(),
                 output: digest.0,
             },
@@ -682,6 +689,7 @@ impl ChainProver {
                     {
                         HeldChainProof {
                             last: range.last,
+                            last_height: range.last_height,
                             proof_bytes: folded.proof_bytes,
                             output: output.0,
                         }
@@ -740,7 +748,7 @@ impl ChainProver {
                         u64::try_from(range_proof.proving_time.as_millis()).unwrap_or(u64::MAX),
                     "range proven and folded onto the chain proof"
                 );
-                work.chain_proof = Some(chain_proof);
+                work.chain_proofs.push(chain_proof);
                 Ok(Delivered::Kept)
             }
             Err(ExtendProvenChainError::NoVerifier) => Err(ProverStopped::NoVerifier),
@@ -759,3 +767,7 @@ impl ChainProver {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "chain_prover_test.rs"]
+mod chain_prover_test;

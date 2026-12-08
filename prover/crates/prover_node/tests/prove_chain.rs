@@ -192,6 +192,7 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
             },
             format: FORMAT,
             max_ranges_in_flight: 4,
+            reorg_depth: 2,
             poll_interval: Duration::from_millis(100),
             failure_backoff: Duration::from_secs(1),
         }
@@ -267,11 +268,44 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
             .is_err()
     );
 
+    // The node's proven chain is taken back to its last checkpoint, here genesis, as a
+    // prover does that holds no chain proof where its node's proven chain ends. This prover
+    // goes on from there, proves the ranges again, and ends with the same chain proof output.
+    let rewound = handle
+        .rewind_proven_chain_to_last_checkpoint()
+        .await
+        .unwrap();
+    assert_eq!(rewound.end, genesis_hash(&handle).await);
+    wait_for("the proven chain to reach the same end again", || async {
+        assert!(!prover.is_finished(), "the prover loop stopped");
+        assert!(!worker.is_finished(), "the proving worker stopped");
+        handle.proven_tip().await.unwrap().end == last_proven
+    })
+    .await;
+    let again = handle
+        .proven_end_proof()
+        .await
+        .unwrap()
+        .expect("a chain proof at the proven chain's end");
+    assert_eq!(again.output, chain_proof.output);
+    assert_eq!(
+        verifier.verify_output(again.proof.as_slice(), &output),
+        Ok(())
+    );
+
     prover.abort();
     worker.abort();
     node.shutdown().await;
     miner.shutdown().await;
     producer.shutdown().await;
+}
+
+async fn genesis_hash(handle: &NodeHandle) -> BlockHash {
+    handle
+        .main_chain_at(Height(0))
+        .await
+        .unwrap()
+        .expect("genesis")
 }
 
 /// A false worker of the test's format: it connects to the prover at `prover`, answers the

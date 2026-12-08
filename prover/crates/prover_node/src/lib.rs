@@ -8,6 +8,7 @@
 //!
 //! - [`chain_prover`]: the loop that follows a node's chain, closes ranges, has them proven,
 //!   folds their proofs onto the chain proof and gives the node the result.
+//! - [`chain_proof_window`]: the chain proofs the prover keeps to resume from after a reorg.
 //! - [`range_policy`]: where a range closes.
 //! - [`worker_protocol`], [`worker_pool`], [`worker_process`]: proving on several machines.
 //!   What a prover and its proving workers say to each other, the prover's side, and the
@@ -15,6 +16,7 @@
 //! - [`prover_process`]: the `spq-prover prove` process, a devnet node with the loop beside it.
 //! - [`cli`]: the command line.
 
+pub mod chain_proof_window;
 pub mod chain_prover;
 pub mod cli;
 pub mod prover_process;

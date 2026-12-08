@@ -346,6 +346,117 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         Ok(())
     }
 
+    /// The chain proof that ends where the node's proven chain does, if it holds one: its
+    /// latest chain proof, or its last checkpoint when a reorg left the proven chain ending
+    /// there (design §8.6). `None` at genesis, and where the proven chain ends at a range
+    /// whose chain proof the node replaced or dropped.
+    pub fn proven_end_proof(&self) -> Option<ChainProof> {
+        let end = self.proven_tip.end;
+        self.storage
+            .chain_proof()
+            .filter(|chain_proof| chain_proof.last == end)
+            .or_else(|| last_checkpoint(&self.storage).filter(|checkpoint| checkpoint.last == end))
+    }
+
+    /// Takes the node's proven chain back to its last checkpoint, or to genesis if it has
+    /// none: the ranges after it, their records and the latest chain proof are dropped. For
+    /// a prover that holds no chain proof to fold the next range onto: it proves the ranges
+    /// after the checkpoint again (design §8.6).
+    pub fn rewind_proven_chain_to_last_checkpoint(&mut self) {
+        let (start, start_height) = last_checkpoint(&self.storage).map_or_else(
+            || (self.chain.genesis_hash(), Height::GENESIS),
+            |checkpoint| (checkpoint.last, checkpoint.last_height),
+        );
+        let mut ops = self.range_drops_from(start, start_height);
+        ops.push(WriteOp::DeleteChainProof);
+        self.storage.write(ops);
+        self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
+    }
+
+    /// The writes that drop what a reorg reverts of the proven chain (design §8.6), for the
+    /// write that disconnects the tip, the block at `height`: none for a block above the
+    /// proven chain's end. Otherwise the range that holds the block goes, and every range
+    /// after it, with their records; so do the latest chain proof and the checkpoints that
+    /// end at or above the block. The ranges below stay if the node can still compute the
+    /// output at their end: where one of them between the last checkpoint left and the fork
+    /// has lost its digest, the proven chain goes back to that checkpoint. A range loses its
+    /// digest when the second checkpoint after it is made, and a reorg that drops that
+    /// checkpoint does not give it back: so this is the case when one reorg drops the last
+    /// two checkpoints, and when a second reorg, before a new checkpoint is made, forks
+    /// below the checkpoint the first one left last.
+    ///
+    /// The caller rebuilds the proven tip once the write is done
+    /// ([`Self::rebuild_proven_tip`]).
+    pub(crate) fn proven_drops_at_disconnect(&self, height: Height) -> Vec<WriteOp> {
+        if height > self.proven_tip.end_height {
+            return Vec::new();
+        }
+        let mut ops = Vec::new();
+        let mut kept_checkpoint = None;
+        for checkpoint_height in self.storage.checkpoint_heights() {
+            if checkpoint_height < height {
+                kept_checkpoint = Some(checkpoint_height);
+            } else {
+                ops.push(WriteOp::DeleteCheckpoint {
+                    last_height: checkpoint_height,
+                });
+            }
+        }
+        if self
+            .storage
+            .chain_proof()
+            .is_some_and(|chain_proof| chain_proof.last_height >= height)
+        {
+            ops.push(WriteOp::DeleteChainProof);
+        }
+        let (mut range_start, mut range_start_height) = kept_checkpoint
+            .map(|checkpoint_height| checkpoint_at(&self.storage, checkpoint_height))
+            .map_or_else(
+                || (self.chain.genesis_hash(), Height::GENESIS),
+                |checkpoint| (checkpoint.last, checkpoint.last_height),
+            );
+        // The ranges that stay: below the block, each with its digest.
+        while let Some(range) = self.storage.proven_range(range_start) {
+            if range.last_height >= height
+                || range.last_height <= range_start_height
+                || range.digest.is_none()
+            {
+                break;
+            }
+            (range_start, range_start_height) = (range.last, range.last_height);
+        }
+        ops.extend(self.range_drops_from(range_start, range_start_height));
+        ops
+    }
+
+    /// The proven tip after a write of [`Self::proven_drops_at_disconnect`].
+    pub(crate) fn rebuild_proven_tip(&mut self) {
+        self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
+    }
+
+    /// The writes that drop every range from the one that starts after `range_start`, at
+    /// `range_start_height`, with the records of their blocks.
+    fn range_drops_from(&self, range_start: BlockHash, range_start_height: Height) -> Vec<WriteOp> {
+        let mut ops = Vec::new();
+        let (mut range_start, mut range_start_height) = (range_start, range_start_height);
+        while let Some(range) = self.storage.proven_range(range_start) {
+            ops.push(WriteOp::DeleteProvenRange { after: range_start });
+            if range.last_height <= range_start_height {
+                // Not a range that goes forward: nothing follows it.
+                break;
+            }
+            // The blocks are still on the current chain: a reorg disconnects from the tip
+            // down, and drops a range at the first of its blocks that goes.
+            ops.extend(
+                (range_start_height.0 + 1..=range.last_height.0)
+                    .filter_map(|height| self.chain.main_chain_at(Height(height)))
+                    .map(|block_hash| WriteOp::DeleteBlockRecords { block_hash }),
+            );
+            (range_start, range_start_height) = (range.last, range.last_height);
+        }
+        ops
+    }
+
     /// One range of a listing, the one at `index`, which starts after the block `range_start`
     /// at `range_start_height`: its row with the digest of its entries, and the records of
     /// each of its blocks. The entries are derived from the bodies the node holds (design
@@ -523,8 +634,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 .chain_proof()
                 .filter(|chain_proof| chain_proof.last_height > after_height)
         })?;
-        // A proof that ends off the current chain covers blocks a reorg reverted: the rows a
-        // reorg drops (design §8.6) are not dropped yet, or never will be by this build.
+        // A proof that ends off the current chain covers blocks a reorg reverted. A reorg
+        // drops such rows with the blocks (design §8.6), so this holds for rows written by a
+        // build from before it did, and it costs nothing to check.
         if !self.is_on_current_chain(end.last, end.last_height) {
             return None;
         }

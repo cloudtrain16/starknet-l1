@@ -2435,11 +2435,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .extend(undo.rows_before.iter().filter_map(touched_address));
         let mut ops = self.executor.revert(&header, undo);
         self.undone_since_tip_change = true;
+        // What the block takes with it of the proven chain (design §8.6), in the same write.
+        let proven_drops = self.proven_drops_at_disconnect(tip.height);
+        let drops_proven_rows = !proven_drops.is_empty();
+        ops.extend(proven_drops);
         self.chain.disconnect_tip();
         ops.push(WriteOp::DisconnectTip {
             new_tip: self.chain.tip(),
         });
         self.storage.write(ops);
+        if drops_proven_rows {
+            self.rebuild_proven_tip();
+        }
         self.metrics.blocks_disconnected += 1;
         self.metrics.txs_disconnected += tx_ids.len() as u64;
         self.returning.extend(tx_ids);

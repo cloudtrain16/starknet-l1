@@ -748,15 +748,16 @@ fn a_listing_holds_at_most_the_entries_of_an_interval() {
 }
 
 #[test]
-fn no_listing_extends_a_proven_chain_whose_end_a_reorg_reverted() {
+fn no_listing_extends_a_proven_chain_that_ends_off_the_current_chain() {
     let (mut node, hashes, txs) = node_on_blocks_with_transactions();
     let at_1 = digest(&[&txs[0]]);
     let at_3 = fold(at_1, digest(&[&txs[1], &txs[2]]));
     let listed = listing(&hashes, &[(1, &[SIGNED]), (3, &[SIGNED; 2])], at_3);
     assert_eq!(node.extend_proven_chain(hashes[0], &listed), Ok(()));
 
-    // A branch from block 2 with more work than the chain: blocks 3 to 6 are reverted, and
-    // with them the end of the proven chain.
+    // A branch from block 2 with more work than the chain: blocks 3 to 6 are reverted. The
+    // node drops the range that ended at block 3 (design §8.6); here its proven tip is put
+    // back there, as in a node whose rows were not cleaned.
     let peer = pool_peer(&mut node, 2);
     let mut branch = vec![hashes[2]];
     for salt in 50..55 {
@@ -765,7 +766,9 @@ fn no_listing_extends_a_proven_chain_whose_end_a_reorg_reverted() {
         branch.push(block.hash());
     }
     assert_eq!(node.tip().hash, branch[5]);
-    assert_eq!(node.proven_tip().end, hashes[3]);
+    assert_eq!(node.proven_tip().end, hashes[1]);
+    node.proven_tip.end = hashes[3];
+    node.proven_tip.end_height = Height(3);
 
     // A listing that starts at that end and goes on over the new branch is not taken: the
     // range it would store starts at a block that is not below it on the chain.
@@ -778,26 +781,15 @@ fn no_listing_extends_a_proven_chain_whose_end_a_reorg_reverted() {
         ProofBytes::new(at_3.0.to_vec()).unwrap(),
     )
     .unwrap();
-    let rows_before = (
-        node.storage.chain_proof(),
-        stored_range(&node, &hashes, 3),
-        node.storage.block_records(branch[5]),
-    );
     assert_eq!(
         node.extend_proven_chain(hashes[3], &over_the_branch),
         Err(ExtendProvenChainError::ProvenEndNotOnChain {
             proven_end: hashes[3]
         })
     );
-    assert_eq!(
-        (
-            node.storage.chain_proof(),
-            stored_range(&node, &hashes, 3),
-            node.storage.block_records(branch[5]),
-        ),
-        rows_before
-    );
-    assert_eq!(rows_before.1, None);
+    assert_eq!(node.storage.chain_proof(), None);
+    assert_eq!(stored_range(&node, &hashes, 3), None);
+    assert_eq!(node.storage.block_records(branch[5]), None);
 }
 
 /// A full interval of `num_ranges` ranges: one entry more does not fit.
@@ -967,4 +959,369 @@ fn without_its_latest_chain_proof_a_node_folds_the_digests_onto_its_checkpoint()
         node.extend_proven_chain(hashes[4], &last),
         Err(ExtendProvenChainError::NoOutputToFoldOnto)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reorgs of the proven chain
+// ---------------------------------------------------------------------------------------------
+
+/// The digests of the four ranges the reorg tests prove on the chain of
+/// [`node_on_blocks_with_transactions`], which end at heights 1, 3, 4 and 6.
+fn four_digests(txs: &[Transaction]) -> [ProofOutput; 4] {
+    [
+        digest(&[&txs[0]]),
+        digest(&[&txs[1], &txs[2]]),
+        digest(&[&txs[3]]),
+        digest(&[&txs[4]]),
+    ]
+}
+
+/// Extends the proven chain by one range, from the block at `after_height` to the one at
+/// `last_height`, whose transactions are all signed, under the chain proof with `output`.
+fn extend_by_one_range(
+    node: &mut TestNode,
+    hashes: &[BlockHash],
+    after_height: u64,
+    last_height: u64,
+    num_txs: usize,
+    output: ProofOutput,
+) {
+    let listed = listing(hashes, &[(last_height, &vec![SIGNED; num_txs])], output);
+    assert_eq!(
+        node.extend_proven_chain(hashes[usize::try_from(after_height).unwrap()], &listed),
+        Ok(())
+    );
+}
+
+/// Moves the node to a branch of `num_blocks` blocks on `parent`, the first of which holds
+/// `first_block_txs`: enough blocks to hold more work than the chain it leaves. Returns the
+/// branch's hashes, `parent` first.
+fn reorg_to_a_branch_on(
+    node: &mut TestNode,
+    parent: BlockHash,
+    first_block_txs: &[&Transaction],
+    num_blocks: u64,
+) -> Vec<BlockHash> {
+    let peer = pool_peer(node, 9);
+    let mut branch = vec![parent];
+    for index in 0..num_blocks {
+        let block_txs = if index == 0 { first_block_txs } else { &[] };
+        let block: RelayedBlock = block_on(*branch.last().unwrap(), block_txs, 50 + index);
+        announce(node, peer, &block);
+        branch.push(block.hash());
+    }
+    assert_eq!(node.tip().hash, *branch.last().unwrap(), "the branch wins");
+    branch
+}
+
+#[test]
+fn a_reorg_drops_the_ranges_it_reverts_and_the_node_goes_on_from_those_below() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    let at_6 = fold(at_4, digests[3]);
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, at_4);
+
+    // A reorg above the proven chain's end takes nothing from it.
+    let above = reorg_to_a_branch_on(&mut node, hashes[4], &[], 3);
+    assert_eq!(node.proven_tip().end, hashes[4]);
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.last),
+        Some(hashes[4])
+    );
+    assert_eq!(node.proven_end_proof(), node.storage.chain_proof());
+    // Back on the first chain, which the node still holds, by two more blocks on it: one
+    // more than the branch has.
+    let mut hashes = hashes;
+    let peer = pool_peer(&mut node, 8);
+    for salt in 30..32 {
+        let block: RelayedBlock = block_on(*hashes.last().unwrap(), &[], salt);
+        announce(&mut node, peer, &block);
+        hashes.push(block.hash());
+    }
+    assert_eq!(node.tip().hash, hashes[8], "longer than {above:?}");
+    extend_by_one_range(&mut node, &hashes, 4, 6, 1, at_6);
+
+    // A branch from block 4 reverts blocks 5 to 8, and with block 6 the range that ends
+    // there: the range, its blocks' records and the chain proof go; the ranges below stay.
+    let branch = reorg_to_a_branch_on(&mut node, hashes[4], &[&txs[4]], 5);
+    assert_eq!(stored_range(&node, &hashes, 4), None);
+    assert_eq!(node.storage.block_records(hashes[5]), None);
+    assert_eq!(node.storage.block_records(hashes[6]), None);
+    assert_eq!(node.storage.chain_proof(), None);
+    assert_eq!(node.proven_end_proof(), None);
+    assert_eq!(
+        stored_range(&node, &hashes, 3).map(|range| range.digest),
+        Some(Some(digests[2]))
+    );
+    assert_eq!(node.storage.block_records(hashes[4]), Some(vec![SIGNED]));
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[4],
+            end_height: Height(4),
+            since_checkpoint: IntervalSize {
+                num_ranges: 3,
+                num_records: 4,
+                num_entries: 4,
+            },
+        }
+    );
+    // With no chain proof and no checkpoint it lists nothing for now.
+    let asker = pool_peer(&mut node, 3);
+    assert_eq!(
+        reply_from(&mut node, asker, hashes[0]),
+        ProvenRangesReply::Nothing
+    );
+
+    // The branch's first block holds the transaction block 6 held. Its range folds onto the
+    // digests the node kept, and the node lists its proven chain again.
+    let on_the_branch = RangeListing::new(
+        vec![ListedRange {
+            last: branch[1],
+            records: vec![SIGNED],
+        }],
+        FORMAT,
+        ProofBytes::new(at_6.0.to_vec()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(node.extend_proven_chain(hashes[4], &on_the_branch), Ok(()));
+    assert_eq!(node.proven_tip().end, branch[1]);
+    assert_eq!(
+        reply_from(&mut node, asker, hashes[4]),
+        ProvenRangesReply::Ranges(on_the_branch)
+    );
+}
+
+#[test]
+fn a_reorg_below_the_last_checkpoint_falls_back_to_the_one_before() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    let at_6 = fold(at_4, digests[3]);
+    // Checkpoints at heights 1 and 4: the interval between them holds two ranges.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    node.proven_tip.since_checkpoint = full(1);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, at_4);
+    node.proven_tip.since_checkpoint = full(2);
+    extend_by_one_range(&mut node, &hashes, 4, 6, 1, at_6);
+    assert_eq!(
+        node.storage.checkpoint_heights(),
+        vec![Height(1), Height(4)]
+    );
+
+    // A branch from block 3 reverts block 4, where the last checkpoint ends: it goes, with
+    // the range that ends there and the one after. The range to height 3 stays, with the
+    // digest the node kept for it.
+    let branch = reorg_to_a_branch_on(&mut node, hashes[3], &[&txs[3]], 4);
+    assert_eq!(node.storage.checkpoint_heights(), vec![Height(1)]);
+    assert_eq!(node.storage.chain_proof(), None);
+    assert_eq!(stored_range(&node, &hashes, 3), None);
+    assert_eq!(stored_range(&node, &hashes, 4), None);
+    assert_eq!(
+        stored_range(&node, &hashes, 1).map(|range| range.digest),
+        Some(Some(digests[1]))
+    );
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[3],
+            end_height: Height(3),
+            since_checkpoint: IntervalSize {
+                num_ranges: 1,
+                num_records: 2,
+                num_entries: 2,
+            },
+        }
+    );
+    // The next range verifies from the checkpoint at height 1 and that digest.
+    let on_the_branch = RangeListing::new(
+        vec![ListedRange {
+            last: branch[1],
+            records: vec![SIGNED],
+        }],
+        FORMAT,
+        ProofBytes::new(at_4.0.to_vec()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(node.extend_proven_chain(hashes[3], &on_the_branch), Ok(()));
+    assert_eq!(node.proven_tip().end, branch[1]);
+}
+
+#[test]
+fn a_reorg_below_the_checkpoint_before_the_last_takes_the_proven_chain_back_to_what_it_can_verify()
+{
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    let at_6 = fold(at_4, digests[3]);
+    // Checkpoints at heights 3 and 4. With the second, the two ranges up to the first lose
+    // their digests.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    node.proven_tip.since_checkpoint = full(2);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, at_4);
+    node.proven_tip.since_checkpoint = full(1);
+    extend_by_one_range(&mut node, &hashes, 4, 6, 1, at_6);
+    assert_eq!(
+        node.storage.checkpoint_heights(),
+        vec![Height(3), Height(4)]
+    );
+    assert_eq!(
+        stored_range(&node, &hashes, 0).map(|range| range.digest),
+        Some(None)
+    );
+
+    // A branch from block 2 reverts block 3: both checkpoints go. The range to height 1 is
+    // below the fork, but the node has no digest of it and no checkpoint under it, so it
+    // cannot say what the chain proof there states: the proven chain goes back to genesis.
+    reorg_to_a_branch_on(&mut node, hashes[2], &[&txs[1], &txs[2]], 5);
+    assert_eq!(node.storage.checkpoint_heights(), vec![]);
+    assert_eq!(node.storage.chain_proof(), None);
+    for after_height in [0, 1, 3, 4] {
+        assert_eq!(stored_range(&node, &hashes, after_height), None);
+    }
+    for block_hash in &hashes[1..] {
+        assert_eq!(node.storage.block_records(*block_hash), None);
+    }
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[0],
+            end_height: Height(0),
+            since_checkpoint: IntervalSize::EMPTY,
+        }
+    );
+    // From there a listing extends it again, the range to height 1 first.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    assert_eq!(node.proven_tip().end, hashes[1]);
+}
+
+#[test]
+fn a_reorg_that_drops_a_checkpoint_does_not_give_back_the_digests_it_took() {
+    let (mut node, mut hashes, txs) = node_on_blocks_with_transactions();
+    // A seventh block with a transaction, for a fifth range.
+    let peer = pool_peer(&mut node, 8);
+    let fifth_tx = transaction(3, 2, 1, 2, 10);
+    deliver(&mut node, peer, &fifth_tx);
+    let seventh: RelayedBlock = block_on(hashes[6], &[&fifth_tx], 7);
+    announce(&mut node, peer, &seventh);
+    hashes.push(seventh.hash());
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    let at_6 = fold(at_4, digests[3]);
+    let at_7 = fold(at_6, digest(&[&fifth_tx]));
+    // Checkpoints at heights 1, 4 and 6. The interval between the first two holds two
+    // ranges, to heights 3 and 4, which lose their digests when the third is made.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    node.proven_tip.since_checkpoint = full(1);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, at_4);
+    node.proven_tip.since_checkpoint = full(2);
+    extend_by_one_range(&mut node, &hashes, 4, 6, 1, at_6);
+    node.proven_tip.since_checkpoint = full(1);
+    extend_by_one_range(&mut node, &hashes, 6, 7, 1, at_7);
+    assert_eq!(
+        node.storage.checkpoint_heights(),
+        vec![Height(1), Height(4), Height(6)]
+    );
+    let digest_after = |node: &TestNode, after_height: u64| {
+        stored_range(node, &hashes, after_height).map(|range| range.digest)
+    };
+    assert_eq!(digest_after(&node, 1), Some(None));
+    assert_eq!(digest_after(&node, 3), Some(None));
+    assert_eq!(digest_after(&node, 4), Some(Some(digests[3])));
+
+    // A first reorg, from block 5, drops the checkpoint at height 6 with the two ranges
+    // after height 4. The checkpoint at height 4 is the last again, and the ranges up to it
+    // are still without their digests.
+    reorg_to_a_branch_on(&mut node, hashes[5], &[], 3);
+    assert_eq!(
+        node.storage.checkpoint_heights(),
+        vec![Height(1), Height(4)]
+    );
+    assert_eq!(node.proven_tip().end, hashes[4]);
+    assert_eq!(digest_after(&node, 1), Some(None));
+
+    // A second reorg, before any new checkpoint, from block 3: the checkpoint at height 4
+    // goes, and the range to height 3 is below the fork. It is after the checkpoint before
+    // the last, but it has no digest, so the node cannot say what the chain proof at its end
+    // states: the proven chain goes back to the checkpoint at height 1.
+    reorg_to_a_branch_on(&mut node, hashes[3], &[], 6);
+    assert_eq!(node.storage.checkpoint_heights(), vec![Height(1)]);
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[1],
+            end_height: Height(1),
+            since_checkpoint: IntervalSize::EMPTY,
+        }
+    );
+    assert_eq!(stored_range(&node, &hashes, 1), None);
+    assert_eq!(stored_range(&node, &hashes, 3), None);
+    assert_eq!(node.storage.block_records(hashes[2]), None);
+    assert_eq!(node.storage.block_records(hashes[3]), None);
+    assert_eq!(node.storage.block_records(hashes[1]), Some(vec![SIGNED]));
+    assert_eq!(node.proven_end_proof(), node.storage.checkpoint(Height(1)));
+    // From there a listing extends it again.
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    assert_eq!(node.proven_tip().end, hashes[3]);
+}
+
+#[test]
+fn a_node_takes_its_proven_chain_back_to_its_last_checkpoint_when_told() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let at_3 = fold(at_1, digests[1]);
+    let at_4 = fold(at_3, digests[2]);
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    // With no checkpoint, back to genesis.
+    node.rewind_proven_chain_to_last_checkpoint();
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    assert_eq!(node.storage.chain_proof(), None);
+    assert_eq!(stored_range(&node, &hashes, 0), None);
+    assert_eq!(node.storage.block_records(hashes[1]), None);
+    assert_eq!(node.proven_end_proof(), None);
+
+    // With a checkpoint at height 1 and two ranges after it, back to the checkpoint, whose
+    // proof is then the one the proven chain ends with.
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, at_1);
+    node.proven_tip.since_checkpoint = full(1);
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    extend_by_one_range(&mut node, &hashes, 3, 4, 1, at_4);
+    assert_eq!(node.proven_end_proof(), node.storage.chain_proof());
+    node.rewind_proven_chain_to_last_checkpoint();
+    assert_eq!(
+        node.proven_tip(),
+        ProvenTip {
+            end: hashes[1],
+            end_height: Height(1),
+            since_checkpoint: IntervalSize::EMPTY,
+        }
+    );
+    assert_eq!(node.storage.chain_proof(), None);
+    assert_eq!(stored_range(&node, &hashes, 1), None);
+    assert_eq!(stored_range(&node, &hashes, 3), None);
+    assert_eq!(node.storage.block_records(hashes[3]), None);
+    assert_eq!(node.storage.block_records(hashes[1]), Some(vec![SIGNED]));
+    assert_eq!(node.proven_end_proof(), node.storage.checkpoint(Height(1)));
+    assert_eq!(
+        node.proven_end_proof().map(|proof| proof.output),
+        Some(at_1)
+    );
+    // And it goes on from the checkpoint.
+    extend_by_one_range(&mut node, &hashes, 1, 3, 2, at_3);
+    assert_eq!(node.proven_tip().end, hashes[3]);
 }

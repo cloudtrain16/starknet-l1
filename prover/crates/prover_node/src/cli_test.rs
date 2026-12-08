@@ -5,7 +5,7 @@ use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_p2p::units::NetworkId;
 use starknet_pq_proof_verifier::ProofFormat;
 
-use crate::chain_prover::DEFAULT_RANGES_IN_FLIGHT;
+use crate::chain_prover::{DEFAULT_RANGES_IN_FLIGHT, DEFAULT_REORG_DEPTH};
 use crate::cli::{ProverCliError, ProverCommand, parse_args};
 use crate::prover_process::ProveConfig;
 use crate::range_policy::RangePolicy;
@@ -101,6 +101,7 @@ fn default_prove_config() -> ProveConfig {
         policy: RangePolicy::DEFAULT,
         workers_listen: "127.0.0.1:9100".parse().unwrap(),
         max_ranges_in_flight: DEFAULT_RANGES_IN_FLIGHT,
+        reorg_depth: DEFAULT_REORG_DEPTH,
         devnet,
     }
 }
@@ -119,6 +120,7 @@ fn test_a_prover_takes_its_own_flags_and_gives_the_rest_to_its_node() {
         depth: 0,
     };
     expected.max_ranges_in_flight = 1;
+    expected.reorg_depth = 10_000;
     expected.devnet.params.network = NetworkId(7);
     expected.devnet.peers = vec!["127.0.0.1:9000".parse().unwrap()];
     assert_eq!(
@@ -137,6 +139,8 @@ fn test_a_prover_takes_its_own_flags_and_gives_the_rest_to_its_node() {
             "0",
             "--ranges-in-flight",
             "1",
+            "--reorg-depth",
+            "10000",
             "--workers-listen",
             "127.0.0.1:9100",
         ]),
@@ -166,6 +170,7 @@ fn test_a_prover_s_flags_are_held_to_their_ranges() {
     out_of_range("--range-blocks", "0", 1, 1_024);
     out_of_range("--range-blocks", "1025", 1, 1_024);
     out_of_range("--range-depth", "10001", 0, 10_000);
+    out_of_range("--reorg-depth", "10001", 0, 10_000);
     out_of_range("--ranges-in-flight", "0", 1, 1_024);
     out_of_range("--ranges-in-flight", "1025", 1, 1_024);
 

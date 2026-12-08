@@ -685,4 +685,10 @@ async fn a_listing_given_to_the_handle_is_the_node_s_to_check_once_it_has_a_veri
     );
     assert_eq!(node.proven_tip().await.unwrap(), at_genesis);
     assert_eq!(node.chain_proof().await.unwrap(), None);
+    // At genesis there is no chain proof to fold onto, and nothing to go back from.
+    assert_eq!(node.proven_end_proof().await.unwrap(), None);
+    assert_eq!(
+        node.rewind_proven_chain_to_last_checkpoint().await.unwrap(),
+        at_genesis
+    );
 }

@@ -218,6 +218,8 @@ enum Command {
     SetProofVerifier(Box<dyn ProofVerifier + Send>),
     ProvenTip(oneshot::Sender<ProvenTip>),
     ChainProof(oneshot::Sender<Option<ChainProof>>),
+    ProvenEndProof(oneshot::Sender<Option<ChainProof>>),
+    RewindProvenChain(oneshot::Sender<ProvenTip>),
     ExtendProvenChain(
         BlockHash,
         Box<RangeListing>,
@@ -489,6 +491,21 @@ impl NodeHandle {
     /// about 173 KB under the standard format, so not for a caller that polls.
     pub async fn chain_proof(&self) -> Result<Option<ChainProof>, ServiceStopped> {
         self.ask(Command::ChainProof).await
+    }
+
+    /// The chain proof that ends where the node's proven chain does, if it holds one
+    /// ([`Node::proven_end_proof`]): what a prover folds its next range onto.
+    pub async fn proven_end_proof(&self) -> Result<Option<ChainProof>, ServiceStopped> {
+        self.ask(Command::ProvenEndProof).await
+    }
+
+    /// Takes the node's proven chain back to its last checkpoint
+    /// ([`Node::rewind_proven_chain_to_last_checkpoint`]), and returns where it then ends: for
+    /// a prover that holds no chain proof at the proven chain's end.
+    pub async fn rewind_proven_chain_to_last_checkpoint(
+        &self,
+    ) -> Result<ProvenTip, ServiceStopped> {
+        self.ask(Command::RewindProvenChain).await
     }
 
     /// Extends the node's proven chain by `listing`, whose first range starts after the block
@@ -840,6 +857,13 @@ where
             }
             Command::ChainProof(reply) => {
                 let _ = reply.send(self.node.storage().chain_proof());
+            }
+            Command::ProvenEndProof(reply) => {
+                let _ = reply.send(self.node.proven_end_proof());
+            }
+            Command::RewindProvenChain(reply) => {
+                self.node.rewind_proven_chain_to_last_checkpoint();
+                let _ = reply.send(self.node.proven_tip());
             }
             Command::ExtendProvenChain(after, listing, reply) => {
                 // Verifying a proof takes tens of milliseconds, on the service task: a prover

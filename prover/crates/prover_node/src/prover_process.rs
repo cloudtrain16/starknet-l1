@@ -27,6 +27,10 @@ pub struct ProveConfig {
     pub workers_listen: SocketAddr,
     /// Closed ranges that wait for their proofs at once.
     pub max_ranges_in_flight: usize,
+    /// Blocks back from the tip for which the prover keeps the chain proof at every range
+    /// end (and the last one at or before them), of the proof it last read from its node and
+    /// those it made since.
+    pub reorg_depth: u64,
     /// The prover's node.
     pub devnet: DevnetConfig,
 }
@@ -73,6 +77,7 @@ pub async fn run(
         .map_err(|error| ProverError::Run(RunError::Io(error)))?;
     let policy = config.policy;
     let max_ranges_in_flight = config.max_ranges_in_flight;
+    let reorg_depth = config.reorg_depth;
     let extras = RunExtras {
         role: Some(Role::Prover),
         extra_metrics: None,
@@ -92,6 +97,7 @@ pub async fn run(
                     policy,
                     format,
                     max_ranges_in_flight,
+                    reorg_depth,
                     poll_interval: DEFAULT_POLL_INTERVAL,
                     failure_backoff: DEFAULT_FAILURE_BACKOFF,
                 };

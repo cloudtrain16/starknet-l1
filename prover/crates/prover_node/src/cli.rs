@@ -8,18 +8,22 @@ use starknet_pq_devnet::cli::{CliError, Command, parse_args as parse_devnet_args
 use starknet_pq_p2p::transaction::SignatureScheme;
 use starknet_pq_proof_verifier::ProofFormat;
 
-use crate::chain_prover::{DEFAULT_RANGES_IN_FLIGHT, MAX_RANGES_IN_FLIGHT, PROVEN_SCHEME};
+use crate::chain_prover::{
+    DEFAULT_RANGES_IN_FLIGHT, DEFAULT_REORG_DEPTH, MAX_RANGES_IN_FLIGHT, PROVEN_SCHEME,
+};
 use crate::prover_process::ProveConfig;
 use crate::range_policy::{MAX_RANGE_BLOCKS, MAX_RANGE_SIGNATURES, RangePolicy};
 use crate::worker_process::{DEFAULT_REDIAL_INTERVAL, WorkerConfig};
 
-/// The deepest a prover can be told to wait before it takes a block into a range.
+/// The deepest a prover can be told to wait before it takes a block into a range, and the
+/// most blocks back it can be told to keep chain proofs for.
 pub const MAX_RANGE_DEPTH: u64 = 10_000;
 
 /// The usage text.
 pub const USAGE: &str = "\
 usage: spq-prover prove --workers-listen ADDR [--range-signatures N] [--range-blocks K]
-                        [--range-depth D] [--ranges-in-flight M] [--insecure-test-proofs]
+                        [--range-depth D] [--ranges-in-flight M] [--reorg-depth R]
+                        [--insecure-test-proofs]
                         [spq-devnet run flags, without --producer]
        spq-prover work --prover HOST:PORT [--insecure-test-proofs]
 
@@ -42,6 +46,14 @@ The connection is not authenticated or encrypted; the prover's node verifies eve
                          10000 (default 6)
   --ranges-in-flight M   (prove) closed ranges that wait for their proofs at once, 1 to 1024
                          (default 16): at least the number of workers
+  --reorg-depth R        (prove) keep the chain proof at every range end of the last R
+                         blocks, and at the last one at or before them, 0 to 10000 (default
+                         100). The proofs are kept in memory: the one the prover last read
+                         from its node, and those it made since. After a reorg the prover resumes from where its node's
+                         proven chain then ends: from the proof it holds there, or the one
+                         its node holds there, and otherwise from the node's last
+                         checkpoint, or from genesis without one, proving the ranges after
+                         it again
   --prover HOST:PORT     (work) the --workers-listen address of the prover to work for; the
                          name is resolved at every dial
   --insecure-test-proofs make and check proofs of the insecure test format: one signature per
@@ -155,13 +167,14 @@ fn parse_prove_args(
     let mut policy = RangePolicy::DEFAULT;
     let mut workers_listen = None;
     let mut max_ranges_in_flight = DEFAULT_RANGES_IN_FLIGHT;
+    let mut reorg_depth = DEFAULT_REORG_DEPTH;
     let mut devnet_args = vec![OsString::from("run")];
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or_default().to_string();
         match flag.as_str() {
             "--insecure-test-proofs" => format = ProofFormat::InsecureTest,
             "--workers-listen" | "--range-signatures" | "--range-blocks" | "--range-depth"
-            | "--ranges-in-flight" => {
+            | "--reorg-depth" | "--ranges-in-flight" => {
                 let value = args
                     .next()
                     .ok_or_else(|| CliError::MissingValue { flag: flag.clone() })?;
@@ -184,6 +197,9 @@ fn parse_prove_args(
                     }
                     "--range-depth" => {
                         policy.depth = parse_in_range(&flag, value, 0, MAX_RANGE_DEPTH)?;
+                    }
+                    "--reorg-depth" => {
+                        reorg_depth = parse_in_range(&flag, value, 0, MAX_RANGE_DEPTH)?;
                     }
                     _ => max_ranges_in_flight = parse_count(&flag, value, MAX_RANGES_IN_FLIGHT)?,
                 }
@@ -208,6 +224,7 @@ fn parse_prove_args(
         policy,
         workers_listen: workers_listen.ok_or(ProverCliError::MissingWorkersListen)?,
         max_ranges_in_flight,
+        reorg_depth,
         devnet,
     })))
 }
