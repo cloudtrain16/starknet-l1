@@ -12,7 +12,9 @@
 //! A false worker connects first, says of the first range it is given that it cannot be
 //! proven, and leaves: the prover gives that range to the workers again and loses nothing
 //! else. Another node, connected to the prover's, follows the chain by its signatures, asks
-//! the prover's node for its proven ranges, and ends with the same proven chain.
+//! the prover's node for its proven ranges, and ends with the same proven chain. A node that
+//! starts once the chain is proven syncs it from the proof, with no signature of the proven
+//! blocks, and ends in the same state.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -291,6 +293,58 @@ async fn a_prover_proves_its_node_s_chain_into_one_chain_proof() {
         Some(chain_proof.clone())
     );
     asking_node.shutdown().await;
+
+    // A node that starts now, connected to the prover's node alone, syncs the proven chain
+    // from its proof: it fetches the proven blocks' transactions without their signatures,
+    // executes them, and commits them once the chain proof verifies. The blocks past the
+    // proven chain it syncs by their signatures.
+    let late_node = launch(&with_verifier(vec![node_addr])).await.unwrap();
+    wait_for("the late node to reach the prover's node's tip", || async {
+        let tip = handle.tip().await.unwrap();
+        late_node.handle().tip().await.unwrap().height >= tip.height
+    })
+    .await;
+    assert_eq!(
+        late_node.handle().proven_tip().await.unwrap().end,
+        last_proven
+    );
+    assert_eq!(
+        late_node.handle().chain_proof().await.unwrap(),
+        Some(chain_proof.clone())
+    );
+    for (block_hash, entries) in &proven_blocks {
+        // The block is there with its transactions, and none of them has a signature.
+        assert_eq!(
+            late_node.handle().num_block_txs(*block_hash).await.unwrap(),
+            Some(entries.len())
+        );
+        assert_eq!(
+            late_node
+                .handle()
+                .block_transactions(*block_hash)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        late_node
+            .handle()
+            .metrics()
+            .await
+            .unwrap()
+            .signatures_verified,
+        0
+    );
+    for index in 0..node.accounts.len() {
+        let address = node.accounts.address(index);
+        assert_eq!(
+            late_node.handle().account(address).await.unwrap(),
+            handle.account(address).await.unwrap(),
+            "account {index}"
+        );
+    }
+    late_node.shutdown().await;
 
     // The node's proven chain is taken back to its last checkpoint, here genesis, as a
     // prover does that holds no chain proof where its node's proven chain ends. This prover

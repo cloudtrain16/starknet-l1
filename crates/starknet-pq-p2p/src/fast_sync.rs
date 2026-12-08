@@ -1,7 +1,7 @@
 //! Fast sync (design §8): what a node serves of its proven chain, and how that chain grows over
 //! blocks the node already holds on its current chain, from a prover's listings or from those
-//! it asks its peers for. Part of [`Node`]. Executing an interval of blocks the node does not
-//! hold yet is not built.
+//! it asks its peers for. Part of [`Node`]. Syncing an interval of blocks the node does not
+//! hold yet is the `interval_sync` module.
 
 use core::fmt;
 
@@ -252,15 +252,15 @@ fn last_checkpoint(storage: &impl Storage) -> Option<ChainProof> {
 }
 
 /// A count of items held in memory, as the `u64` the stored rows and the interval sizes use.
-fn count_of(num_items: usize) -> u64 {
+pub(crate) fn count_of(num_items: usize) -> u64 {
     u64::try_from(num_items).expect("a count of items in memory fits a u64")
 }
 
 /// A range of a listing as the node derived it from its own blocks.
-struct DerivedRange {
-    range: ProvenRange,
+pub(crate) struct DerivedRange {
+    pub(crate) range: ProvenRange,
     /// The records of each of the range's blocks, in chain order.
-    block_records: Vec<(BlockHash, Vec<AuthorizationRecord>)>,
+    pub(crate) block_records: Vec<(BlockHash, Vec<AuthorizationRecord>)>,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -363,6 +363,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// yet, its proven chain moved since it asked) costs nothing, and neither does a reply
     /// that lists nothing.
     pub(crate) fn on_proven_ranges(&mut self, peer: PeerId, reply: ProvenRangesReply, now: u64) {
+        if self.on_interval_listing(peer, &reply, now) {
+            return;
+        }
         let Some(request) = self
             .proven_ranges_request
             .filter(|request| request.peer == peer)
@@ -473,17 +476,42 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return Err(ExtendProvenChainError::ProofRejected);
         }
 
-        // The chain proof this one replaces ends the interval so far. It is kept if the new
-        // ranges do not fit that interval, and they then start the next one.
+        let chain_proof = ChainProof {
+            format: listing.format(),
+            last: range_start,
+            last_height: range_start_height,
+            output,
+            proof: listing.proof().clone(),
+        };
+        let (ops, proven_tip) = self.proven_chain_writes(derived_ranges, listed, chain_proof);
+        self.storage.write(ops);
+        self.proven_tip = proven_tip;
+        Ok(())
+    }
+
+    /// The writes that extend the proven chain by `derived_ranges`, whose size is `listed`,
+    /// under `chain_proof`, the verified chain proof that ends at the last of them; and the
+    /// proven tip once they are written. The chain proof this one replaces ends the interval
+    /// so far: it is kept as a checkpoint if the new ranges do not fit that interval, and
+    /// they then start the next one.
+    pub(crate) fn proven_chain_writes(
+        &self,
+        derived_ranges: Vec<DerivedRange>,
+        listed: IntervalSize,
+        chain_proof: ChainProof,
+    ) -> (Vec<WriteOp>, ProvenTip) {
+        let tip = self.proven_tip;
         let mut ops = Vec::new();
         let replaced = self
             .storage
             .chain_proof()
-            .filter(|chain_proof| chain_proof.last == tip.end);
+            .filter(|replaced| replaced.last == tip.end);
         let since_checkpoint = match replaced {
-            Some(chain_proof) if tip.since_checkpoint.ends_at_checkpoint_before(listed) => {
+            Some(replaced) if tip.since_checkpoint.ends_at_checkpoint_before(listed) => {
                 ops.extend(self.digest_drops_at_a_new_checkpoint());
-                ops.push(WriteOp::PutCheckpoint { chain_proof });
+                ops.push(WriteOp::PutCheckpoint {
+                    chain_proof: replaced,
+                });
                 listed
             }
             _ => tip
@@ -505,22 +533,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                     }),
             );
         }
-        ops.push(WriteOp::PutChainProof {
-            chain_proof: ChainProof {
-                format: listing.format(),
-                last: range_start,
-                last_height: range_start_height,
-                output,
-                proof: listing.proof().clone(),
-            },
-        });
-        self.storage.write(ops);
-        self.proven_tip = ProvenTip {
-            end: range_start,
-            end_height: range_start_height,
+        let proven_tip = ProvenTip {
+            end: chain_proof.last,
+            end_height: chain_proof.last_height,
             since_checkpoint,
         };
-        Ok(())
+        ops.push(WriteOp::PutChainProof { chain_proof });
+        (ops, proven_tip)
     }
 
     /// The chain proof that ends where the node's proven chain does, if it holds one: its
@@ -717,7 +736,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// a node with no range. It is the output of the node's latest chain proof when that one
     /// ends there, and otherwise the output of its last checkpoint with the digests of the
     /// ranges after it folded on.
-    fn output_at_proven_end(
+    pub(crate) fn output_at_proven_end(
         &self,
         verifier: &dyn ProofVerifier,
     ) -> Result<Option<ProofOutput>, ExtendProvenChainError> {
@@ -858,4 +877,4 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
 #[cfg(test)]
 #[path = "fast_sync_test.rs"]
-mod fast_sync_test;
+pub(crate) mod fast_sync_test;

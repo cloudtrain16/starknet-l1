@@ -42,6 +42,11 @@ use crate::waiting::Waiting;
 
 #[path = "fast_sync.rs"]
 pub(crate) mod fast_sync;
+#[path = "interval_sync.rs"]
+mod interval_sync;
+
+use interval_sync::IntervalSync;
+pub use interval_sync::MAX_INTERVAL_BLOCKS;
 
 use fast_sync::ProvenRangesRequest;
 pub use fast_sync::{
@@ -382,6 +387,8 @@ pub struct Node<S, R> {
     /// since. None is asked again until its answer comes: a reply names no request, so the
     /// answer to a second request could not be told from the late answer to the first.
     proven_ranges_unanswered: HashSet<PeerId>,
+    /// The interval the node is syncing from proofs, if it is (design §8.5): one at a time.
+    interval_sync: Option<IntervalSync>,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -474,6 +481,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             proven_ranges_asked_at: HashMap::new(),
             proven_ranges_asked_at_ip: HashMap::new(),
             proven_ranges_unanswered: HashSet::new(),
+            interval_sync: None,
         };
         // The pool: its members are checked against the state again; no authorization is
         // verified.
@@ -645,7 +653,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Whether no peer is mid-sync (design §3.7): the node produces blocks only then.
     pub fn is_synced(&self) -> bool {
-        self.peers.values().all(|peer| !peer.is_syncing())
+        !self.is_syncing_an_interval() && self.peers.values().all(|peer| !peer.is_syncing())
     }
 
     /// Takes the actions emitted since the last call, in order.
@@ -721,9 +729,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 self.on_candidate_seal(peer, candidate_seal, now);
             }
             Message::GetBodies(tx_ids) => self.on_get_bodies(peer, &tx_ids),
-            // The node asks no peer for bodies yet, so no reply is one it asked for (design
-            // §8.7): ignored.
-            Message::Bodies(_) => {}
+            Message::Bodies(reply) => self.on_bodies(peer, reply, now),
             Message::GetProvenRanges(after) => self.on_get_proven_ranges(peer, after),
             Message::ProvenRanges(reply) => self.on_proven_ranges(peer, reply, now),
         }
@@ -788,6 +794,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if self.age_out(now) {
             self.template_may_change(now);
         }
+        self.interval_sync_tick(now);
         self.proven_ranges_tick(now);
 
         if let Some(producer) = &self.producer
@@ -1167,7 +1174,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         state.claimed_tip = Some(handshake.tip);
         state.claimed_work = handshake.work;
         if handshake.work > self.chain.tip().total_work {
-            self.request_headers(peer, now);
+            self.start_sync_with(peer, now);
             // Mining stops while a sync is under way (design §3.7).
             self.rebuild_template(now, false);
         }
@@ -1289,9 +1296,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // If a transaction gets the peer banned or disconnected, its other requests move to
         // their fallbacks, and the rest of the reply no longer matches a request to this peer.
         for transaction in reply.txs {
+            if self.on_interval_transaction(peer, &transaction, now) {
+                continue;
+            }
             self.on_tx_received(peer, transaction, now);
         }
         for tx_id in reply.not_found {
+            self.on_interval_transaction_not_found(peer, tx_id, now);
             if self
                 .in_flight
                 .get(&tx_id)
@@ -2686,6 +2697,16 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     fn request_headers(&mut self, peer: PeerId, now: u64) {
+        // The peer an interval is being synced from is asked for that interval's headers
+        // alone: a second request would be answered on the same connection, and its page
+        // taken for the interval's.
+        if self
+            .interval_sync
+            .as_ref()
+            .is_some_and(|sync| sync.peer() == peer)
+        {
+            return;
+        }
         let deadline = self.sync_reply_deadline(now);
         let Some(state) = self.peers.get_mut(&peer) else {
             return;
@@ -2861,6 +2882,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// until their transaction-ID lists are fetched (step 4). A header stamped too far ahead of
     /// the clock ends the listing there, with no penalty (design §6.3).
     fn on_headers(&mut self, peer: PeerId, headers: Vec<SealedHeader>, now: u64) {
+        if self.on_interval_headers(peer, &headers, now) {
+            return;
+        }
         // The peer's headers not yet turned into blocks, for the first link and for the
         // ancestor lookups of the difficulty rule; and whether the page was asked for before
         // the sync ended, so that, continuing from where it was, it may not link.
@@ -3014,6 +3038,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// Design §3.5 step 4, first half: the transaction-ID lists of synced headers. Each block
     /// is then handled like an announced one, in chain order.
     fn on_block_tx_ids(&mut self, peer: PeerId, reply: BlockTxIdsReply, now: u64) {
+        if self.on_interval_block_tx_ids(peer, &reply, now) {
+            return;
+        }
         let mut expected = {
             let state = self.peers.get_mut(&peer).expect("checked by caller");
             std::mem::take(&mut state.tx_ids_in_flight)
@@ -3522,6 +3549,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.retry_from_fallback(tx_id, now);
         }
         self.forget_proven_ranges_peer(peer);
+        self.forget_interval_sync_peer(peer, now);
         if self.producer.is_some() && self.is_synced() {
             self.rebuild_template(now, false);
         }

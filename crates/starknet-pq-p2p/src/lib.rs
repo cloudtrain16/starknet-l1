@@ -5,8 +5,9 @@
 //! headers-first sync with a block locator, the executor that holds the account state,
 //! stateless validation of every block and state validation of the blocks that join the
 //! current chain, fork choice by most work, block templates for a producer, the block
-//! candidates and seals a producer and a miner exchange. Of fast sync (section 8) it has what
-//! a node serves of a transaction held without its authorization, the body. Discovery
+//! candidates and seals a producer and a miner exchange. Of fast sync (section 8) it has the
+//! node's side: the proven chain a node keeps, extends, serves and asks its peers for, and
+//! the sync of an interval of blocks from proofs. Discovery
 //! (section 1) is the `starknet-pq-discv5` crate; sockets, the two TCP connections per peer
 //! and the connection manager are the `starknet-pq-net` crate.
 //!

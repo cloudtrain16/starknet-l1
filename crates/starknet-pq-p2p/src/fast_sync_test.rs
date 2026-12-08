@@ -40,7 +40,7 @@ use crate::transaction::Transaction;
 use crate::transaction::test_support::transaction;
 use crate::units::{Height, PeerId, Work};
 
-const FORMAT: u8 = 255;
+pub(crate) const FORMAT: u8 = 255;
 
 fn owner(byte: u8) -> AuthorizationRecord {
     AuthorizationRecord::Covered {
@@ -316,7 +316,7 @@ fn a_proven_ranges_reply_nobody_asked_for_is_ignored() {
 /// A verifier that hashes where the real one proves: a range's digest is the hash of its
 /// entries, a fold the hash of its two inputs, and the only proof with an output is the
 /// output's own bytes.
-struct HashingVerifier;
+pub(crate) struct HashingVerifier;
 
 const FOLD_TAG: DomainTag = DomainTag::new("TEST/FOLD");
 
@@ -346,24 +346,24 @@ fn entry(transaction: &Transaction) -> AuthorizationEntry {
     }
 }
 
-fn digest(transactions: &[&Transaction]) -> ProofOutput {
+pub(crate) fn digest(transactions: &[&Transaction]) -> ProofOutput {
     let entries: Vec<AuthorizationEntry> = transactions.iter().map(|tx| entry(tx)).collect();
     HashingVerifier.range_digest(&entries).expect("entries")
 }
 
-fn fold(chain_output: ProofOutput, range_digest: ProofOutput) -> ProofOutput {
+pub(crate) fn fold(chain_output: ProofOutput, range_digest: ProofOutput) -> ProofOutput {
     HashingVerifier.fold_output(&chain_output, &range_digest)
 }
 
 /// The record of a transaction its sender's key signed.
-const SIGNED: AuthorizationRecord = AuthorizationRecord::Covered {
+pub(crate) const SIGNED: AuthorizationRecord = AuthorizationRecord::Covered {
     owner_keys: KeyBits::from_byte(1),
     custody_keys: KeyBits::NONE,
 };
 
 /// A listing of `ranges`, each the height it ends at with its records, whose proof is the one
 /// the hashing verifier accepts for `output`.
-fn listing(
+pub(crate) fn listing(
     hashes: &[BlockHash],
     ranges: &[(u64, &[AuthorizationRecord])],
     output: ProofOutput,
@@ -386,7 +386,7 @@ fn listing(
 /// A node with the hashing verifier on a chain of six blocks after genesis, and the hashes by
 /// height. Blocks 1, 3, 4 and 6 hold the transactions returned, in this order: one, two, one
 /// and one; blocks 2 and 5 hold none.
-fn node_on_blocks_with_transactions() -> (TestNode, Vec<BlockHash>, Vec<Transaction>) {
+pub(crate) fn node_on_blocks_with_transactions() -> (TestNode, Vec<BlockHash>, Vec<Transaction>) {
     let mut node = node_with(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]));
     node.set_proof_verifier(Box::new(HashingVerifier));
     let peer = pool_peer(&mut node, 1);
@@ -412,7 +412,11 @@ fn node_on_blocks_with_transactions() -> (TestNode, Vec<BlockHash>, Vec<Transact
     (node, hashes, txs)
 }
 
-fn stored_range(node: &TestNode, hashes: &[BlockHash], after_height: u64) -> Option<ProvenRange> {
+pub(crate) fn stored_range(
+    node: &TestNode,
+    hashes: &[BlockHash],
+    after_height: u64,
+) -> Option<ProvenRange> {
     node.storage
         .proven_range(hashes[usize::try_from(after_height).unwrap()])
 }
@@ -797,7 +801,7 @@ fn no_listing_extends_a_proven_chain_that_ends_off_the_current_chain() {
 }
 
 /// A full interval of `num_ranges` ranges: one entry more does not fit.
-const fn full(num_ranges: u64) -> IntervalSize {
+pub(crate) const fn full(num_ranges: u64) -> IntervalSize {
     IntervalSize {
         num_ranges,
         num_records: CHECKPOINT_ENTRIES,
@@ -971,7 +975,7 @@ fn without_its_latest_chain_proof_a_node_folds_the_digests_onto_its_checkpoint()
 
 /// The digests of the four ranges the reorg tests prove on the chain of
 /// [`node_on_blocks_with_transactions`], which end at heights 1, 3, 4 and 6.
-fn four_digests(txs: &[Transaction]) -> [ProofOutput; 4] {
+pub(crate) fn four_digests(txs: &[Transaction]) -> [ProofOutput; 4] {
     [
         digest(&[&txs[0]]),
         digest(&[&txs[1], &txs[2]]),
@@ -982,7 +986,7 @@ fn four_digests(txs: &[Transaction]) -> [ProofOutput; 4] {
 
 /// Extends the proven chain by one range, from the block at `after_height` to the one at
 /// `last_height`, whose transactions are all signed, under the chain proof with `output`.
-fn extend_by_one_range(
+pub(crate) fn extend_by_one_range(
     node: &mut TestNode,
     hashes: &[BlockHash],
     after_height: u64,
