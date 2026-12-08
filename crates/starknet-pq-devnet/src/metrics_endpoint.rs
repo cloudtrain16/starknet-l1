@@ -44,8 +44,7 @@ pub enum Role {
     Relay,
     /// Follows the chain and sends payments.
     Wallet,
-    /// Follows the chain and proves its authorizations (design §8.9). No process of this
-    /// repository sets it yet.
+    /// Follows the chain and proves its authorizations (design §8.9): `spq-prover prove`.
     Prover,
 }
 

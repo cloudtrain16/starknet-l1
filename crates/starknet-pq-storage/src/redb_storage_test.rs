@@ -619,7 +619,6 @@ fn the_proven_chain_reads_back_as_from_the_memory_storage_and_outlives_a_reopen(
         reopened.checkpoint(Height(1)),
         Some(chain_proof(first_hash, 1, 11))
     );
-    // The latest chain proof is not the retired row of an earlier build, which a reopen deletes.
     assert_eq!(reopened.chain_proof(), Some(chain_proof(first_hash, 1, 11)));
 }
 
@@ -774,8 +773,8 @@ fn a_file_another_process_holds_open_is_refused() {
 #[test]
 fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
     // A file of version 3 with what its build stored: a transaction marked as taken on a
-    // proof and held whole, a proof of a range, and the chain proof. This build refuses the
-    // file, so it must not migrate the transaction or retire the proofs on the way.
+    // proof and held whole. This build refuses the file, so it must not migrate the
+    // transaction on the way.
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("chain.redb");
     let whole = transaction(1, 0);
@@ -787,14 +786,6 @@ fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
             let mut chain_meta = write.open_table(CHAIN_META).unwrap();
             chain_meta
                 .insert(FORMAT_VERSION_KEY, 3_u64.to_be_bytes().as_slice())
-                .unwrap();
-            chain_meta
-                .insert(RETIRED_CHAIN_PROOF_KEY, [4, 5].as_slice())
-                .unwrap();
-            write
-                .open_table(RETIRED_AUTHORIZATION_PROOFS)
-                .unwrap()
-                .insert(&[7; 32], [1, 2, 3].as_slice())
                 .unwrap();
             write
                 .open_table(TXS)
@@ -817,20 +808,7 @@ fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
 
     let database = Database::create(&path).unwrap();
     let read = database.begin_read().unwrap();
-    let proofs = read.open_table(RETIRED_AUTHORIZATION_PROOFS).unwrap();
-    assert_eq!(
-        proofs.get(&[7; 32]).unwrap().unwrap().value(),
-        [1, 2, 3].as_slice()
-    );
     let chain_meta = read.open_table(CHAIN_META).unwrap();
-    assert_eq!(
-        chain_meta
-            .get(RETIRED_CHAIN_PROOF_KEY)
-            .unwrap()
-            .unwrap()
-            .value(),
-        [4, 5].as_slice()
-    );
     // The transaction is still whole in `txs`, and no table of this build was created.
     let txs = read.open_table(TXS).unwrap();
     assert_eq!(
@@ -982,50 +960,6 @@ fn a_file_written_before_the_body_tables_opens_with_them_empty_and_its_state_kep
         in_memory.proven_by(transaction(1, 0).tx_hash())
     );
     assert!(reopened.proven_by(transaction(1, 0).tx_hash()).is_some());
-}
-
-#[test]
-fn a_file_that_holds_an_earlier_build_s_proofs_loses_them_at_open_and_keeps_its_state() {
-    let directory = TempDir::new().unwrap();
-    let mut in_memory = MemoryStorage::new();
-    {
-        let mut on_disk = open(&directory);
-        for ops in writes() {
-            on_disk.write(ops.clone());
-            in_memory.write(ops);
-        }
-        // What the proof sync of an earlier build left in a file of this format version: a
-        // range's proof under its `after`, and the chain proof in `chain_meta`.
-        let transaction = on_disk.database.begin_write().unwrap();
-        {
-            let mut proofs = transaction
-                .open_table(RETIRED_AUTHORIZATION_PROOFS)
-                .unwrap();
-            proofs.insert(&[7; 32], [1, 2, 3].as_slice()).unwrap();
-            let mut chain_meta = transaction.open_table(CHAIN_META).unwrap();
-            chain_meta
-                .insert(RETIRED_CHAIN_PROOF_KEY, [4, 5].as_slice())
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-    }
-    let reopened = open(&directory);
-    assert_eq!(contents(&reopened), contents(&in_memory));
-    let transaction = reopened.database.begin_write().unwrap();
-    assert!(
-        !transaction
-            .delete_table(RETIRED_AUTHORIZATION_PROOFS)
-            .unwrap(),
-        "the table is gone"
-    );
-    assert!(
-        transaction
-            .open_table(CHAIN_META)
-            .unwrap()
-            .get(RETIRED_CHAIN_PROOF_KEY)
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[test]

@@ -3,8 +3,9 @@
 //! the digest of a list of them, the output of a proof, and how many entries lie between two
 //! checkpoints.
 //!
-//! The protocol crate does not know how a proof is made or checked. The prover workspace makes
-//! proofs of these formats; the node's side of fast sync is not built yet.
+//! The protocol crate does not know how a proof is made or checked: the prover workspace makes
+//! proofs of these formats, and a node checks one through the verifier it is given
+//! ([`crate::proof_verifier::ProofVerifier`]).
 
 use core::fmt;
 

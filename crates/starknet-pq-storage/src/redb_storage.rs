@@ -69,11 +69,6 @@ const DELAYED_BY_ACCOUNT: TableDefinition<HashKey, &[u8]> =
 const BLOCK_UNDO: TableDefinition<HashKey, &[u8]> = TableDefinition::new("block_undo");
 const BANS: TableDefinition<&str, u64> = TableDefinition::new("bans");
 const CHAIN_META: TableDefinition<&str, &[u8]> = TableDefinition::new("chain_meta");
-/// A table of the proof sync this build no longer has: `after` → the encoded proof of a range.
-/// A file of this build's format version that holds it loses it at open; a file of another
-/// version is refused as it is.
-const RETIRED_AUTHORIZATION_PROOFS: TableDefinition<HashKey, &[u8]> =
-    TableDefinition::new("authorization_proofs");
 /// `tx_id` → the block hash a `txs` row without an authorization is marked with; no row for one
 /// authorized by its signature (design §8.7).
 const PROVEN_TXS: TableDefinition<HashKey, HashKey> = TableDefinition::new("proven_txs");
@@ -94,13 +89,9 @@ const CHECKPOINTS: TableDefinition<u64, &[u8]> = TableDefinition::new("checkpoin
 
 const TIP_KEY: &str = "tip";
 /// The `chain_meta` row of the node's latest chain proof (design §8.4); absent while it holds
-/// none. Not the retired `chain_proof` row, whose proofs had another statement.
+/// none.
 const LATEST_CHAIN_PROOF_KEY: &str = "latest_chain_proof";
 const NETWORK_PARAMS_KEY: &str = "network_params";
-/// A `chain_meta` row of the proof sync this build no longer has: the node's chain proof. A
-/// file of this build's format version that holds it loses it at open; a file of another
-/// version is refused as it is.
-const RETIRED_CHAIN_PROOF_KEY: &str = "chain_proof";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
 pub const FORMAT_VERSION: u64 = 5;
@@ -225,12 +216,9 @@ impl RedbStorage {
             transaction.open_table(PROVEN_RANGES)?;
             transaction.open_table(BLOCK_RECORDS)?;
             transaction.open_table(CHECKPOINTS)?;
-            // What an earlier build's proof sync stored, which nothing reads any more.
-            transaction.delete_table(RETIRED_AUTHORIZATION_PROOFS)?;
             transaction.open_table(PROVEN_TXS)?;
             transaction.open_table(TX_BODIES)?;
             let mut chain_meta = transaction.open_table(CHAIN_META)?;
-            chain_meta.remove(RETIRED_CHAIN_PROOF_KEY)?;
             // The version read above: this build's, or none in a file that is new.
             match stored_version {
                 Some(stored) => stored,
