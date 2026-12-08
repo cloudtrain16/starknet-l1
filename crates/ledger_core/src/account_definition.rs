@@ -321,19 +321,21 @@ impl AccountDefinition {
 
     /// The delay a transfer or a definition change the owner signs alone waits before it
     /// takes effect, in seconds of block time; 0 for none (AS-N-07). It is the one delay
-    /// today's rules read.
+    /// today's rules of how long an action waits read.
     pub fn transfer_delay_seconds(&self) -> u64 {
         self.delays.transfer_delay_seconds()
     }
 
-    /// The owner delay, in seconds of block time: at least the transfer delay. Checked and
-    /// stored; no rule reads it yet.
+    /// The owner delay, in seconds of block time: at least the transfer delay. Checked,
+    /// held to the network's bounds and stored; no rule of how long an action waits reads it
+    /// yet.
     pub fn owner_delay_seconds(&self) -> u64 {
         self.delays.owner_delay_seconds()
     }
 
     /// The recovery delay: never, or at least the owner delay, and never without a guardian.
-    /// Checked and stored; no rule reads it yet.
+    /// Checked, held to the network's bounds and stored; no rule of how long an action waits
+    /// reads it yet.
     pub fn recovery_delay(&self) -> RecoveryDelay {
         self.delays.recovery_delay()
     }

@@ -41,8 +41,14 @@ fn params() -> ExecutionParams {
         gas_max: KIND_GAS_MAX,
         delay_params: DelayParams::new(
             2,
-            DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
-                .expect("the bounds are in order, and the grid is within the shortest delay"),
+            DelayBounds::new(
+                60,
+                7 * 24 * HOUR,
+                MAX_DELAY_BOUND_SECONDS,
+                MAX_DELAY_BOUND_SECONDS,
+                60,
+            )
+            .expect("the bounds are in order, and the grid is within the shortest delay"),
             alert_delays,
         )
         .expect("within the bounds"),

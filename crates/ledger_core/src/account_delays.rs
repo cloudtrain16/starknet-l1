@@ -6,8 +6,9 @@
 //! ([`DelayBounds`](crate::DelayBounds)) are not the type's: a definition is to be held to them
 //! where it enters a network's state.
 //!
-//! Today's rules read the transfer delay alone. The owner delay and the recovery delay are
-//! checked and stored, and no rule reads them yet.
+//! Today's rules of how long an action waits read the transfer delay alone. The owner delay
+//! and the recovery delay are checked, held to the network's bounds and stored, and no such
+//! rule reads them yet.
 
 use core::fmt;
 
