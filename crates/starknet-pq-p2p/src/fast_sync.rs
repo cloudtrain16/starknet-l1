@@ -23,6 +23,7 @@ use crate::proven_ranges_reply::{
 };
 use crate::rules::ConsensusRules;
 use crate::storage::{Storage, WriteOp};
+use crate::transaction::TxBody;
 use crate::units::{Height, PeerId};
 
 /// `PROOF_REQUEST_TIMEOUT` of design §8.10: how long a peer has to answer a request for proven
@@ -30,9 +31,8 @@ use crate::units::{Height, PeerId};
 pub const PROOF_REQUEST_TIMEOUT_SECS: u64 = 5;
 
 /// `PROVEN_RANGES_ASK_INTERVAL` of design §8.10: how long a node waits before it asks a peer,
-/// or another peer at its address, for proven ranges again, after a reply that
-/// did not extend its proven chain or none at all. A prover proves a range in seconds to
-/// minutes, so a node that asks this often is at most this far behind what its peers list.
+/// or another peer at its address, for proven ranges again, after a reply that did not
+/// extend its proven chain or none at all.
 pub const PROVEN_RANGES_ASK_INTERVAL_SECS: u64 = 10;
 
 /// Whether [`PROVEN_RANGES_ASK_INTERVAL_SECS`] have passed at `now` since `asked_at`, both in
@@ -119,9 +119,8 @@ pub enum ExtendProvenChainError {
     /// The range at `index` of the listing does not end at a block of the node's current
     /// chain above the range before it.
     RangeNotOnChain { index: usize },
-    /// The range at `index` does not list one record per transaction of its blocks, which
-    /// hold `num_txs`.
-    RecordCount { index: usize, num_txs: usize },
+    /// The range at `index` does not list one record per transaction of its blocks.
+    RecordCount { index: usize },
     /// A record says the proof does not cover the transaction, and the node holds no
     /// signature of it.
     NotCoveredWithoutSignature { tx_id: TxHash },
@@ -164,9 +163,9 @@ impl fmt::Display for ExtendProvenChainError {
                 formatter,
                 "range {index} does not end on the current chain above the range before it"
             ),
-            Self::RecordCount { index, num_txs } => write!(
+            Self::RecordCount { index } => write!(
                 formatter,
-                "range {index} does not list a record for each of its {num_txs} transactions"
+                "range {index} does not list one record per transaction of its blocks"
             ),
             Self::NotCoveredWithoutSignature { tx_id } => write!(
                 formatter,
@@ -191,12 +190,7 @@ impl std::error::Error for ExtendProvenChainError {}
 
 impl ExtendProvenChainError {
     /// Whether a listing refused with this error is wrong whoever is given it: its sender's
-    /// fault. The node asked from the end of its own proven chain, and the listing's ranges
-    /// end at blocks of its current chain, so a wrong format, a wrong number of records, a
-    /// record the account cannot have, a range with no entry, too many entries and a proof
-    /// that does not verify are all the sender's. The others are the node's own state: it has
-    /// no verifier, its proven chain moved since it asked, it does not hold the listed blocks
-    /// on its chain (yet), or it lacks a signature or a digest.
+    /// fault. The other errors are of the node's own state.
     pub const fn is_the_listing_s_fault(&self) -> bool {
         match self {
             Self::WrongFormat { .. }
@@ -213,27 +207,6 @@ impl ExtendProvenChainError {
             | Self::NoOutputToFoldOnto => false,
         }
     }
-}
-
-/// The size of a listing of size `listed` with one more range of size `range`.
-///
-/// # Errors
-///
-/// [`ExtendProvenChainError::TooManyEntries`] if the listing then holds more than
-/// [`CHECKPOINT_ENTRIES`] entries.
-pub(crate) fn listed_with_range(
-    listed: IntervalSize,
-    range: IntervalSize,
-) -> Result<IntervalSize, ExtendProvenChainError> {
-    let listed = listed
-        .checked_plus(range)
-        .expect("a listing is within the caps of a reply, far under u64::MAX");
-    if listed.num_entries > CHECKPOINT_ENTRIES {
-        return Err(ExtendProvenChainError::TooManyEntries {
-            num_entries: listed.num_entries,
-        });
-    }
-    Ok(listed)
 }
 
 /// The checkpoint that ends at `last_height`, a height the storage lists a checkpoint at.
@@ -261,6 +234,100 @@ pub(crate) struct DerivedRange {
     pub(crate) range: ProvenRange,
     /// The records of each of the range's blocks, in chain order.
     pub(crate) block_records: Vec<(BlockHash, Vec<AuthorizationRecord>)>,
+}
+
+impl DerivedRange {
+    /// The range at `index` of a listing, which starts after the block `after` and ends at
+    /// `last`: its row, with the digest of its entries, and the records of its blocks.
+    /// `blocks` are the range's blocks in chain order, each with the bodies of its
+    /// transactions and one record per body; the entries are derived from them under the
+    /// default definition (design §8.3).
+    pub(crate) fn derive<'a>(
+        verifier: &dyn ProofVerifier,
+        index: usize,
+        after: BlockHash,
+        (last, last_height): (BlockHash, Height),
+        blocks: impl IntoIterator<Item = (BlockHash, &'a [TxBody], &'a [AuthorizationRecord])>,
+    ) -> Result<Self, ExtendProvenChainError> {
+        let mut entries = Vec::new();
+        let mut block_records = Vec::new();
+        for (block_hash, bodies, records) in blocks {
+            for (body, record) in bodies.iter().zip(records) {
+                entries.extend(default_definition_entries(body, *record).map_err(|error| {
+                    ExtendProvenChainError::Record {
+                        tx_id: body.tx_hash(),
+                        error,
+                    }
+                })?);
+            }
+            block_records.push((block_hash, records.to_vec()));
+        }
+        let digest = verifier
+            .range_digest(&entries)
+            .ok_or(ExtendProvenChainError::EmptyRange { index })?;
+        Ok(Self {
+            range: ProvenRange {
+                after,
+                last,
+                last_height,
+                num_entries: count_of(entries.len()),
+                digest: Some(digest),
+            },
+            block_records,
+        })
+    }
+}
+
+/// The size of `derived_ranges`, every range of `listing` as the node derived it, and the
+/// chain proof that ends at the last of them: the listing's proof, which must verify for the
+/// ranges' digests folded onto `output`, the output of the proven chain the listing extends
+/// (`None` for one with no range).
+///
+/// # Errors
+///
+/// [`ExtendProvenChainError::TooManyEntries`] for more entries than [`CHECKPOINT_ENTRIES`],
+/// and [`ExtendProvenChainError::ProofRejected`] for a proof that does not verify.
+pub(crate) fn verified_chain_proof(
+    verifier: &dyn ProofVerifier,
+    listing: &RangeListing,
+    mut output: Option<ProofOutput>,
+    derived_ranges: &[DerivedRange],
+) -> Result<(IntervalSize, ChainProof), ExtendProvenChainError> {
+    let mut listed = IntervalSize::EMPTY;
+    for (listed_range, DerivedRange { range, .. }) in listing.ranges().iter().zip(derived_ranges) {
+        listed = listed
+            .checked_plus(IntervalSize {
+                num_ranges: 1,
+                num_records: count_of(listed_range.records.len()),
+                num_entries: range.num_entries,
+            })
+            .expect("a listing is within the caps of a reply, far under u64::MAX");
+        let digest = range.digest.expect("a derived range has its digest");
+        output = Some(output.map_or(digest, |chain_output| {
+            verifier.fold_output(&chain_output, &digest)
+        }));
+    }
+    if listed.num_entries > CHECKPOINT_ENTRIES {
+        return Err(ExtendProvenChainError::TooManyEntries {
+            num_entries: listed.num_entries,
+        });
+    }
+    let output = output.expect("a listing holds at least one range");
+    if !verifier.verifies(listing.proof(), &output) {
+        return Err(ExtendProvenChainError::ProofRejected);
+    }
+    let last = &derived_ranges
+        .last()
+        .expect("a listing holds at least one range")
+        .range;
+    let chain_proof = ChainProof {
+        format: listing.format(),
+        last: last.last,
+        last_height: last.last_height,
+        output,
+        proof: listing.proof().clone(),
+    };
+    Ok((listed, chain_proof))
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
@@ -355,13 +422,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Design §8.5, a `ProvenRanges` reply. One the node does not wait for from this peer is
     /// ignored: one it never asked for, or the late answer to a request it gave up, after
-    /// which the peer can be asked again. A listing extends the proven chain if it holds
-    /// ([`Self::extend_proven_chain`]), and that peer is then asked again at once, before
-    /// any other: a reply is one interval, and more may follow. A listing that is wrong whoever reads it
-    /// disconnects the peer that sent it: the peer that sent the records sent the proof. One
-    /// the node cannot take for a reason of its own (the listed blocks are not on its chain
-    /// yet, its proven chain moved since it asked) costs nothing, and neither does a reply
-    /// that lists nothing.
+    /// which the peer can be asked again. A listing that extends the proven chain
+    /// ([`Self::extend_proven_chain`]) has that peer asked again at once: a reply is one
+    /// interval, and more may follow. One that is the listing's fault
+    /// ([`ExtendProvenChainError::is_the_listing_s_fault`]) disconnects the peer, and any
+    /// other costs nothing.
     pub(crate) fn on_proven_ranges(&mut self, peer: PeerId, reply: ProvenRangesReply, now: u64) {
         if self.on_interval_listing(peer, &reply, now) {
             return;
@@ -441,9 +506,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 proven_end: tip.end,
             });
         }
-        let mut output = self.output_at_proven_end(verifier)?;
+        let output = self.output_at_proven_end(verifier)?;
         let mut derived_ranges = Vec::with_capacity(listing.ranges().len());
-        let mut listed = IntervalSize::EMPTY;
         let (mut range_start, mut range_start_height) = (tip.end, tip.end_height);
         for (index, listed_range) in listing.ranges().iter().enumerate() {
             let derived = self.derive_range(
@@ -453,36 +517,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 range_start_height,
                 listed_range,
             )?;
-            listed = listed_with_range(
-                listed,
-                IntervalSize {
-                    num_ranges: 1,
-                    num_records: count_of(listed_range.records.len()),
-                    num_entries: derived.range.num_entries,
-                },
-            )?;
-            let digest = derived
-                .range
-                .digest
-                .expect("a derived range has its digest");
-            output = Some(output.map_or(digest, |chain_output| {
-                verifier.fold_output(&chain_output, &digest)
-            }));
             (range_start, range_start_height) = (derived.range.last, derived.range.last_height);
             derived_ranges.push(derived);
         }
-        let output = output.expect("a listing holds at least one range");
-        if !verifier.verifies(listing.proof(), &output) {
-            return Err(ExtendProvenChainError::ProofRejected);
-        }
-
-        let chain_proof = ChainProof {
-            format: listing.format(),
-            last: range_start,
-            last_height: range_start_height,
-            output,
-            proof: listing.proof().clone(),
-        };
+        let (listed, chain_proof) =
+            verified_chain_proof(verifier, listing, output, &derived_ranges)?;
         let (ops, proven_tip) = self.proven_chain_writes(derived_ranges, listed, chain_proof);
         self.storage.write(ops);
         self.proven_tip = proven_tip;
@@ -573,16 +612,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// write that disconnects the tip, the block at `height`: none for a block above the
     /// proven chain's end. Otherwise the range that holds the block goes, and every range
     /// after it, with their records; so do the latest chain proof and the checkpoints that
-    /// end at or above the block. The ranges below stay if the node can still compute the
-    /// output at their end: where one of them between the last checkpoint left and the fork
-    /// has lost its digest, the proven chain goes back to that checkpoint. A range loses its
-    /// digest when the second checkpoint after it is made, and a reorg that drops that
-    /// checkpoint does not give it back: so this is the case when one reorg drops the last
-    /// two checkpoints, and when a second reorg, before a new checkpoint is made, forks
-    /// below the checkpoint the first one left last.
-    ///
-    /// The caller rebuilds the proven tip once the write is done
-    /// ([`Self::rebuild_proven_tip`]).
+    /// end at or above the block. The ranges below stay up to the first, after the last
+    /// checkpoint left, that has lost its digest: the node cannot compute the output past
+    /// it. The caller rebuilds the proven tip once the write is done.
     pub(crate) fn proven_drops_at_disconnect(&self, height: Height) -> Vec<WriteOp> {
         if height > self.proven_tip.end_height {
             return Vec::new();
@@ -623,11 +655,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
         ops.extend(self.range_drops_from(range_start, range_start_height));
         ops
-    }
-
-    /// The proven tip after a write of [`Self::proven_drops_at_disconnect`].
-    pub(crate) fn rebuild_proven_tip(&mut self) {
-        self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
     }
 
     /// The writes that drop every range from the one that starts after `range_start`, at
@@ -674,62 +701,37 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             })
             .ok_or(ExtendProvenChainError::RangeNotOnChain { index })?;
         let mut records_left = listed_range.records.as_slice();
-        let mut num_txs = 0;
-        let mut entries = Vec::new();
-        let mut block_records = Vec::new();
+        let mut blocks = Vec::new();
         for height in range_start_height.0 + 1..=last_height.0 {
             let block_hash = self
                 .chain
                 .main_chain_at(Height(height))
                 .expect("a height at or below a block of the current chain");
             let tx_ids = self.stored_block_tx_ids(block_hash);
-            num_txs += tx_ids.len();
-            let Some((records, rest)) = records_left.split_at_checked(tx_ids.len()) else {
-                // Too few records: the error names how many the range's blocks hold in all.
-                let num_txs_after: usize = (height + 1..=last_height.0)
-                    .filter_map(|later| self.chain.main_chain_at(Height(later)))
-                    .map(|later_block| self.stored_block_tx_ids(later_block).len())
-                    .sum();
-                return Err(ExtendProvenChainError::RecordCount {
-                    index,
-                    num_txs: num_txs + num_txs_after,
-                });
-            };
+            let (records, rest) = records_left
+                .split_at_checked(tx_ids.len())
+                .ok_or(ExtendProvenChainError::RecordCount { index })?;
             records_left = rest;
-            let bodies = self.block_bodies(&tx_ids);
-            for ((tx_id, body), record) in tx_ids.iter().zip(&bodies).zip(records) {
-                if *record == AuthorizationRecord::NotCovered
-                    && self.storage.proven_by(*tx_id).is_some()
-                {
-                    return Err(ExtendProvenChainError::NotCoveredWithoutSignature {
-                        tx_id: *tx_id,
-                    });
-                }
-                entries.extend(default_definition_entries(body, *record).map_err(|error| {
-                    ExtendProvenChainError::Record {
-                        tx_id: *tx_id,
-                        error,
-                    }
-                })?);
+            if let Some((tx_id, _)) = tx_ids.iter().zip(records).find(|(tx_id, record)| {
+                **record == AuthorizationRecord::NotCovered
+                    && self.storage.proven_by(**tx_id).is_some()
+            }) {
+                return Err(ExtendProvenChainError::NotCoveredWithoutSignature { tx_id: *tx_id });
             }
-            block_records.push((block_hash, records.to_vec()));
+            blocks.push((block_hash, self.block_bodies(&tx_ids), records));
         }
         if !records_left.is_empty() {
-            return Err(ExtendProvenChainError::RecordCount { index, num_txs });
+            return Err(ExtendProvenChainError::RecordCount { index });
         }
-        let digest = verifier
-            .range_digest(&entries)
-            .ok_or(ExtendProvenChainError::EmptyRange { index })?;
-        Ok(DerivedRange {
-            range: ProvenRange {
-                after: range_start,
-                last: listed_range.last,
-                last_height,
-                num_entries: count_of(entries.len()),
-                digest: Some(digest),
-            },
-            block_records,
-        })
+        DerivedRange::derive(
+            verifier,
+            index,
+            range_start,
+            (listed_range.last, last_height),
+            blocks
+                .iter()
+                .map(|(block_hash, bodies, records)| (*block_hash, bodies.as_slice(), *records)),
+        )
     }
 
     /// The output of the chain proof that ends where the node's proven chain does; `None` for
@@ -830,12 +832,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 .chain_proof()
                 .filter(|chain_proof| chain_proof.last_height > after_height)
         })?;
-        // A proof that ends off the current chain covers blocks a reorg reverted. A reorg
-        // drops such rows with the blocks (design §8.6), so this holds for rows written by a
-        // build from before it did, and it costs nothing to check.
-        if !self.is_on_current_chain(end.last, end.last_height) {
-            return None;
-        }
         let mut ranges = Vec::new();
         let mut num_records = 0;
         let (mut range_start, mut range_start_height) = (after, after_height);

@@ -312,8 +312,6 @@ fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
             work: Work(1),
         })
     };
-    // A node of version 7 may be from before the request for proven ranges, which this
-    // build sends and such a node cannot decode.
     let earlier = PeerId(1);
     node.peer_connected(earlier, ip(1), Direction::Inbound, NOW);
     node.drain_actions();

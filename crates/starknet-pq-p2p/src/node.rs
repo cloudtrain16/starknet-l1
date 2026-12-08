@@ -653,7 +653,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Whether no peer is mid-sync (design §3.7): the node produces blocks only then.
     pub fn is_synced(&self) -> bool {
-        !self.is_syncing_an_interval() && self.peers.values().all(|peer| !peer.is_syncing())
+        self.interval_sync.is_none() && self.peers.values().all(|peer| !peer.is_syncing())
     }
 
     /// Takes the actions emitted since the last call, in order.
@@ -2479,7 +2479,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         });
         self.storage.write(ops);
         if drops_proven_rows {
-            self.rebuild_proven_tip();
+            self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
         }
         self.metrics.blocks_disconnected += 1;
         self.metrics.txs_disconnected += tx_ids.len() as u64;
@@ -2703,7 +2703,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         if self
             .interval_sync
             .as_ref()
-            .is_some_and(|sync| sync.peer() == peer)
+            .is_some_and(|sync| sync.peer == peer)
         {
             return;
         }

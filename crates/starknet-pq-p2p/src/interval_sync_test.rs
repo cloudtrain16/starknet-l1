@@ -317,10 +317,7 @@ fn an_interval_whose_proof_or_records_do_not_hold_is_discarded_whole_and_its_pee
                 block_hash: hashes[3],
                 records: vec![SIGNED],
             }),
-            ExtendProvenChainError::RecordCount {
-                index: 1,
-                num_txs: 2,
-            },
+            ExtendProvenChainError::RecordCount { index: 1 },
         ),
         (
             "a record too many",
@@ -328,10 +325,7 @@ fn an_interval_whose_proof_or_records_do_not_hold_is_discarded_whole_and_its_pee
                 block_hash: hashes[2],
                 records: vec![SIGNED],
             }),
-            ExtendProvenChainError::RecordCount {
-                index: 1,
-                num_txs: 2,
-            },
+            ExtendProvenChainError::RecordCount { index: 1 },
         ),
     ];
     for (name, tamper, error) in cases {

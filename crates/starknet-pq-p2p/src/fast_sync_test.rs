@@ -20,7 +20,7 @@ use crate::chain_proof::ChainProof;
 use crate::hash::{BlockHash, DomainTag, ledger_hash};
 use crate::interval_size::IntervalSize;
 use crate::message::Message;
-use crate::node::fast_sync::listed_with_range;
+use crate::node::fast_sync::{DerivedRange, verified_chain_proof};
 use crate::node::tests::{
     FUNDS, NOW, TestNode, announce, block_on, connect_with_work, deliver, disconnects, funded,
     messages_to, node_with, pool_peer,
@@ -574,22 +574,16 @@ fn a_listing_that_does_not_hold_is_refused_and_nothing_is_written() {
             ExtendProvenChainError::RangeNotOnChain { index: 1 },
         ),
         (
-            "a record is missing: the count is of the whole range, not up to the block short",
+            "a record is missing",
             hashes[0],
             listing(&hashes, &[(4, &[SIGNED; 2])], first_digest),
-            ExtendProvenChainError::RecordCount {
-                index: 0,
-                num_txs: 4,
-            },
+            ExtendProvenChainError::RecordCount { index: 0 },
         ),
         (
             "there is a record too many",
             hashes[0],
             listing(&hashes, &[(3, &[SIGNED; 4])], first_digest),
-            ExtendProvenChainError::RecordCount {
-                index: 0,
-                num_txs: 3,
-            },
+            ExtendProvenChainError::RecordCount { index: 0 },
         ),
         (
             "a record names a key the account does not have",
@@ -724,31 +718,32 @@ fn the_cap_on_entries_counts_the_listing_alone() {
 
 #[test]
 fn a_listing_holds_at_most_the_entries_of_an_interval() {
-    let range = |num_entries: u64| IntervalSize {
-        num_ranges: 1,
-        num_records: num_entries,
-        num_entries,
+    let hashes: Vec<BlockHash> = (0..3).map(|byte| BlockHash::from([byte; 32])).collect();
+    let digests = [ProofOutput([1; 32]), ProofOutput([2; 32])];
+    let listed = listing(&hashes, &[(1, &[]), (2, &[])], fold(digests[0], digests[1]));
+    // The entries of a listing whose two ranges hold `num_entries`.
+    let num_listed = |num_entries: [u64; 2]| {
+        let derived_ranges =
+            [(0, Height(1)), (1, Height(2))].map(|(index, last_height)| DerivedRange {
+                range: ProvenRange {
+                    after: hashes[index],
+                    last: hashes[index + 1],
+                    last_height,
+                    num_entries: num_entries[index],
+                    digest: Some(digests[index]),
+                },
+                block_records: Vec::new(),
+            });
+        verified_chain_proof(&HashingVerifier, &listed, None, &derived_ranges)
+            .map(|(size, _)| size.num_entries)
     };
-    // Exactly the number, over two ranges.
-    let listed = listed_with_range(IntervalSize::EMPTY, range(CHECKPOINT_ENTRIES - 96));
-    assert_eq!(listed, Ok(range(CHECKPOINT_ENTRIES - 96)));
+    // Exactly the number, and one entry more.
     assert_eq!(
-        listed_with_range(range(CHECKPOINT_ENTRIES - 96), range(96)),
-        Ok(IntervalSize {
-            num_ranges: 2,
-            num_records: CHECKPOINT_ENTRIES,
-            num_entries: CHECKPOINT_ENTRIES,
-        })
-    );
-    // One entry more, in a second range or in the first.
-    assert_eq!(
-        listed_with_range(range(CHECKPOINT_ENTRIES - 96), range(97)),
-        Err(ExtendProvenChainError::TooManyEntries {
-            num_entries: CHECKPOINT_ENTRIES + 1
-        })
+        num_listed([CHECKPOINT_ENTRIES - 96, 96]),
+        Ok(CHECKPOINT_ENTRIES)
     );
     assert_eq!(
-        listed_with_range(IntervalSize::EMPTY, range(CHECKPOINT_ENTRIES + 1)),
+        num_listed([CHECKPOINT_ENTRIES - 96, 97]),
         Err(ExtendProvenChainError::TooManyEntries {
             num_entries: CHECKPOINT_ENTRIES + 1
         })
@@ -1513,10 +1508,7 @@ fn the_errors_that_are_the_listing_s_fault_are_those_no_state_of_the_node_explai
     let block = BlockHash::from([9; 32]);
     let the_listing_s = [
         ExtendProvenChainError::WrongFormat { found: 0 },
-        ExtendProvenChainError::RecordCount {
-            index: 0,
-            num_txs: 3,
-        },
+        ExtendProvenChainError::RecordCount { index: 0 },
         ExtendProvenChainError::Record {
             tx_id,
             error: DefaultRecordError::NoKey,

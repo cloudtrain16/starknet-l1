@@ -14,25 +14,23 @@
 //! proof, so a failure is that peer's.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter::repeat_n;
 
-use crate::authorization_proof::ProofOutput;
-use crate::authorization_record::{AuthorizationRecord, default_definition_entries};
+use crate::authorization_record::AuthorizationRecord;
 use crate::block::SealedHeader;
-use crate::chain_proof::ChainProof;
 use crate::executor::{Executor, GasLimits};
 use crate::hash::{Address, BlockHash, TxHash};
-use crate::interval_size::IntervalSize;
 use crate::merkle::tx_list_root;
 use crate::message::{
     BlockTxIdsReply, BodiesReply, GetHeaders, MAX_BLOCKS_PER_TX_IDS_REQUEST,
     MAX_TX_IDS_PER_REQUEST, Message,
 };
 use crate::node::fast_sync::{
-    DerivedRange, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, count_of, listed_with_range,
+    DerivedRange, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, count_of,
+    verified_chain_proof,
 };
 use crate::node::{DisconnectReason, HeaderRefusal, Node, check_tx_rules, touched_address};
 use crate::peer::Peer;
-use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{ProvenRangesReply, RangeListing};
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
@@ -60,7 +58,7 @@ struct IntervalBlock {
     seal: Seal,
     /// The block's transaction IDs, once the peer sent them.
     tx_ids: Vec<TxHash>,
-    /// The record of each of them, once the listing was laid over the blocks.
+    /// The record of each of them, from the listing.
     records: Vec<AuthorizationRecord>,
 }
 
@@ -79,7 +77,7 @@ enum Stage {
 
 /// The interval a node is syncing from proofs.
 pub(crate) struct IntervalSync {
-    peer: PeerId,
+    pub(super) peer: PeerId,
     /// The node's tip when it asked: the block the interval starts after.
     after: BlockHash,
     stage: Stage,
@@ -108,10 +106,6 @@ pub(crate) struct IntervalSync {
 }
 
 impl IntervalSync {
-    pub(crate) const fn peer(&self) -> PeerId {
-        self.peer
-    }
-
     /// The last block held, or the block the interval starts after.
     fn last_hash(&self) -> BlockHash {
         self.blocks
@@ -126,6 +120,25 @@ impl IntervalSync {
             .and_then(|listing| listing.ranges().last())
             .map(|range| range.last)
     }
+}
+
+/// The IDs of the next request, moved from `to_ask` to `awaited`: as many as one request
+/// names and the node waits for at once. `None` when nothing is left to ask for, or the node
+/// already waits for [`MAX_TX_IDS_AWAITED`].
+fn next_request(
+    to_ask: &mut VecDeque<TxHash>,
+    awaited: &mut HashSet<TxHash>,
+) -> Option<Vec<TxHash>> {
+    if to_ask.is_empty() || awaited.len() >= MAX_TX_IDS_AWAITED {
+        return None;
+    }
+    let num_asked = to_ask
+        .len()
+        .min(MAX_TX_IDS_PER_REQUEST)
+        .min(MAX_TX_IDS_AWAITED - awaited.len());
+    let tx_ids: Vec<TxHash> = to_ask.drain(..num_asked).collect();
+    awaited.extend(&tx_ids);
+    Some(tx_ids)
 }
 
 /// How the sync of an interval ended without the interval.
@@ -177,11 +190,6 @@ impl<S: StateStorage> StateStorage for IntervalState<'_, S> {
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
-    /// Whether the node is syncing an interval from proofs.
-    pub(crate) const fn is_syncing_an_interval(&self) -> bool {
-        self.interval_sync.is_some()
-    }
-
     /// Starts the sync from `peer`, whose chain holds more work than the node's (design
     /// §3, §8.5): of its next interval from proofs, if the node has a verifier and its proven
     /// chain ends at its tip, and by signatures otherwise. While an interval is being
@@ -489,12 +497,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .listing
             .as_ref()
             .expect("the blocks are fetched with a listing");
-        // The records of each range, and the block it ends at.
-        let ranges: Vec<(BlockHash, usize)> = listing
-            .ranges()
-            .iter()
-            .map(|range| (range.last, range.records.len()))
-            .collect();
         let lists: HashMap<BlockHash, &Vec<TxHash>> = reply
             .blocks
             .iter()
@@ -517,72 +519,52 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             if !tx_ids.iter().all(|tx_id| listed.insert(*tx_id)) {
                 return Err(IntervalEnd::Fault(DisconnectReason::DuplicateTxId));
             }
-            block.tx_ids.clone_from(tx_ids);
-            sync.num_with_tx_ids += 1;
-            // A range lists one record per transaction of its blocks: once its blocks so far
-            // hold more IDs than it has records, the listing is not of these blocks, and no
-            // more of them are held. A block past the last range's end belongs to none.
-            let Some((range_last, num_records)) = ranges.get(sync.range_index).copied() else {
-                return Err(IntervalEnd::NotTaken);
-            };
-            sync.range_num_txs += tx_ids.len();
-            if sync.range_num_txs > num_records {
-                return Err(IntervalEnd::Fault(DisconnectReason::InvalidProvenRanges(
+            // The block's records are the next of its range's, one per transaction (design
+            // §8.5 step 2), and the range's last block takes the last of them: a listing
+            // with fewer or more is not of these blocks, and no more of them are held. A
+            // block past the last range's end belongs to none.
+            let range = listing
+                .ranges()
+                .get(sync.range_index)
+                .ok_or(IntervalEnd::NotTaken)?;
+            let ends_the_range = block_hash == range.last;
+            let range_num_txs = sync.range_num_txs + tx_ids.len();
+            let records = range
+                .records
+                .get(sync.range_num_txs..range_num_txs)
+                .filter(|_| !ends_the_range || range_num_txs == range.records.len())
+                .ok_or(IntervalEnd::Fault(DisconnectReason::InvalidProvenRanges(
                     ExtendProvenChainError::RecordCount {
                         index: sync.range_index,
-                        num_txs: sync.range_num_txs,
                     },
-                )));
-            }
-            if block_hash == range_last {
+                )))?;
+            block.tx_ids.clone_from(tx_ids);
+            block.records = records.to_vec();
+            sync.num_with_tx_ids += 1;
+            if ends_the_range {
                 sync.range_index += 1;
                 sync.range_num_txs = 0;
+            } else {
+                sync.range_num_txs = range_num_txs;
             }
         }
         if sync.num_with_tx_ids < sync.blocks.len() {
             self.ask_interval_tx_ids(sync, now);
             return Ok(());
         }
-        self.lay_the_listing_over_the_blocks(sync)?;
+        // A range that ends at none of the headers the peer served.
+        if sync.range_index < listing.ranges().len() {
+            return Err(IntervalEnd::NotTaken);
+        }
+        self.sort_interval_transactions(sync);
         sync.stage = Stage::Transactions;
         self.ask_interval_transactions(sync, now);
         Ok(())
     }
 
-    /// Gives each transaction of the interval its record (design §8.5 step 2: one record per
-    /// transaction of each block), and sorts the transactions into those the node holds and
-    /// those it asks for: a covered one as its body, another whole.
-    fn lay_the_listing_over_the_blocks(&self, sync: &mut IntervalSync) -> Result<(), IntervalEnd> {
-        let listing = sync
-            .listing
-            .as_ref()
-            .expect("the blocks are fetched with a listing");
-        let mut next_block = 0;
-        for (index, range) in listing.ranges().iter().enumerate() {
-            // A range ends at a block of the headers the peer served, past the range before.
-            let num_blocks = sync.blocks[next_block..]
-                .iter()
-                .position(|block| block.block_hash == range.last)
-                .ok_or(IntervalEnd::NotTaken)?
-                + 1;
-            let range_blocks = &mut sync.blocks[next_block..next_block + num_blocks];
-            let num_txs: usize = range_blocks.iter().map(|block| block.tx_ids.len()).sum();
-            if num_txs != range.records.len() {
-                return Err(IntervalEnd::Fault(DisconnectReason::InvalidProvenRanges(
-                    ExtendProvenChainError::RecordCount { index, num_txs },
-                )));
-            }
-            let mut records = range.records.iter().copied();
-            for block in range_blocks {
-                block.records = records.by_ref().take(block.tx_ids.len()).collect();
-            }
-            next_block += num_blocks;
-        }
-        debug_assert_eq!(
-            next_block,
-            sync.blocks.len(),
-            "the headers end at the last range"
-        );
+    /// Sorts the interval's transactions into those the node holds and those it asks for: a
+    /// covered one as its body, another whole.
+    fn sort_interval_transactions(&self, sync: &mut IntervalSync) {
         for block in &sync.blocks {
             for (tx_id, record) in block.tx_ids.iter().zip(&block.records) {
                 if *record == AuthorizationRecord::NotCovered {
@@ -603,31 +585,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Asks for more of the interval's transactions, up to what the node waits for at once.
     fn ask_interval_transactions(&mut self, sync: &mut IntervalSync, now: u64) {
-        while sync.bodies_awaited.len() < MAX_TX_IDS_AWAITED && !sync.bodies_to_ask.is_empty() {
-            let num_asked = sync
-                .bodies_to_ask
-                .len()
-                .min(MAX_TX_IDS_PER_REQUEST)
-                .min(MAX_TX_IDS_AWAITED - sync.bodies_awaited.len());
-            let tx_ids: Vec<TxHash> = sync.bodies_to_ask.drain(..num_asked).collect();
-            sync.bodies_awaited.extend(&tx_ids);
+        while let Some(tx_ids) = next_request(&mut sync.bodies_to_ask, &mut sync.bodies_awaited) {
             self.send(sync.peer, Message::GetBodies(tx_ids));
         }
-        while sync.transactions_awaited.len() < MAX_TX_IDS_AWAITED
-            && !sync.transactions_to_ask.is_empty()
-        {
-            let num_asked = sync
-                .transactions_to_ask
-                .len()
-                .min(MAX_TX_IDS_PER_REQUEST)
-                .min(MAX_TX_IDS_AWAITED - sync.transactions_awaited.len());
-            let tx_ids: Vec<TxHash> = sync.transactions_to_ask.drain(..num_asked).collect();
-            sync.transactions_awaited.extend(&tx_ids);
+        while let Some(tx_ids) = next_request(
+            &mut sync.transactions_to_ask,
+            &mut sync.transactions_awaited,
+        ) {
             self.send(sync.peer, Message::GetTxs(tx_ids));
         }
         sync.deadline = self.sync_reply_deadline(now);
@@ -648,7 +616,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let Some(mut sync) = self.take_interval_sync(peer, Stage::Transactions) else {
             return;
         };
-        let mut result = Ok(());
         let mut num_taken = 0;
         for body in reply.bodies {
             let tx_id = body.tx_hash();
@@ -663,16 +630,17 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .any(|tx_id| sync.bodies_awaited.contains(tx_id))
         {
             // The peer listed the interval and does not hold a transaction of it.
-            result = Err(IntervalEnd::NotTaken);
+            self.end_interval_sync(peer, IntervalEnd::NotTaken, now);
+            return;
         }
-        if result.is_ok() && num_taken == 0 {
+        if num_taken == 0 {
             // A reply that brings no body the node waits for moves nothing, the deadline
             // least of all.
             self.interval_sync = Some(sync);
             return;
         }
-        let result = result.and_then(|()| self.go_on_with_transactions(&mut sync, now));
-        self.finish_or_continue(sync, result, now);
+        self.ask_interval_transactions(&mut sync, now);
+        self.finish_or_continue(sync, Ok(()), now);
     }
 
     /// A transaction of a `Txs` reply from `peer`, if the interval's sync waits for it:
@@ -712,8 +680,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .expect("checked above");
         sync.transactions_awaited.remove(&tx_id);
         sync.transactions.insert(tx_id, transaction.clone());
-        let result = self.go_on_with_transactions(&mut sync, now);
-        self.finish_or_continue(sync, result, now);
+        self.ask_interval_transactions(&mut sync, now);
+        self.finish_or_continue(sync, Ok(()), now);
         true
     }
 
@@ -731,18 +699,6 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         {
             self.end_interval_sync(peer, IntervalEnd::NotTaken, now);
         }
-    }
-
-    /// Asks for more transactions if some are left to ask for.
-    fn go_on_with_transactions(
-        &mut self,
-        sync: &mut IntervalSync,
-        now: u64,
-    ) -> Result<(), IntervalEnd> {
-        if !Self::holds_every_transaction(sync) {
-            self.ask_interval_transactions(sync, now);
-        }
-        Ok(())
     }
 
     /// Commits the interval if it is complete, and otherwise puts the sync back or ends it.
@@ -797,7 +753,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             .proof_verifier
             .as_deref()
             .ok_or(IntervalEnd::NotTaken)?;
-        let mut output: Option<ProofOutput> = self
+        let output = self
             .output_at_proven_end(verifier)
             .map_err(|_| IntervalEnd::NotTaken)?;
 
@@ -849,76 +805,45 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
         // Step 5: the entries, the digests, and the proof.
         let mut derived_ranges = Vec::with_capacity(listing.ranges().len());
-        let mut listed = IntervalSize::EMPTY;
-        let mut next_block = 0;
         let mut range_start = sync.after;
-        // The block each transaction's range starts after: the mark of a body held alone.
-        let mut range_starts: Vec<BlockHash> = Vec::with_capacity(sync.blocks.len());
+        let mut num_blocks_before = 0;
         for (index, range) in listing.ranges().iter().enumerate() {
-            let mut entries = Vec::new();
-            let mut block_records = Vec::new();
-            let mut last_height = None;
-            while last_height.is_none() {
-                let block = &sync.blocks[next_block];
-                for (body, record) in block_bodies[next_block].iter().zip(&block.records) {
-                    entries.extend(default_definition_entries(body, *record).map_err(|error| {
-                        fault(ExtendProvenChainError::Record {
-                            tx_id: body.tx_hash(),
-                            error,
-                        })
-                    })?);
-                }
-                block_records.push((block.block_hash, block.records.clone()));
-                range_starts.push(range_start);
-                if block.block_hash == range.last {
-                    last_height = Some(block.stored.height);
-                }
-                next_block += 1;
-            }
-            let digest = verifier
-                .range_digest(&entries)
-                .ok_or_else(|| fault(ExtendProvenChainError::EmptyRange { index }))?;
-            listed = listed_with_range(
-                listed,
-                IntervalSize {
-                    num_ranges: 1,
-                    num_records: count_of(range.records.len()),
-                    num_entries: count_of(entries.len()),
-                },
+            let num_blocks = 1 + sync.blocks[num_blocks_before..]
+                .iter()
+                .position(|block| block.block_hash == range.last)
+                .expect("every range ends at one of the interval's blocks");
+            let range_blocks = num_blocks_before..num_blocks_before + num_blocks;
+            let last = &sync.blocks[range_blocks.end - 1];
+            let derived = DerivedRange::derive(
+                verifier,
+                index,
+                range_start,
+                (last.block_hash, last.stored.height),
+                sync.blocks[range_blocks.clone()]
+                    .iter()
+                    .zip(&block_bodies[range_blocks])
+                    .map(|(block, bodies)| {
+                        (
+                            block.block_hash,
+                            bodies.as_slice(),
+                            block.records.as_slice(),
+                        )
+                    }),
             )
             .map_err(fault)?;
-            output = Some(output.map_or(digest, |chain_output| {
-                verifier.fold_output(&chain_output, &digest)
-            }));
-            derived_ranges.push(DerivedRange {
-                range: ProvenRange {
-                    after: range_start,
-                    last: range.last,
-                    last_height: last_height.expect("set when the loop ends"),
-                    num_entries: count_of(entries.len()),
-                    digest: Some(digest),
-                },
-                block_records,
-            });
+            derived_ranges.push(derived);
             range_start = range.last;
+            num_blocks_before += num_blocks;
         }
-        let output = output.expect("a listing holds at least one range");
-        if !verifier.verifies(listing.proof(), &output) {
-            return Err(fault(ExtendProvenChainError::ProofRejected));
-        }
+        let (listed, chain_proof) =
+            verified_chain_proof(verifier, &listing, output, &derived_ranges).map_err(fault)?;
 
-        // Step 6: one write.
-        let last = sync
-            .blocks
-            .last()
-            .expect("every range's last block was found among the interval's blocks");
-        let chain_proof = ChainProof {
-            format: listing.format(),
-            last: last.block_hash,
-            last_height: last.stored.height,
-            output,
-            proof: listing.proof().clone(),
-        };
+        // Step 6: one write. A body held alone is marked with the block its range starts
+        // after.
+        let range_starts: Vec<BlockHash> = derived_ranges
+            .iter()
+            .flat_map(|derived| repeat_n(derived.range.after, derived.block_records.len()))
+            .collect();
         let mut ops = Vec::new();
         let mut touched = Vec::new();
         let mut num_txs = 0;
