@@ -7,6 +7,9 @@ use prover_node::cli::{ProverCommand, USAGE, parse_args};
 use prover_node::prover_process;
 use prover_node::worker_process::run_worker;
 use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn main() -> ExitCode {
     match parse_args(std::env::args_os().skip(1)) {
@@ -36,11 +39,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `process` on a new runtime, with its logs on stderr.
+/// Runs `process` on a new runtime, with its logs on stderr at info level, but stwo's own
+/// lines below warn: it reports the progress of every proof it makes, some 550 lines for a
+/// range, which would bury the process's own.
 fn on_runtime(process: impl FnOnce(&tokio::runtime::Runtime) -> ExitCode) -> ExitCode {
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)
         .with_writer(std::io::stderr)
+        .finish()
+        .with(
+            Targets::new()
+                .with_default(Level::INFO)
+                .with_target("stwo", Level::WARN),
+        )
         .init();
     match tokio::runtime::Runtime::new() {
         Ok(runtime) => process(&runtime),

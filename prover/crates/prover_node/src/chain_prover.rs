@@ -640,6 +640,9 @@ impl ChainProver {
                 return Ok(Delivered::Retry);
             }
         };
+        // The time the worker took to fold the range's proof onto the chain proof; `None` for
+        // the first range, whose proof is the chain proof.
+        let mut folding_time = None;
         // The chain proof that ends at the first range is that range's proof.
         let chain_proof = match work.chain_proofs.latest().cloned() {
             None => HeldChainProof {
@@ -678,6 +681,7 @@ impl ChainProver {
                     Ok(Ok(folded))
                         if verifier.verify_output(&folded.proof_bytes, &output).is_ok() =>
                     {
+                        folding_time = Some(folded.proving_time);
                         HeldChainProof {
                             last: range.last,
                             last_height: range.last_height,
@@ -737,6 +741,7 @@ impl ChainProver {
                     num_proof_bytes,
                     proving_ms =
                         u64::try_from(range_proof.proving_time.as_millis()).unwrap_or(u64::MAX),
+                    folding_ms = ?folding_time.map(|time| time.as_millis()),
                     "range proven and folded onto the chain proof"
                 );
                 work.chain_proofs.push(chain_proof);

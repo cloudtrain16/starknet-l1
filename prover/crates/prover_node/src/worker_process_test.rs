@@ -4,20 +4,20 @@
 //! the order given, refusing one that is not of the output given for it; under the insecure
 //! test format, so it proves in seconds on a laptop. And one connection's serving against a
 //! proving thread played by the test: the end of the connection cancels the job it carried
-//! and takes no answer for it.
+//! and takes no answer for it. And a dial that gets no answer, which the worker gives up.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use circuit_proofs::{AuthorizationVerifier, TxSignature, VerifyError};
 use fakes::FakeTxGenerator;
 use ledger_core::{Digest, SignatureScheme};
 use starknet_pq_p2p::authorization_proof::AuthorizationEntry;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-use crate::worker_process::{Job, JobWork, ServeEnded, WorkerConfig, run_worker, serve};
+use crate::worker_process::{Job, JobWork, ServeEnded, WorkerConfig, dial, run_worker, serve};
 use crate::worker_protocol::{
     JobId, MAX_WORKER_MESSAGE_BYTES, NotProvenReason, ProofToCombine, ProverMessage, WorkerMessage,
     read_message, write_message,
@@ -352,5 +352,43 @@ async fn test_a_connection_end_cancels_the_job_it_carried() {
     assert!(
         closed_when_cancelled.join().expect("no panic"),
         "the job was cancelled while its connection's writer still took answers"
+    );
+}
+
+/// A listener whose queue of connections not yet accepted is full: the operating system drops a
+/// further dial without an answer, as it does a dial of an address whose machine is gone.
+#[tokio::test]
+async fn test_a_dial_that_gets_no_answer_is_given_up_after_the_timeout() {
+    let socket = TcpSocket::new_v4().expect("a socket");
+    socket
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("a free port");
+    let listener = socket.listen(1).expect("listens");
+    let addr = listener.local_addr().expect("bound");
+    // Dials the listener never accepts, until one gets no answer: the queue is then full. The
+    // 500 ms is a fixed wait that shows a dial is not answered; a dial that is answered wins
+    // even past it, since the timeout polls the dial first.
+    let mut queued = Vec::new();
+    while let Ok(answered) =
+        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await
+    {
+        queued.push(answered.expect("a listener with room in its queue answers"));
+        assert!(
+            queued.len() < 64,
+            "the queue of a backlog of one never filled"
+        );
+    }
+    let timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let error = dial(&addr.to_string(), timeout)
+        .await
+        .expect_err("a full queue does not answer");
+    let elapsed = started.elapsed();
+    // The kernel also gives up with `TimedOut`, but only after its retries, a minute or more:
+    // a dial that ignored its timeout would take that long.
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed >= timeout && elapsed < Duration::from_secs(5),
+        "gave up after {elapsed:?}"
     );
 }

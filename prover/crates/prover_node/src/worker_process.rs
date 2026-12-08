@@ -23,6 +23,12 @@ use starknet_pq_proof_verifier::ProofFormat;
 /// How long a worker waits before it dials its prover again.
 pub const DEFAULT_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a dial of the prover may take before the worker gives it up and dials again. An
+/// address whose machine is gone, such as a restarted pod's old address that the name still
+/// gave, drops the dial without an answer, and the operating system would retry it for about
+/// two minutes. A prover on a working network answers in milliseconds.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Everything a proving worker takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerConfig {
@@ -121,7 +127,7 @@ pub async fn run_worker(config: &WorkerConfig) -> WorkerError {
         }
     }
     loop {
-        match TcpStream::connect(&config.prover).await {
+        match dial(&config.prover, DIAL_TIMEOUT).await {
             Ok(stream) => {
                 info!(target: "prover", prover = %config.prover, "connected to the prover");
                 let ended = serve(stream, config.format, &jobs).await;
@@ -142,6 +148,24 @@ pub async fn run_worker(config: &WorkerConfig) -> WorkerError {
         }
         tokio::time::sleep(config.redial_interval).await;
     }
+}
+
+/// Connects to `prover`, a `host:port` whose name is resolved again, giving up after
+/// `timeout`.
+///
+/// # Errors
+///
+/// The name does not resolve, the connection is refused, or `timeout` passes first
+/// ([`std::io::ErrorKind::TimedOut`]).
+async fn dial(prover: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(timeout, TcpStream::connect(prover))
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} seconds", timeout.as_secs_f64()),
+            ))
+        })
 }
 
 /// A job as the connection that gave it remembers it.
@@ -277,11 +301,23 @@ fn prove(prover: &AuthorizationProver, job: &Job) -> WorkerMessage {
                 &Digest(next.output),
             );
             return match combined {
-                Ok(proof_bytes) => WorkerMessage::Proven {
-                    job: job.id,
-                    proof_bytes,
-                    proving_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                },
+                Ok(proof_bytes) => {
+                    // The time the worker reports and logs, which decides nothing: it
+                    // saturates past half a billion years.
+                    let proving_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    info!(
+                        target: "prover",
+                        job = job.id.0,
+                        proving_ms,
+                        "proofs combined"
+                    );
+                    WorkerMessage::Proven {
+                        job: job.id,
+                        proof_bytes,
+                        proving_ms,
+                    }
+                }
                 Err(error) => {
                     warn!(target: "prover", job = job.id.0, ?error, "proofs do not combine");
                     not_proven(reason_of(error))
