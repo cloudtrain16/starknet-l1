@@ -92,7 +92,10 @@ const LATEST_CHAIN_PROOF_KEY: &str = "latest_chain_proof";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
-pub const FORMAT_VERSION: u64 = 5;
+/// Version 6 holds the time an alert was raised in a row of `accounts` and in the undo records,
+/// after the alert level. A file of version 5 holds rows that end with the level, which do not
+/// decode as these.
+pub const FORMAT_VERSION: u64 = 6;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]

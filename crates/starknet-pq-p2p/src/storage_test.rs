@@ -153,6 +153,7 @@ fn block_undo_records_are_kept_per_block() {
                 balance: Amount(700),
                 nonce: Nonce(3),
                 alert_level: AlertLevel::None,
+                alert_raised_at: 0,
             },
         ),
         StateRow::Account(address(2), AccountRecord::default()),
@@ -205,6 +206,7 @@ fn main_chain_tip_accounts_and_bans() {
         balance: Amount(50),
         nonce: Nonce(2),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     };
     storage.write(vec![WriteOp::PutStateRow(StateRow::Account(
         address(1),
@@ -229,6 +231,7 @@ fn a_state_row_with_the_absent_value_is_no_row_and_the_rows_read_in_key_order() 
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     };
     // A record with a nonce and no balance is a record: only the empty one is absent.
     let rows = [
@@ -390,6 +393,7 @@ fn account_configs_are_rows_of_their_own_table() {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     };
 
     // A row as an account's declaration writes it, and one with a count and a pending change.

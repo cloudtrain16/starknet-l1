@@ -106,11 +106,13 @@ pub fn decode_block_records(
     decode_list(reader, "block records", usize::MAX)
 }
 
-/// An `accounts` row: the balance, the nonce and the alert level, 25 bytes.
+/// An `accounts` row: the balance, the nonce, the alert level and the time the alert was
+/// raised, 33 bytes.
 pub fn encode_account(record: &AccountRecord) -> Vec<u8> {
     let mut out = record.balance.encode();
     record.nonce.encode_to(&mut out);
     record.alert_level.encode_to(&mut out);
+    record.alert_raised_at.encode_to(&mut out);
     out
 }
 
@@ -119,6 +121,7 @@ pub fn decode_account(reader: &mut Reader<'_>) -> Result<AccountRecord, DecodeEr
         balance: Amount::decode_from(reader)?,
         nonce: Nonce::decode_from(reader)?,
         alert_level: AlertLevel::decode_from(reader)?,
+        alert_raised_at: reader.read_u64()?,
     })
 }
 

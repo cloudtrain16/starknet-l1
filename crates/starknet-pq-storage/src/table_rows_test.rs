@@ -69,40 +69,53 @@ fn a_chain_tip_and_a_transaction_id_list_round_trip() {
 }
 
 #[test]
-fn an_account_row_is_the_balance_the_nonce_and_the_alert_level_in_25_bytes() {
-    let record = account(0x0102, 3, AlertLevel::Medium);
+fn test_an_account_row_is_the_balance_the_nonce_the_alert_level_and_its_time_in_33_bytes() {
+    let record = AccountRecord {
+        alert_raised_at: 1_700_000_000,
+        ..account(0x0102, 3, AlertLevel::Medium)
+    };
     let mut expected = 0x0102_u128.to_le_bytes().to_vec();
     expected.extend_from_slice(&3_u64.to_le_bytes());
     expected.push(2);
+    expected.extend_from_slice(&1_700_000_000_u64.to_le_bytes());
     let bytes = encode_account(&record);
     assert_eq!(bytes, expected);
-    assert_eq!(bytes.len(), 25);
+    assert_eq!(bytes.len(), 33);
     for alert_level in AlertLevel::ALL {
-        let record = account(u128::MAX, 77, alert_level);
-        let bytes = encode_account(&record);
-        let mut reader = Reader::new(&bytes);
-        assert_eq!(decode_account(&mut reader), Ok(record));
-        assert_eq!(reader.remaining_len(), 0);
+        for alert_raised_at in [0, 1, u64::MAX] {
+            let record = AccountRecord {
+                alert_raised_at,
+                ..account(u128::MAX, 77, alert_level)
+            };
+            let bytes = encode_account(&record);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(decode_account(&mut reader), Ok(record));
+            assert_eq!(reader.remaining_len(), 0);
+        }
     }
 }
 
 #[test]
-fn an_account_row_written_before_the_alert_level_reads_with_no_alert() {
-    // The last byte was the tag of the definition, and every row held 0, the default one.
+fn test_an_account_row_written_before_the_alert_time_is_refused() {
+    // A row of format version 5 and before ends with the alert level, in 25 bytes.
     let mut bytes = 500_u128.to_le_bytes().to_vec();
     bytes.extend_from_slice(&4_u64.to_le_bytes());
     bytes.push(0);
     assert_eq!(
         decode_account(&mut Reader::new(&bytes)),
-        Ok(account(500, 4, AlertLevel::None))
+        Err(DecodeError::UnexpectedEnd {
+            needed: 8,
+            remaining: 0
+        })
     );
-    assert_eq!(encode_account(&account(500, 4, AlertLevel::None)), bytes);
 }
 
 #[test]
 fn an_account_row_with_a_level_above_the_highest_or_cut_short_is_refused() {
     let mut bytes = encode_account(&account(1, 0, AlertLevel::None));
-    *bytes.last_mut().unwrap() = MAX_ALERT_LEVEL + 1;
+    // The level follows the balance and the nonce.
+    assert_eq!(bytes[24], 0);
+    bytes[24] = MAX_ALERT_LEVEL + 1;
     assert_eq!(
         decode_account(&mut Reader::new(&bytes)),
         Err(DecodeError::UnknownTag {
@@ -110,6 +123,7 @@ fn an_account_row_with_a_level_above_the_highest_or_cut_short_is_refused() {
             tag: MAX_ALERT_LEVEL + 1
         })
     );
+    let bytes = encode_account(&account(1, 0, AlertLevel::None));
     for len in 0..bytes.len() {
         assert!(matches!(
             decode_account(&mut Reader::new(&bytes[..len])),
@@ -118,11 +132,14 @@ fn an_account_row_with_a_level_above_the_highest_or_cut_short_is_refused() {
     }
 }
 
+/// A record whose alert was raised at second 0, as every record is until a rule writes the
+/// time.
 fn account(balance: u128, nonce: u64, alert_level: AlertLevel) -> AccountRecord {
     AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level,
+        alert_raised_at: 0,
     }
 }
 
@@ -229,14 +246,16 @@ fn a_block_undo_is_a_count_then_per_entry_a_table_tag_a_key_and_the_earlier_valu
     };
     let mut expected = vec![2, 0, 0, 0];
     // The first entry: the `accounts` table, the address, the mark of a row that existed,
-    // and the row with its length: a balance of 16 bytes, a nonce of 8 and the alert level.
+    // and the row with its length: a balance of 16 bytes, a nonce of 8, the alert level and
+    // the time it was raised.
     expected.push(0);
     expected.extend_from_slice(&[0xa1; 32]);
     expected.push(1);
-    expected.extend_from_slice(&[25, 0, 0, 0]);
+    expected.extend_from_slice(&[33, 0, 0, 0]);
     expected.extend_from_slice(&0x0102_u128.to_le_bytes());
     expected.extend_from_slice(&3_u64.to_le_bytes());
     expected.push(0);
+    expected.extend_from_slice(&[0; 8]);
     // The second: the same table, the address, and the mark of an absent row with no value.
     expected.push(0);
     expected.extend_from_slice(&[0xa2; 32]);
@@ -359,7 +378,7 @@ fn a_block_undo_entry_marked_present_with_the_empty_record_is_refused() {
 
 #[test]
 fn a_block_undo_entry_whose_row_is_longer_than_its_record_or_malformed_is_refused() {
-    // An account row ends at the alert level.
+    // An account row ends at the time its alert was raised.
     let mut long_row = encode_account(&account(1, 0, AlertLevel::None));
     long_row.push(0);
     assert_eq!(
@@ -369,19 +388,20 @@ fn a_block_undo_entry_whose_row_is_longer_than_its_record_or_malformed_is_refuse
         }))
     );
     // A row cut short inside the entry, with the next entry's bytes after it.
-    let short_row = &encode_account(&account(1, 0, AlertLevel::None))[..24];
+    let short_row = &encode_account(&account(1, 0, AlertLevel::None))[..32];
     assert_eq!(
         decode_whole_block_undo(&block_undo_bytes(&[
             present_entry(1, short_row),
             absent_entry(2)
         ])),
         Err(BlockUndoDecodeError::Encoding(DecodeError::UnexpectedEnd {
-            needed: 1,
-            remaining: 0
+            needed: 8,
+            remaining: 7
         }))
     );
+    // The level follows the balance and the nonce.
     let mut unknown_alert_level = encode_account(&account(1, 0, AlertLevel::None));
-    *unknown_alert_level.last_mut().unwrap() = 7;
+    unknown_alert_level[24] = 7;
     assert_eq!(
         decode_whole_block_undo(&block_undo_bytes(&[present_entry(1, &unknown_alert_level)])),
         Err(BlockUndoDecodeError::Encoding(DecodeError::UnknownTag {
@@ -441,8 +461,14 @@ fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord
         any::<u128>(),
         any::<u64>(),
         proptest::sample::select(AlertLevel::ALL.to_vec()),
+        any::<u64>(),
     )
-        .prop_map(|(balance, nonce, alert_level)| account(balance, nonce, alert_level))
+        .prop_map(
+            |(balance, nonce, alert_level, alert_raised_at)| AccountRecord {
+                alert_raised_at,
+                ..account(balance, nonce, alert_level)
+            },
+        )
         .prop_filter("the empty record is the absent row", |record| {
             *record != AccountRecord::default()
         })

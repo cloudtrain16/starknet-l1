@@ -94,6 +94,7 @@ fn account(balance: u128, nonce: u64) -> AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     }
 }
 
@@ -824,11 +825,12 @@ fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    assert_eq!(FORMAT_VERSION, 5);
+    assert_eq!(FORMAT_VERSION, 6);
     // Version 2 had the proof of work in the header row and no `seals` table. Version 3 had
     // undo records of overwritten records and created addresses, which do not decode as the
-    // rows of version 4. Version 4 had a miner address in each seal.
-    for other_version in [1_u64, 2, 3, 4, 6] {
+    // rows of version 4. Version 4 had a miner address in each seal. Version 5 had rows of
+    // `accounts` that end with the alert level, without the time the alert was raised.
+    for other_version in [1_u64, 2, 3, 4, 5, 7] {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("chain.redb");
         {
@@ -1059,12 +1061,16 @@ fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord
             any::<u128>(),
             any::<u64>(),
             proptest::sample::select(AlertLevel::ALL.to_vec()),
+            any::<u64>(),
         )
-            .prop_map(|(balance, nonce, alert_level)| AccountRecord {
-                balance: Amount(balance),
-                nonce: Nonce(nonce),
-                alert_level,
-            }),
+            .prop_map(
+                |(balance, nonce, alert_level, alert_raised_at)| AccountRecord {
+                    balance: Amount(balance),
+                    nonce: Nonce(nonce),
+                    alert_level,
+                    alert_raised_at,
+                },
+            ),
     ]
 }
 

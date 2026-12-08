@@ -37,6 +37,7 @@ pub fn funded_record(body: &TxBody) -> Option<AccountRecord> {
         balance: tx_max_cost(body, tx_max_gas(body))?,
         nonce: body.nonce,
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     })
 }
 
@@ -66,6 +67,7 @@ pub fn funded_action_record(
         balance: action_max_cost(body, max_gas)?,
         nonce: body.nonce,
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     })
 }
 

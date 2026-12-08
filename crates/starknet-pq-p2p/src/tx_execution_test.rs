@@ -430,6 +430,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     }
 }
 
@@ -2695,6 +2696,7 @@ fn a_change_at_once_replaces_the_definition_and_drops_every_delayed_action() {
             balance: Amount(*record_before.balance + 20 - fee(gas)),
             nonce: Nonce(7),
             alert_level: AlertLevel::Medium,
+            alert_raised_at: 0,
         }
     );
     assert_eq!(world.balance(recipient), 0);
@@ -4508,6 +4510,7 @@ mod generated {
                     balance: Amount(*balance),
                     nonce: Nonce(*nonce),
                     alert_level: AlertLevel::from_number(*level).expect("a level of the table"),
+                    alert_raised_at: 0,
                 },
             ));
         }

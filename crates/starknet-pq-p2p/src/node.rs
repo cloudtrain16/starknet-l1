@@ -430,6 +430,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                             balance: Amount(*balance),
                             nonce: Nonce(0),
                             alert_level: AlertLevel::None,
+                            alert_raised_at: 0,
                         },
                     ))
                 }));

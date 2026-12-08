@@ -182,6 +182,7 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         balance: Amount(FUNDED_BALANCE),
         nonce: Nonce(0),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     };
     assert!(
         funded_accounts(&follower)

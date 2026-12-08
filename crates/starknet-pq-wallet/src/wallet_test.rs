@@ -38,6 +38,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     }
 }
 

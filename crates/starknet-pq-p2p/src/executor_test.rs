@@ -171,6 +171,7 @@ fn record(balance: u128, nonce: u64) -> AccountRecord {
         balance: Amount(balance),
         nonce: Nonce(nonce),
         alert_level: AlertLevel::None,
+        alert_raised_at: 0,
     }
 }
 
@@ -979,12 +980,16 @@ fn generated_record() -> impl proptest::strategy::Strategy<Value = AccountRecord
             1_000_000_000u128..1_000_000_000_000,
             1u64..6,
             proptest::sample::select(AlertLevel::ALL.to_vec()),
+            any::<u64>(),
         )
-            .prop_map(|(balance, nonce, alert_level)| AccountRecord {
-                balance: Amount(balance),
-                nonce: Nonce(nonce),
-                alert_level,
-            }),
+            .prop_map(
+                |(balance, nonce, alert_level, alert_raised_at)| AccountRecord {
+                    balance: Amount(balance),
+                    nonce: Nonce(nonce),
+                    alert_level,
+                    alert_raised_at,
+                },
+            ),
     ]
 }
 
