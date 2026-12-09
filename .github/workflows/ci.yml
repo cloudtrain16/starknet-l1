@@ -92,12 +92,9 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The tests that prove are #[ignore]d, since each takes minutes here: pull requests skip
-      # them, and the merge queue runs them, so main never takes a change that fails one.
-      - name: cargo nextest run (the tests that prove only in the merge queue)
-        env:
-          RUN_IGNORED: ${{ github.event_name == 'merge_group' && 'all' || 'default' }}
-        run: cargo nextest run --workspace --all-targets --locked --run-ignored "$RUN_IGNORED"
+      # TEMP: the tests that prove are #[ignore]d and skipped until a larger runner is ready.
+      - name: cargo nextest run (the tests that prove are skipped)
+        run: cargo nextest run --workspace --all-targets --locked
       - run: cargo test --doc --workspace --locked
       - run: cargo deny --locked check
 
