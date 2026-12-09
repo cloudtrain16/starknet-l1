@@ -20,6 +20,7 @@
 
 pub mod authorization_proof;
 pub mod authorization_record;
+pub mod aux_pow;
 pub mod bitcoin_job;
 pub mod block;
 mod block_state;

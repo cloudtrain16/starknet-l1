@@ -113,6 +113,24 @@ pub enum CoinbaseError {
     PreviousOutputNotNull,
 }
 
+/// Why one of Bitcoin's variable-length integers was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactSizeError {
+    /// The bytes end before the integer does.
+    Truncated,
+    /// The encoding is longer than the value needs.
+    NonCanonical,
+}
+
+impl From<CompactSizeError> for CoinbaseError {
+    fn from(error: CompactSizeError) -> Self {
+        match error {
+            CompactSizeError::Truncated => Self::Truncated,
+            CompactSizeError::NonCanonical => Self::NonCanonicalLength,
+        }
+    }
+}
+
 /// Why a seal was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SealError {
@@ -343,8 +361,8 @@ fn take_script<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], CoinbaseError> {
 
 /// Reads one of Bitcoin's variable-length integers (`CompactSize`), refusing an encoding longer
 /// than the value needs, as Bitcoin does.
-fn read_compact_size(reader: &mut Reader<'_>) -> Result<u64, CoinbaseError> {
-    let truncated = |_: DecodeError| CoinbaseError::Truncated;
+pub(crate) fn read_compact_size(reader: &mut Reader<'_>) -> Result<u64, CompactSizeError> {
+    let truncated = |_: DecodeError| CompactSizeError::Truncated;
     let (value, least_for_width) = match reader.read_u8().map_err(truncated)? {
         0xfd => (u64::from(reader.read_u16().map_err(truncated)?), 0xfd),
         0xfe => (u64::from(reader.read_u32().map_err(truncated)?), 0x1_0000),
@@ -352,7 +370,7 @@ fn read_compact_size(reader: &mut Reader<'_>) -> Result<u64, CoinbaseError> {
         short => (u64::from(short), 0),
     };
     if value < least_for_width {
-        return Err(CoinbaseError::NonCanonicalLength);
+        return Err(CompactSizeError::NonCanonical);
     }
     Ok(value)
 }
@@ -366,4 +384,4 @@ pub(crate) fn find_magic(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 #[path = "seal_test.rs"]
-mod seal_test;
+pub(crate) mod seal_test;

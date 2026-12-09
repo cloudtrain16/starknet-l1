@@ -2268,8 +2268,7 @@ No rule is special for the first blocks.
 ### 6.8 Mining pools: the plan (not implemented)
 
 This subsection says where merge mining is going, so that changes to what is in the code go the same way. What
-it plans is not in the code: the two calls, a reader of the AuxPoW bytes a pool sends, and the change of the
-stored and relayed format. Where it describes the seal and its check as they are today, it says so.
+it plans is not in the code: the two calls, and the change of the stored and relayed format. Where it describes the seal and its check as they are today, it says so.
 
 **What is asked.** The requirements behind the implementation design ask that a Bitcoin pool mines this chain
 with what it already runs for other merge-mined chains: no change to ASICs, firmware or Stratum, one commitment
@@ -2305,7 +2304,8 @@ on the producer:
 |---|---|---|
 | 1 | The hash the pool is handed is exactly what the proof commits to, since pool software puts it in its tree as it is | done: the leaf is the block hash (6.1) |
 | 2 | The proof is checked by the rules pool software builds it for | done for a proof with the magic bytes: 6.1 takes Namecoin's `CAuxPow::check` for the leaf, the byte orders and the slot formula, and is tested on a recorded Dogecoin block. It is stricter in three ways: the magic bytes are required, the coinbase is parsed in full, and it must be longer than a Merkle node. A proof Namecoin accepts without the magic bytes is refused here; step 2 of the order of work shows whether pool software sends any such proof |
-| 3 | The producer offers the two calls and reads the proof in the bytes a pool sends | not built |
+| 3 | The producer reads the proof in the bytes a pool sends | done: `aux_pow::seal_from_aux_pow` reads Namecoin's `CAuxPow` serialization, with or without the coinbase's witness, into a seal, and is tested on the recorded Dogecoin block. It refuses a proof whose coinbase index is not 0, and drops the parent block's hash and the chain index, which the check does not read |
+| 4 | The producer offers the two calls | not built |
 
 **One format, the pools'.** A seal today, which a miner peer sends (6.5), holds what an AuxPoW holds in this
 repository's own encoding: it leaves out three fields of Namecoin's `CAuxPow` that the check does not read (the
@@ -2316,8 +2316,8 @@ software, since only that shows which bytes pools send.
 
 **Order of work.**
 
-1. The two calls on the producer, with a reader of the standard AuxPoW bytes that hands the proof to the check
-   of 6.1.
+1. The two calls on the producer, which hand the proof, through the reader of the standard AuxPoW bytes
+   (built), to the check of 6.1.
 2. A run against existing pool software on a local network: the pool fetches a candidate, mines it, submits the
    proof, and a second node accepts the block and sees the reward at the pool's address.
 3. The stored and relayed format becomes the one that run used.

@@ -5,7 +5,7 @@ use super::*;
 
 const TEST_CHAIN_ID: ChainId = ChainId(0x5350);
 
-fn hex(digits: &str) -> Vec<u8> {
+pub(crate) fn hex(digits: &str) -> Vec<u8> {
     assert_eq!(digits.len() % 2, 0, "an even number of hex digits");
     (0..digits.len())
         .step_by(2)
@@ -14,7 +14,7 @@ fn hex(digits: &str) -> Vec<u8> {
 }
 
 /// A hash as a block explorer prints it: the reverse of the bytes Bitcoin hashes.
-fn hash_from_display(digits: &str) -> Sha256dHash {
+pub(crate) fn hash_from_display(digits: &str) -> Sha256dHash {
     let mut bytes: [u8; 32] = hex(digits).try_into().expect("32 bytes");
     bytes.reverse();
     Sha256dHash(bytes)
@@ -25,7 +25,7 @@ fn block_hash() -> BlockHash {
 }
 
 /// A coinbase transaction whose input script is `input_script`, with one output.
-fn coinbase_with_script(input_script: &[u8]) -> Vec<u8> {
+pub(crate) fn coinbase_with_script(input_script: &[u8]) -> Vec<u8> {
     let mut coinbase_tx = Vec::new();
     coinbase_tx.extend_from_slice(&1u32.to_le_bytes());
     coinbase_tx.push(1);
@@ -107,15 +107,15 @@ fn check(seal: &Seal) -> Result<(), SealError> {
 // object of Dogecoin Core's `getblock <hash> 2`, fetched on 2026-11-19 from
 // https://api.blockchair.com/dogecoin/raw/block/5000000. Dogecoin's AuxPoW check is Namecoin's
 // code, with chain ID 0x62. Hashes are in display order, as the RPC prints them.
-const DOGECOIN_CHAIN_ID: ChainId = ChainId(0x62);
+pub(crate) const DOGECOIN_CHAIN_ID: ChainId = ChainId(0x62);
 const DOGECOIN_BLOCK_HASH: &str =
     "5ae6eadfe5fd98fa7f388b671c4863db4b62e46eecc054465a276d419500e469";
-const DOGECOIN_CHAIN_INDEX: u32 = 56;
-const DOGECOIN_COINBASE_TX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff44037c972704657554cc2cfabe6d6d4c1f71474784c58c3cfaa6bd5ee373cf9367ae2c018fdc6d2af6848dfb3f1fde4000000000000000042f4c502f0822ef79d7c5f90100ffffffff02793e8d25000000001976a91457757edb1eb11d4421090ef539cd4952a249dfee88ac0000000000000000266a24aa21a9ed2d82841cf60d0f5bd0af260c12fbe6286cdf583ce762a019c01f7fd328b908dc00000000";
+pub(crate) const DOGECOIN_CHAIN_INDEX: u32 = 56;
+pub(crate) const DOGECOIN_COINBASE_TX: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff44037c972704657554cc2cfabe6d6d4c1f71474784c58c3cfaa6bd5ee373cf9367ae2c018fdc6d2af6848dfb3f1fde4000000000000000042f4c502f0822ef79d7c5f90100ffffffff02793e8d25000000001976a91457757edb1eb11d4421090ef539cd4952a249dfee88ac0000000000000000266a24aa21a9ed2d82841cf60d0f5bd0af260c12fbe6286cdf583ce762a019c01f7fd328b908dc00000000";
 const DOGECOIN_COINBASE_TXID: &str =
     "e169b94d2633949614bd716b0a48b03d3a8a31b72a2bab29715c80d5ec193c25";
-const DOGECOIN_PARENT_HEADER: &str = "00000020bfe9ea9267ca035645d478c0873acd7c7eb739441fc0dc29612698880c3f315f7646e8126d5c42c5447987a441ffa3ac2548bbd3077af749cf8e65a22b880b58c75475651696001a56d90b1e";
-const DOGECOIN_MERKLE_BRANCH: [&str; 9] = [
+pub(crate) const DOGECOIN_PARENT_HEADER: &str = "00000020bfe9ea9267ca035645d478c0873acd7c7eb739441fc0dc29612698880c3f315f7646e8126d5c42c5447987a441ffa3ac2548bbd3077af749cf8e65a22b880b58c75475651696001a56d90b1e";
+pub(crate) const DOGECOIN_MERKLE_BRANCH: [&str; 9] = [
     "735f53fa627a18264a42374cf9e5feb28f2fefba6c6de38cc40fe9ea4c9d7c2b",
     "5f9762a3a9d8610b9c3a3877205f5c84ad55eeaad805c5a1c55551a4547cda20",
     "c25fe635b085dc0fe385ee1e668c35206f11103e9cb72288c73e9d8f620eebe5",
@@ -126,7 +126,7 @@ const DOGECOIN_MERKLE_BRANCH: [&str; 9] = [
     "178e0cea6dee9ef27ee5b8aa67b473648a67529b9ef458e76efef07953fc551d",
     "218fd95addd253bcbf0d73920ea4f0235b8629dffdacb873cb3ca1c5036ffb48",
 ];
-const DOGECOIN_CHAIN_MERKLE_BRANCH: [&str; 6] = [
+pub(crate) const DOGECOIN_CHAIN_MERKLE_BRANCH: [&str; 6] = [
     "0000000000000000000000000000000000000000000000000000000000000000",
     "f98c4e9736d8eb8bb46299798906695c755369a3df99a93ffdded1713f1cf6e2",
     "48e55233b9707330def98c80a2105eaa5fac8f687d872ffb4b4741fa2bdb247d",
@@ -137,11 +137,11 @@ const DOGECOIN_CHAIN_MERKLE_BRANCH: [&str; 6] = [
 
 /// The Dogecoin block's hash as the leaf its miner committed to: the bytes Dogecoin hashes,
 /// the reverse of the display order.
-fn dogecoin_block_hash() -> BlockHash {
+pub(crate) fn dogecoin_block_hash() -> BlockHash {
     BlockHash::from(hash_from_display(DOGECOIN_BLOCK_HASH).0)
 }
 
-fn dogecoin_seal() -> Seal {
+pub(crate) fn dogecoin_seal() -> Seal {
     Seal {
         bitcoin_header: hex(DOGECOIN_PARENT_HEADER).try_into().expect("80 bytes"),
         coinbase_tx: BoundedBytes::new(hex(DOGECOIN_COINBASE_TX)).expect("under the cap"),
@@ -460,20 +460,20 @@ fn compact_sizes_are_read_at_every_width_and_only_when_canonical() {
     assert_eq!(read(&[0xfd, 0xfd, 0x00]), Ok(0xfd));
     assert_eq!(
         read(&[0xfd, 0xfc, 0x00]),
-        Err(CoinbaseError::NonCanonicalLength)
+        Err(CompactSizeError::NonCanonical)
     );
     assert_eq!(read(&[0xfe, 0x00, 0x00, 0x01, 0x00]), Ok(0x1_0000));
     assert_eq!(
         read(&[0xfe, 0xff, 0xff, 0x00, 0x00]),
-        Err(CoinbaseError::NonCanonicalLength)
+        Err(CompactSizeError::NonCanonical)
     );
     assert_eq!(read(&[0xff, 0, 0, 0, 0, 1, 0, 0, 0]), Ok(0x1_0000_0000));
     assert_eq!(
         read(&[0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]),
-        Err(CoinbaseError::NonCanonicalLength)
+        Err(CompactSizeError::NonCanonical)
     );
-    assert_eq!(read(&[0xfd, 0xfd]), Err(CoinbaseError::Truncated));
-    assert_eq!(read(&[]), Err(CoinbaseError::Truncated));
+    assert_eq!(read(&[0xfd, 0xfd]), Err(CompactSizeError::Truncated));
+    assert_eq!(read(&[]), Err(CompactSizeError::Truncated));
 }
 
 #[test]
@@ -544,7 +544,7 @@ fn the_largest_seal_encodes_to_the_largest_size() {
     assert_eq!(decode_exact::<Seal>(&encoded), Ok(largest));
 }
 
-fn arbitrary_hashes(max_len: usize) -> impl Strategy<Value = Vec<Sha256dHash>> {
+pub(crate) fn arbitrary_hashes(max_len: usize) -> impl Strategy<Value = Vec<Sha256dHash>> {
     prop::collection::vec(any::<[u8; 32]>().prop_map(Sha256dHash), 0..=max_len)
 }
 
