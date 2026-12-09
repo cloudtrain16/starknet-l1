@@ -2253,9 +2253,9 @@ No rule is special for the first blocks.
   default definition, and not by its size, which the scheme fixes. The cost of a
   verification must be high enough that verifying a full block's signatures fits well inside a block interval.
 - Template rebuild interval: a default (suggest 1 s). `maturity_delay`.
-- The pool interface (6.8): the fields and byte orders of `createauxblock` and `submitauxblock`, to be taken
-  from the pool software they are tested against and confirmed with miners before they are frozen (requirement
-  3); whether the producer tells the pool that a new candidate is ready, where the two calls leave the pool to
+- The pool interface (6.8): the fields and byte orders of `createauxblock` and `submitauxblock` are Namecoin's
+  (6.8, step 2), to be checked against the pool software they are tested with and confirmed with miners before
+  they are frozen (requirement 3); whether the producer tells the pool that a new candidate is ready, where the two calls leave the pool to
   ask again; how long a producer keeps a candidate a pool may still submit a proof for.
 - Miners (item 24): how a producer finds miners, which
   are configured peers today; a bound on the candidates a peer may send a miner, which keeps one per peer but
@@ -2292,7 +2292,11 @@ on the producer:
 
 1. The pool calls `createauxblock(address)`, with the address it wants the reward at.
 2. The producer builds a candidate whose `addr_reward` is that address, and answers with the candidate's
-   block hash, the chain ID and the target.
+   block hash, the chain ID and the target. The answer has the seven fields of Namecoin's: `hash`, `chainid`,
+   `previousblockhash`, `coinbasevalue`, `bits`, `height`, and the full target, named `target` or `_target`.
+   A hash is written as Namecoin writes one, the hex of its bytes in reversed order; the full target as the
+   hex of its bytes, least significant first; `bits` as the eight hex digits of the compact target. The
+   miner's reader of the answer (`aux_block` in `starknet-pq-miner`) refuses any other form.
 3. The pool mines Bitcoin as it always does, with that hash in its coinbase's aux Merkle tree.
 4. When a Bitcoin header meets this chain's target, the pool calls `submitauxblock(hash, auxpow)` with the proof.
 5. The producer checks the proof against the candidate of that hash (6.1), stores the block and relays it. The

@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 starknet-pq-net = { path = "../starknet-pq-net" }
 starknet-pq-p2p = { path = "../starknet-pq-p2p" }
+# The answers of a producer's mining RPC are JSON.
+serde_json = { version = "1.0.140", default-features = false, features = ["std"] }
 tokio = { version = "1.52.3", default-features = false, features = ["rt", "macros", "sync"] }
 tracing = { version = "0.1.0", default-features = false, features = ["std"] }
 

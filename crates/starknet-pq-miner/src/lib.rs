@@ -5,8 +5,10 @@
 //! search on a dedicated thread and sends each seal back to the peer that supplied the candidate.
 //!
 //! [`hashing_thread`] is one thread of a miner that is given its work instead: it hashes
-//! batches of header nonces on extra nonces of its own.
+//! batches of header nonces on extra nonces of its own. [`aux_block`] is the work a producer
+//! hands such a miner, as the answer to `createauxblock` writes it.
 
+pub mod aux_block;
 pub mod hashing_thread;
 pub mod seal_search;
 pub mod sealer;

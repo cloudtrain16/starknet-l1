@@ -3213,6 +3213,7 @@ name = "starknet-pq-miner"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "serde_json",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "tokio",
