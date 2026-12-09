@@ -3,7 +3,7 @@
 StarknetPQ is the node software for Starknet L1 (SNL1), a post-quantum network for holding and
 moving STRK. The network has one token, one account type (a k-of-n multisig, where a single key
 is 1 of 1), a few transaction types and no smart contracts. Its point is safety over convenience.
-An account can make every outgoing transfer and every change to its definition wait in public, so an
+An account can make every outgoing transfer and every change to its config wait in public, so an
 owner whose key was stolen has time to cancel. Watchtowers can lengthen that wait during an
 attack, and a guardian signs with the owner, never alone.
 
@@ -13,8 +13,9 @@ Later a STARK proof covers the signatures of a range of blocks. A node that join
 checks the proof instead of the signatures, which it never downloads: fast sync
 (`docs/agents/WORKING_DESIGN.md`, section 8).
 
-The project is early. A development network runs end to end, but the account features above are
-mostly still types and state that the node does not execute yet. See [Status](#status).
+The project is early. A development network runs end to end, but on the original transaction: an
+account has one key and its transfers execute at once. The account features above have their types,
+storage and execution rules, and the node does not run them yet. See [Status](#status).
 
 StarknetPQ is under active development. It has not been audited yet and runs development
 networks, and its protocol and formats are still changing.
@@ -32,7 +33,7 @@ Neither document below is an official specification of Starknet L1.
 2. **[`docs/agents/WORKING_DESIGN.md`](docs/agents/WORKING_DESIGN.md).** The working document
    of the agents that write the code: the protocol as the code implements it today.
    It opens with a numbered list of its decisions. The account design
-   starts at the item "Accounts with definitions, delayed execution and alerts" and runs
+   starts at the item "Accounts with configs, delayed transfers and alerts" and runs
    through item 31. [`docs/agents`](docs/agents/README.md) holds it with the review checklist.
 
 ## Status
@@ -43,7 +44,7 @@ Neither document below is an official specification of Starknet L1.
 | Network | Transaction and block relay, header sync, a transaction pool. One TCP connection per peer. | Discovery (the code is vendored in `third_party/reth-discv5` but not wired; peers are given by address). Session authentication. |
 | Transactions and fees | Transfers from one account to many. The base price is burned, the priority fee goes to the producer, plus a constant block reward. | The open fee questions (fee drain, a maximum fee). |
 | Signatures | SLH-DSA-SHA2-128s and SLH-BLAKE2s-128s, both hash-based. The second is not a NIST parameter set: this repository implements SLH-DSA once, checks it against the FIPS 205 SHAKE vectors, and instantiates it with BLAKE2s. A network uses one. | The choice of scheme. |
-| Accounts | The transaction kinds (action, cancel, execute), account definitions with key hashes, delayed actions and alert levels, as types and encodings in `ledger_core` and as tables in storage. | Executing them. The node's account today has one key and its transfers execute at once. |
+| Accounts | The account design's transaction, an action (transfers, a config change or an alert), and account configs with key hashes, a guardian, delays and watchtowers, as types and encodings in `ledger_core`. A config row and a queue of delayed transfers in storage. The executor's rules for a block of actions, with the release phase of the queue and the header's commitment to its outcomes, tested but not called by the node. | Running them on the node: its account today has one key and its transfers execute at once. An authorization of several signatures, for a threshold above one. Recovery by the guardian. |
 | Authorization proofs | Recursive STARK proofs that a range of blocks' transactions are signed (SLH-BLAKE2s-128s, in `prover/`), a prover that follows the chain and keeps one chain proof of it (`spq-prover prove`), and proving workers that make the proofs on several machines (`spq-prover work`). A node that is behind syncs on the prover's checkpoints, by proofs in place of signatures (fast sync: `docs/agents/WORKING_DESIGN.md`, section 8). | Proofs of the state. |
 | STRK bridge | | All of it. |
 | Running it | Storage on disk (redb), a devnet script, Kubernetes manifests, Prometheus metrics and a Cloud Monitoring dashboard. A devnet runs on GKE. | A wallet for users (the devnet wallet sends fabricated payments) and an explorer. |

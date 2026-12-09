@@ -77,13 +77,6 @@ For the base-price update in integers:
     not be computed exactly, that is, where the largest price times `step` times the most gas on that side of the
     target (the room above the target going up, the target itself going down) does not fit 128 bits. With a
     quarter step that is a room above the target, or a target, above about 2^56.
-20. **Bounds on a transaction.** Besides the Gas rule of block validity, the encoding bounds a transaction's
-    size, its definition's and its authorization's: a body holds at most 16 transfers and a definition of at most
-    16,384 bytes, and an authorization is one key and one signature of a scheme the code supports, whose
-    lengths the scheme fixes (the longest is `MAX_AUTHORIZATION_BYTES`). Anything longer does not decode and can
-    be in no block. And a transaction's gas is at most `gas_max`, a network parameter no greater than
-    `block_gas_limit` (4.1, Gas rule). The values are placeholders. The encoding's bounds give every length read
-    from a peer a cap before anything is allocated for it.
 
 For authorization proofs (section 8):
 
@@ -168,10 +161,6 @@ original transaction):
     set `both`, by its guardian's keys at the guardian's threshold (the signed body names the set, so the
     guardian's signature can be neither stripped nor added). One signature per authorization
     is what the code carries until the k-of-n authorization lands (item 17 then changes with it).
-28. **Timestamp rules** (6.3). The difficulty adjustment reads header timestamps, so they
-    need rules. A header's timestamp is greater than its parent's, where Bitcoin
-    asks for more than the median of the previous 11, and a node does not accept a block stamped more than `F`
-    ahead of its clock, 60 seconds as a placeholder where Bitcoin has two hours.
 
 For the state of the account design (sections 4.2 and 5.1; the node storage layout design):
 
@@ -394,6 +383,23 @@ For the config in the state (sections 4.2 and 5.1; the node storage layout desig
     with a typed error (`ConfigRowError`). Which accounts have a row is decided only provisionally:
     every account declares a config at nonce 0 (the transactions design, question 9), and an account
     that declared none has no row.
+
+Two more rules, numbered after the account design's: one of consensus and one of the encoding.
+
+32. **Timestamp rules** (6.3). The difficulty adjustment reads header timestamps, so they
+    need rules. A header's timestamp is greater than its parent's, where Bitcoin
+    asks for more than the median of the previous 11, and a node does not accept a block stamped more than `F`
+    ahead of its clock, 60 seconds as a placeholder where Bitcoin has two hours.
+33. **Bounds on a transaction** (the original transaction, which the node runs today; an action has the
+    same 16 transfers at most, and its own bounds `KIND_GAS_MAX`, `MAX_ACCOUNT_AUTHORIZATION_BYTES` and
+    `MAX_ACCOUNT_DEFINITION_BYTES`, item 30).
+    Besides the Gas rule of block validity, the encoding bounds a transaction's
+    size, its definition's and its authorization's: a body holds at most 16 transfers and a definition of at most
+    16,384 bytes, and an authorization is one key and one signature of a scheme the code supports, whose
+    lengths the scheme fixes (the longest is `MAX_AUTHORIZATION_BYTES`). Anything longer does not decode and can
+    be in no block. And a transaction's gas is at most `gas_max`, a network parameter no greater than
+    `block_gas_limit` (4.1, Gas rule). The values are placeholders. The encoding's bounds give every length read
+    from a peer a cap before anything is allocated for it.
 
 For the implementation: storage is behind a general `Storage` trait, with an in-memory implementation
 and one on disk; the hash function is a placeholder (BLAKE2s-256); transactions, signatures, account records

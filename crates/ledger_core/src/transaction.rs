@@ -18,7 +18,7 @@ use crate::hash::{DIGEST_LEN, Digest, DomainTag, LedgerHash};
 use crate::transaction_kinds::{SignerKeyHashes, VerifyError};
 
 /// Most transfers in one transaction: a body holds 0 to 16, and longer lists are rejected when
-/// built or decoded. The value is a placeholder (`docs/agents/WORKING_DESIGN.md`, item 20,
+/// built or decoded. The value is a placeholder (`docs/agents/WORKING_DESIGN.md`, item 33,
 /// "Bounds on a transaction").
 pub const MAX_RECIPIENTS: usize = 16;
 /// Longest account definition, in bytes. A placeholder with room to spare: the definition is
