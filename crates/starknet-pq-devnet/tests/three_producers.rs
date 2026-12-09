@@ -165,6 +165,16 @@ async fn three_producers_converge_on_one_chain_and_one_state() {
     })
     .await;
 
+    // The waits above read each node's tip. The chain watch follows the tip in a task of its
+    // own, so it reaches a height some time after the node does: wait for it as well.
+    wait_for("every chain watch at the target height", || async {
+        let mut all = true;
+        for producer in &producers {
+            all &= producer.chain_watch().await.height() >= TARGET_HEIGHT;
+        }
+        all
+    })
+    .await;
     for producer in &producers {
         let chain = producer.chain_watch().await;
         let height = chain.height();
