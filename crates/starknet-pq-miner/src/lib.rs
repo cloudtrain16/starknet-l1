@@ -8,9 +8,11 @@
 //! batches of header nonces on extra nonces of its own. [`aux_block`] is the work a producer
 //! hands such a miner, as the answer to `createauxblock` writes it. [`aux_rpc_endpoint`] and
 //! [`aux_rpc_credentials`] say where a producer serves that work and what the miner
-//! authenticates with.
+//! authenticates with, and [`aux_rpc_client`] is the client of the two calls: it asks for work
+//! and hands in the proof.
 
 pub mod aux_block;
+pub mod aux_rpc_client;
 pub mod aux_rpc_credentials;
 pub mod aux_rpc_endpoint;
 pub mod hashing_thread;
