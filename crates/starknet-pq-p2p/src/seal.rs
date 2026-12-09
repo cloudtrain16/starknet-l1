@@ -1,5 +1,5 @@
 //! The seal of a merge-mined block: the proof that a Bitcoin-format block header carrying enough
-//! SHA-256d work commits to one StarknetPQ block.
+//! SHA-256d work commits to one Starknet L1 block.
 //!
 //! The format is Bitcoin merged mining as Namecoin defined it (AuxPoW, `CAuxPow::check` in
 //! namecoin-core's `src/auxpow.cpp`), so that existing pool software can produce a seal: the

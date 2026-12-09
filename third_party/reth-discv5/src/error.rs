@@ -31,7 +31,7 @@ pub enum Error {
     /// session: the node would discover nobody.
     #[error("node key must be secp256k1, discv5 sessions do not support Ed25519")]
     UnsupportedNodeKey,
-    /// A boot node, or a node added by hand, advertises another StarknetPQ network or no network
+    /// A boot node, or a node added by hand, advertises another Starknet L1 network or no network
     /// id. The reason is the [`NetworkIdFilter`](crate::filter::NetworkIdFilter)'s.
     #[error("node record is not on this network, {0}")]
     OtherNetwork(String),

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license = "MIT OR Apache-2.0"
-description = "StarknetPQ peer discovery: Discovery v5, adapted from reth-discv5"
+description = "Starknet L1 peer discovery: Discovery v5, adapted from reth-discv5"
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "fakes"
-description = "Deterministic fake data for StarknetPQ tests, simulations and demos: fake accounts, signed transactions with the records that fund them, and the seeded byte stream behind them. No proofs."
+description = "Deterministic fake data for Starknet L1 tests, simulations and demos: fake accounts, signed transactions with the records that fund them, and the seeded byte stream behind them. No proofs."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

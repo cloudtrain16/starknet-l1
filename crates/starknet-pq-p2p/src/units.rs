@@ -126,7 +126,7 @@ impl Decode for Target {
     }
 }
 
-/// Which StarknetPQ network a node belongs to (the same value as in its discovery record). It
+/// Which Starknet L1 network a node belongs to (the same value as in its discovery record). It
 /// is the ledger crate's, the one a transaction names, so that a node compares the two as one
 /// type.
 pub use ledger_core::NetworkId;

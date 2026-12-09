@@ -28,7 +28,7 @@ usage: spq-prover prove --workers-listen ADDR [--range-signatures N] [--range-bl
                         --replace-signatures]
        spq-prover work --prover HOST:PORT [--insecure-test-proofs]
 
-`prove` runs a prover of a StarknetPQ development network (design section 8.9): a node that
+`prove` runs a prover of a Starknet L1 development network (design section 8.9): a node that
 does not mine. It follows the chain, has its proving workers prove ranges of it, folds each
 range's proof onto one chain proof, and serves the result to the nodes that ask. The network's
 scheme must be SLH-BLAKE2s-128s, the one the proofs cover. The prover's own process proves

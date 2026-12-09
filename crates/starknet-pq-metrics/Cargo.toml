@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Measurement types the StarknetPQ processes share: a histogram of durations"
+description = "Measurement types the Starknet L1 processes share: a histogram of durations"
 
 [lints]
 workspace = true

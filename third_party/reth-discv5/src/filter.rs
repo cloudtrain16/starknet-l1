@@ -93,7 +93,7 @@ impl MustNotIncludeKeys {
     }
 }
 
-/// Filter requiring that peers belong to the local StarknetPQ network: their ENR must carry a
+/// Filter requiring that peers belong to the local Starknet L1 network: their ENR must carry a
 /// [`NetworkId`] under [`NETWORK_ID_KEY`], canonically RLP-encoded and equal to the local one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkIdFilter {

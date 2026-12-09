@@ -199,7 +199,7 @@ restart, which `rate()` and `increase()` allow for.
 
 ### The dashboard
 
-`dashboard.json` is a Cloud Monitoring dashboard, "StarknetPQ devnet". Its first screen is an
+`dashboard.json` is a Cloud Monitoring dashboard, "Starknet L1 devnet". Its first screen is an
 overview:
 
 - seven numbers: the chain height, the time since the last block, whether the nodes agree on

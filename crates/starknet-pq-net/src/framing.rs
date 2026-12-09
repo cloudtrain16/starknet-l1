@@ -33,7 +33,7 @@ impl fmt::Display for FrameError {
         match self {
             Self::Io(error) => write!(formatter, "i/o: {error}"),
             Self::TooLong { len, max } => write!(formatter, "frame of {len} bytes, at most {max}"),
-            Self::BadMagic => write!(formatter, "not a StarknetPQ connection"),
+            Self::BadMagic => write!(formatter, "not a Starknet L1 connection"),
             Self::Decode(error) => write!(formatter, "undecodable message: {error}"),
         }
     }
@@ -295,7 +295,7 @@ mod tests {
         );
         assert_eq!(
             FrameError::BadMagic.to_string(),
-            "not a StarknetPQ connection"
+            "not a Starknet L1 connection"
         );
     }
 }

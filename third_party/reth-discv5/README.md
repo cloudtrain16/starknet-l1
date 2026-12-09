@@ -1,14 +1,14 @@
 # starknet-pq-discv5
 
-StarknetPQ peer discovery: a thin wrapper around [sigp/discv5](https://github.com/sigp/discv5)
+Starknet L1 peer discovery: a thin wrapper around [sigp/discv5](https://github.com/sigp/discv5)
 (Ethereum's Discovery v5), adapted from reth's `reth-discv5` crate. Provenance, the changes from
 upstream and how to merge reth updates are in [SOURCE.md](SOURCE.md).
 
 - Nodes publish a signed node record (ENR) with their IP address, discovery (UDP) port, transport
-  (TCP) port and StarknetPQ network id (key `spq`), and find each other through a Kademlia routing
+  (TCP) port and Starknet L1 network id (key `spq`), and find each other through a Kademlia routing
   table. New nodes start from boot nodes given as signed ENRs.
-- Packets carry the protocol id `spqdv5`, so StarknetPQ discovery never mixes with Ethereum's
-  (`discv5`). Peers advertising another StarknetPQ network id are dropped.
+- Packets carry the protocol id `spqdv5`, so Starknet L1 discovery never mixes with Ethereum's
+  (`discv5`). Peers advertising another Starknet L1 network id are dropped.
 
 ## Disclaimer: discovery is not post-quantum secure
 

@@ -1,6 +1,6 @@
 # Demo wallet (dev and testing only)
 
-A web wallet for testing StarknetPQ transactions on a devnet by hand: a tool for developers
+A web wallet for testing Starknet L1 transactions on a devnet by hand: a tool for developers
 and testers, not for users. It signs with devnet keys, keeps their seeds unencrypted in the
 browser's storage, and must never touch anything of value.
 

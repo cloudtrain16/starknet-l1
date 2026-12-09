@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts one process of a StarknetPQ devnet in a pod, by ROLE: a block producer, a miner, the
+# Starts one process of a Starknet L1 devnet in a pod, by ROLE: a block producer, a miner, the
 # wallet, a node that serves the API or a node that only syncs (`spq-devnet`, in the devnet
 # image), or the prover or one of its proving workers (`spq-prover`, in the prover image,
 # prover/Dockerfile).

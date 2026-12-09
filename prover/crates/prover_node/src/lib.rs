@@ -1,4 +1,4 @@
-//! `spq-prover`: the prover of a StarknetPQ development network (design section 8.9), and its
+//! `spq-prover`: the prover of a Starknet L1 development network (design section 8.9), and its
 //! proving on several machines.
 //!
 //! A prover follows the chain and proves the authorizations of ranges of it with the recursive

@@ -62,7 +62,7 @@ impl TransactionVersion {
     }
 }
 
-/// Which StarknetPQ network a transaction is for: its chain id. It is the peer protocol's
+/// Which Starknet L1 network a transaction is for: its chain id. It is the peer protocol's
 /// network id, the same type: the peer crate re-exports this one, for a node's handshake and
 /// its discovery record. Every body carries it next to
 /// the version, so it is part of the hash that is signed: a transaction signed for one network

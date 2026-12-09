@@ -1,6 +1,6 @@
-# starknet-pq
+# Starknet L1
 
-StarknetPQ: post-quantum work for Starknet, in Rust. Early stage: scope and design are open and
+Starknet L1: post-quantum work for Starknet, in Rust. Early stage: scope and design are open and
 may change, so treat existing code as provisional, not as a spec.
 
 ## How changes land

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "One StarknetPQ block producer as a process: the chain watch and the runner around the peer protocol's service"
+description = "One Starknet L1 block producer as a process: the chain watch and the runner around the peer protocol's service"
 
 [lints]
 workspace = true

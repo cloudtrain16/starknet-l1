@@ -1,6 +1,6 @@
-# StarknetPQ
+# Starknet L1
 
-StarknetPQ is the node software for Starknet L1 (SNL1), a post-quantum network for holding and
+Starknet L1 is the node software for Starknet L1 (SNL1), a post-quantum network for holding and
 moving STRK. The network has one token, one account type (a k-of-n multisig, where a single key
 is 1 of 1), a few transaction types and no smart contracts. Its point is safety over convenience.
 An account can make every outgoing transfer and every change to its config wait in public, so an
@@ -17,7 +17,7 @@ The project is early. A development network runs end to end, but on the original
 account has one key and its transfers execute at once. The account features above have their types,
 storage and execution rules, and the node does not run them yet. See [Status](#status).
 
-StarknetPQ is under active development. It has not been audited yet and runs development
+Starknet L1 is under active development. It has not been audited yet and runs development
 networks, and its protocol and formats are still changing.
 
 ## Where the design lives

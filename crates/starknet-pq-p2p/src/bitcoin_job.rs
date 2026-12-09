@@ -1,5 +1,5 @@
 //! A simulated Bitcoin mining job: the smallest Bitcoin-format block header and coinbase
-//! transaction that commit to one StarknetPQ block, and the search for a header nonce whose
+//! transaction that commit to one Starknet L1 block, and the search for a header nonce whose
 //! SHA-256d hash meets a target. It builds what [`Seal::check`] accepts, without a Bitcoin node:
 //! the header's previous block, time and target are zero and its only transaction is the
 //! coinbase.

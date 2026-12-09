@@ -1,4 +1,4 @@
-//! `spq-prover`: a prover of a StarknetPQ development network, or one of its proving workers.
+//! `spq-prover`: a prover of a Starknet L1 development network, or one of its proving workers.
 //! See `spq-prover --help`.
 
 use std::process::ExitCode;

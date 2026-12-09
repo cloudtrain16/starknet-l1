@@ -1,4 +1,4 @@
-//! StarknetPQ networking: the peer protocol of `starknet-pq-p2p` on real sockets.
+//! Starknet L1 networking: the peer protocol of `starknet-pq-p2p` on real sockets.
 //!
 //! - [`framing`]: length-prefixed frames and the preamble that opens every connection.
 //! - [`transport`]: the one TCP connection per peer (design §1.4), dialing, reading the

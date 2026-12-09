@@ -1,4 +1,4 @@
-//! `spq-devnet`: one block producer of a StarknetPQ development network. See `spq-devnet --help`.
+//! `spq-devnet`: one block producer of a Starknet L1 development network. See `spq-devnet --help`.
 
 use std::process::ExitCode;
 

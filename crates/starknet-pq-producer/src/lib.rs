@@ -1,4 +1,4 @@
-//! One StarknetPQ block producer as a process, as a library.
+//! One Starknet L1 block producer as a process, as a library.
 //!
 //! The producer is `starknet-pq-net`'s service around the `starknet-pq-p2p` state machine. What
 //! this crate adds is the process around the service:

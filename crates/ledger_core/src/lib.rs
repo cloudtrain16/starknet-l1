@@ -1,4 +1,4 @@
-//! StarknetPQ ledger core: what wallets, block producers and nodes share. That is transactions
+//! Starknet L1 ledger core: what wallets, block producers and nodes share. That is transactions
 //! (a body and the sender's authorization of it), their canonical encoding and hashes, account
 //! records, the actions that wait out a delay and how long each waits, authorization under the
 //! default definition with a configurable signature scheme, gas, and the fee a transaction pays

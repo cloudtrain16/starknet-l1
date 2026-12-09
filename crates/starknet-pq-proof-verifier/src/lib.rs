@@ -1,4 +1,4 @@
-//! The verifier of StarknetPQ authorization proofs, for every node (design §8.8).
+//! The verifier of Starknet L1 authorization proofs, for every node (design §8.8).
 //!
 //! A proof is made in the prover workspace, on the proving repo's nightly toolchain. Checking
 //! one needs none of that: this crate builds on the stable toolchain, on the proving repo's

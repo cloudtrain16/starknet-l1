@@ -1,6 +1,6 @@
 [package]
 name = "prover_node"
-description = "StarknetPQ prover: a devnet node that follows the chain, proves the authorizations of ranges of it on its proving workers and keeps the chain proof (design section 8)."
+description = "Starknet L1 prover: a devnet node that follows the chain, proves the authorizations of ranges of it on its proving workers and keeps the chain proof (design section 8)."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

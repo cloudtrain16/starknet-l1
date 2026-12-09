@@ -9,7 +9,7 @@ const jetBrainsMono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mon
 
 export const metadata: Metadata = {
   title: "SPQ demo wallet",
-  description: "A wallet for testing transactions on StarknetPQ devnets. Devnet keys only.",
+  description: "A wallet for testing transactions on Starknet L1 devnets. Devnet keys only.",
   robots: { index: false, follow: false },
 };
 

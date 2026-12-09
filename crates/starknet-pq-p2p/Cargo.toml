@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "StarknetPQ peer protocol: messages, signed transactions and their pool, block relay, header sync, the executor and block templates, without I/O"
+description = "Starknet L1 peer protocol: messages, signed transactions and their pool, block relay, header sync, the executor and block templates, without I/O"
 
 [lints]
 workspace = true

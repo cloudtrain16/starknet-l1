@@ -1,4 +1,4 @@
-//! StarknetPQ peer protocol, without I/O.
+//! Starknet L1 peer protocol, without I/O.
 //!
 //! Implements the P2P design (`docs/agents/WORKING_DESIGN.md`, sections 2–6): the messages peers
 //! exchange, the transaction pool and the waiting cache, block relay with pending blocks,

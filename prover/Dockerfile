@@ -1,4 +1,4 @@
-# The image of a StarknetPQ devnet prover and of its proving workers: the `spq-prover` binary
+# The image of a Starknet L1 devnet prover and of its proving workers: the `spq-prover` binary
 # and the entrypoint that turns a pod's environment into its command line
 # (deploy/k8s/entrypoint.sh, ROLE=prover or ROLE=prover-worker). It is apart from the devnet image
 # because the prover builds on the proving repo's nightly toolchain (prover/rust-toolchain.toml).

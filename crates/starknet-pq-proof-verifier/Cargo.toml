@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "StarknetPQ authorization proof verifier: checks a proof against the entries it covers, from constants pinned per proof format, on the stable toolchain"
+description = "Starknet L1 authorization proof verifier: checks a proof against the entries it covers, from constants pinned per proof format, on the stable toolchain"
 
 [lints]
 workspace = true

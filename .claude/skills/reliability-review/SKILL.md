@@ -1,9 +1,9 @@
 ---
 name: reliability-review
-description: "Use when reviewing a pull request, branch or diff of this repository (starknet-pq). Gives the repository's own review checks, each chosen by what the diff touches, such as transaction and header encodings, validity and execution rules, exact arithmetic on amounts and gas, stored records, undo of blocks, secret-holding types, parsing of untrusted bytes, peer messages, and changes to gates and instruction files."
+description: "Use when reviewing a pull request, branch or diff of this repository (Starknet L1). Gives the repository's own review checks, each chosen by what the diff touches, such as transaction and header encodings, validity and execution rules, exact arithmetic on amounts and gas, stored records, undo of blocks, secret-holding types, parsing of untrusted bytes, peer messages, and changes to gates and instruction files."
 ---
 
-# Reviewing a change to starknet-pq
+# Reviewing a change to this repository
 
 A change to this repository merges once the automated gates pass, so the reviewers and the tests
 are the defence.

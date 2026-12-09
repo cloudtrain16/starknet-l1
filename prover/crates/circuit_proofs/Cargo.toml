@@ -1,6 +1,6 @@
 [package]
 name = "circuit_proofs"
-description = "StarknetPQ authorization proofs on the stwo circuit prover: recursive proofs that the SLH-BLAKE2s-128s signatures of a list of transactions verify, with their leaf circuit, prover and verifier, and the gadgets they are built from."
+description = "Starknet L1 authorization proofs on the stwo circuit prover: recursive proofs that the SLH-BLAKE2s-128s signatures of a list of transactions verify, with their leaf circuit, prover and verifier, and the gadgets they are built from."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

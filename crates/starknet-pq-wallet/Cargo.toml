@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "A StarknetPQ wallet on top of a node: it holds account keys, follows their balances and nonces in the node's state, signs and sends transactions, and announces them again until they are included"
+description = "A Starknet L1 wallet on top of a node: it holds account keys, follows their balances and nonces in the node's state, signs and sends transactions, and announces them again until they are included"
 
 [lints]
 workspace = true

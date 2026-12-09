@@ -8,7 +8,7 @@ Adapted from reth's `reth-discv5` crate:
 - License: MIT OR Apache-2.0 (reth's `LICENSE-MIT` and `LICENSE-APACHE` are kept alongside)
 
 The first commit that added this directory, `chore(discovery): copy reth-discv5 verbatim from paradigmxyz/reth`,
-holds the upstream files unmodified. All StarknetPQ changes come in later commits.
+holds the upstream files unmodified. All Starknet L1 changes come in later commits.
 
 The Discovery v5 protocol itself is implemented by the `discv5` crate (https://github.com/sigp/discv5), a regular
 crates.io dependency, not copied.
@@ -45,13 +45,13 @@ Changed:
 - "RLPx" (Ethereum's transport) is renamed to the transport / TCP socket in names and docs.
 - `bootstrap` is a plain `fn`: with only signed ENRs there is nothing to request over the network.
 
-Added (StarknetPQ):
+Added (Starknet L1):
 
 - `network_id.rs`: protocol identity `spqdv5` in every packet header (isolation from Ethereum's `discv5`), and
   `NetworkId` advertised in the ENR under key `spq`.
 - `Config::builder` takes the `NetworkId`. `Config::build` sets the protocol identity and the table filter (only ENRs
   with an `spq` entry enter the kbuckets).
-- `filter::NetworkIdFilter`: drops discovered peers of another StarknetPQ network. `add_node` and the boot nodes
+- `filter::NetworkIdFilter`: drops discovered peers of another Starknet L1 network. `add_node` and the boot nodes
   (`bootstrap`) are checked against it too (`Error::OtherNetwork`); discv5's table filter only sees that an `spq`
   entry exists, not its value.
 - The post-quantum disclaimer in the crate docs (`src/lib.rs`) and `README.md`.

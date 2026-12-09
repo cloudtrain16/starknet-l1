@@ -60,7 +60,7 @@ pub struct ConfigBuilder {
     discv5_config: Option<discv5::Config>,
     /// Nodes to boot from.
     bootstrap_nodes: HashSet<BootNode>,
-    /// StarknetPQ network the node belongs to, advertised in the local node record.
+    /// Starknet L1 network the node belongs to, advertised in the local node record.
     network_id: NetworkId,
     /// Transport TCP socket to advertise.
     ///
@@ -228,8 +228,8 @@ impl ConfigBuilder {
 
         discv5_config.listen_config =
             amend_listen_config_wrt_tcp(&discv5_config.listen_config, tcp_socket.ip());
-        // StarknetPQ identity, overriding any value set on the given `discv5_config`: only
-        // packets with the StarknetPQ protocol id are accepted, and only nodes advertising a
+        // Starknet L1 identity, overriding any value set on the given `discv5_config`: only
+        // packets with the Starknet L1 protocol id are accepted, and only nodes advertising a
         // network id enter the kbuckets. See `crate::network_id`.
         discv5_config.protocol_identity = PROTOCOL_IDENTITY;
         discv5_config.table_filter = has_network_id_entry;
@@ -272,7 +272,7 @@ pub struct Config {
     pub(super) discv5_config: discv5::Config,
     /// Nodes to boot from.
     pub(super) bootstrap_nodes: HashSet<BootNode>,
-    /// StarknetPQ network the node belongs to, advertised in the local node record.
+    /// Starknet L1 network the node belongs to, advertised in the local node record.
     pub(super) network_id: NetworkId,
     /// Transport TCP socket to advertise.
     ///
@@ -299,7 +299,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Returns a new [`ConfigBuilder`] for a node of StarknetPQ network `network_id`, with the
+    /// Returns a new [`ConfigBuilder`] for a node of Starknet L1 network `network_id`, with the
     /// transport TCP port and IP version configured w.r.t. the given socket.
     pub fn builder(tcp_socket: SocketAddr, network_id: NetworkId) -> ConfigBuilder {
         ConfigBuilder {
@@ -345,7 +345,7 @@ impl Config {
             .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
     }
 
-    /// Returns the StarknetPQ network the node belongs to.
+    /// Returns the Starknet L1 network the node belongs to.
     pub const fn network_id(&self) -> NetworkId {
         self.network_id
     }

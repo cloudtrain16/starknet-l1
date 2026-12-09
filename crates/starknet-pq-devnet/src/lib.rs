@@ -1,4 +1,4 @@
-//! `spq-devnet`: one process of a StarknetPQ development network, a block producer, a miner or a
+//! `spq-devnet`: one process of a Starknet L1 development network, a block producer, a miner or a
 //! wallet.
 //!
 //! The real block producer is the `starknet-pq-producer` library. This crate is everything a development

@@ -1,6 +1,6 @@
 [package]
 name = "ledger_core"
-description = "StarknetPQ ledger types: transactions and their authorization, account records, gas, canonical encoding and the ledger hash."
+description = "Starknet L1 ledger types: transactions and their authorization, account records, gas, canonical encoding and the ledger hash."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

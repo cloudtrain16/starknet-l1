@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "StarknetPQ networking: one TCP connection per peer, the connection manager, and the service loop around the peer protocol"
+description = "Starknet L1 networking: one TCP connection per peer, the connection manager, and the service loop around the peer protocol"
 
 [lints]
 workspace = true

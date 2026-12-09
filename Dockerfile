@@ -1,4 +1,4 @@
-# The image of one StarknetPQ devnet process: the `spq-devnet` binary and the entrypoint that
+# The image of one Starknet L1 devnet process: the `spq-devnet` binary and the entrypoint that
 # turns a pod's environment into its command line (deploy/k8s/entrypoint.sh).
 #
 #   docker build --build-arg SPQ_NODE_COMMIT=$(git rev-parse --short HEAD) \

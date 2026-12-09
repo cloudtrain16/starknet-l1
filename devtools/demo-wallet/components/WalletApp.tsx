@@ -721,7 +721,7 @@ export function WalletApp() {
           </section>
 
           <p className="footnote">
-            For testing StarknetPQ on a devnet. Signing runs in this browser on the node&apos;s own code, compiled to
+            For testing Starknet L1 on a devnet. Signing runs in this browser on the node&apos;s own code, compiled to
             WebAssembly. New accounts keep their key in this browser: clearing site data loses them. Funded keys come
             from public seeds, so never use any of this for something of value.
           </p>

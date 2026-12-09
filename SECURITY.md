@@ -1,6 +1,6 @@
 # Security
 
-StarknetPQ is under active development and has not been audited yet. Today it runs development
+Starknet L1 is under active development and has not been audited yet. Today it runs development
 networks. The "Status" section of the [README](README.md) says what is built and what is still
 to come.
 

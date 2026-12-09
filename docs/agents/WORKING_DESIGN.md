@@ -1,4 +1,4 @@
-# StarknetPQ — P2P design (the agents' working document)
+# Starknet L1 — P2P design (the agents' working document)
 
 **A working document of the coding agents, not a specification.** They keep it in step with
 the code: it records the protocol as the code implements it today. It is
@@ -503,7 +503,7 @@ Open:
 - Transport: **decided: one TCP connection per peer**, its messages written whole in the order queued, with a
   limit on what a node queues to a peer (1.4).
 - Post-quantum scope of the network (1.3), including session authentication: its design, and ML-DSA
-  (lattices) or SLH-DSA (hash-only, like the rest of StarknetPQ) for its signature.
+  (lattices) or SLH-DSA (hash-only, like the rest of Starknet L1) for its signature.
 - Inbound cap.
 - **Wallet connections.** A wallet is a full peer today: TLS, session authentication, a `Handshake` with tip and
   work. Each takes an inbound slot, so many wallets (or one party posing as many) can fill the slots that producers

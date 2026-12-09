@@ -1,12 +1,12 @@
-//! StarknetPQ peer discovery: a wrapper around [`discv5::Discv5`] (Ethereum's Discovery v5).
+//! Starknet L1 peer discovery: a wrapper around [`discv5::Discv5`] (Ethereum's Discovery v5).
 //!
 //! Nodes publish a signed node record ([`Enr`](discv5::Enr)) with their IP address, discovery
-//! (UDP) port, transport (TCP) port and StarknetPQ [`NetworkId`], and find each other through a
+//! (UDP) port, transport (TCP) port and Starknet L1 [`NetworkId`], and find each other through a
 //! Kademlia routing table. New nodes start from boot nodes given as signed ENRs. A discovered peer
 //! is passed up as a [`DiscoveredPeer`]: its ENR and the transport socket to dial.
 //!
-//! See [`network_id`] for how StarknetPQ discovery is kept apart from Ethereum's and how
-//! StarknetPQ networks are kept apart from each other.
+//! See [`network_id`] for how Starknet L1 discovery is kept apart from Ethereum's and how
+//! Starknet L1 networks are kept apart from each other.
 //!
 //! # Origin
 //!
@@ -106,7 +106,7 @@ pub struct Discv5 {
     transport_ip_mode: IpMode,
     /// Filter applied to a discovered peers before passing it up to app.
     discovered_peer_filter: MustNotIncludeKeys,
-    /// Drops discovered peers of other StarknetPQ networks, before [`Self::discovered_peer_filter`].
+    /// Drops discovered peers of other Starknet L1 networks, before [`Self::discovered_peer_filter`].
     network_id_filter: NetworkIdFilter,
     /// Metrics for underlying [`discv5::Discv5`] node and filtered discovered peers.
     metrics: Discv5Metrics,
@@ -122,7 +122,7 @@ impl Discv5 {
     // Minimal interface with the node's network layer
     ////////////////////////////////////////////////////////////////////////////////////////////////
 
-    /// Adds the node to the table, if it is not already present. A record of another StarknetPQ
+    /// Adds the node to the table, if it is not already present. A record of another Starknet L1
     /// network, or without a network id, is refused with [`Error::OtherNetwork`]: discv5's own
     /// table filter checks only that an `spq` entry exists, not its value.
     pub fn add_node(&self, enr: discv5::Enr) -> Result<(), Error> {
@@ -308,7 +308,7 @@ impl Discv5 {
                 // address on a WAN network. This is in order to prevent DoS attacks, where some
                 // malicious peers may advertise a victim's socket. They are still passed up, so
                 // the transport layer can dial the socket they actually connected from (decided
-                // for StarknetPQ, as in reth): this keeps peers behind NAT reachable, and it can't
+                // for Starknet L1, as in reth): this keeps peers behind NAT reachable, and it can't
                 // be used to aim our connections at a victim, because the address dialed is the one
                 // the peer itself sent from, not the one it advertises (see `try_into_reachable`).
 
@@ -400,7 +400,7 @@ impl Discv5 {
     /// Applies filtering rules on an ENR. Returns [`Ok`](FilterOutcome::Ok) if peer should be
     /// passed up to app, and [`Ignore`](FilterOutcome::Ignore) if peer should instead be dropped.
     ///
-    /// The peer must first belong to the local StarknetPQ network ([`NetworkIdFilter`]), then
+    /// The peer must first belong to the local Starknet L1 network ([`NetworkIdFilter`]), then
     /// pass the configured [`MustNotIncludeKeys`].
     pub fn filter_discovered_peer(&self, enr: &discv5::Enr) -> FilterOutcome {
         match self.network_id_filter.filter(enr) {
@@ -504,7 +504,7 @@ pub fn build_local_enr(
 
     let transport_ip_mode = if tcp_socket.is_ipv4() { IpMode::Ip4 } else { IpMode::Ip6 };
 
-    // identifies which StarknetPQ network the node is on
+    // identifies which Starknet L1 network the node is on
     builder.add_value_rlp(NETWORK_ID_KEY, alloy_rlp::encode(network_id.0).into());
 
     // add other data
@@ -522,7 +522,7 @@ pub fn build_local_enr(
 /// Bootstraps underlying [`discv5::Discv5`] node with configured peers.
 ///
 /// Boot nodes are signed ENRs and are added to the kbuckets right away. A boot node of another
-/// StarknetPQ network, or without a network id, fails the start with [`Error::OtherNetwork`]: it
+/// Starknet L1 network, or without a network id, fails the start with [`Error::OtherNetwork`]: it
 /// would answer `FINDNODE` with records of its own network and fill the table with them.
 pub fn bootstrap(
     bootstrap_nodes: HashSet<BootNode>,
@@ -1000,7 +1000,7 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn isolated_from_upstream_protocol_identity() {
-        // A StarknetPQ node and a stock sigp/discv5 node (protocol id `discv5`) drop each other's
+        // A Starknet L1 node and a stock sigp/discv5 node (protocol id `discv5`) drop each other's
         // packets, so neither can establish a session with the other.
         let (node, _updates) = start_discovery_node(unused_udp_port()).await;
         let node_enr = node.local_enr();
@@ -1027,7 +1027,7 @@ mod test {
         assert!(ping_from_node.is_err(), "upstream node answered: {ping_from_node:?}");
 
         let ping_from_upstream = upstream.send_ping(node_enr).await;
-        assert!(ping_from_upstream.is_err(), "StarknetPQ node answered: {ping_from_upstream:?}");
+        assert!(ping_from_upstream.is_err(), "Starknet L1 node answered: {ping_from_upstream:?}");
     }
 
     #[tokio::test]

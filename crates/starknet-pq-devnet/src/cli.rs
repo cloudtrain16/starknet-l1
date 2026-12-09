@@ -57,7 +57,7 @@ usage: spq-devnet run [--listen ADDR] [--peer ADDR]... [--producer N] [--data-di
                       [--metrics-listen ADDR] [--api-listen ADDR] [--status-secs N]
                       [--run-secs N] [--verbose]
 
-`run` runs one block producer of a StarknetPQ development network: the real producer (relay,
+`run` runs one block producer of a Starknet L1 development network: the real producer (relay,
 sync, templates, signature verification, execution) with the devnet's parameters. A producer
 does no proof of work: it sends its block candidates to the miners it is connected to, and has
 a block once one of them sends back a seal. A network without a miner makes no blocks.

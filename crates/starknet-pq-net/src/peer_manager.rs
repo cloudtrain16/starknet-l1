@@ -1,6 +1,6 @@
 //! The connection manager (design §1.2): which discovered nodes to dial, slot refill, backoff
 //! after failed dials and disconnects, caps on inbound connections, and bans. The design is reth's
-//! `PeersManager`, reduced to what StarknetPQ needs; without I/O, the service drives it.
+//! `PeersManager`, reduced to what Starknet L1 needs; without I/O, the service drives it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
