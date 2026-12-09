@@ -3,7 +3,11 @@
 //!
 //! [`sealer`] selects a candidate and drives [`seal_search`]. [`sealing_loop`] runs the
 //! search on a dedicated thread and sends each seal back to the peer that supplied the candidate.
+//!
+//! [`hashing_thread`] is one thread of a miner that is given its work instead: it hashes
+//! batches of header nonces on extra nonces of its own.
 
+pub mod hashing_thread;
 pub mod seal_search;
 pub mod sealer;
 pub mod sealing_loop;

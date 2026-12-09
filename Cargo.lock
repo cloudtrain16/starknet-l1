@@ -3212,6 +3212,7 @@ version = "0.1.0"
 name = "starknet-pq-miner"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "tokio",
