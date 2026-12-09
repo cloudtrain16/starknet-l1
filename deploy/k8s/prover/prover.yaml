@@ -81,8 +81,8 @@ spec:
           resources:
             # The prover proves nothing itself: it is a node that verifies each proof its
             # workers send, tens of milliseconds each, and holds the chain proofs of the last
-            # REORG_DEPTH blocks, 173 KB each. On dev-01 on 2026-12-08, with six workers, it
-            # used 73 MiB and a few millicores, as a producer does.
+            # REORG_DEPTH blocks, 173 KB each. Expect it to use about 73 MiB and a few
+            # millicores with six workers, as a producer does.
             requests:
               cpu: "1"
               memory: 512Mi
@@ -157,10 +157,10 @@ spec:
             - configMapRef:
                 name: spq-network
           resources:
-            # A machine of 32 vCPUs to itself. On n2-highcpu-32 spot machines on dev-01 on
-            # 2026-12-08 a worker used about 25 cores while it proved and peaked at 16.2 GiB,
-            # under the standard format. One signature took 1.78 seconds of the worker,
-            # whatever the size of the range, so about 34 a minute.
+            # A machine of 32 vCPUs to itself. On an n2-highcpu-32 under the standard format,
+            # expect a worker to use about 25 cores while it proves and to peak near 16.2 GiB.
+            # One signature takes about 1.8 seconds of the worker, whatever the size of the
+            # range, so about 34 a minute.
             requests:
               cpu: "28"
               memory: 18Gi

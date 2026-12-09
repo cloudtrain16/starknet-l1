@@ -1,8 +1,8 @@
 /**
  * The node API as the wallet calls it: JSON-RPC 2.0 at `POST /v0`, straight from the browser,
- * with params by name. These are the phase 1 methods of the RPC API part of the implementation
- * design, whose "Phase 1 shapes" and "Errors" sections this file follows: it is the only place
- * that knows the wire format. Fields are snake_case on the wire; the parsers also take
+ * with params by name. These are the methods `docs/DEVNET.md` lists under "The JSON-RPC API",
+ * with the shapes and error codes given there: this file is the only place that knows the wire
+ * format. Fields are snake_case on the wire; the parsers also take
  * camelCase.
  */
 

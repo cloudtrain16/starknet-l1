@@ -405,19 +405,6 @@ fn the_network_s_block_interval_accounts_and_start_difficulty_reach_every_pod() 
     assert_eq!(default.payment_interval, Some(Duration::from_secs(2)));
 }
 
-#[test]
-fn a_wallet_configured_in_payments_per_minute_is_refused() {
-    let old = entrypoint(&[("ROLE", "wallet"), ("TXS_PER_MINUTE", "30")]);
-    assert!(old.unwrap_err().contains("set TXS_PER_BLOCK"));
-    // A producer never read it.
-    let producer = entrypoint(&[
-        ("ROLE", "producer"),
-        ("POD_NAME", "producer-0"),
-        ("TXS_PER_MINUTE", "30"),
-    ]);
-    assert!(producer.is_ok());
-}
-
 /// `config.yaml` is the environment of every pod: with it the entrypoint starts the network
 /// its comments describe.
 #[test]

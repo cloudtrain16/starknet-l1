@@ -3,9 +3,8 @@
 # marks a thread outdated once its anchored lines change), and opened by either
 #   - cursor[bot] at Medium severity or higher (Bugbot puts "**<Severity> Severity**" in every
 #     finding body), or
-#   - Starky, at any level: Starky findings carry no severity, so every one blocks. Starky posts as
-#     starky-lib-bot[bot] in starkware-libs, where this repository lives, and posted as
-#     starky-bot[bot] before the move from starkware-industries; threads from both still count.
+#   - Starky, at any level: Starky findings carry no severity, so every one blocks. Threads by
+#     either of Starky's logins, starky-lib-bot[bot] and starky-bot[bot], count.
 #
 # Requires env: GH_TOKEN, OWNER, REPO, PR_NUMBER.
 set -euo pipefail
@@ -50,7 +49,7 @@ while :; do
   [ "$hasNext" = "true" ] || break
 done
 
-# Starky's GraphQL logins: the starkware-libs App, and the starkware-industries App of old threads.
+# Starky's GraphQL logins: a thread opened by either blocks.
 starky='["starky-lib-bot", "starky-bot"]'
 
 blocking=$(echo "$threads" | jq --argjson starky "$starky" '

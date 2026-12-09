@@ -176,12 +176,6 @@ miner)
     ;;
 wallet)
     command=wallet
-    # A configuration from before payments were counted per block would otherwise run at
-    # the default pace without a word.
-    if [ -n "${TXS_PER_MINUTE:-}" ]; then
-        echo "TXS_PER_MINUTE is no longer read: set TXS_PER_BLOCK, the payments per block interval" >&2
-        exit 1
-    fi
     proof_format
     replace_signatures
     args+=(--txs-per-block "${TXS_PER_BLOCK:-5}")

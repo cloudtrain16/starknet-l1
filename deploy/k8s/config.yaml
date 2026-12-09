@@ -18,11 +18,9 @@ data:
   # Expected hashes per block at the start: about (hashes per second of all the miners
   # together) × BLOCK_INTERVAL_SECS. It only decides the pace of the first hour: the
   # adjustment corrects it, four times per period at most. Only the miner hashes (miner.yaml),
-  # one thread of SHA-256d. On dev-01 it did 5.12 billion hashes in 2 h 31 min (2026-11-20),
-  # about 564,000 a second, and the adjustment held the difficulty near 30 million; at this
-  # value the first blocks take about 64 seconds. It is also the value dev-01's devnet runs
-  # (applied by hand on 2026-11-19, when this file said 112,500,000): applying another one
-  # there makes another chain.
+  # one thread of SHA-256d. On a GKE core expect about 564,000 hashes a second, at which the
+  # adjustment holds the difficulty near 30 million; at this value the first blocks take
+  # about 64 seconds. Changing it on a running devnet makes another chain.
   DIFFICULTY: "36000000"
   # Accounts the genesis state funds and the wallet pays from, 2 to 1024 (256 if unset). A
   # block holds at most one payment per account, and block times are spread out, so the

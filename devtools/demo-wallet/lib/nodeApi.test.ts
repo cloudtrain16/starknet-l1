@@ -32,7 +32,7 @@ function nodeFetch(answer: (method: string, params: Record<string, unknown> | un
 const hash = "0x" + "ab".repeat(32);
 const endpoint = "https://node.test/v0";
 
-describe("parsers, on the design's phase 1 shapes", () => {
+describe("parsers, on the shapes docs/DEVNET.md lists", () => {
   it("read the network, with null for what a node does not know", () => {
     expect(
       parseNetwork({

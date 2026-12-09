@@ -45,8 +45,8 @@ spec:
             - name: metrics
               containerPort: 9464
           resources:
-            # As a producer: a node that follows the chain. On dev-01 on 2026-12-08 a syncer
-            # used 72 MiB after it synced 49 blocks.
+            # As a producer: a node that follows the chain. Expect about 72 MiB after it
+            # syncs 49 blocks.
             requests:
               cpu: "1"
               memory: 512Mi

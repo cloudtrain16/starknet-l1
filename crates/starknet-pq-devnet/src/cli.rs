@@ -19,8 +19,8 @@ use crate::devnet_producer::DevnetConfig;
 use crate::fake_payments::MIN_PAYMENT_INTERVAL;
 
 /// Expected hashes per block at the start when `--difficulty` is not given: about 10 seconds
-/// for one miner of 9 million SHA-256d hashes per second (one optimized thread, measured on
-/// 2026-11-19). Producers do not hash, so their number does not count.
+/// for one miner of 9 million SHA-256d hashes per second (about what one optimized thread
+/// does). Producers do not hash, so their number does not count.
 pub const DEFAULT_DIFFICULTY: u64 = 90_000_000;
 pub const DEFAULT_NETWORK: NetworkId = NetworkId(1);
 /// Hash-based, like the rest of the design.

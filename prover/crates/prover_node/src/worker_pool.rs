@@ -29,7 +29,7 @@ const GREETING_DEADLINE: Duration = Duration::from_secs(30);
 /// What a worker gets to prove a range before the prover gives the range to another: this, and
 /// [`JOB_DEADLINE_PER_SIGNATURE`] for each of its signatures.
 const JOB_DEADLINE_BASE: Duration = Duration::from_secs(600);
-/// See [`JOB_DEADLINE_BASE`]. A signature took about 2 seconds on 32 cores (2026-11-22).
+/// See [`JOB_DEADLINE_BASE`]. A signature takes about 2 seconds on 32 cores.
 const JOB_DEADLINE_PER_SIGNATURE: Duration = Duration::from_secs(30);
 
 /// What a worker gets to take a job off the wire before the prover closes its connection and

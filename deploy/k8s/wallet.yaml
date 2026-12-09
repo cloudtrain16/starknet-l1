@@ -65,8 +65,8 @@ spec:
             - name: metrics
               containerPort: 9464
           resources:
-            # Signing takes one core: 141 payments a minute at about 0.4 seconds each came to
-            # 0.93 of a core on dev-01 on 2026-11-17.
+            # Signing takes one core: expect 141 payments a minute at about 0.4 seconds each
+            # to use about 0.93 of a core.
             requests:
               cpu: "1"
               memory: 512Mi
@@ -74,7 +74,7 @@ spec:
               memory: 2Gi
           # The port opens once the node is up: it derives the funded accounts' keys and reads
           # its chain back from its volume first, which takes longer as the chain grows (2.5 to
-          # 3 minutes at height 1,790 on dev-01 on 2026-11-19), and longer still when redb
+          # 3 minutes at height 1,790), and longer still when redb
           # repairs the file after a kill (5 minutes). Until then the pod is not ready and the
           # liveness probe waits; after 15 minutes the kubelet restarts it.
           startupProbe:

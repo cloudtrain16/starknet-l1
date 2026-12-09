@@ -40,7 +40,7 @@ jobs:
           cache-on-failure: true
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
-          tool: wasm-pack,cargo-deny
+          tool: wasm-pack@0.15.0,cargo-deny
       - name: Signer (Rust)
         working-directory: devtools/demo-wallet/signer
         run: |

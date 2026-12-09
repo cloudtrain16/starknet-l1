@@ -19,10 +19,9 @@ pub enum ProofFormat {
     /// 14.5 GB to prove.
     Standard,
     /// One signature per leaf, a 2^19-row trace and 4 FRI queries with 10 bits of grinding: **no
-    /// security at all**. The same circuits and tree, a prover in up to 3.8 GB at its peak
-    /// (measured on 2026-12-07 on lists of 1, 4 and 8 signatures, the prover holding both
-    /// circuits' commitments), for tests and local runs on a laptop; never for a network that
-    /// settles anything. It is no faster per signature than the standard format, and its proof
+    /// security at all**. The same circuits and tree, a prover in up to 3.8 GB at its peak (on
+    /// lists of 1, 4 and 8 signatures, the prover holding both circuits' commitments), for tests
+    /// and local runs on a laptop; never for a network that settles anything. It is no faster per signature than the standard format, and its proof
     /// is 33,056 bytes.
     InsecureTest,
 }

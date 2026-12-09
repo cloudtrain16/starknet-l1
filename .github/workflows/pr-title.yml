@@ -27,7 +27,7 @@ jobs:
             # head_ref looks like gh-readonly-queue/<base>/pr-<N>-<sha>; a batch may hold several.
             mapfile -t pr_numbers < <(echo "$HEAD_REF" | grep -oE 'pr-[0-9]+' | grep -oE '[0-9]+' | sort -u)
             if [ "${#pr_numbers[@]}" -eq 0 ]; then
-              # Fail open like bugbot-gate: the pull_request run already gated queue entry, and
+              # Fail open: the pull_request run already gated queue entry, and
               # failing closed on an unexpected ref format would freeze every merge.
               echo "::warning::Could not parse any pr-<N> from merge_group head_ref '$HEAD_REF'; skipping re-check (fail-open)."
               exit 0
