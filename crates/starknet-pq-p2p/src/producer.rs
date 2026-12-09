@@ -19,25 +19,32 @@ pub struct Template {
 }
 
 /// The part of a template that takes work to find and depends on the parent and the ordered
-/// transactions alone: the block's gas, found by executing them in order from the parent's
-/// state, and the root of the ID list. A template for the same parent and the same
-/// transactions has the same content, whatever the time.
+/// transactions alone: the block's gas and its priority fees, found by executing the
+/// transactions in order from the parent's state, and the root of the ID list. A template for
+/// the same parent and the same transactions has the same content, whatever the time and
+/// whoever it pays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockContent {
     pub gas: u64,
     pub tx_list_commitment: Digest,
+    /// What the block's transactions pay its reward address above the block reward (design
+    /// §6.4): the sum over them of gas times priority fee. `None` if the sum passes
+    /// `u128::MAX`: applying such a block fails (design §4.2), so it credits nobody.
+    pub priority_fees: Option<u128>,
+}
+
+/// The priority fees of a block (design §6.4) whose transactions have, in order, these
+/// `(gas, priority_fee)`: the gas each uses in the block, and what each pays the producer per
+/// unit of it. `None` if the sum passes `u128::MAX`.
+pub fn priority_fees(gas_and_priority_fee: &[(u64, u128)]) -> Option<u128> {
+    gas_and_priority_fee
+        .iter()
+        .try_fold(0u128, |total, (gas, priority_fee)| {
+            total.checked_add(u128::from(*gas).checked_mul(*priority_fee)?)
+        })
 }
 
 impl Template {
-    /// This template's content if it is for a block on `parent` holding `tx_ids` in this
-    /// order; `None` for any other block.
-    pub fn content_for(&self, parent: BlockHash, tx_ids: &[TxHash]) -> Option<BlockContent> {
-        (self.header.parent_hash == parent && self.tx_ids == tx_ids).then_some(BlockContent {
-            gas: self.header.gas,
-            tx_list_commitment: self.header.tx_list_commitment,
-        })
-    }
-
     /// Whether `other` is the same block up to its `timestamp`.
     pub fn same_block(&self, other: &Self) -> bool {
         self.tx_ids == other.tx_ids
@@ -79,7 +86,8 @@ pub struct SharedTemplate {
     pub parent_hash: BlockHash,
     /// The block's transactions, in the order `content` was found for.
     pub tx_ids: Vec<TxHash>,
-    /// The gas of `tx_ids` executed in order on the parent's state, and the root of the list.
+    /// The gas and the priority fees of `tx_ids` executed in order on the parent's state, and
+    /// the root of the list.
     pub content: BlockContent,
     /// The base price of the parent's child, per unit of gas.
     pub base_price: u64,
@@ -90,7 +98,7 @@ pub struct SharedTemplate {
 impl SharedTemplate {
     /// The shared part of the templates on `parent` that hold `tx_ids`, in this order, whose
     /// `content` is that of `parent` and `tx_ids`: computed, or taken from an earlier template
-    /// for the same two ([`Template::content_for`]).
+    /// for the same two ([`SharedTemplate::content_for`]).
     pub fn new(
         parent: ChainTip,
         base_price: u64,
@@ -106,6 +114,12 @@ impl SharedTemplate {
             base_price,
             difficulty_target,
         }
+    }
+
+    /// This template's content if it is for a block on `parent` holding `tx_ids` in this
+    /// order; `None` for any other block.
+    pub fn content_for(&self, parent: BlockHash, tx_ids: &[TxHash]) -> Option<BlockContent> {
+        (self.parent_hash == parent && self.tx_ids == tx_ids).then_some(self.content)
     }
 
     /// The header of the candidate that pays `reward_address` and is stamped `timestamp`, in

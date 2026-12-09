@@ -1304,3 +1304,37 @@ fn revert_writes_back_the_rows_of_every_state_table() {
     assert_eq!(storage.first_delayed_transfer(created_key), None);
     assert_eq!(storage.next_delayed_sequence_number(), 4);
 }
+
+#[test]
+fn the_gas_of_each_in_order_charges_a_new_record_to_the_first_that_pays_it() {
+    use crate::transaction::test_support::{
+        one_transfer_gas, one_transfer_gas_creating, transaction as original_transaction,
+    };
+    let storage = MemoryStorage::new();
+    let executor = Executor::new(16);
+    // No recipient has a record. The first and the second pay the same new address, the
+    // third another: the second finds the record the first created.
+    let transactions = [
+        original_transaction(1, 0, 0, 7, 5),
+        original_transaction(2, 0, 0, 7, 5),
+        original_transaction(3, 0, 0, 8, 5),
+    ];
+    let bodies: Vec<&TxBody> = transactions.iter().map(|tx| &tx.body).collect();
+    assert_eq!(
+        executor.gas_of_each_in_order(&storage, &bodies),
+        vec![
+            one_transfer_gas_creating(),
+            one_transfer_gas(),
+            one_transfer_gas_creating()
+        ]
+    );
+    // In the other order the same two swap what they pay.
+    assert_eq!(
+        executor.gas_of_each_in_order(&storage, &[bodies[1], bodies[0]]),
+        vec![one_transfer_gas_creating(), one_transfer_gas()]
+    );
+    assert_eq!(
+        executor.gas_of_each_in_order(&storage, &[]),
+        Vec::<u64>::new()
+    );
+}

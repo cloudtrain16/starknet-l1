@@ -176,17 +176,21 @@ impl Executor {
         }
     }
 
-    /// The total gas of `bodies` executed in this order from the tip's state (design §6.2): a
+    /// The gas of each of `bodies` executed in this order from the tip's state (design §6.2): a
     /// record one of them creates exists for the ones after it. For a selection of pool
     /// transactions, which pass Nonce and Balance in any order.
-    pub fn gas_in_order(&self, storage: &impl StateStorage, bodies: &[&TxBody]) -> u64 {
+    pub fn gas_of_each_in_order(
+        &self,
+        storage: &impl StateStorage,
+        bodies: &[&TxBody],
+    ) -> Vec<u64> {
         let mut created: HashSet<Address> = HashSet::new();
-        let mut total = 0u64;
+        let mut gas_of_each = Vec::with_capacity(bodies.len());
         for body in bodies {
             let num_created = num_created_records(body, |address| {
                 created.contains(address) || self.exists_at_tip(storage, *address)
             });
-            total = total.saturating_add(tx_gas(body, num_created));
+            gas_of_each.push(tx_gas(body, num_created));
             created.extend(
                 body.transfers
                     .as_slice()
@@ -194,7 +198,7 @@ impl Executor {
                     .map(|transfer| transfer.recipient),
             );
         }
-        total
+        gas_of_each
     }
 
     /// Applies the block after the tip: the `bodies` of its transactions in order, then the

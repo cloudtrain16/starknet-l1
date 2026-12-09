@@ -28,6 +28,7 @@ fn shared(tx_ids: Vec<TxHash>, gas: u64) -> SharedTemplate {
     let content = BlockContent {
         gas,
         tx_list_commitment: tx_list_root(&tx_ids),
+        priority_fees: Some(110),
     };
     SharedTemplate::new(parent_tip(), 7, Target(99), tx_ids, content)
 }
@@ -94,28 +95,41 @@ fn template_header_fields_come_from_the_shared_part_the_address_and_the_timestam
 }
 
 #[test]
-fn a_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions() {
-    let template = template_at(ids(&[2, 1]), 55, TIMESTAMP);
+fn a_shared_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions() {
+    let shared_template = shared(ids(&[2, 1]), 55);
     let parent = BlockHash::from([1; 32]);
-    let content = template.content_for(parent, &ids(&[2, 1]));
+    let content = shared_template.content_for(parent, &ids(&[2, 1]));
     assert_eq!(
         content,
         Some(BlockContent {
             gas: 55,
             tx_list_commitment: tx_list_root(&ids(&[2, 1])),
+            priority_fees: Some(110),
         })
     );
     // Another order, another list or another parent is another block.
-    assert_eq!(template.content_for(parent, &ids(&[1, 2])), None);
-    assert_eq!(template.content_for(parent, &ids(&[2])), None);
+    assert_eq!(shared_template.content_for(parent, &ids(&[1, 2])), None);
+    assert_eq!(shared_template.content_for(parent, &ids(&[2])), None);
     assert_eq!(
-        template.content_for(BlockHash::from([9; 32]), &ids(&[2, 1])),
+        shared_template.content_for(BlockHash::from([9; 32]), &ids(&[2, 1])),
         None
     );
-    // Built with that content at a later time, the template is the one built from scratch.
-    let later = SharedTemplate::new(parent_tip(), 7, Target(99), ids(&[2, 1]), content.unwrap())
-        .into_template(Address::from(REWARD_ADDRESS), 1_700_000_999);
-    assert_eq!(later, template_at(ids(&[2, 1]), 55, 1_700_000_999));
+}
+
+#[test]
+fn the_priority_fees_are_the_sum_of_gas_times_fee_or_none_past_the_largest_amount() {
+    assert_eq!(priority_fees(&[]), Some(0));
+    assert_eq!(priority_fees(&[(10, 3), (7, 0), (2, 5)]), Some(40));
+    // The largest sum is given; one unit more is none, whether a product or the sum passes it.
+    assert_eq!(priority_fees(&[(1, u128::MAX)]), Some(u128::MAX));
+    assert_eq!(
+        priority_fees(&[(1, u128::MAX - 1), (1, 1)]),
+        Some(u128::MAX)
+    );
+    assert_eq!(priority_fees(&[(1, u128::MAX), (1, 1)]), None);
+    assert_eq!(priority_fees(&[(2, u128::MAX / 2 + 1)]), None);
+    // A product that passes it is none even if nothing is added after it.
+    assert_eq!(priority_fees(&[(u64::MAX, u128::MAX), (0, 0)]), None);
 }
 
 #[test]

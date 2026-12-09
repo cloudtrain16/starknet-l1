@@ -25,7 +25,7 @@ use crate::peer::{Direction, InFlightRequest, Peer};
 use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
 use crate::pool::{PoolEntry, TxPool, priority_fee};
 use crate::producer::{
-    BlockContent, SharedTemplate, Template, TemplateCandidate, select_transactions,
+    BlockContent, SharedTemplate, Template, TemplateCandidate, priority_fees, select_transactions,
 };
 use crate::proof_verifier::{ProofCheckId, ProofVerifier};
 use crate::recent::RecentSet;
@@ -327,9 +327,10 @@ struct Offer {
 #[derive(Debug)]
 struct ProducerState {
     template: Option<Template>,
-    /// The template block production last stopped on, kept until the next one is built: production that
-    /// resumes on the same tip with the same transactions needs the same block.
-    stopped_template: Option<Template>,
+    /// What the candidates of the last template emitted share, kept while block production is
+    /// stopped too: a template on the same tip with the same transactions, as when production
+    /// resumes, has the same content.
+    last_shared: Option<Arc<SharedTemplate>>,
     /// When the last template was emitted.
     last_rebuild: u64,
     /// The pool changed; rebuild at the next allowed time.
@@ -473,7 +474,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         };
         let producer = config.producer.map(|_| ProducerState {
             template: None,
-            stopped_template: None,
+            last_shared: None,
             last_rebuild: 0,
             dirty: false,
             announced: VecDeque::new(),
@@ -3408,7 +3409,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let timestamp = self.next_block_timestamp(now);
         let stamped_in_bound =
             timestamp <= now.saturating_add(self.config.max_future_timestamp_secs);
-        let template = (self.is_synced() && stamped_in_bound)
+        let shared = (self.is_synced() && stamped_in_bound)
             .then_some(())
             .and_then(|()| {
                 let base_price = self.rules.next_base_price(&tip_header.header);
@@ -3436,15 +3437,18 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         })
                     })
                     .collect();
+                let priority_fee_by_id: HashMap<TxHash, u128> = candidates
+                    .iter()
+                    .map(|candidate| (candidate.tx_id, candidate.priority_fee))
+                    .collect();
                 let (tx_ids, _) = select_transactions(
                     candidates,
                     self.config.block_gas_limit,
                     self.config.max_txs_per_block,
                 );
                 let built_before = producer
-                    .template
+                    .last_shared
                     .as_ref()
-                    .or(producer.stopped_template.as_ref())
                     .and_then(|built| built.content_for(tip.hash, &tx_ids));
                 let content = built_before.unwrap_or_else(|| {
                     // The header's gas is exact: the selection executed in order, each
@@ -3463,14 +3467,32 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         .iter()
                         .map(|transaction| &transaction.body)
                         .collect();
+                    let gas_of_each = self.executor.gas_of_each_in_order(&self.storage, &bodies);
+                    let gas_and_priority_fee: Vec<(u64, u128)> = tx_ids
+                        .iter()
+                        .zip(&gas_of_each)
+                        .map(|(tx_id, gas)| {
+                            let priority_fee = priority_fee_by_id
+                                .get(tx_id)
+                                .expect("a selected transaction was offered with its fee");
+                            (*gas, *priority_fee)
+                        })
+                        .collect();
                     BlockContent {
-                        gas: self.executor.gas_in_order(&self.storage, &bodies),
+                        gas: gas_of_each
+                            .iter()
+                            .fold(0u64, |total, gas| total.saturating_add(*gas)),
                         tx_list_commitment: tx_list_root(&tx_ids),
+                        priority_fees: priority_fees(&gas_and_priority_fee),
                     }
                 });
-                let shared = SharedTemplate::new(tip, base_price, target, tx_ids, content);
-                Some(shared.into_template(producer_config.reward_address, timestamp))
+                Some(Arc::new(SharedTemplate::new(
+                    tip, base_price, target, tx_ids, content,
+                )))
             });
+        let template = shared.as_ref().map(|shared| {
+            SharedTemplate::clone(shared).into_template(producer_config.reward_address, timestamp)
+        });
         let changed = match (&producer.template, &template) {
             (None, None) => false,
             (Some(old), Some(new)) => !old.same_block(new),
@@ -3486,7 +3508,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 .retain(|announced| announced.header.parent_hash == tip.hash);
             let mut candidate = None;
             if let Some(template) = &template {
-                producer.stopped_template = None;
+                producer.last_shared = shared;
                 producer.template = Some(template.clone());
                 if !producer.announced.contains(template) {
                     if producer.announced.len() == MAX_REMEMBERED_CANDIDATES {
@@ -3497,9 +3519,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 }
             } else {
                 producer.announced.clear();
-                if let Some(stopped_template) = producer.template.take() {
-                    producer.stopped_template = Some(stopped_template);
-                }
+                producer.template = None;
             }
             producer.last_rebuild = now;
             self.actions.push(Action::Template(template));

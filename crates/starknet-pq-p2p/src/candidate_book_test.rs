@@ -18,6 +18,7 @@ fn template(tx_byte: u8) -> Arc<SharedTemplate> {
     let content = BlockContent {
         gas: 30,
         tx_list_commitment: tx_list_root(&tx_ids),
+        priority_fees: Some(60),
     };
     Arc::new(SharedTemplate::new(parent, 7, Target(99), tx_ids, content))
 }
