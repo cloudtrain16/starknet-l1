@@ -1,5 +1,6 @@
 use super::*;
 use crate::hash::BlockHash;
+use crate::merkle::tx_list_root;
 use crate::units::Work;
 
 fn candidate(byte: u8, gas: u64, priority_fee: u128, first_seen: u64) -> TemplateCandidate {
@@ -11,20 +12,29 @@ fn candidate(byte: u8, gas: u64, priority_fee: u128, first_seen: u64) -> Templat
     }
 }
 
-fn inputs() -> TemplateInputs {
-    TemplateInputs {
-        parent: ChainTip {
-            hash: BlockHash::from([1; 32]),
-            height: Height(41),
-            total_work: Work(100),
-        },
-        base_price: 7,
-        target: Target(99),
-        timestamp: 1_700_000_123,
-        block_gas_limit: 100,
-        max_txs: 3,
-        reward_address: Address::from([5; 32]),
+const REWARD_ADDRESS: [u8; 32] = [5; 32];
+const TIMESTAMP: u64 = 1_700_000_123;
+
+fn parent_tip() -> ChainTip {
+    ChainTip {
+        hash: BlockHash::from([1; 32]),
+        height: Height(41),
+        total_work: Work(100),
     }
+}
+
+/// The shared part of the templates on [`parent_tip`] holding `tx_ids`, whose gas is `gas`.
+fn shared(tx_ids: Vec<TxHash>, gas: u64) -> SharedTemplate {
+    let content = BlockContent {
+        gas,
+        tx_list_commitment: tx_list_root(&tx_ids),
+    };
+    SharedTemplate::new(parent_tip(), 7, Target(99), tx_ids, content)
+}
+
+/// The template of [`shared`] that pays [`REWARD_ADDRESS`], stamped `timestamp`.
+fn template_at(tx_ids: Vec<TxHash>, gas: u64, timestamp: u64) -> Template {
+    shared(tx_ids, gas).into_template(Address::from(REWARD_ADDRESS), timestamp)
 }
 
 fn ids(bytes: &[u8]) -> Vec<TxHash> {
@@ -65,9 +75,9 @@ fn selection_dedups_ties_by_id_and_handles_overflow() {
 }
 
 #[test]
-fn template_header_fields_come_from_inputs() {
+fn template_header_fields_come_from_the_shared_part_the_address_and_the_timestamp() {
     // The gas is the caller's: the selection executed in order, not the candidates' sum.
-    let template = build_template(inputs(), ids(&[2, 1]), 55);
+    let template = template_at(ids(&[2, 1]), 55, TIMESTAMP);
     assert_eq!(template.height, Height(42));
     assert_eq!(template.tx_ids, ids(&[2, 1]));
     let header = template.header;
@@ -76,16 +86,16 @@ fn template_header_fields_come_from_inputs() {
     assert_eq!(header.gas, 55);
     assert_eq!(header.base_price, 7);
     assert_eq!(header.reward_address, Address::from([5; 32]));
-    assert_eq!(header.timestamp, 1_700_000_123);
+    assert_eq!(header.timestamp, TIMESTAMP);
     assert_eq!(header.difficulty_target, Target(99));
-    let empty = build_template(inputs(), vec![], 0);
+    let empty = template_at(vec![], 0, TIMESTAMP);
     assert_eq!(empty.header.gas, 0);
     assert_eq!(empty.header.tx_list_commitment, tx_list_root(&[]));
 }
 
 #[test]
 fn a_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions() {
-    let template = build_template(inputs(), ids(&[2, 1]), 55);
+    let template = template_at(ids(&[2, 1]), 55, TIMESTAMP);
     let parent = BlockHash::from([1; 32]);
     let content = template.content_for(parent, &ids(&[2, 1]));
     assert_eq!(
@@ -103,28 +113,69 @@ fn a_template_gives_its_content_only_for_its_own_parent_and_ordered_transactions
         None
     );
     // Built with that content at a later time, the template is the one built from scratch.
-    let later = TemplateInputs {
-        timestamp: 1_700_000_999,
-        ..inputs()
-    };
-    assert_eq!(
-        build_template_with(later, ids(&[2, 1]), content.unwrap()),
-        build_template(later, ids(&[2, 1]), 55)
-    );
+    let later = SharedTemplate::new(parent_tip(), 7, Target(99), ids(&[2, 1]), content.unwrap())
+        .into_template(Address::from(REWARD_ADDRESS), 1_700_000_999);
+    assert_eq!(later, template_at(ids(&[2, 1]), 55, 1_700_000_999));
 }
 
 #[test]
 fn same_block_ignores_the_timestamp() {
-    let template = build_template(inputs(), ids(&[1]), 30);
-    let later = build_template(
-        TemplateInputs {
-            timestamp: 1_700_000_999,
-            ..inputs()
-        },
-        ids(&[1]),
-        30,
-    );
+    let template = template_at(ids(&[1]), 30, TIMESTAMP);
+    let later = template_at(ids(&[1]), 30, 1_700_000_999);
     assert!(template.same_block(&later));
-    let other = build_template(inputs(), ids(&[2]), 30);
+    let other = template_at(ids(&[2]), 30, TIMESTAMP);
     assert!(!template.same_block(&other));
+}
+
+#[test]
+fn headers_of_one_shared_part_differ_only_in_what_the_caller_names() {
+    let shared_template = shared(ids(&[2, 1]), 55);
+    let first_address = Address::from([5; 32]);
+    let second_address = Address::from([6; 32]);
+    let first = shared_template.header(first_address, TIMESTAMP);
+    assert_eq!(
+        first,
+        BlockHeader {
+            parent_hash: BlockHash::from([1; 32]),
+            tx_list_commitment: tx_list_root(&ids(&[2, 1])),
+            release_commitment: release_commitment(&[]),
+            gas: 55,
+            base_price: 7,
+            reward_address: first_address,
+            timestamp: TIMESTAMP,
+            difficulty_target: Target(99),
+        }
+    );
+    // Another address: the reward address differs, and with it the hash; nothing else does.
+    let second = shared_template.header(second_address, TIMESTAMP);
+    assert_eq!(
+        second,
+        BlockHeader {
+            reward_address: second_address,
+            ..first
+        }
+    );
+    assert_ne!(second.hash(), first.hash());
+    // Another time: the timestamp alone.
+    assert_eq!(
+        shared_template.header(first_address, 1_700_000_999),
+        BlockHeader {
+            timestamp: 1_700_000_999,
+            ..first
+        }
+    );
+    // The same address and time give the same header, so the same hash.
+    assert_eq!(
+        shared_template.header(first_address, TIMESTAMP).hash(),
+        first.hash()
+    );
+    // The template of a candidate is its header with the shared height and transactions.
+    assert_eq!(
+        shared_template.into_template(second_address, TIMESTAMP),
+        Template {
+            height: Height(42),
+            header: second,
+            tx_ids: ids(&[2, 1]),
+        }
+    );
 }

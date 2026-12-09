@@ -25,8 +25,7 @@ use crate::peer::{Direction, InFlightRequest, Peer};
 use crate::pending::{BlockOrigin, PendingBlock, PendingBlocks};
 use crate::pool::{PoolEntry, TxPool, priority_fee};
 use crate::producer::{
-    BlockContent, Template, TemplateCandidate, TemplateInputs, build_template_with,
-    select_transactions,
+    BlockContent, SharedTemplate, Template, TemplateCandidate, select_transactions,
 };
 use crate::proof_verifier::{ProofCheckId, ProofVerifier};
 use crate::recent::RecentSet;
@@ -3469,19 +3468,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                         tx_list_commitment: tx_list_root(&tx_ids),
                     }
                 });
-                Some(build_template_with(
-                    TemplateInputs {
-                        parent: tip,
-                        base_price,
-                        target,
-                        timestamp,
-                        block_gas_limit: self.config.block_gas_limit,
-                        max_txs: self.config.max_txs_per_block,
-                        reward_address: producer_config.reward_address,
-                    },
-                    tx_ids,
-                    content,
-                ))
+                let shared = SharedTemplate::new(tip, base_price, target, tx_ids, content);
+                Some(shared.into_template(producer_config.reward_address, timestamp))
             });
         let changed = match (&producer.template, &template) {
             (None, None) => false,

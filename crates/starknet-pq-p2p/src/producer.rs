@@ -5,7 +5,6 @@ use core::cmp::Reverse;
 
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, Digest, TxHash};
-use crate::merkle::tx_list_root;
 use crate::release_outcome::release_commitment;
 use crate::storage::ChainTip;
 use crate::units::{Height, Target};
@@ -68,19 +67,73 @@ pub struct TemplateCandidate {
     pub first_seen: u64,
 }
 
-/// The header fields a template is built from (design §6.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TemplateInputs {
+/// What every block candidate of one template shares (design §6.1): the block up to whom it
+/// pays and when it was stamped. A candidate is this with a reward address and a timestamp
+/// ([`SharedTemplate::header`]), so a candidate for another address costs one header hash: the
+/// transactions are neither chosen nor executed again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedTemplate {
+    /// The height of the block: one above its parent's.
+    pub height: Height,
     /// The tip the block extends.
-    pub parent: ChainTip,
+    pub parent_hash: BlockHash,
+    /// The block's transactions, in the order `content` was found for.
+    pub tx_ids: Vec<TxHash>,
+    /// The gas of `tx_ids` executed in order on the parent's state, and the root of the list.
+    pub content: BlockContent,
+    /// The base price of the parent's child, per unit of gas.
     pub base_price: u64,
-    pub target: Target,
-    /// Seconds since the Unix epoch.
-    pub timestamp: u64,
-    pub block_gas_limit: u64,
-    /// Most transactions in the block.
-    pub max_txs: usize,
-    pub reward_address: Address,
+    /// The target of the parent's child.
+    pub difficulty_target: Target,
+}
+
+impl SharedTemplate {
+    /// The shared part of the templates on `parent` that hold `tx_ids`, in this order, whose
+    /// `content` is that of `parent` and `tx_ids`: computed, or taken from an earlier template
+    /// for the same two ([`Template::content_for`]).
+    pub fn new(
+        parent: ChainTip,
+        base_price: u64,
+        difficulty_target: Target,
+        tx_ids: Vec<TxHash>,
+        content: BlockContent,
+    ) -> Self {
+        Self {
+            height: parent.height + 1,
+            parent_hash: parent.hash,
+            tx_ids,
+            content,
+            base_price,
+            difficulty_target,
+        }
+    }
+
+    /// The header of the candidate that pays `reward_address` and is stamped `timestamp`, in
+    /// seconds since the Unix epoch.
+    pub fn header(&self, reward_address: Address, timestamp: u64) -> BlockHeader {
+        BlockHeader {
+            parent_hash: self.parent_hash,
+            tx_list_commitment: self.content.tx_list_commitment,
+            // The node applies its blocks with `Executor::apply`, whose release phase examines no
+            // row.
+            release_commitment: release_commitment(&[]),
+            gas: self.content.gas,
+            base_price: self.base_price,
+            reward_address,
+            timestamp,
+            difficulty_target: self.difficulty_target,
+        }
+    }
+
+    /// The template of the candidate that pays `reward_address` and is stamped `timestamp`, in
+    /// seconds since the Unix epoch.
+    pub fn into_template(self, reward_address: Address, timestamp: u64) -> Template {
+        Template {
+            height: self.height,
+            header: self.header(reward_address, timestamp),
+            tx_ids: self.tx_ids,
+        }
+    }
 }
 
 /// Picks transactions for a block: highest priority fee first (the priority fees are the
@@ -117,42 +170,6 @@ pub fn select_transactions(
         selected.push(candidate.tx_id);
     }
     (selected, gas)
-}
-
-/// Builds the template for `inputs` holding `tx_ids`, in this order, whose gas executed in
-/// this order from the parent's state is `gas`.
-pub fn build_template(inputs: TemplateInputs, tx_ids: Vec<TxHash>, gas: u64) -> Template {
-    let content = BlockContent {
-        gas,
-        tx_list_commitment: tx_list_root(&tx_ids),
-    };
-    build_template_with(inputs, tx_ids, content)
-}
-
-/// [`build_template`] for a block whose `content` is known already, from an earlier template
-/// for the same parent and the same `tx_ids` ([`Template::content_for`]).
-pub fn build_template_with(
-    inputs: TemplateInputs,
-    tx_ids: Vec<TxHash>,
-    content: BlockContent,
-) -> Template {
-    let header = BlockHeader {
-        parent_hash: inputs.parent.hash,
-        tx_list_commitment: content.tx_list_commitment,
-        // The node applies its blocks with `Executor::apply`, whose release phase examines no
-        // row.
-        release_commitment: release_commitment(&[]),
-        gas: content.gas,
-        base_price: inputs.base_price,
-        reward_address: inputs.reward_address,
-        timestamp: inputs.timestamp,
-        difficulty_target: inputs.target,
-    };
-    Template {
-        height: inputs.parent.height + 1,
-        header,
-        tx_ids,
-    }
 }
 
 #[cfg(test)]
