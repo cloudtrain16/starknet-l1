@@ -416,13 +416,13 @@ impl Transaction {
     // before the node moves to that transaction. They are removed then, with this type.
 
     /// The body's sender, always present. A stand-in for the account design's method, which
-    /// gives `None` for a cancel and an execute.
+    /// is optional too.
     pub fn sender(&self) -> Option<Address> {
         Some(self.body.sender)
     }
 
     /// The body's nonce, always present. A stand-in for the account design's method, which
-    /// gives `None` for a cancel and an execute.
+    /// is optional too.
     pub fn nonce(&self) -> Option<Nonce> {
         Some(self.body.nonce)
     }
@@ -435,13 +435,13 @@ impl Transaction {
     }
 
     /// How many signatures the transaction carries: always 1, its sender's. A stand-in for the
-    /// account design's method, which gives 0 to 2.
+    /// account design's method, which gives 1 or 2.
     pub fn num_signatures(&self) -> usize {
         1
     }
 
     /// The transaction's one signature, its sender's, always present. A stand-in for the
-    /// account design's method, which gives `None` for a transaction that carries none or two.
+    /// account design's method, which gives `None` for a transaction the guardian signs too.
     pub fn sole_signature(&self) -> Option<&Authorization> {
         Some(&self.authorization)
     }

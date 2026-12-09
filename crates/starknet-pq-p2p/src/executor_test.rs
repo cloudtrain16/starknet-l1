@@ -12,8 +12,8 @@ use crate::hash::{BlockHash, TxHash};
 use crate::release_outcome::{ReleaseEffect, ReleaseOutcome};
 use crate::rules::test_support::rules;
 use crate::storage::{
-    AccountConfig, AccountDefinition, AlertLevel, DelayedAction, DelayedSlots, DelayedTransfer,
-    DelayedTransferKey, MemoryStorage, Storage,
+    AccountConfig, AccountDefinition, AlertLevel, DelayedTransfer, DelayedTransferKey,
+    MemoryStorage, Storage,
 };
 use crate::transaction::{Amount, Nonce, Transfer, Transfers};
 use crate::tx_execution::{ExecutionParams, SignerRole, Signers, TxFailure, TxOutcome};
@@ -863,8 +863,14 @@ fn rows_the_cache_does_not_hold_take_no_room_in_it() {
             rows_before: vec![
                 StateRow::Account(address(2), record(500, 1)),
                 StateRow::AccountConfig(address(2), None),
-                StateRow::DelayedAction(TxHash::from([4; 32]), None),
-                StateRow::DelayedByAccount(address(2), DelayedSlots::default()),
+                StateRow::DelayedTransfer(
+                    DelayedTransferKey {
+                        release_time: 4,
+                        sequence_number: 0,
+                    },
+                    None,
+                ),
+                StateRow::DelayedSequence(0),
             ],
         },
     );
@@ -893,12 +899,6 @@ impl StateStorage for AccountsOnly {
     }
     fn account_config(&self, _address: Address) -> Option<AccountConfig> {
         None
-    }
-    fn delayed_action(&self, _request_hash: TxHash) -> Option<DelayedAction> {
-        None
-    }
-    fn delayed_by_account(&self, _address: Address) -> DelayedSlots {
-        DelayedSlots::default()
     }
     fn first_delayed_transfer(
         &self,
@@ -1102,11 +1102,9 @@ fn total_balance(storage: &MemoryStorage) -> u128 {
         .map(|row| match row {
             StateRow::Account(_, record) => *record.balance,
             // No generated block writes these: the rules that do come with the
-            // transactions that declare or change a definition and those that request,
-            // release and cancel a delayed action.
+            // transactions that declare or change a definition and those that delay a
+            // transfer.
             StateRow::AccountConfig(..)
-            | StateRow::DelayedAction(..)
-            | StateRow::DelayedByAccount(..)
             | StateRow::DelayedTransfer(..)
             | StateRow::DelayedSequence(_) => 0,
         })
@@ -1218,28 +1216,29 @@ proptest::proptest! {
 
 #[test]
 fn revert_writes_back_the_rows_of_every_state_table() {
-    use std::num::NonZeroU64;
-
-    use ledger_core::DelayedSlot;
-
     let mut executor = Executor::new(16);
     let header = block(9, 0);
-    let (waiting_hash, created_hash) = (TxHash::from([4; 32]), TxHash::from([5; 32]));
-    let lowering = DelayedAction::new(
-        address(1),
-        false,
-        Amount(1),
-        Amount(0),
-        Action::Alert(AlertLevel::None),
-    )
-    .unwrap();
-    let slots = DelayedSlots::new(
-        vec![],
-        vec![],
-        DelayedSlot::Waiting {
-            requested_at: NonZeroU64::new(5).expect("5 is above zero"),
-            request_hash: waiting_hash,
+    let (released_key, created_key) = (
+        DelayedTransferKey {
+            release_time: 5,
+            sequence_number: 3,
         },
+        DelayedTransferKey {
+            release_time: 9,
+            sequence_number: 4,
+        },
+    );
+    let queued = DelayedTransfer::new(
+        TxHash::from([4; 32]),
+        address(1),
+        5,
+        0,
+        1,
+        Transfers::new(vec![Transfer {
+            recipient: address(3),
+            amount: Amount(500),
+        }])
+        .unwrap(),
     )
     .unwrap();
     // One key, a delay of an hour, no watchtowers or guardian.
@@ -1253,17 +1252,17 @@ fn revert_writes_back_the_rows_of_every_state_table() {
         )
         .unwrap(),
     );
-    // What a block that released one action and requested another would leave behind: the
+    // What a block that released one transfer and delayed another would leave behind: the
     // account as it was, its definition as it was, the definition of an account that set its
-    // first (absent before), the action it removed, the one it created (absent before), and
-    // the account's slots as they were.
+    // first (absent before), the transfer it released, the one it put in the queue (absent
+    // before), and the queue's counter as it was.
     let mut rows_before = vec![
         StateRow::Account(address(1), record(FUNDS, 2)),
         StateRow::AccountConfig(address(1), Some(config.clone())),
         StateRow::AccountConfig(address(2), None),
-        StateRow::DelayedAction(waiting_hash, Some(lowering.clone())),
-        StateRow::DelayedAction(created_hash, None),
-        StateRow::DelayedByAccount(address(1), slots.clone()),
+        StateRow::DelayedTransfer(released_key, Some(queued.clone())),
+        StateRow::DelayedTransfer(created_key, None),
+        StateRow::DelayedSequence(4),
     ];
     rows_before.sort_by_key(StateRow::key);
 
@@ -1285,17 +1284,23 @@ fn revert_writes_back_the_rows_of_every_state_table() {
         WriteOp::PutStateRow(StateRow::Account(address(1), record(1, 3))),
         WriteOp::PutStateRow(StateRow::AccountConfig(address(1), None)),
         WriteOp::PutStateRow(StateRow::AccountConfig(address(2), Some(config.clone()))),
-        WriteOp::PutStateRow(StateRow::DelayedAction(
-            created_hash,
-            Some(lowering.clone()),
-        )),
+        WriteOp::PutStateRow(StateRow::DelayedTransfer(created_key, Some(queued.clone()))),
+        WriteOp::PutStateRow(StateRow::DelayedSequence(5)),
     ]);
     storage.write(ops);
     assert_eq!(executor.view(&storage, address(1)), record(FUNDS, 2));
     assert_eq!(storage.account(address(1)), record(FUNDS, 2));
     assert_eq!(storage.account_config(address(1)), Some(config));
     assert_eq!(storage.account_config(address(2)), None);
-    assert_eq!(storage.delayed_action(waiting_hash), Some(lowering));
-    assert_eq!(storage.delayed_action(created_hash), None);
-    assert_eq!(storage.delayed_by_account(address(1)), slots);
+    // The queue holds the released transfer again, and it alone.
+    let least_key = DelayedTransferKey {
+        release_time: 0,
+        sequence_number: 0,
+    };
+    assert_eq!(
+        storage.first_delayed_transfer(least_key),
+        Some((released_key, queued))
+    );
+    assert_eq!(storage.first_delayed_transfer(created_key), None);
+    assert_eq!(storage.next_delayed_sequence_number(), 4);
 }

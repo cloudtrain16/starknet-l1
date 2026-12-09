@@ -1,14 +1,11 @@
-//! Rows of the state tables `account_configs`, `delayed_actions`, `delayed_by_account` and
-//! `delayed_transfers` for the tests of this crate: fixed ones, and generators that cover every
-//! shape a row takes.
-
-use std::num::NonZeroU64;
+//! Rows of the state tables `account_configs` and `delayed_transfers` for the tests of this
+//! crate: fixed ones, and generators that cover every shape a row takes.
 
 use ledger_core::transaction::{MAX_RECIPIENTS, Transfer, Transfers};
 use ledger_core::{
-    AccountConfig, AccountDefinition, AccountDelays, Action, AlertLevel, Amount, DefinitionChange,
-    DelayedAction, DelayedSlot, DelayedSlots, DelayedTransfer, DelayedTransferKey, Digest, KeyHash,
-    MAX_DELAY_BOUND_SECONDS, MAX_KEYS, MAX_WATCHTOWERS, PendingChange, RecoveryDelay, SignerSet,
+    AccountConfig, AccountDefinition, AccountDelays, Amount, DefinitionChange, DelayedTransfer,
+    DelayedTransferKey, Digest, KeyHash, MAX_DELAY_BOUND_SECONDS, MAX_KEYS, MAX_WATCHTOWERS,
+    PendingChange, RecoveryDelay, SignerSet,
 };
 use proptest::prelude::*;
 use starknet_pq_p2p::hash::{Address, TxHash};
@@ -155,113 +152,6 @@ pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
         .prop_map(|(definition, cancel_count, pending_change)| {
             AccountConfig::from_parts(definition, cancel_count, pending_change)
         })
-}
-
-/// A transfer of account `account_byte` that waits, signed with its guardian.
-pub fn delayed_transfer(account_byte: u8) -> DelayedAction {
-    DelayedAction::new(
-        Address(Digest([account_byte; 32])),
-        true,
-        Amount(9),
-        Amount(2),
-        Action::Transfers(
-            Transfers::new(vec![Transfer {
-                recipient: Address(Digest([0xee; 32])),
-                amount: Amount(500),
-            }])
-            .expect("one transfer is a list of transfers"),
-        ),
-    )
-    .expect("a transfer may be signed with the custodian")
-}
-
-/// Slots of transfers that wait under the request hashes of 32 bytes `hash_bytes`, each above
-/// zero and all distinct, requested at second 1,000. The storage keeps the rows it is given:
-/// which action may sit in which slot is the executor's rule.
-pub fn slots_of(hash_bytes: &[u8]) -> DelayedSlots {
-    let transfers = hash_bytes
-        .iter()
-        .map(|byte| waiting_slot(1_000, *byte))
-        .collect();
-    DelayedSlots::new(transfers, vec![], DelayedSlot::Empty)
-        .expect("distinct hashes above zero are slots")
-}
-
-fn waiting_slot(seconds: u64, hash_byte: u8) -> DelayedSlot {
-    DelayedSlot::Waiting {
-        requested_at: NonZeroU64::new(seconds).expect("the tests use times above zero"),
-        request_hash: TxHash::from([hash_byte; 32]),
-    }
-}
-
-/// A delayed action of any of the three kinds, signed with the custodian or not where its
-/// kind allows.
-pub fn generated_delayed_action() -> impl Strategy<Value = DelayedAction> {
-    let action = prop_oneof![
-        Just(delayed_transfer(1).action().clone()),
-        proptest::sample::select(AlertLevel::ALL.to_vec()).prop_map(Action::Alert),
-        any::<u64>().prop_map(|delay_seconds| {
-            Action::ChangeDefinition(DefinitionChange {
-                transfer_delay_seconds: Some(delay_seconds),
-                owner_delay_seconds: Some(delay_seconds),
-                ..DefinitionChange::default()
-            })
-        }),
-    ];
-    (any::<[u8; 32]>(), any::<bool>(), any::<u128>(), action).prop_map(
-        |(account, with_custodian, price, action)| {
-            // An alert is never signed with the custodian.
-            let signed_with_custodian = with_custodian && !matches!(action, Action::Alert(_));
-            DelayedAction::new(
-                Address(Digest(account)),
-                signed_with_custodian,
-                Amount(price),
-                Amount(price / 2),
-                action,
-            )
-            .expect("no generated alert is signed with the custodian")
-        },
-    )
-}
-
-/// A slot of any state; one that waits does so under the request hash of 32 bytes `hash_byte`.
-fn generated_slot(hash_byte: u8) -> impl Strategy<Value = DelayedSlot> {
-    prop_oneof![
-        Just(DelayedSlot::Empty),
-        (1_u64..).prop_map(move |seconds| waiting_slot(seconds, hash_byte)),
-        (1_u64..).prop_map(|seconds| DelayedSlot::Canceled {
-            requested_at: NonZeroU64::new(seconds).expect("the range starts at one"),
-        }),
-    ]
-}
-
-/// A list of up to four slots that ends at its last used one; its waiting slots take the hash
-/// bytes from `first_hash_byte` on.
-fn generated_list(first_hash_byte: u8) -> impl Strategy<Value = Vec<DelayedSlot>> {
-    (0_u8..=4)
-        .prop_flat_map(move |num_slots| {
-            (0..num_slots)
-                .map(|index| generated_slot(first_hash_byte + index))
-                .collect::<Vec<_>>()
-        })
-        .prop_map(|mut list| {
-            while list.last() == Some(&DelayedSlot::Empty) {
-                list.pop();
-            }
-            list
-        })
-}
-
-/// The slots of an account in every shape a row takes: slots that wait, canceled ones and
-/// holes in both lists, with or without a lowering. It can be the slots with none used, which
-/// is no row.
-pub fn generated_slots() -> impl Strategy<Value = DelayedSlots> {
-    (generated_list(1), generated_list(11), generated_slot(21)).prop_map(
-        |(transfers, changes, lowering)| {
-            DelayedSlots::new(transfers, changes, lowering)
-                .expect("lists that end at a used slot, with distinct hashes above zero")
-        },
-    )
 }
 
 /// The key of the queued transfer that is released at second `release_time` and took

@@ -3677,18 +3677,12 @@ fn append_tx_ids(queued: &mut Message, message: &Message) -> bool {
 }
 
 /// The account a block's application or reversal changes by writing `row`: the address the
-/// row is under. `None` for a delayed action's row, which is under its request's hash: the
-/// executor writes the slots row of the action's account whenever it writes the action's.
-/// `None` too for a row of the queue of delayed transfers and for its counter, which are under
-/// no address, and which no rule writes yet.
+/// row is under. `None` for a row of the queue of delayed transfers and for its counter, which
+/// are under no address, and which no block a node applies writes yet.
 fn touched_address(row: &StateRow) -> Option<Address> {
     match row {
-        StateRow::Account(address, _)
-        | StateRow::AccountConfig(address, _)
-        | StateRow::DelayedByAccount(address, _) => Some(*address),
-        StateRow::DelayedAction(..)
-        | StateRow::DelayedTransfer(..)
-        | StateRow::DelayedSequence(_) => None,
+        StateRow::Account(address, _) | StateRow::AccountConfig(address, _) => Some(*address),
+        StateRow::DelayedTransfer(..) | StateRow::DelayedSequence(_) => None,
     }
 }
 

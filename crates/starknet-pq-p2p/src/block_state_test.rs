@@ -1,6 +1,7 @@
 use ledger_core::{AccountDefinition, AccountDelays};
 
 use super::*;
+use crate::hash::TxHash;
 use crate::storage::MemoryStorage;
 
 #[test]
@@ -97,20 +98,14 @@ fn address(byte: u8) -> Address {
 }
 
 #[test]
-fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() {
+fn test_a_block_state_holds_the_tables_read_by_key_and_gives_their_undo_rows_in_key_order() {
     let executor = Executor::new(16);
     let storage = MemoryStorage::default();
     let mut state = BlockState::new(&executor, &storage);
-    let request_hash = TxHash(crate::hash::Digest([7; 32]));
     // An empty state reads as absent rows.
     assert_eq!(state.account(address(1)), AccountRecord::default());
     assert!(!state.account_exists(address(1)));
     assert_eq!(state.account_config(address(1)), None);
-    assert_eq!(state.delayed_action(request_hash), None);
-    assert_eq!(
-        state.delayed_by_account(address(1)),
-        DelayedSlots::default()
-    );
 
     // One row of each of two tables is written, the higher address first.
     let funded = |balance: u128| AccountRecord {
@@ -140,36 +135,16 @@ fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() 
     state.checkpoint();
     state.set_account(address(1), funded(99));
     state.set_account_config(address(1), None);
-    let delayed_action = DelayedAction::new(
-        address(1),
-        false,
-        ledger_core::Amount(4),
-        ledger_core::Amount(3),
-        ledger_core::Action::Alert(ledger_core::AlertLevel::Low),
-    )
-    .expect("an alert the keys alone requested");
-    assert_eq!(state.delayed_action(request_hash), None);
-    state.set_delayed_action(request_hash, Some(delayed_action));
-    let mut slots = state.delayed_by_account(address(2));
-    assert_eq!(slots, DelayedSlots::default());
-    slots
-        .take_slot(
-            ledger_core::ActionTag::Alert,
-            request_hash,
-            core::num::NonZeroU64::MIN,
-            2,
-            0,
-        )
-        .expect("a free lowering slot");
-    state.set_delayed_by_account(address(2), slots);
+    assert_eq!(state.account(address(3)), AccountRecord::default());
+    state.set_account(address(3), funded(7));
+    assert_eq!(state.account_config(address(2)), None);
+    state.set_account_config(address(2), Some(config.clone()));
     state.rollback();
     assert_eq!(state.account(address(1)), funded(3));
     assert_eq!(state.account_config(address(1)), Some(config.clone()));
-    assert_eq!(state.delayed_action(request_hash), None);
-    assert_eq!(
-        state.delayed_by_account(address(2)),
-        DelayedSlots::default()
-    );
+    assert_eq!(state.account(address(3)), AccountRecord::default());
+    assert!(!state.account_exists(address(3)));
+    assert_eq!(state.account_config(address(2)), None);
 
     let (rows, rows_at_tip) = state.into_rows();
     let mut rows = rows;

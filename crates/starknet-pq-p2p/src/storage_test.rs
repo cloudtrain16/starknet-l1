@@ -1,10 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 
-use std::num::NonZeroU64;
-
-use ledger_core::{
-    AccountDelays, Action, DefinitionChange, DelayedSlot, Digest, KeyHash, PendingChange, SignerSet,
-};
+use ledger_core::{AccountDelays, DefinitionChange, Digest, KeyHash, PendingChange, SignerSet};
 
 use super::*;
 use crate::block::test_support::{header, seal};
@@ -17,11 +13,6 @@ fn median_address(mut addresses: [Address; 3]) -> Address {
     addresses[1]
 }
 
-fn delayed_action(account: Address, action: Action) -> DelayedAction {
-    DelayedAction::new(account, false, Amount(9), Amount(2), action)
-        .expect("an action signed by the account's keys alone is one of any kind")
-}
-
 /// A definition of one key, whose hash is `key_byte`s, and a delay of `delay_seconds`.
 fn account_definition(key_byte: u8, delay_seconds: u64) -> AccountDefinition {
     AccountDefinition::new(
@@ -32,14 +23,6 @@ fn account_definition(key_byte: u8, delay_seconds: u64) -> AccountDefinition {
         None,
     )
     .expect("one key with a threshold of one is a definition")
-}
-
-/// A slot whose action waits under the request hash of `byte`s, requested at second 1,000.
-fn waiting_slot(byte: u8) -> DelayedSlot {
-    DelayedSlot::Waiting {
-        requested_at: NonZeroU64::new(1_000).expect("1,000 is above zero"),
-        request_hash: TxHash::from([byte; 32]),
-    }
 }
 
 fn stored(parent: BlockHash, height: u64, work: u128) -> StoredHeader {
@@ -320,68 +303,6 @@ fn a_txs_row_without_an_authorization_holds_the_body_alone() {
 }
 
 #[test]
-fn delayed_actions_and_their_slots_are_rows_of_their_own_tables() {
-    let mut storage = MemoryStorage::new();
-    let (first_hash, second_hash) = (TxHash::from([1; 32]), TxHash::from([2; 32]));
-    let account = address(1);
-    assert_eq!(storage.delayed_action(first_hash), None);
-    assert_eq!(storage.delayed_by_account(account), DelayedSlots::default());
-
-    let lowering = delayed_action(account, Action::Alert(AlertLevel::Low));
-    let clearing = delayed_action(account, Action::Alert(AlertLevel::None));
-    // The storage keeps the rows it is given: which action may sit in which slot is the
-    // executor's rule, not the table's.
-    let slots = DelayedSlots::new(vec![waiting_slot(1)], vec![], waiting_slot(2)).unwrap();
-    let rows = [
-        StateRow::DelayedByAccount(account, slots.clone()),
-        StateRow::DelayedAction(second_hash, Some(clearing.clone())),
-        StateRow::DelayedAction(first_hash, Some(lowering.clone())),
-    ];
-    assert!(rows.iter().all(|row| !row.is_absent()));
-    storage.write(rows.iter().cloned().map(WriteOp::PutStateRow).collect());
-    assert_eq!(storage.delayed_action(first_hash), Some(lowering.clone()));
-    assert_eq!(storage.delayed_action(second_hash), Some(clearing.clone()));
-    assert_eq!(storage.delayed_by_account(account), slots);
-    // The tables are apart: an address is no request hash, and neither is an account row.
-    assert_eq!(storage.delayed_action(TxHash(account.0)), None);
-    assert_eq!(storage.account(account), AccountRecord::default());
-    assert_eq!(storage.num_accounts(), 0);
-    // Rows read by table, then by key: the actions before the slots.
-    assert_eq!(
-        storage.state_rows(),
-        vec![
-            StateRow::DelayedAction(first_hash, Some(lowering)),
-            StateRow::DelayedAction(second_hash, Some(clearing.clone())),
-            StateRow::DelayedByAccount(account, slots),
-        ]
-    );
-
-    // A write replaces a row, and the absent value of each table deletes it.
-    let absent_action = StateRow::DelayedAction(first_hash, None);
-    let absent_slots = StateRow::DelayedByAccount(account, DelayedSlots::default());
-    assert!(absent_action.is_absent());
-    assert!(absent_slots.is_absent());
-    let fewer_slots = DelayedSlots::new(vec![], vec![], waiting_slot(2)).unwrap();
-    storage.write(vec![
-        WriteOp::PutStateRow(absent_action.clone()),
-        WriteOp::PutStateRow(StateRow::DelayedByAccount(account, fewer_slots.clone())),
-    ]);
-    assert_eq!(storage.delayed_action(first_hash), None);
-    assert_eq!(storage.delayed_by_account(account), fewer_slots);
-    for _ in 0..2 {
-        storage.write(vec![
-            WriteOp::PutStateRow(absent_action.clone()),
-            WriteOp::PutStateRow(absent_slots.clone()),
-        ]);
-        assert_eq!(storage.delayed_by_account(account), DelayedSlots::default());
-        assert_eq!(
-            storage.state_rows(),
-            vec![StateRow::DelayedAction(second_hash, Some(clearing.clone()))]
-        );
-    }
-}
-
-#[test]
 fn account_configs_are_rows_of_their_own_table() {
     let mut storage = MemoryStorage::new();
     // Named in address order, the order the rows of a table read back in.
@@ -465,10 +386,6 @@ fn state_row_keys_order_by_table_then_by_key() {
         StateRowKey::Account(Address::from(high)),
         StateRowKey::AccountConfig(Address::from(low)),
         StateRowKey::AccountConfig(Address::from(high)),
-        StateRowKey::DelayedAction(TxHash::from(low)),
-        StateRowKey::DelayedAction(TxHash::from(high)),
-        StateRowKey::DelayedByAccount(Address::from(low)),
-        StateRowKey::DelayedByAccount(Address::from(high)),
         // The queue's rows by release time, then by sequence number.
         StateRowKey::DelayedTransfer(queue_key(0, 0)),
         StateRowKey::DelayedTransfer(queue_key(0, u64::MAX)),
@@ -482,18 +399,10 @@ fn state_row_keys_order_by_table_then_by_key() {
         keys[2]
     );
     assert_eq!(
-        StateRow::DelayedAction(TxHash::from(low), None).key(),
-        keys[4]
-    );
-    assert_eq!(
-        StateRow::DelayedByAccount(Address::from(high), DelayedSlots::default()).key(),
-        keys[7]
-    );
-    assert_eq!(
         StateRow::DelayedTransfer(queue_key(1, 0), None).key(),
-        keys[10]
+        keys[6]
     );
-    assert_eq!(StateRow::DelayedSequence(9).key(), keys[12]);
+    assert_eq!(StateRow::DelayedSequence(9).key(), keys[8]);
 }
 
 fn queue_key(release_time: u64, sequence_number: u64) -> DelayedTransferKey {

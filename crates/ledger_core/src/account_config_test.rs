@@ -250,7 +250,6 @@ const OTHER_WATCHTOWER: Address = Address(Digest([0xa2; DIGEST_LEN]));
 /// A network whose transfer delays are 2 hours to 7 days, with the steps [`STEPS`].
 fn params() -> DelayParams {
     DelayParams::new(
-        16,
         DelayBounds::new(2 * HOUR, 7 * DAY, 365 * DAY, 365 * DAY, GRID).unwrap(),
         AlertDelays::new(&STEPS).unwrap(),
         WatchtowerWhitelist::EMPTY,
@@ -587,7 +586,6 @@ fn test_a_row_no_rule_writes_gives_a_typed_error() {
     );
     // A watchtower whose record is at a level that names no step of the network.
     let two_steps = DelayParams::new(
-        16,
         *params().delay_bounds(),
         AlertDelays::new(&STEPS[..2]).unwrap(),
         WatchtowerWhitelist::EMPTY,

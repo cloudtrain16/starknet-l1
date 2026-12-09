@@ -171,7 +171,7 @@ pub fn preview_transfer(
     };
     // A balance that does not cover the transfer is an answer, shown as no balance after it; a
     // sum that does not fit a u128 is an error.
-    let left = match balance_after(Amount(balance), Amount(0), total_amount, most_fee) {
+    let left = match balance_after(Amount(balance), total_amount, most_fee) {
         Ok(left) => Some(left),
         Err(BalanceError::NotCovered) => None,
         Err(BalanceError::Overflow) => return Err(TransferError::Overflow),

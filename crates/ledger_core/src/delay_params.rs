@@ -10,7 +10,6 @@ use core::fmt;
 
 use crate::alert_delays::AlertDelays;
 use crate::delay_bounds::DelayBounds;
-use crate::delayed_slots::MAX_DELAYED_TRANSFER_SLOTS;
 use crate::gas::MAX_DELAYED_TRANSFER_WEIGHT;
 use crate::transaction::Amount;
 use crate::watchtower_whitelist::WatchtowerWhitelist;
@@ -31,8 +30,6 @@ pub struct TipCaps {
 /// Why values are not a network's [`DelayParams`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelayParamsError {
-    /// `max_pending_transfers` is 0 or above [`MAX_DELAYED_TRANSFER_SLOTS`].
-    PendingTransfersOutOfRange { max_pending_transfers: usize },
     /// The longest alert delay, `alert_delay_seconds`, is above `max_transfer_delay_seconds`,
     /// the longest transfer delay an account may set.
     AlertDelayAboveMaxTransferDelay {
@@ -48,13 +45,6 @@ pub enum DelayParamsError {
 impl fmt::Display for DelayParamsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PendingTransfersOutOfRange {
-                max_pending_transfers,
-            } => write!(
-                formatter,
-                "{max_pending_transfers} pending transfers: a network allows 1 to \
-                 {MAX_DELAYED_TRANSFER_SLOTS}"
-            ),
             Self::AlertDelayAboveMaxTransferDelay {
                 alert_delay_seconds,
                 max_transfer_delay_seconds,
@@ -80,7 +70,6 @@ impl std::error::Error for DelayParamsError {}
 /// their bounds, so a value of the type is one a network can run with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DelayParams {
-    max_pending_transfers: usize,
     delay_bounds: DelayBounds,
     alert_delays: AlertDelays,
     watchtower_whitelist: WatchtowerWhitelist,
@@ -94,14 +83,10 @@ impl DelayParams {
     /// `watchtower_whitelist`, whose config changes and alerts tip at most `tip_caps`, and
     /// whose blocks examine delayed transfers of at most `block_release_gas_limit` in weight
     /// ([`delayed_transfer_weight`](crate::delayed_transfer_weight)).
-    /// `max_pending_transfers` (`MAX_PENDING_TRANSFERS`) is kept from the earlier rules: it is
-    /// checked here and no rule reads it.
     ///
     /// # Errors
     ///
     /// The first of these that the values break, in this order:
-    /// [`DelayParamsError::PendingTransfersOutOfRange`] unless `max_pending_transfers` is 1 to
-    /// [`MAX_DELAYED_TRANSFER_SLOTS`], which is what the row of an account's slots holds;
     /// [`DelayParamsError::AlertDelayAboveMaxTransferDelay`] when the longest delay of
     /// `alert_delays` is above the longest transfer delay of `delay_bounds`; and
     /// [`DelayParamsError::ReleaseGasLimitBelowHeaviestTransfer`] when
@@ -109,18 +94,12 @@ impl DelayParams {
     /// `delay_bounds`, `alert_delays` and `watchtower_whitelist` have checked theirs, and the
     /// caps have no bound.
     pub const fn new(
-        max_pending_transfers: usize,
         delay_bounds: DelayBounds,
         alert_delays: AlertDelays,
         watchtower_whitelist: WatchtowerWhitelist,
         tip_caps: TipCaps,
         block_release_gas_limit: u64,
     ) -> Result<Self, DelayParamsError> {
-        if max_pending_transfers == 0 || max_pending_transfers > MAX_DELAYED_TRANSFER_SLOTS {
-            return Err(DelayParamsError::PendingTransfersOutOfRange {
-                max_pending_transfers,
-            });
-        }
         let alert_delay_seconds = alert_delays.longest_step_seconds();
         let max_transfer_delay_seconds = delay_bounds.max_transfer_delay_seconds();
         if alert_delay_seconds > max_transfer_delay_seconds {
@@ -135,20 +114,12 @@ impl DelayParams {
             });
         }
         Ok(Self {
-            max_pending_transfers,
             delay_bounds,
             alert_delays,
             watchtower_whitelist,
             tip_caps,
             block_release_gas_limit,
         })
-    }
-
-    /// The slots an account had for delayed transfers under the earlier rules
-    /// (`MAX_PENDING_TRANSFERS`). No rule reads it, and it limits nothing: the queue of delayed
-    /// transfers has no bound per account.
-    pub const fn max_pending_transfers(&self) -> usize {
-        self.max_pending_transfers
     }
 
     /// The bounds on the three delays of a definition, which a definition is held to where it

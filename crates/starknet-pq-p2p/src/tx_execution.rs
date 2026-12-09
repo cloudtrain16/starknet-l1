@@ -9,11 +9,10 @@
 //! [`Executor::apply_kinds`]: crate::executor::Executor::apply_kinds
 //! [`Executor::check_kind_at_tip`]: crate::executor::Executor::check_kind_at_tip
 //!
-//! A transaction is an action: a transfer, a config change or an alert. The cancel and the
-//! execute of the earlier rules are refused as unknown kinds. Every action is checked in one
-//! order:
+//! A transaction is an action: a transfer, a config change or an alert. Every action is
+//! checked in one order:
 //!
-//! 1. on the body alone: its kind, the network, [`ActionBody::check`], and that a transfer
+//! 1. on the body alone: the network, [`ActionBody::check`], and that a transfer
 //!    names a recipient;
 //! 2. the nonce;
 //! 3. the sender's config in force at the block's timestamp
@@ -106,8 +105,6 @@ pub enum SignerRole {
 /// type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxFailure {
-    /// The transaction is a cancel or an execute, which no rule knows.
-    UnknownKind,
     /// The body is for `network`, which is not the node's.
     WrongNetwork { network: NetworkId },
     /// An action's body is invalid on its own.
@@ -503,11 +500,8 @@ pub(crate) fn execute_tx(
     body: &TransactionBody,
     signers: Signers<'_>,
 ) -> Result<TxOutcome, TxFailure> {
-    // Check 1 of the module's list: the kind, then the network. Nothing is written before
-    // them.
-    let TransactionBody::Action(body) = body else {
-        return Err(TxFailure::UnknownKind);
-    };
+    // Check 1 of the module's list: the network. Nothing is written before it.
+    let TransactionBody::Action(body) = body;
     if body.network != params.network {
         return Err(TxFailure::WrongNetwork {
             network: body.network,
@@ -637,7 +631,7 @@ fn request_transfers(
         let effect = GasEffect::pays(transfers, |address| state.account_exists(*address));
         let gas = action_gas(action.body, action.num_signatures, effect);
         let fee = action.fee(params, pricing, gas)?;
-        action.sender.balance = balance_after(action.sender.balance, Amount(0), total, fee.total)?;
+        action.sender.balance = balance_after(action.sender.balance, total, fee.total)?;
         state.set_account(action.address(), action.sender);
         pay(state, transfers)?;
         return Ok(fee.outcome(gas, false));
@@ -675,8 +669,8 @@ fn request_transfers(
     let fee = action.fee(params, pricing, gas)?;
     // The balance covers the fee and the amounts, and only the fee is taken: nothing is
     // reserved for the release.
-    balance_after(action.sender.balance, Amount(0), total, fee.total)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
+    balance_after(action.sender.balance, total, fee.total)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), fee.total)?;
     state.set_account(action.address(), action.sender);
     state
         .push_delayed_transfer(release_time, delayed_transfer)
@@ -733,7 +727,7 @@ fn request_change(
         GasEffect::writes(&changed),
     );
     let fee = action.fee(params, pricing, gas)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), fee.total)?;
     let address = action.address();
     let config = action
         .config
@@ -786,7 +780,7 @@ fn request_alert(
     action.check_tip_cap(delay_params.tip_caps().max_alert_tip)?;
     let gas = action_gas(action.body, action.num_signatures, GasEffect::NOTHING);
     let fee = action.fee(params, pricing, gas)?;
-    action.sender.balance = balance_after(action.sender.balance, Amount(0), Amount(0), fee.total)?;
+    action.sender.balance = balance_after(action.sender.balance, Amount(0), fee.total)?;
     action.sender.alert_level = level;
     action.sender.alert_raised_at = raised_at;
     state.set_account(watchtower, action.sender);

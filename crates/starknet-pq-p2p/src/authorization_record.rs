@@ -112,7 +112,7 @@ pub enum AuthorizationRecord {
     NotCovered,
     /// The proof covers every signature of the transaction.
     Covered {
-        /// The keys of the account's definition that signed. An execute has none.
+        /// The keys of the account's definition that signed.
         owner_keys: KeyBits,
         /// The keys of the guardian's definition that signed; empty unless the
         /// transaction is signed with the custodian.

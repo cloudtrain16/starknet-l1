@@ -14,8 +14,6 @@ pub mod alert_delays;
 pub mod authorization;
 pub mod delay_bounds;
 pub mod delay_params;
-pub mod delayed_action;
-pub mod delayed_slots;
 pub mod delayed_transfer;
 pub mod encoding;
 pub mod fee;
@@ -52,11 +50,6 @@ pub use delay_bounds::{
     DefinitionDelayError, DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS,
 };
 pub use delay_params::{DelayParams, DelayParamsError, TipCaps};
-pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
-pub use delayed_slots::{
-    DELAYED_SLOT_BYTES, DelayedSlot, DelayedSlots, DelayedSlotsError, MAX_DELAYED_TRANSFER_SLOTS,
-    MAX_PENDING_CHANGES, SlotOfRequest, TakeSlotError,
-};
 pub use delayed_transfer::{
     DELAYED_TRANSFER_KEY_BYTES, DelayedTransfer, DelayedTransferError, DelayedTransferKey,
 };
@@ -68,9 +61,8 @@ pub use fee::{BalanceError, balance_after, fee_in_block, max_fee, priority_fee_p
 pub use gas::{
     BLOCK_GAS_LIMIT, DELAYED_ROW_GAS, GAS_MAX, GasEffect, KIND_GAS_MAX,
     MAX_DELAYED_TRANSFER_WEIGHT, NumRequiredSignatures, action_gas, action_max_cost,
-    action_max_gas, cancel_gas, delayed_transfer_weight, least_gas, num_created_records,
-    num_new_recipients, num_required_signatures, release_gas, tx_debit, tx_gas, tx_max_cost,
-    tx_max_gas, tx_min_gas,
+    action_max_gas, delayed_transfer_weight, least_gas, num_created_records, num_new_recipients,
+    num_required_signatures, tx_debit, tx_gas, tx_max_cost, tx_max_gas, tx_min_gas,
 };
 pub use hash::{
     Blake2s256, DIGEST_LEN, Digest, DomainTag, LedgerHash, LedgerHasher, MAX_DOMAIN_TAG_LEN,
@@ -83,8 +75,8 @@ pub use transaction::{
     MAX_TX_BODY_BYTES, Nonce, Transaction, Transfer, Transfers, TxBody, TxHash,
 };
 pub use transaction_kinds::{
-    AccountAuthorization, Action, ActionBody, ActionBodyError, AlertLevel, CancelBody, ExecuteBody,
-    MAX_ALERT_LEVEL, NetworkId, SignerKeyHashes, TransactionBody, TransactionVersion, VerifyError,
+    AccountAuthorization, Action, ActionBody, ActionBodyError, AlertLevel, MAX_ALERT_LEVEL,
+    NetworkId, SignerKeyHashes, TransactionBody, TransactionVersion, VerifyError,
 };
 pub use watchtower_whitelist::{
     MAX_WHITELISTED_WATCHTOWERS, WatchtowerWhitelist, WatchtowerWhitelistError,

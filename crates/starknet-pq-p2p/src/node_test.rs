@@ -13,8 +13,7 @@ use crate::proven_range::ProvenRange;
 use crate::rules::FixedTargetRules;
 use crate::rules::test_support::rules;
 use crate::storage::{
-    AccountConfig, BlockUndo, DelayedAction, DelayedSlots, DelayedTransfer, DelayedTransferKey,
-    MemoryStorage, StateStorage,
+    AccountConfig, BlockUndo, DelayedTransfer, DelayedTransferKey, MemoryStorage, StateStorage,
 };
 use crate::transaction::TxBody;
 use crate::transaction::test_support::{
@@ -928,7 +927,7 @@ fn the_replacement_margin_is_exact_up_to_the_largest_values() {
 }
 
 #[test]
-fn a_state_row_touches_the_account_it_is_under_and_a_delayed_action_touches_none() {
+fn test_a_state_row_touches_the_account_it_is_under_and_a_row_of_the_queue_touches_none() {
     let account = address(1);
     assert_eq!(
         touched_address(&StateRow::Account(account, AccountRecord::default())),
@@ -938,17 +937,12 @@ fn a_state_row_touches_the_account_it_is_under_and_a_delayed_action_touches_none
         touched_address(&StateRow::AccountConfig(account, None)),
         Some(account)
     );
-    assert_eq!(
-        touched_address(&StateRow::DelayedByAccount(
-            account,
-            DelayedSlots::default()
-        )),
-        Some(account)
-    );
-    assert_eq!(
-        touched_address(&StateRow::DelayedAction(TxHash::default(), None)),
-        None
-    );
+    let key = DelayedTransferKey {
+        release_time: 5,
+        sequence_number: 0,
+    };
+    assert_eq!(touched_address(&StateRow::DelayedTransfer(key, None)), None);
+    assert_eq!(touched_address(&StateRow::DelayedSequence(1)), None);
 }
 
 #[test]
@@ -2070,12 +2064,6 @@ fn leaving_a_block_whose_undo_record_is_gone_panics() {
         fn account_config(&self, address: Address) -> Option<AccountConfig> {
             self.0.account_config(address)
         }
-        fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
-            self.0.delayed_action(request_hash)
-        }
-        fn delayed_by_account(&self, address: Address) -> DelayedSlots {
-            self.0.delayed_by_account(address)
-        }
         fn first_delayed_transfer(
             &self,
             from: DelayedTransferKey,
@@ -2197,12 +2185,6 @@ impl StateStorage for CountingStorage {
     }
     fn account_config(&self, address: Address) -> Option<AccountConfig> {
         self.inner.account_config(address)
-    }
-    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
-        self.inner.delayed_action(request_hash)
-    }
-    fn delayed_by_account(&self, address: Address) -> DelayedSlots {
-        self.inner.delayed_by_account(address)
     }
     fn first_delayed_transfer(
         &self,
@@ -4856,12 +4838,6 @@ fn a_crash_at_any_write_of_a_restart_leaves_every_row_of_txs_in_the_pool_or_a_st
         }
         fn account_config(&self, address: Address) -> Option<AccountConfig> {
             self.inner.account_config(address)
-        }
-        fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
-            self.inner.delayed_action(request_hash)
-        }
-        fn delayed_by_account(&self, address: Address) -> DelayedSlots {
-            self.inner.delayed_by_account(address)
         }
         fn first_delayed_transfer(
             &self,

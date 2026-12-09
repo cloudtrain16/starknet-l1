@@ -1,18 +1,16 @@
 use ledger_core::{
-    AccountDefinitionError, AccountDelays, ActionBodyError, BoundedVec, CancelBody,
-    DefinitionChange, DefinitionDelayError, DelayedTransfer, DelayedTransferKey, ExecuteBody,
-    KeyHash, PendingChange, PendingNotDue, RecoveryDelay, SignerSet, TransactionBody,
-    TransactionVersion,
+    AccountDefinitionError, AccountDelays, ActionBodyError, BoundedVec, DefinitionChange,
+    DefinitionDelayError, DelayedTransfer, DelayedTransferKey, KeyHash, PendingChange,
+    PendingNotDue, RecoveryDelay, SignerSet,
 };
 
 use proptest::prelude::*;
 
-use crate::hash::TxHash;
 use crate::storage::{AccountConfig, AccountDefinition, AccountRecord, AlertLevel};
 use crate::test_world::{
-    DAY, FUNDS, GRID, HOUR, MIN_TRANSFER_DELAY, NETWORK, PRICE, PRIORITY, PRODUCER, REWARD, START,
-    STEPS, TIP_CAP, TestAccount, Tx, World, account, account_of, alert, change, fee, fresh,
-    guarded, key_hash, params_with, plain, record, tower, transfer, transfers, trivial_change,
+    DAY, FUNDS, GRID, HOUR, MIN_TRANSFER_DELAY, PRIORITY, PRODUCER, REWARD, START, STEPS, TIP_CAP,
+    TestAccount, Tx, World, account, account_of, alert, change, fee, fresh, guarded, key_hash,
+    params_with, plain, record, tower, transfer, transfers, trivial_change,
 };
 use crate::transaction::{Amount, Nonce};
 use crate::tx_execution::{SignerRole, TxFailure};
@@ -103,38 +101,6 @@ fn test_a_first_action_declares_its_account_and_pays() {
     assert_eq!(applied.gas, vec![50_000 + 136 * 16 + 500 + 500]);
     assert_eq!(world.record(recipient), record(705, 0));
     assert_eq!(world.nonce(alice.address), 2);
-}
-
-#[test]
-fn test_a_cancel_and_an_execute_are_unknown_kinds() {
-    let alice = plain(1);
-    let mut world = World::new();
-    world.declare(&alice);
-    let cancel = Tx {
-        body: TransactionBody::Cancel(CancelBody {
-            version: TransactionVersion::V1,
-            network: NETWORK,
-            pending: TxHash::default(),
-            price: Amount(PRICE),
-            priority: Amount(PRIORITY),
-            signed_with_custodian: false,
-        }),
-        owner: vec![alice.key_hash],
-        custodian: Vec::new(),
-    };
-    let execute = Tx {
-        body: TransactionBody::Execute(ExecuteBody {
-            version: TransactionVersion::V1,
-            network: NETWORK,
-            pending: TxHash::default(),
-        }),
-        owner: Vec::new(),
-        custodian: Vec::new(),
-    };
-    for tx in [cancel, execute] {
-        assert_eq!(world.check(START, &tx), Err(TxFailure::UnknownKind));
-        assert_eq!(world.failure(START, &tx), TxFailure::UnknownKind);
-    }
 }
 
 #[test]

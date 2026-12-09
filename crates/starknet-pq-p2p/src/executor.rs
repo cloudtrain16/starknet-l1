@@ -1,11 +1,10 @@
 //! The executor (design §4.2): the account state after the current tip, and the two operations
 //! that move it with the tip.
 //!
-//! The state lives in the tables `accounts`, `account_configs`, `delayed_actions`,
-//! `delayed_by_account`, `delayed_transfers` and `delayed_meta`; the executor keeps a cache of
-//! account records in front of the first, and reads the others from the storage. It reads the
-//! execution state alone, through [`StateStorage`]: executing a
-//! block needs the state and the block, and nothing of node storage. [`Executor::apply`] is a
+//! The state lives in the tables `accounts`, `account_configs`, `delayed_transfers` and
+//! `delayed_meta`; the executor keeps a cache of account records in front of the first, and
+//! reads the others from the storage. It reads the execution state alone, through
+//! [`StateStorage`]: executing a block needs the state and the block, and nothing of node storage. [`Executor::apply`] is a
 //! block's state validation: it checks the Nonce, Balance and Gas rules transaction by
 //! transaction and either changes the state or reports the block invalid and leaves the state
 //! untouched. It also returns the block's undo record: every state row the block wrote, as it
@@ -430,8 +429,6 @@ impl Executor {
                         // The cache holds account records alone: a row of another state
                         // table is read from the storage each time.
                         StateRow::AccountConfig(..)
-                        | StateRow::DelayedAction(..)
-                        | StateRow::DelayedByAccount(..)
                         | StateRow::DelayedTransfer(..)
                         | StateRow::DelayedSequence(_) => {}
                     }

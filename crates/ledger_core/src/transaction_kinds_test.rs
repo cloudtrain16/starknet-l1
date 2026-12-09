@@ -81,22 +81,6 @@ fn sample_action_body(sender: Address) -> ActionBody {
     }
 }
 
-/// The hash of the pending transaction the sample cancel and execute act on.
-fn pending_hash() -> TxHash {
-    TxHash(digest(0x77))
-}
-
-fn sample_cancel_body() -> CancelBody {
-    CancelBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: pending_hash(),
-        price: Amount(5),
-        priority: Amount(3),
-        signed_with_custodian: false,
-    }
-}
-
 /// The authorization of the transaction under `tx_hash` by `signer` alone.
 fn signed_by(signer: &SigningKey, tx_hash: &TxHash) -> AccountAuthorization {
     AccountAuthorization {
@@ -132,28 +116,14 @@ fn with_custody_authorization(
     co_signed_by(signer, guardian, &body.action_hash())
 }
 
-/// One signed transaction of each kind, by `key(1)`, in kind order.
-fn one_of_each() -> Vec<Transaction> {
+/// The sample action, signed by `key(1)`.
+fn sample_action() -> Transaction {
     let signer = key(1);
     let action_body = sample_action_body(signer.address());
-    let cancel_body = sample_cancel_body();
-    vec![
-        Transaction::Action {
-            authorization: owner_only(&signer, &action_body),
-            body: Box::new(action_body),
-        },
-        Transaction::Cancel {
-            authorization: signed_by(&signer, &cancel_body.cancel_hash()),
-            body: cancel_body,
-        },
-        Transaction::Execute {
-            body: ExecuteBody {
-                version: TransactionVersion::V1,
-                network: TEST_NETWORK,
-                pending: pending_hash(),
-            },
-        },
-    ]
+    Transaction::Action {
+        authorization: owner_only(&signer, &action_body),
+        body: Box::new(action_body),
+    }
 }
 
 #[test]
@@ -328,53 +298,6 @@ fn an_action_is_one_of_three_and_the_declaration_is_optional() {
 }
 
 #[test]
-fn small_bodies_encode_as_their_fields_in_order_at_fixed_sizes() {
-    let cancel = sample_cancel_body();
-    let mut expected = Vec::new();
-    expected.push(1); // Version 1.
-    expected.extend(9u64.to_le_bytes()); // The network.
-    expected.extend([0x77; 32]);
-    expected.extend(5u128.to_le_bytes());
-    expected.extend(3u128.to_le_bytes());
-    expected.push(0); // Not signed with the custodian.
-    assert_eq!(cancel.encode(), expected);
-    assert_eq!(expected.len(), CANCEL_BODY_BYTES);
-    assert_eq!(CANCEL_BODY_BYTES, 74);
-    assert_eq!(decode_exact::<CancelBody>(&expected), Ok(cancel));
-
-    // Signed with the custodian: the last byte, and another hash for both to sign.
-    let co_signed = CancelBody {
-        signed_with_custodian: true,
-        ..cancel
-    };
-    *expected.last_mut().expect("74 bytes") = 1;
-    assert_eq!(co_signed.encode(), expected);
-    assert_eq!(decode_exact::<CancelBody>(&expected), Ok(co_signed));
-    assert_ne!(co_signed.cancel_hash(), cancel.cancel_hash());
-    // Any other byte is not a yes or a no.
-    *expected.last_mut().expect("74 bytes") = 2;
-    assert_eq!(
-        decode_exact::<CancelBody>(&expected),
-        Err(DecodeError::UnknownTag {
-            type_name: "CancelBody.signed_with_custodian",
-            tag: 2
-        })
-    );
-
-    let execute = ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: pending_hash(),
-    };
-    let mut expected = vec![1]; // Version 1.
-    expected.extend(9u64.to_le_bytes()); // The network.
-    expected.extend([0x77; 32]);
-    assert_eq!(execute.encode(), expected);
-    assert_eq!(EXECUTE_BODY_BYTES, 41);
-    assert_eq!(decode_exact::<ExecuteBody>(&expected), Ok(execute));
-}
-
-#[test]
 fn the_version_is_the_first_byte_of_every_body_and_an_unknown_one_is_rejected() {
     assert_eq!(TransactionVersion::default(), TransactionVersion::V1);
     assert_eq!(TransactionVersion::V1.number(), 1);
@@ -398,26 +321,11 @@ fn the_version_is_the_first_byte_of_every_body_and_an_unknown_one_is_rejected() 
         assert_eq!(action[0], 1);
         action[0] = unknown_version;
         assert_eq!(decode_exact::<ActionBody>(&action), Err(refused.clone()));
-        let mut cancel = sample_cancel_body().encode();
-        assert_eq!(cancel[0], 1);
-        cancel[0] = unknown_version;
-        assert_eq!(decode_exact::<CancelBody>(&cancel), Err(refused.clone()));
-        let mut execute = ExecuteBody {
-            version: TransactionVersion::V1,
-            network: TEST_NETWORK,
-            pending: pending_hash(),
-        }
-        .encode();
-        assert_eq!(execute[0], 1);
-        execute[0] = unknown_version;
-        assert_eq!(decode_exact::<ExecuteBody>(&execute), Err(refused.clone()));
         // The same holds inside a transaction, after its kind byte.
-        for transaction in one_of_each() {
-            let mut encoded = transaction.encode();
-            assert_eq!(encoded[1], 1);
-            encoded[1] = unknown_version;
-            assert_eq!(decode_exact::<Transaction>(&encoded), Err(refused.clone()));
-        }
+        let mut encoded = sample_action().encode();
+        assert_eq!(encoded[1], 1);
+        encoded[1] = unknown_version;
+        assert_eq!(decode_exact::<Transaction>(&encoded), Err(refused));
     }
 }
 
@@ -438,84 +346,69 @@ fn alert_levels_are_numbered_from_none_to_the_highest() {
 
 #[test]
 fn a_transaction_encodes_as_its_kind_byte_then_its_parts() {
-    for (kind_byte, transaction) in one_of_each().into_iter().enumerate() {
-        let encoded = transaction.encode();
-        assert_eq!(encoded[0], u8::try_from(kind_byte).expect("three kinds"));
-        let mut expected = Vec::new();
-        match &transaction {
-            Transaction::Action {
-                body,
-                authorization,
-            } => {
-                body.encode_to(&mut expected);
-                authorization.encode_to(&mut expected);
-            }
-            Transaction::Cancel {
-                body,
-                authorization,
-            } => {
-                body.encode_to(&mut expected);
-                authorization.encode_to(&mut expected);
-            }
-            Transaction::Execute { body } => body.encode_to(&mut expected),
-        }
-        assert_eq!(&encoded[1..], &expected[..]);
-        assert!(encoded.len() <= Transaction::MAX_ENCODED_BYTES);
-        assert_eq!(decode_exact::<Transaction>(&encoded), Ok(transaction));
-    }
+    let transaction = sample_action();
+    let encoded = transaction.encode();
+    // An action is kind 0.
+    assert_eq!(encoded[0], 0);
+    let Transaction::Action {
+        body,
+        authorization,
+    } = &transaction;
+    let mut expected = Vec::new();
+    body.encode_to(&mut expected);
+    authorization.encode_to(&mut expected);
+    assert_eq!(&encoded[1..], &expected[..]);
+    assert!(encoded.len() <= Transaction::MAX_ENCODED_BYTES);
+    assert_eq!(decode_exact::<Transaction>(&encoded), Ok(transaction));
 }
 
 #[test]
-fn a_body_of_any_kind_is_its_transaction_without_the_authorization() {
-    // The sample action's body is 136 bytes, a cancel's 74 and an execute's 41.
-    let body_lengths = [1 + 136, 1 + 74, 1 + 41];
-    for (kind_byte, (transaction, body_length)) in
-        one_of_each().into_iter().zip(body_lengths).enumerate()
-    {
-        let body = transaction.body();
-        // The transaction's hash covers its body alone.
-        assert_eq!(body.tx_hash(), transaction.tx_hash());
-        assert_eq!(body.network(), TEST_NETWORK);
-        // The kind byte and the body: the transaction's encoding up to its authorization.
-        let encoded = body.encode();
-        assert_eq!(encoded[0], u8::try_from(kind_byte).expect("three kinds"));
-        assert_eq!(encoded.len(), body_length);
-        assert_eq!(body.encoded_len(), body_length);
-        assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
-        let transaction_bytes = transaction.encode();
-        assert_eq!(&transaction_bytes[..encoded.len()], &encoded[..]);
-        assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body.clone()));
-        assert_eq!(transaction.into_body(), body);
-    }
+fn test_a_body_is_its_transaction_without_the_authorization() {
+    let transaction = sample_action();
+    // The kind byte and the sample action's body of 136 bytes.
+    let body_length = 1 + 136;
+    let body = transaction.body();
+    // The transaction's hash covers its body alone.
+    assert_eq!(body.tx_hash(), transaction.tx_hash());
+    assert_eq!(body.network(), TEST_NETWORK);
+    // The kind byte and the body: the transaction's encoding up to its authorization.
+    let encoded = body.encode();
+    assert_eq!(encoded[0], 0);
+    assert_eq!(encoded.len(), body_length);
+    assert_eq!(body.encoded_len(), body_length);
+    assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
+    let transaction_bytes = transaction.encode();
+    assert_eq!(&transaction_bytes[..encoded.len()], &encoded[..]);
+    assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body.clone()));
+    assert_eq!(transaction.into_body(), body);
     // The kind byte and the longest action body, of 1,467 bytes.
     assert_eq!(TransactionBody::MAX_ENCODED_BYTES, 1_468);
-    // A body of one kind is no body of another, with the same bytes after the kind byte.
-    let cancel = TransactionBody::Cancel(sample_cancel_body());
-    let mut as_execute = cancel.encode();
-    as_execute[0] = 2;
-    assert_eq!(
-        decode_exact::<TransactionBody>(&as_execute),
-        Err(DecodeError::TrailingBytes { num_bytes: 33 })
-    );
 }
 
 #[test]
 fn a_body_of_an_unknown_kind_or_of_another_length_is_rejected() {
-    let execute = TransactionBody::Execute(ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: pending_hash(),
-    });
-    let encoded = execute.encode();
-    let mut unknown_kind = encoded.clone();
-    unknown_kind[0] = 3;
-    assert_eq!(
-        decode_exact::<TransactionBody>(&unknown_kind),
-        Err(DecodeError::UnknownTag {
-            type_name: "TransactionBody",
-            tag: 3
-        })
-    );
+    let action = sample_action();
+    let encoded = action.body().encode();
+    // Kinds 1 and 2 were the cancel and the execute of the earlier rules: no kind but the
+    // action's decodes, whatever follows the kind byte.
+    for unknown_kind_byte in [1, 2, 3, u8::MAX] {
+        let mut unknown_kind = encoded.clone();
+        unknown_kind[0] = unknown_kind_byte;
+        assert_eq!(
+            decode_exact::<TransactionBody>(&unknown_kind),
+            Err(DecodeError::UnknownTag {
+                type_name: "TransactionBody",
+                tag: unknown_kind_byte
+            })
+        );
+        assert_eq!(
+            decode_exact::<TransactionBody>(&[unknown_kind_byte]),
+            Err(DecodeError::UnknownTag {
+                type_name: "TransactionBody",
+                tag: unknown_kind_byte
+            })
+        );
+    }
     assert_eq!(
         decode_exact::<TransactionBody>(&[]),
         Err(DecodeError::UnexpectedEnd {
@@ -523,11 +416,12 @@ fn a_body_of_an_unknown_kind_or_of_another_length_is_rejected() {
             remaining: 0
         })
     );
+    // The sample body ends with the amount of its one transfer.
     assert_eq!(
         decode_exact::<TransactionBody>(&encoded[..encoded.len() - 1]),
         Err(DecodeError::UnexpectedEnd {
-            needed: DIGEST_LEN,
-            remaining: DIGEST_LEN - 1
+            needed: AMOUNT_BYTES,
+            remaining: AMOUNT_BYTES - 1
         })
     );
     let mut padded = encoded.clone();
@@ -536,7 +430,7 @@ fn a_body_of_an_unknown_kind_or_of_another_length_is_rejected() {
         decode_exact::<TransactionBody>(&padded),
         Err(DecodeError::TrailingBytes { num_bytes: 1 })
     );
-    // What the body of the kind refuses, the body of any kind refuses: an unknown version,
+    // What the action's body refuses, the body of a transaction refuses: an unknown version,
     // and a whole transaction, whose authorization is no part of a body.
     let mut unknown_version = encoded;
     assert_eq!(unknown_version[1], 1);
@@ -548,7 +442,6 @@ fn a_body_of_an_unknown_kind_or_of_another_length_is_rejected() {
             tag: 0
         })
     );
-    let [action, _, _]: [Transaction; 3] = one_of_each().try_into().expect("one of each kind");
     let with_authorization = action.encode();
     let num_authorization_bytes = with_authorization.len() - action.body().encoded_len();
     assert_eq!(
@@ -711,130 +604,16 @@ fn the_custody_authorization_verifies_against_the_definitions_custodian() {
 }
 
 #[test]
-fn every_kind_verifies_its_signer_and_refuses_another_key() {
+fn test_an_action_verifies_its_signer_and_refuses_another_key() {
     let signer = key(1);
-    for transaction in one_of_each() {
-        assert_eq!(
-            transaction.verify(&definition_of(&signer)),
-            Ok(()),
-            "{transaction:?}"
-        );
-    }
-    // A cancel is verified for the pending transaction's sender, which the caller supplies.
-    let forger = key(2);
-    let cancel_body = sample_cancel_body();
-    let forged = Transaction::Cancel {
-        authorization: signed_by(&forger, &cancel_body.cancel_hash()),
-        body: cancel_body,
-    };
+    let action = sample_action();
+    assert_eq!(action.verify(&definition_of(&signer)), Ok(()));
+    // Under the definition of another account, the signer's key is not one of its keys.
+    let other = key(2);
     assert_eq!(
-        forged.verify(&definition_of(&signer)),
+        action.verify(&definition_of(&other)),
         Err(VerifyError::NotAnAccountKey {
-            key_address: forger.address()
-        })
-    );
-    assert_eq!(forged.verify(&definition_of(&forger)), Ok(()));
-}
-
-#[test]
-fn a_cancel_carries_the_custodians_authorization_exactly_when_its_body_says_so() {
-    let signer = key(1);
-    let guardian = key(2);
-    let guarded = definition_with_custodian(&signer, guardian.address());
-    let body = CancelBody {
-        signed_with_custodian: true,
-        ..sample_cancel_body()
-    };
-    let hash = body.cancel_hash();
-    let co_signed = Transaction::Cancel {
-        body,
-        authorization: co_signed_by(&signer, &guardian, &hash),
-    };
-    assert_eq!(co_signed.verify(&guarded), Ok(()));
-    assert_eq!(
-        decode_exact::<Transaction>(&co_signed.encode()),
-        Ok(co_signed.clone())
-    );
-    // The definition names another custodian, or none.
-    assert_eq!(
-        co_signed.verify(&definition_with_custodian(&signer, key(3).address())),
-        Err(VerifyError::Authorization(
-            AuthorizationError::KeyMismatch {
-                key_address: guardian.address()
-            }
-        ))
-    );
-    assert_eq!(
-        co_signed.verify(&definition_of(&signer)),
-        Err(VerifyError::NoGuardian)
-    );
-
-    // The account's keys alone, on a body that says so: the custodian plays no part.
-    let alone_body = sample_cancel_body();
-    let alone = Transaction::Cancel {
-        body: alone_body,
-        authorization: signed_by(&signer, &alone_body.cancel_hash()),
-    };
-    assert_eq!(alone.verify(&guarded), Ok(()));
-
-    // The body and the authorization disagree: neither verifies, and neither decodes.
-    let mismatch = Err(DecodeError::Invalid {
-        type_name: "Transaction",
-        reason: "a cancel carries a custody authorization exactly when its body says so",
-    });
-    let stripped = Transaction::Cancel {
-        body,
-        authorization: signed_by(&signer, &hash),
-    };
-    assert_eq!(
-        stripped.verify(&guarded),
-        Err(VerifyError::CustodyMismatch {
-            signed_with_custodian: true,
-            authorization_present: false
-        })
-    );
-    assert_eq!(decode_exact::<Transaction>(&stripped.encode()), mismatch);
-    let added = Transaction::Cancel {
-        body: alone_body,
-        authorization: co_signed_by(&signer, &guardian, &alone_body.cancel_hash()),
-    };
-    assert_eq!(
-        added.verify(&guarded),
-        Err(VerifyError::CustodyMismatch {
-            signed_with_custodian: false,
-            authorization_present: true
-        })
-    );
-    assert_eq!(decode_exact::<Transaction>(&added.encode()), mismatch);
-
-    // The custodian's signature on the hash of the cancel that is not signed with the
-    // custodian does not serve the one that is: the two bodies have two hashes.
-    let crossed = Transaction::Cancel {
-        body,
-        authorization: AccountAuthorization {
-            owner: signer.authorize_tx(&hash).expect("signs"),
-            custody: Some(
-                guardian
-                    .authorize_tx(&alone_body.cancel_hash())
-                    .expect("signs"),
-            ),
-        },
-    };
-    assert_eq!(
-        crossed.verify(&guarded),
-        Err(VerifyError::Authorization(
-            AuthorizationError::InvalidSignature
-        ))
-    );
-    // The custodian alone, in the owner's place, cancels nothing.
-    let custodian_alone = Transaction::Cancel {
-        body,
-        authorization: co_signed_by(&guardian, &guardian, &hash),
-    };
-    assert_eq!(
-        custodian_alone.verify(&guarded),
-        Err(VerifyError::NotAnAccountKey {
-            key_address: guardian.address()
+            key_address: signer.address()
         })
     );
 }
@@ -1113,19 +892,13 @@ fn a_declared_account_verifies_under_its_definition() {
         }))
     );
 
-    // A later action and a cancel, under the definition the state holds.
+    // A later action, under the definition the state holds.
     let later_body = sample_action_body(account);
     let later = Transaction::Action {
         authorization: owner_only(&signer, &later_body),
         body: Box::new(later_body.clone()),
     };
     assert_eq!(later.verify(&declaration.definition), Ok(()));
-    let cancel_body = sample_cancel_body();
-    let cancel = Transaction::Cancel {
-        authorization: signed_by(&signer, &cancel_body.cancel_hash()),
-        body: cancel_body,
-    };
-    assert_eq!(cancel.verify(&declaration.definition), Ok(()));
     // By a key the definition does not hold.
     let forger = key(2);
     let forged = Transaction::Action {
@@ -1156,17 +929,10 @@ fn a_definition_that_asks_for_two_signatures_is_refused() {
         None,
     )
     .expect("valid");
-    let [action, cancel, execute]: [Transaction; 3] =
-        one_of_each().try_into().expect("one of each kind");
     assert_eq!(
-        action.verify(&two_of_two),
+        sample_action().verify(&two_of_two),
         Err(VerifyError::ThresholdNotMet { threshold: 2 })
     );
-    assert_eq!(
-        cancel.verify(&two_of_two),
-        Err(VerifyError::ThresholdNotMet { threshold: 2 })
-    );
-    assert_eq!(execute.verify(&two_of_two), Ok(()));
 }
 
 #[test]
@@ -1212,46 +978,10 @@ fn a_signature_for_one_network_is_invalid_on_another() {
             AuthorizationError::InvalidSignature
         ))
     );
-
-    let cancel_body = sample_cancel_body();
-    let replayed = Transaction::Cancel {
-        authorization: signed_by(&signer, &cancel_body.cancel_hash()),
-        body: CancelBody {
-            network: other_network,
-            ..cancel_body
-        },
-    };
-    assert_eq!(
-        replayed.verify(&definition_of(&signer)),
-        Err(VerifyError::Authorization(
-            AuthorizationError::InvalidSignature
-        ))
-    );
 }
 
 #[test]
-fn a_signature_on_another_kinds_hash_is_invalid() {
-    let signer = key(1);
-    let cancel_body = sample_cancel_body();
-    let body_as_execute = ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: cancel_body.pending,
-    };
-    let crossed = Transaction::Cancel {
-        authorization: signed_by(&signer, &body_as_execute.execute_hash()),
-        body: cancel_body,
-    };
-    assert_eq!(
-        crossed.verify(&definition_of(&signer)),
-        Err(VerifyError::Authorization(
-            AuthorizationError::InvalidSignature
-        ))
-    );
-}
-
-#[test]
-fn the_hash_is_the_bodys_hash_under_the_kinds_tag_and_differs_per_kind() {
+fn test_the_hash_is_the_bodys_hash_under_the_actions_tag() {
     // Each tag and preimage spelled out, independently of the constants and encoders under
     // test, so that a wrong tag string or a wrong byte layout fails here.
     let sender = Address(digest(0x11));
@@ -1296,73 +1026,11 @@ fn the_hash_is_the_bodys_hash_under_the_kinds_tag_and_differs_per_kind() {
         );
         assert_ne!(under_the_set.action_hash(), action.action_hash());
     }
-
-    let cancel = sample_cancel_body();
-    let mut cancel_preimage = Vec::new();
-    cancel_preimage.push(1); // Version 1.
-    cancel_preimage.extend(9u64.to_le_bytes()); // The network.
-    cancel_preimage.extend([0x77; 32]);
-    cancel_preimage.extend(5u128.to_le_bytes());
-    cancel_preimage.extend(3u128.to_le_bytes());
-    cancel_preimage.push(0); // Not signed with the custodian.
-    assert_eq!(
-        cancel.cancel_hash(),
-        TxHash(LedgerHasher::hash(
-            DomainTag::new("SNPQ/CANCEL/v0"),
-            &cancel_preimage
-        ))
-    );
-
-    let execute = ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: pending_hash(),
-    };
-    assert_eq!(
-        execute.execute_hash(),
-        TxHash(LedgerHasher::hash(
-            DomainTag::new("SNPQ/EXECUTE/v0"),
-            &[&[1u8][..], &9u64.to_le_bytes()[..], &[0x77; 32][..]].concat()
-        ))
-    );
-    let hashes = [
-        action.action_hash(),
-        cancel.cancel_hash(),
-        execute.execute_hash(),
-    ];
-    for (index, hash) in hashes.iter().enumerate() {
-        for other in &hashes[index + 1..] {
-            assert_ne!(hash, other);
-        }
-    }
-    // An execute is the same transaction whoever builds it: its hash is the pending hash alone,
-    // and not that hash itself, since a block lists both.
-    let built_again = ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending: pending_hash(),
-    };
-    assert_eq!(execute.execute_hash(), built_again.execute_hash());
-    assert_ne!(execute.execute_hash(), pending_hash());
-    assert_ne!(
-        execute.execute_hash(),
-        ExecuteBody {
-            version: TransactionVersion::V1,
-            network: TEST_NETWORK,
-            pending: TxHash(digest(0x78)),
-        }
-        .execute_hash()
-    );
 }
 
 #[test]
-fn the_body_names_the_sender_for_an_action_only() {
-    let signer = key(1);
-    let [action, cancel, execute]: [Transaction; 3] =
-        one_of_each().try_into().expect("one of each kind");
-    assert_eq!(action.sender(), Some(signer.address()));
-    assert_eq!(cancel.sender(), None);
-    assert_eq!(execute.sender(), None);
+fn test_the_body_names_the_sender() {
+    assert_eq!(sample_action().sender(), Some(key(1).address()));
 }
 
 /// The sample action's body, signed with the custodian, and authorized by `signer` and by
@@ -1375,19 +1043,6 @@ fn co_signed_action(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
     Transaction::Action {
         authorization: with_custody_authorization(signer, &body, guardian),
         body: Box::new(body),
-    }
-}
-
-/// The sample cancel's body, signed with the custodian, and authorized by `signer` and by
-/// `guardian` as the guardian.
-fn co_signed_cancel(signer: &SigningKey, guardian: &SigningKey) -> Transaction {
-    let body = CancelBody {
-        signed_with_custodian: true,
-        ..sample_cancel_body()
-    };
-    Transaction::Cancel {
-        authorization: co_signed_by(signer, guardian, &body.cancel_hash()),
-        body,
     }
 }
 
@@ -1411,57 +1066,49 @@ fn all_ones(authorization: &Authorization) -> Authorization {
 }
 
 #[test]
-fn the_signatures_a_transaction_carries_are_named_per_kind() {
+fn test_the_signatures_a_transaction_carries_are_named() {
     let signer = key(1);
     let guardian = key(2);
     let owner_key_hash = signer.public_key().key_hash();
     let guardian_key_hash = guardian.public_key().key_hash();
-    let [action, cancel, execute]: [Transaction; 3] =
-        one_of_each().try_into().expect("one of each kind");
-    let owner_alone = SignerKeyHashes {
-        owner: Some(owner_key_hash),
-        custodian: None,
-    };
-    let both = SignerKeyHashes {
-        owner: Some(owner_key_hash),
-        custodian: Some(guardian_key_hash),
-    };
 
     // Signed by the owner alone: one signature, the sole one.
-    for transaction in [&action, &cancel] {
-        let authorization = transaction
-            .account_authorization()
-            .expect("an action and a cancel carry one");
-        assert_eq!(authorization.owner.public_key().key_hash(), owner_key_hash);
-        assert_eq!(authorization.custody, None);
-        assert_eq!(transaction.num_signatures(), 1);
-        assert_eq!(transaction.sole_signature(), Some(&authorization.owner));
-        assert_eq!(transaction.signer_key_hashes(), owner_alone);
-    }
+    let action = sample_action();
+    let authorization = action
+        .account_authorization()
+        .expect("an action carries one");
+    assert_eq!(authorization.owner.public_key().key_hash(), owner_key_hash);
+    assert_eq!(authorization.custody, None);
+    assert_eq!(action.num_signatures(), 1);
+    assert_eq!(action.sole_signature(), Some(&authorization.owner));
+    assert_eq!(
+        action.signer_key_hashes(),
+        SignerKeyHashes {
+            owner: Some(owner_key_hash),
+            custodian: None,
+        }
+    );
     // Co-signed: two signatures, and no sole one.
-    for transaction in [
-        co_signed_action(&signer, &guardian),
-        co_signed_cancel(&signer, &guardian),
-    ] {
-        let authorization = transaction
-            .account_authorization()
-            .expect("an action and a cancel carry one");
-        assert_eq!(
-            authorization
-                .custody
-                .as_ref()
-                .map(|custody| custody.public_key().key_hash()),
-            Some(guardian_key_hash)
-        );
-        assert_eq!(transaction.num_signatures(), 2);
-        assert_eq!(transaction.sole_signature(), None);
-        assert_eq!(transaction.signer_key_hashes(), both);
-    }
-    // An execute carries none.
-    assert_eq!(execute.account_authorization(), None);
-    assert_eq!(execute.num_signatures(), 0);
-    assert_eq!(execute.sole_signature(), None);
-    assert_eq!(execute.signer_key_hashes(), SignerKeyHashes::default());
+    let co_signed = co_signed_action(&signer, &guardian);
+    let authorization = co_signed
+        .account_authorization()
+        .expect("an action carries one");
+    assert_eq!(
+        authorization
+            .custody
+            .as_ref()
+            .map(|custody| custody.public_key().key_hash()),
+        Some(guardian_key_hash)
+    );
+    assert_eq!(co_signed.num_signatures(), 2);
+    assert_eq!(co_signed.sole_signature(), None);
+    assert_eq!(
+        co_signed.signer_key_hashes(),
+        SignerKeyHashes {
+            owner: Some(owner_key_hash),
+            custodian: Some(guardian_key_hash),
+        }
+    );
     assert_eq!(
         SignerKeyHashes::default(),
         SignerKeyHashes {
@@ -1476,34 +1123,20 @@ fn verifying_the_signatures_gives_the_keys_that_signed() {
     let signer = key(1);
     let guardian = key(2);
     let owner_key_hash = signer.public_key().key_hash();
-    let [action, cancel, execute]: [Transaction; 3] =
-        one_of_each().try_into().expect("one of each kind");
-    for transaction in [&action, &cancel] {
-        assert_eq!(
-            transaction.verify_signatures(),
-            Ok(SignerKeyHashes {
-                owner: Some(owner_key_hash),
-                custodian: None
-            }),
-            "{transaction:?}"
-        );
-    }
-    for transaction in [
-        co_signed_action(&signer, &guardian),
-        co_signed_cancel(&signer, &guardian),
-    ] {
-        assert_eq!(
-            transaction.verify_signatures(),
-            Ok(SignerKeyHashes {
-                owner: Some(owner_key_hash),
-                custodian: Some(guardian.public_key().key_hash())
-            }),
-            "{transaction:?}"
-        );
-    }
-    // An execute has no signature to verify, and no key.
-    assert_eq!(execute.check_signer_keys(), Ok(()));
-    assert_eq!(execute.verify_signatures(), Ok(SignerKeyHashes::default()));
+    assert_eq!(
+        sample_action().verify_signatures(),
+        Ok(SignerKeyHashes {
+            owner: Some(owner_key_hash),
+            custodian: None
+        })
+    );
+    assert_eq!(
+        co_signed_action(&signer, &guardian).verify_signatures(),
+        Ok(SignerKeyHashes {
+            owner: Some(owner_key_hash),
+            custodian: Some(guardian.public_key().key_hash())
+        })
+    );
 
     // A first action, by a key its declaration lists.
     let first_body = first_action_body(&signer);
@@ -1528,13 +1161,9 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     let invalid = Err(VerifyError::Authorization(
         AuthorizationError::InvalidSignature,
     ));
-    // The owner's signature tampered with, on each kind that carries one. The keys are as
-    // they were, so the check on the keys alone passes: it verifies no signature.
-    for transaction in one_of_each()
-        .into_iter()
-        .take(2)
-        .chain([co_signed_action(&signer, &guardian)])
-    {
+    // The owner's signature tampered with, alone and co-signed. The keys are as they were,
+    // so the check on the keys alone passes: it verifies no signature.
+    for transaction in [sample_action(), co_signed_action(&signer, &guardian)] {
         let mut tampered_owner = transaction.clone();
         tamper_with_owner_signature(&mut tampered_owner);
         assert_eq!(tampered_owner.check_signer_keys(), Ok(()));
@@ -1551,9 +1180,7 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     }
     // The guardian's signature tampered with.
     let mut tampered_custody = co_signed_action(&signer, &guardian);
-    let Transaction::Action { authorization, .. } = &mut tampered_custody else {
-        unreachable!("built as an action");
-    };
+    let Transaction::Action { authorization, .. } = &mut tampered_custody;
     let custody = authorization.custody.as_mut().expect("a co-signed action");
     *custody = tampered(custody);
     assert_eq!(tampered_custody.check_signer_keys(), Ok(()));
@@ -1582,15 +1209,11 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     // Both bad. No byte string of a signature's length is refused as malformed, so all ones
     // is an invalid signature like any other, the owner's or the guardian's.
     let mut all_ones_owner = tampered_custody;
-    let Transaction::Action { authorization, .. } = &mut all_ones_owner else {
-        unreachable!("built as an action");
-    };
+    let Transaction::Action { authorization, .. } = &mut all_ones_owner;
     authorization.owner = all_ones(&authorization.owner);
     assert_eq!(all_ones_owner.verify_signatures(), invalid);
     let mut all_ones_custody = co_signed_action(&signer, &guardian);
-    let Transaction::Action { authorization, .. } = &mut all_ones_custody else {
-        unreachable!("built as an action");
-    };
+    let Transaction::Action { authorization, .. } = &mut all_ones_custody;
     let custody = authorization.custody.as_mut().expect("a co-signed action");
     *custody = all_ones(custody);
     assert_eq!(all_ones_custody.check_signer_keys(), Ok(()));
@@ -1599,13 +1222,9 @@ fn a_signature_that_does_not_verify_is_refused_whichever_it_is() {
     assert_eq!(all_ones_custody.verify_signatures(), invalid);
 }
 
-/// Tampers with the owner's signature of `transaction`, an action or a cancel.
+/// Tampers with the owner's signature of `transaction`.
 fn tamper_with_owner_signature(transaction: &mut Transaction) {
-    let (Transaction::Action { authorization, .. } | Transaction::Cancel { authorization, .. }) =
-        transaction
-    else {
-        unreachable!("an action and a cancel carry an authorization");
-    };
+    let Transaction::Action { authorization, .. } = transaction;
     authorization.owner = tampered(&authorization.owner);
 }
 
@@ -1613,14 +1232,6 @@ fn tamper_with_owner_signature(transaction: &mut Transaction) {
 fn a_custody_authorization_is_carried_exactly_when_the_body_says_so() {
     let signer = key(1);
     let guardian = key(2);
-    let added = Err(VerifyError::CustodyMismatch {
-        signed_with_custodian: false,
-        authorization_present: true,
-    });
-    let stripped = Err(VerifyError::CustodyMismatch {
-        signed_with_custodian: true,
-        authorization_present: false,
-    });
     let added_to_owner = Err(VerifyError::SignerSetMismatch {
         signer_set: SignerSet::Owner,
         custody_authorization_present: true,
@@ -1637,11 +1248,6 @@ fn a_custody_authorization_is_carried_exactly_when_the_body_says_so() {
     let flagged_body = ActionBody {
         signer_set: SignerSet::Both,
         ..alone_body.clone()
-    };
-    let cancel_body = sample_cancel_body();
-    let flagged_cancel_body = CancelBody {
-        signed_with_custodian: true,
-        ..cancel_body
     };
     // The guardian alone: no authorization is of that set, with a custody authorization or
     // without one.
@@ -1677,20 +1283,6 @@ fn a_custody_authorization_is_carried_exactly_when_the_body_says_so() {
                 body: Box::new(guardian_body),
             },
             guardian_alone,
-        ),
-        (
-            Transaction::Cancel {
-                authorization: co_signed_by(&signer, &guardian, &cancel_body.cancel_hash()),
-                body: cancel_body,
-            },
-            added,
-        ),
-        (
-            Transaction::Cancel {
-                authorization: signed_by(&signer, &flagged_cancel_body.cancel_hash()),
-                body: flagged_cancel_body,
-            },
-            stripped,
         ),
     ];
     for (transaction, expected) in cases {
@@ -1841,122 +1433,113 @@ fn a_first_action_is_signed_by_a_key_its_declaration_lists() {
 
 #[test]
 fn a_later_action_by_any_key_has_good_signatures() {
-    // Whose keys sign a later action, or a cancel, is the state's to say when it executes:
+    // Whose keys sign a later action is the state's to say when it executes:
     // the transaction alone names no definition. A good signature by a foreign key verifies,
     // and the key it gives is the forger's, for execution to refuse.
     let signer = key(1);
     let forger = key(2);
     let later_body = sample_action_body(signer.address());
-    let cancel_body = sample_cancel_body();
-    for forged in [
-        Transaction::Action {
-            authorization: owner_only(&forger, &later_body),
-            body: Box::new(later_body.clone()),
-        },
-        Transaction::Cancel {
-            authorization: signed_by(&forger, &cancel_body.cancel_hash()),
-            body: cancel_body,
-        },
-    ] {
-        assert_eq!(forged.check_signer_keys(), Ok(()));
-        assert_eq!(
-            forged.verify_signatures(),
-            Ok(SignerKeyHashes {
-                owner: Some(forger.public_key().key_hash()),
-                custodian: None
-            })
-        );
-        // Under the signer's definition, it is refused.
-        assert_eq!(
-            forged.verify(&definition_of(&signer)),
-            Err(VerifyError::NotAnAccountKey {
-                key_address: forger.address()
-            })
-        );
-    }
+    let forged = Transaction::Action {
+        authorization: owner_only(&forger, &later_body),
+        body: Box::new(later_body),
+    };
+    assert_eq!(forged.check_signer_keys(), Ok(()));
+    assert_eq!(
+        forged.verify_signatures(),
+        Ok(SignerKeyHashes {
+            owner: Some(forger.public_key().key_hash()),
+            custodian: None
+        })
+    );
+    // Under the signer's definition, it is refused.
+    assert_eq!(
+        forged.verify(&definition_of(&signer)),
+        Err(VerifyError::NotAnAccountKey {
+            key_address: forger.address()
+        })
+    );
 }
 
 #[test]
-fn the_nonce_the_network_and_the_action_body_are_read_per_kind() {
-    let [action, cancel, execute]: [Transaction; 3] =
-        one_of_each().try_into().expect("one of each kind");
+fn test_the_nonce_the_network_and_the_action_body_are_read() {
+    let action = sample_action();
     assert_eq!(action.nonce(), Some(Nonce(7)));
-    assert_eq!(cancel.nonce(), None);
-    assert_eq!(execute.nonce(), None);
-    for transaction in [&action, &cancel, &execute] {
-        assert_eq!(transaction.network(), TEST_NETWORK);
-    }
-    let Transaction::Action { body, .. } = &action else {
-        unreachable!("the first is an action");
-    };
+    assert_eq!(action.network(), TEST_NETWORK);
+    let Transaction::Action { body, .. } = &action;
     assert_eq!(action.action_body(), Some(body.as_ref()));
-    assert_eq!(cancel.action_body(), None);
-    assert_eq!(execute.action_body(), None);
-    // The same on the bodies alone.
+    // The same on the body alone.
     assert_eq!(action.body().action_body(), Some(body.as_ref()));
-    assert_eq!(cancel.body().action_body(), None);
-    assert_eq!(execute.body().action_body(), None);
     // A transaction for another network says so.
-    let other_network = Transaction::Execute {
-        body: ExecuteBody {
-            version: TransactionVersion::V1,
+    let other_network = Transaction::Action {
+        body: Box::new(ActionBody {
             network: NetworkId(10),
-            pending: pending_hash(),
-        },
+            ..body.as_ref().clone()
+        }),
+        authorization: owner_only(&key(1), body),
     };
     assert_eq!(other_network.network(), NetworkId(10));
 }
 
 #[test]
 fn an_unknown_kind_byte_is_rejected() {
-    let mut encoded = one_of_each()[2].encode();
-    encoded[0] = 3;
+    // Kinds 1 and 2 were the cancel and the execute of the earlier rules: no kind but the
+    // action's decodes, whatever follows the kind byte.
+    for unknown_kind_byte in [1, 2, 3, u8::MAX] {
+        let mut encoded = sample_action().encode();
+        encoded[0] = unknown_kind_byte;
+        assert_eq!(
+            decode_exact::<Transaction>(&encoded),
+            Err(DecodeError::UnknownTag {
+                type_name: "Transaction",
+                tag: unknown_kind_byte
+            })
+        );
+        assert_eq!(
+            decode_exact::<Transaction>(&[unknown_kind_byte]),
+            Err(DecodeError::UnknownTag {
+                type_name: "Transaction",
+                tag: unknown_kind_byte
+            })
+        );
+    }
     assert_eq!(
-        decode_exact::<Transaction>(&encoded),
-        Err(DecodeError::UnknownTag {
-            type_name: "Transaction",
-            tag: 3
+        decode_exact::<Transaction>(&[]),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 1,
+            remaining: 0
         })
     );
-    assert!(decode_exact::<Transaction>(&[]).is_err());
 }
 
 #[test]
 fn truncated_and_padded_encodings_are_rejected() {
-    // Cut short, the read that does not fit says so. For each kind: the bytes cut off its end,
-    // then the read that fails as (bytes needed, bytes left). After the kind byte alone, the
-    // version does not fit. An action and a cancel end with their custody tag, after the
-    // owner's signature, and an execute with the pending hash.
+    // Cut short, the read that does not fit says so: the bytes cut off the end, then the read
+    // that fails as (bytes needed, bytes left). After the kind byte alone, the version does
+    // not fit. An action ends with its custody tag, after the owner's signature.
     let signature_bytes = SignatureScheme::SlhBlake2s128s.signature_bytes();
-    let short_ends = [
-        [(1, 1, 0), (1 + signature_bytes, signature_bytes, 0)],
-        [(1, 1, 0), (1 + signature_bytes, signature_bytes, 0)],
-        [(1, DIGEST_LEN, DIGEST_LEN - 1), (DIGEST_LEN, DIGEST_LEN, 0)],
-    ];
-    for (transaction, short_ends) in one_of_each().into_iter().zip(short_ends) {
-        let encoded = transaction.encode();
+    let short_ends = [(1, 1, 0), (1 + signature_bytes, signature_bytes, 0)];
+    let transaction = sample_action();
+    let encoded = transaction.encode();
+    assert_eq!(
+        decode_exact::<Transaction>(&encoded[..1]),
+        Err(DecodeError::UnexpectedEnd {
+            needed: 1,
+            remaining: 0
+        })
+    );
+    for (num_cut, needed, remaining) in short_ends {
         assert_eq!(
-            decode_exact::<Transaction>(&encoded[..1]),
-            Err(DecodeError::UnexpectedEnd {
-                needed: 1,
-                remaining: 0
-            }),
-            "the kind byte of {transaction:?}"
-        );
-        for (num_cut, needed, remaining) in short_ends {
-            assert_eq!(
-                decode_exact::<Transaction>(&encoded[..encoded.len() - num_cut]),
-                Err(DecodeError::UnexpectedEnd { needed, remaining }),
-                "{num_cut} bytes cut off {transaction:?}"
-            );
-        }
-        let mut padded = encoded.clone();
-        padded.push(0);
-        assert_eq!(
-            decode_exact::<Transaction>(&padded),
-            Err(DecodeError::TrailingBytes { num_bytes: 1 })
+            decode_exact::<Transaction>(&encoded[..encoded.len() - num_cut]),
+            Err(DecodeError::UnexpectedEnd { needed, remaining }),
+            "{num_cut} bytes cut off"
         );
     }
+    let mut padded = encoded.clone();
+    padded.push(0);
+    assert_eq!(
+        decode_exact::<Transaction>(&padded),
+        Err(DecodeError::TrailingBytes { num_bytes: 1 })
+    );
 }
 
 #[test]
@@ -1986,14 +1569,6 @@ fn verify_errors_display_their_cause() {
         format!("the declaration is the one of {account}, not of the sender")
     );
     assert_eq!(
-        VerifyError::CustodyMismatch {
-            signed_with_custodian: true,
-            authorization_present: false
-        }
-        .to_string(),
-        "the body says signed with the custodian: true, and a custody authorization is present: false"
-    );
-    assert_eq!(
         VerifyError::SignerSetMismatch {
             signer_set: SignerSet::Both,
             custody_authorization_present: false
@@ -2017,10 +1592,6 @@ fn verify_errors_display_their_cause() {
 
 fn arb_address() -> impl Strategy<Value = Address> {
     any::<[u8; 32]>().prop_map(|bytes| Address(Digest(bytes)))
-}
-
-fn arb_tx_hash() -> impl Strategy<Value = TxHash> {
-    any::<[u8; 32]>().prop_map(|bytes| TxHash(Digest(bytes)))
 }
 
 fn arb_transfers() -> impl Strategy<Value = Transfers> {
@@ -2135,34 +1706,9 @@ fn arb_action_body_under(signer_sets: Vec<SignerSet>) -> impl Strategy<Value = A
         )
 }
 
-fn arb_cancel_body() -> impl Strategy<Value = CancelBody> {
-    (arb_tx_hash(), any::<u128>(), any::<u128>(), any::<bool>()).prop_map(
-        |(pending, price, priority, signed_with_custodian)| CancelBody {
-            version: TransactionVersion::V1,
-            network: TEST_NETWORK,
-            pending,
-            price: Amount(price),
-            priority: Amount(priority),
-            signed_with_custodian,
-        },
-    )
-}
-
-fn arb_execute_body() -> impl Strategy<Value = ExecuteBody> {
-    arb_tx_hash().prop_map(|pending| ExecuteBody {
-        version: TransactionVersion::V1,
-        network: TEST_NETWORK,
-        pending,
-    })
-}
-
-/// The encoding of a body of any kind.
+/// The encoding of a body.
 fn arb_body_encoding() -> impl Strategy<Value = Vec<u8>> {
-    prop_oneof![
-        arb_action_body().prop_map(|body| TransactionBody::Action(Box::new(body)).encode()),
-        arb_cancel_body().prop_map(|body| TransactionBody::Cancel(body).encode()),
-        arb_execute_body().prop_map(|body| TransactionBody::Execute(body).encode()),
-    ]
+    arb_action_body().prop_map(|body| TransactionBody::Action(Box::new(body)).encode())
 }
 
 /// Byte strings that are mostly not a body's encoding: any bytes at all, and a body's encoding
@@ -2199,38 +1745,22 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     #[test]
-    fn bodies_round_trip(
-        action in arb_action_body(),
-        cancel in arb_cancel_body(),
-        execute in arb_execute_body(),
-    ) {
+    fn bodies_round_trip(action in arb_action_body()) {
         let encoded = action.encode();
         prop_assert_eq!(encoded.len(), action.encoded_len());
         prop_assert!(encoded.len() <= MAX_ACTION_BODY_BYTES);
         prop_assert_eq!(decode_exact::<ActionBody>(&encoded), Ok(action));
-        prop_assert_eq!(decode_exact::<CancelBody>(&cancel.encode()), Ok(cancel));
-        prop_assert_eq!(decode_exact::<ExecuteBody>(&execute.encode()), Ok(execute));
     }
 
     #[test]
-    fn bodies_of_any_kind_round_trip(
-        action in arb_action_body(),
-        cancel in arb_cancel_body(),
-        execute in arb_execute_body(),
-    ) {
-        let hashes = [action.action_hash(), cancel.cancel_hash(), execute.execute_hash()];
-        let bodies = [
-            TransactionBody::Action(Box::new(action)),
-            TransactionBody::Cancel(cancel),
-            TransactionBody::Execute(execute),
-        ];
-        for (body, hash) in bodies.into_iter().zip(hashes) {
-            let encoded = body.encode();
-            prop_assert_eq!(encoded.len(), body.encoded_len());
-            prop_assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
-            prop_assert_eq!(body.tx_hash(), hash);
-            prop_assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body));
-        }
+    fn test_transaction_bodies_round_trip(action in arb_action_body()) {
+        let hash = action.action_hash();
+        let body = TransactionBody::Action(Box::new(action));
+        let encoded = body.encode();
+        prop_assert_eq!(encoded.len(), body.encoded_len());
+        prop_assert!(encoded.len() <= TransactionBody::MAX_ENCODED_BYTES);
+        prop_assert_eq!(body.tx_hash(), hash);
+        prop_assert_eq!(decode_exact::<TransactionBody>(&encoded), Ok(body));
     }
 
     /// `check` against the rules written out a second time, on bodies of every shape: with
@@ -2283,35 +1813,23 @@ proptest! {
     }
 
     /// The authorization bytes need not verify for the encoding to round-trip, so they are
-    /// random bytes of either scheme: one pair serves every body, the guardian's when
-    /// one co-signs.
+    /// random bytes of either scheme, the guardian's carried when one co-signs.
     #[test]
     fn transactions_round_trip(
         action in arb_carried_action_body(),
-        cancel in arb_cancel_body(),
-        execute in arb_execute_body(),
         owner in arb_authorization(),
         custody in arb_authorization(),
     ) {
-        let authorization_of = |signed_with_custodian: bool| AccountAuthorization {
-            owner: owner.clone(),
-            custody: signed_with_custodian.then(|| custody.clone()),
+        let transaction = Transaction::Action {
+            authorization: AccountAuthorization {
+                owner,
+                custody: action.signed_with_custodian().then_some(custody),
+            },
+            body: Box::new(action),
         };
-        for transaction in [
-            Transaction::Action {
-                authorization: authorization_of(action.signed_with_custodian()),
-                body: Box::new(action),
-            },
-            Transaction::Cancel {
-                authorization: authorization_of(cancel.signed_with_custodian),
-                body: cancel,
-            },
-            Transaction::Execute { body: execute },
-        ] {
-            let encoded = transaction.encode();
-            prop_assert!(encoded.len() <= Transaction::MAX_ENCODED_BYTES);
-            prop_assert_eq!(decode_exact::<Transaction>(&encoded), Ok(transaction));
-        }
+        let encoded = transaction.encode();
+        prop_assert!(encoded.len() <= Transaction::MAX_ENCODED_BYTES);
+        prop_assert_eq!(decode_exact::<Transaction>(&encoded), Ok(transaction));
     }
 
     /// What a transaction's accessors read agrees with its encoding and its body, on bodies of
@@ -2321,51 +1839,36 @@ proptest! {
     #[test]
     fn the_accessors_agree_with_the_encoding_and_the_body(
         action in arb_carried_action_body(),
-        cancel in arb_cancel_body(),
-        execute in arb_execute_body(),
         owner in arb_authorization(),
         custody in arb_authorization(),
     ) {
-        let authorization_of = |signed_with_custodian: bool| AccountAuthorization {
-            owner: owner.clone(),
-            custody: signed_with_custodian.then(|| custody.clone()),
+        let co_signed = action.signed_with_custodian();
+        let transaction = Transaction::Action {
+            authorization: AccountAuthorization {
+                owner: owner.clone(),
+                custody: co_signed.then(|| custody.clone()),
+            },
+            body: Box::new(action.clone()),
         };
-        for transaction in [
-            Transaction::Action {
-                authorization: authorization_of(action.signed_with_custodian()),
-                body: Box::new(action),
-            },
-            Transaction::Cancel {
-                authorization: authorization_of(cancel.signed_with_custodian),
-                body: cancel,
-            },
-            Transaction::Execute { body: execute },
-        ] {
-            let body = transaction.body();
-            prop_assert_eq!(transaction.encoded_len(), transaction.encode().len());
-            prop_assert_eq!(transaction.network(), body.network());
-            prop_assert_eq!(transaction.action_body(), body.action_body());
-            prop_assert_eq!(
-                transaction.nonce(),
-                body.action_body().map(|action_body| action_body.nonce)
-            );
-            let num_custody = transaction
-                .account_authorization()
-                .map_or(0, |authorization| usize::from(authorization.custody.is_some()));
-            let num_signatures = transaction.account_authorization().map_or(0, |_| 1) + num_custody;
-            prop_assert_eq!(transaction.num_signatures(), num_signatures);
-            prop_assert_eq!(
-                transaction.sole_signature(),
-                (num_signatures == 1).then_some(&owner)
-            );
-            prop_assert_eq!(
-                transaction.signer_key_hashes(),
-                SignerKeyHashes {
-                    owner: (num_signatures > 0).then(|| owner.public_key().key_hash()),
-                    custodian: (num_signatures == 2).then(|| custody.public_key().key_hash()),
-                }
-            );
-        }
+        let body = transaction.body();
+        prop_assert_eq!(transaction.encoded_len(), transaction.encode().len());
+        prop_assert_eq!(transaction.network(), body.network());
+        prop_assert_eq!(transaction.action_body(), Some(&action));
+        prop_assert_eq!(body.action_body(), Some(&action));
+        prop_assert_eq!(transaction.sender(), Some(action.sender));
+        prop_assert_eq!(transaction.nonce(), Some(action.nonce));
+        prop_assert_eq!(transaction.num_signatures(), 1 + usize::from(co_signed));
+        prop_assert_eq!(
+            transaction.sole_signature(),
+            (!co_signed).then_some(&owner)
+        );
+        prop_assert_eq!(
+            transaction.signer_key_hashes(),
+            SignerKeyHashes {
+                owner: Some(owner.public_key().key_hash()),
+                custodian: co_signed.then(|| custody.public_key().key_hash()),
+            }
+        );
     }
 }
 

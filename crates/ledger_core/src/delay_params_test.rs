@@ -23,22 +23,21 @@ const TIP_CAPS: TipCaps = TipCaps {
     max_alert_tip: Amount(9),
 };
 
-/// The parameters of the tests with `max_pending_transfers` slots.
-fn with_slots(max_pending_transfers: usize) -> Result<DelayParams, DelayParamsError> {
+/// The parameters of the tests.
+fn sample_params() -> DelayParams {
     DelayParams::new(
-        max_pending_transfers,
         delay_bounds(),
         alert_delays(),
         watchtower_whitelist(),
         TIP_CAPS,
         BLOCK_GAS_LIMIT,
     )
+    .unwrap()
 }
 
 #[test]
 fn the_parameters_are_read_back() {
-    let params = with_slots(16).unwrap();
-    assert_eq!(params.max_pending_transfers(), 16);
+    let params = sample_params();
     assert_eq!(params.delay_bounds(), &delay_bounds());
     assert_eq!(params.alert_delays(), &alert_delays());
     assert_eq!(params.watchtower_whitelist(), &watchtower_whitelist());
@@ -47,31 +46,9 @@ fn the_parameters_are_read_back() {
 }
 
 #[test]
-fn a_network_allows_one_pending_transfer_up_to_what_the_row_holds() {
-    for max_pending_transfers in [0, 256, usize::MAX] {
-        assert_eq!(
-            with_slots(max_pending_transfers),
-            Err(DelayParamsError::PendingTransfersOutOfRange {
-                max_pending_transfers
-            })
-        );
-    }
-    for max_pending_transfers in [1, 255] {
-        assert_eq!(
-            with_slots(max_pending_transfers)
-                .unwrap()
-                .max_pending_transfers(),
-            max_pending_transfers
-        );
-    }
-    assert_eq!(MAX_DELAYED_TRANSFER_SLOTS, 255);
-}
-
-#[test]
 fn test_the_longest_alert_delay_is_at_most_the_longest_transfer_delay() {
     let with_longest_alert_delay = |alert_delay_seconds: u64| {
         DelayParams::new(
-            16,
             delay_bounds(),
             AlertDelays::new(&[1, 2, alert_delay_seconds]).unwrap(),
             watchtower_whitelist(),
@@ -99,7 +76,6 @@ fn test_the_longest_alert_delay_is_at_most_the_longest_transfer_delay() {
 fn test_the_release_limit_is_at_least_the_weight_of_the_heaviest_transfer() {
     let with_release_limit = |block_release_gas_limit: u64| {
         DelayParams::new(
-            16,
             delay_bounds(),
             alert_delays(),
             watchtower_whitelist(),
@@ -133,13 +109,6 @@ fn test_the_release_limit_is_at_least_the_weight_of_the_heaviest_transfer() {
 #[test]
 fn the_errors_say_which_bound_broke() {
     assert_eq!(
-        DelayParamsError::PendingTransfersOutOfRange {
-            max_pending_transfers: 256
-        }
-        .to_string(),
-        "256 pending transfers: a network allows 1 to 255"
-    );
-    assert_eq!(
         DelayParamsError::AlertDelayAboveMaxTransferDelay {
             alert_delay_seconds: 604_801,
             max_transfer_delay_seconds: 604_800,
@@ -159,9 +128,19 @@ fn the_errors_say_which_bound_broke() {
 proptest! {
     #[test]
     fn parameters_are_accepted_exactly_within_their_bounds(
-        max_pending_transfers in 0usize..300,
+        alert_delay_seconds in 604_700u64..604_900,
+        block_release_gas_limit in 347_900u64..348_100,
     ) {
-        let params = with_slots(max_pending_transfers);
-        prop_assert_eq!(params.is_ok(), (1..=255).contains(&max_pending_transfers));
+        let params = DelayParams::new(
+            delay_bounds(),
+            AlertDelays::new(&[1, 2, alert_delay_seconds]).unwrap(),
+            watchtower_whitelist(),
+            TIP_CAPS,
+            block_release_gas_limit,
+        );
+        prop_assert_eq!(
+            params.is_ok(),
+            alert_delay_seconds <= 604_800 && block_release_gas_limit >= 348_000
+        );
     }
 }

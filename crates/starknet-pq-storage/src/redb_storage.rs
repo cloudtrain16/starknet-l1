@@ -21,8 +21,8 @@ use std::path::Path;
 
 use ledger_core::encoding::{Decode, DecodeError, Encode, Reader, decode_exact};
 use ledger_core::{
-    AccountConfig, AccountRecord, DELAYED_TRANSFER_KEY_BYTES, DelayedAction, DelayedSlots,
-    DelayedTransfer, DelayedTransferKey, Transaction, TxBody,
+    AccountConfig, AccountRecord, DELAYED_TRANSFER_KEY_BYTES, DelayedTransfer, DelayedTransferKey,
+    Transaction, TxBody,
 };
 use redb::{
     Database, Durability, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition,
@@ -60,13 +60,6 @@ const ACCOUNTS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("accounts
 /// each of its keys as the hash of the key (design §4.2), the cancel count and the pending
 /// change; no row for an account that set none. A file written before it gains it empty.
 const ACCOUNT_CONFIGS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("account_configs");
-/// Request hash → the encoded action that waits out a delay (design §4.2). A file written
-/// before it gains it empty.
-const DELAYED_ACTIONS: TableDefinition<HashKey, &[u8]> = TableDefinition::new("delayed_actions");
-/// Address → the encoded slots of the account's delayed actions (design §4.2); no row for an
-/// account with none used. A file written before it gains it empty.
-const DELAYED_BY_ACCOUNT: TableDefinition<HashKey, &[u8]> =
-    TableDefinition::new("delayed_by_account");
 /// The key of a delayed transfer, its release time then its sequence number, each big-endian →
 /// the encoded transfer that waits in the queue (`docs/agents/ACCOUNT_TX_DESIGN.md`, 2.1). The
 /// table's order is the order of its key bytes, which is the queue's.
@@ -105,11 +98,13 @@ const LATEST_CHAIN_PROOF_KEY: &str = "latest_chain_proof";
 const NETWORK_PARAMS_KEY: &str = "network_params";
 const FORMAT_VERSION_KEY: &str = "format_version";
 /// The version of the tables and row encodings. A file of another version is refused.
+/// Version 9 has no tables `delayed_actions` and `delayed_by_account`, and its undo records
+/// number the state tables without them, which a build of version 8 decodes as other tables.
 /// Version 8 holds headers of 168 bytes, with the `release_commitment` a build of version 7
 /// does not decode. Version 7 holds the queue of delayed transfers: the tables `delayed_transfers` and
 /// `delayed_meta`, and their rows in the undo records, which a build of version 6 does not
 /// decode. Version 6 put the time an alert was raised at the end of a row of `accounts`.
-pub const FORMAT_VERSION: u64 = 8;
+pub const FORMAT_VERSION: u64 = 9;
 
 /// Why a database file could not be opened.
 #[derive(Debug)]
@@ -227,8 +222,6 @@ impl RedbStorage {
             transaction.open_table(MAIN_CHAIN)?;
             transaction.open_table(ACCOUNTS)?;
             transaction.open_table(ACCOUNT_CONFIGS)?;
-            transaction.open_table(DELAYED_ACTIONS)?;
-            transaction.open_table(DELAYED_BY_ACCOUNT)?;
             transaction.open_table(DELAYED_TRANSFERS)?;
             transaction.open_table(DELAYED_META)?;
             transaction.open_table(BLOCK_UNDO)?;
@@ -271,8 +264,6 @@ impl RedbStorage {
             let mut main_chain = transaction.open_table(MAIN_CHAIN)?;
             let mut accounts = transaction.open_table(ACCOUNTS)?;
             let mut account_configs = transaction.open_table(ACCOUNT_CONFIGS)?;
-            let mut delayed_actions = transaction.open_table(DELAYED_ACTIONS)?;
-            let mut delayed_by_account = transaction.open_table(DELAYED_BY_ACCOUNT)?;
             let mut delayed_transfers = transaction.open_table(DELAYED_TRANSFERS)?;
             let mut delayed_meta = transaction.open_table(DELAYED_META)?;
             let mut block_undo = transaction.open_table(BLOCK_UNDO)?;
@@ -365,22 +356,6 @@ impl RedbStorage {
                             StateRow::AccountConfig(address, Some(config)) => {
                                 account_configs
                                     .insert(address.as_bytes(), config.encode().as_slice())?;
-                            }
-                            StateRow::DelayedAction(request_hash, None) => {
-                                delayed_actions.remove(request_hash.as_bytes())?;
-                            }
-                            StateRow::DelayedAction(request_hash, Some(delayed_action)) => {
-                                delayed_actions.insert(
-                                    request_hash.as_bytes(),
-                                    delayed_action.encode().as_slice(),
-                                )?;
-                            }
-                            StateRow::DelayedByAccount(address, _) if absent => {
-                                delayed_by_account.remove(address.as_bytes())?;
-                            }
-                            StateRow::DelayedByAccount(address, slots) => {
-                                delayed_by_account
-                                    .insert(address.as_bytes(), slots.encode().as_slice())?;
                             }
                             StateRow::DelayedTransfer(key, None) => {
                                 delayed_transfers.remove(&key.to_bytes())?;
@@ -692,25 +667,6 @@ impl StateStorage for RedbStorage {
             address.as_bytes(),
             AccountConfig::decode_from,
         )
-    }
-
-    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
-        self.row(
-            DELAYED_ACTIONS,
-            "delayed_actions",
-            request_hash.as_bytes(),
-            DelayedAction::decode_from,
-        )
-    }
-
-    fn delayed_by_account(&self, address: Address) -> DelayedSlots {
-        self.row(
-            DELAYED_BY_ACCOUNT,
-            "delayed_by_account",
-            address.as_bytes(),
-            DelayedSlots::decode_from,
-        )
-        .unwrap_or_default()
     }
 
     fn first_delayed_transfer(

@@ -9,8 +9,8 @@ use ledger_core::encoding::{
     Decode, DecodeError, Encode, Reader, decode_list, encode_len, encode_list,
 };
 use ledger_core::{
-    AccountConfig, AccountRecord, AlertLevel, Amount, DELAYED_TRANSFER_KEY_BYTES, DelayedAction,
-    DelayedSlots, DelayedTransfer, DelayedTransferKey, Nonce,
+    AccountConfig, AccountRecord, AlertLevel, Amount, DELAYED_TRANSFER_KEY_BYTES, DelayedTransfer,
+    DelayedTransferKey, Nonce,
 };
 use starknet_pq_p2p::authorization_record::AuthorizationRecord;
 use starknet_pq_p2p::block::BlockHeader;
@@ -25,14 +25,10 @@ const STATUS_STATE_INVALID: u8 = 1;
 const STATE_TABLE_ACCOUNTS: u8 = 0;
 /// The tag of the `account_configs` table in a `block_undo` entry.
 const STATE_TABLE_ACCOUNT_CONFIGS: u8 = 1;
-/// The tag of the `delayed_actions` table in a `block_undo` entry.
-const STATE_TABLE_DELAYED_ACTIONS: u8 = 2;
-/// The tag of the `delayed_by_account` table in a `block_undo` entry.
-const STATE_TABLE_DELAYED_BY_ACCOUNT: u8 = 3;
 /// The tag of the `delayed_transfers` table in a `block_undo` entry.
-const STATE_TABLE_DELAYED_TRANSFERS: u8 = 4;
+const STATE_TABLE_DELAYED_TRANSFERS: u8 = 2;
 /// The tag of the `delayed_meta` table in a `block_undo` entry.
-const STATE_TABLE_DELAYED_META: u8 = 5;
+const STATE_TABLE_DELAYED_META: u8 = 3;
 /// The mark of a `block_undo` entry whose row did not exist before the block.
 const ROW_ABSENT: u8 = 0;
 /// The mark of a `block_undo` entry whose row existed before the block; the row follows.
@@ -173,9 +169,8 @@ impl From<DecodeError> for BlockUndoDecodeError {
 
 /// A `block_undo` row: a `u32` count of entries, then each entry of
 /// [`BlockUndo::rows_before`]: the tag byte of its state table (0 for `accounts`, 1 for
-/// `account_configs`, 2 for `delayed_actions`, 3 for `delayed_by_account`, 4 for
-/// `delayed_transfers`, 5 for `delayed_meta`), its key in that table (an address or a request
-/// hash of 32 bytes, the 16 bytes of a delayed transfer's key, or nothing for the one row of
+/// `account_configs`, 2 for `delayed_transfers`, 3 for `delayed_meta`), its key in that table
+/// (an address of 32 bytes, the 16 bytes of a delayed transfer's key, or nothing for the one row of
 /// `delayed_meta`), and its earlier value: the byte 0 for a row that was absent, or the byte 1
 /// and the length-prefixed row of the table.
 pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
@@ -194,16 +189,6 @@ pub fn encode_block_undo(undo: &BlockUndo) -> Vec<u8> {
                 STATE_TABLE_ACCOUNT_CONFIGS,
                 address.as_bytes().as_slice(),
                 config.as_ref().map(AccountConfig::encode),
-            ),
-            StateRow::DelayedAction(request_hash, delayed_action) => (
-                STATE_TABLE_DELAYED_ACTIONS,
-                request_hash.as_bytes().as_slice(),
-                delayed_action.as_ref().map(DelayedAction::encode),
-            ),
-            StateRow::DelayedByAccount(address, slots) => (
-                STATE_TABLE_DELAYED_BY_ACCOUNT,
-                address.as_bytes().as_slice(),
-                Some(slots.encode()),
             ),
             StateRow::DelayedTransfer(key, delayed_transfer) => {
                 delayed_transfer_key = key.to_bytes();
@@ -290,26 +275,6 @@ pub fn decode_block_undo(reader: &mut Reader<'_>) -> Result<BlockUndo, BlockUndo
                     decode_row_before(reader, "AccountConfig row", AccountConfig::decode_from)?;
                 let was_present = config.is_some();
                 (StateRow::AccountConfig(address, config), was_present)
-            }
-            STATE_TABLE_DELAYED_ACTIONS => {
-                let request_hash = TxHash::decode_from(reader)?;
-                let delayed_action =
-                    decode_row_before(reader, "DelayedAction row", DelayedAction::decode_from)?;
-                let was_present = delayed_action.is_some();
-                (
-                    StateRow::DelayedAction(request_hash, delayed_action),
-                    was_present,
-                )
-            }
-            STATE_TABLE_DELAYED_BY_ACCOUNT => {
-                let address = Address::decode_from(reader)?;
-                let delayed_slots =
-                    decode_row_before(reader, "DelayedSlots row", DelayedSlots::decode_from)?;
-                let was_present = delayed_slots.is_some();
-                (
-                    StateRow::DelayedByAccount(address, delayed_slots.unwrap_or_default()),
-                    was_present,
-                )
             }
             STATE_TABLE_DELAYED_TRANSFERS => {
                 let key = DelayedTransferKey::from_bytes(reader.take_array()?);

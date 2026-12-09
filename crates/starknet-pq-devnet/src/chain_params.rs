@@ -53,8 +53,6 @@ pub const GENESIS_TIMESTAMP: u64 = 1_762_000_000;
 /// must cover the clock disagreement between honest producers, which is not measured yet, and
 /// every delay measured in block timestamps must be well above it.
 pub const MAX_FUTURE_TIMESTAMP_SECS: u64 = 60;
-/// Slots an account has for delayed transfers (`MAX_PENDING_TRANSFERS`). A placeholder.
-pub const MAX_PENDING_TRANSFERS: usize = 16;
 /// The shortest transfer delay an account with a guardian may set, in seconds
 /// (`MIN_TRANSFER_DELAY`): seconds, where a real network has hours, so that a flow on a devnet
 /// can wait a delay out. It is below [`MAX_FUTURE_TIMESTAMP_SECS`], so a producer of a devnet
@@ -393,8 +391,8 @@ impl ChainParams {
     }
 }
 
-/// What every devnet sets for delayed actions: [`MAX_PENDING_TRANSFERS`], the bounds on an
-/// account's delays ([`MIN_TRANSFER_DELAY_SECS`], [`MAX_TRANSFER_DELAY_SECS`],
+/// What every devnet sets for delayed actions: the bounds on an account's delays
+/// ([`MIN_TRANSFER_DELAY_SECS`], [`MAX_TRANSFER_DELAY_SECS`],
 /// [`MAX_OWNER_DELAY_SECS`] for the owner delay and the recovery delay, [`TIME_GRID_SECS`]),
 /// [`ALERT_DELAYS_SECS`], no watchtower on the whitelist yet, the tip caps
 /// ([`MAX_CONFIG_CHANGE_TIP`], [`MAX_ALERT_TIP`]), and a release limit of [`BLOCK_GAS_LIMIT`].
@@ -410,7 +408,6 @@ pub fn delay_params() -> DelayParams {
     )
     .expect("the devnet's bounds are in order, and its grid is within the shortest delay");
     DelayParams::new(
-        MAX_PENDING_TRANSFERS,
         delay_bounds,
         alert_delays,
         WatchtowerWhitelist::EMPTY,
@@ -421,8 +418,8 @@ pub fn delay_params() -> DelayParams {
         BLOCK_GAS_LIMIT,
     )
     .expect(
-        "the devnet's slots are within the bounds, its alert delays within its longest \
-         transfer delay, and a full block holds the heaviest delayed transfer",
+        "the devnet's alert delays are within its longest transfer delay, and a full block \
+         holds the heaviest delayed transfer",
     )
 }
 

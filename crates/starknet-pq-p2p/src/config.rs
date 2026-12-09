@@ -49,9 +49,8 @@ pub struct NodeConfig {
     pub block_gas_limit: u64,
     /// The most gas one transaction may have (the Gas rule); at most `block_gas_limit`.
     pub gas_max: u64,
-    /// What the network sets for delayed actions (design item 30): the slots an account has
-    /// for delayed transfers, the bounds on the delays an account may set, and the delay of
-    /// each alert level. Rules of the network, the same on every node. The executor's rules
+    /// What the network sets for delayed actions (design item 30): the bounds on the delays an
+    /// account may set, and the delay of each alert level. Rules of the network, the same on every node. The executor's rules
     /// for the transaction kinds read them; the node does not call those rules yet.
     pub delay_params: DelayParams,
     /// At most this many transactions per block (design §4.5 step 3, size); at most
@@ -237,7 +236,7 @@ pub(crate) mod test_support {
     use crate::block::test_support::header;
     use crate::transaction::test_support::one_transfer_gas_creating;
 
-    /// Delay parameters for tests: four slots for delayed transfers, a transfer delay of a
+    /// Delay parameters for tests: a transfer delay of a
     /// minute to 7 days with 365 days for the other two, the alert delays of the
     /// requirements (24 hours, 48 hours and 7 days), no watchtower, tips of at most 1,000 and
     /// a release limit of a full block.
@@ -245,7 +244,6 @@ pub(crate) mod test_support {
         let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800])
             .expect("each step is at least a second and longer than the one before");
         DelayParams::new(
-            4,
             DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
                 .expect("the bounds are in order, and the grid is within the shortest delay"),
             alert_delays,
@@ -256,7 +254,7 @@ pub(crate) mod test_support {
             },
             BLOCK_GAS_LIMIT,
         )
-        .expect("four slots, alert delays within the longest transfer delay, a full block")
+        .expect("alert delays within the longest transfer delay, a full block")
     }
 
     /// A config for tests: a pool peer, no producer, the easiest target, an empty genesis

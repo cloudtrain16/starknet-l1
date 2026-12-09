@@ -42,7 +42,7 @@ fn a_record_is_one_to_three_bytes_by_what_it_says() {
     assert_eq!(covered(0b110, 0).encode(), vec![1, 0b110]);
     // With the custodian's first key.
     assert_eq!(covered(0b110, 0b1).encode(), vec![2, 0b110, 0b1]);
-    // An execute: covered, and nobody signs it.
+    // Covered, with no key named: the encoding allows it, and no transaction has it.
     assert_eq!(covered(0, 0).encode(), vec![1, 0]);
 }
 
@@ -130,7 +130,7 @@ fn a_record_names_its_signers_and_gives_the_proof_its_entries_owner_first() {
             key_hash: key_hash(byte)
         })
     );
-    // An execute has no signers, and so no entries.
+    // A record that names no key has no signers, and so no entries.
     let nobody =
         RecordSigners::of_covered(KeyBits::NONE, KeyBits::NONE, &account, None).expect("no bits");
     assert_eq!(nobody, RecordSigners::default());

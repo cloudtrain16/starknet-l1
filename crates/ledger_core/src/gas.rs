@@ -8,8 +8,8 @@
 //! The running node charges [`tx_gas`] for a [`TxBody`]. Each transaction requires one
 //! signature and pays for any account records it creates.
 //!
-//! The account design, pending integration into the node, uses [`action_gas`], [`cancel_gas`] and
-//! [`release_gas`]. Account thresholds determine the signature charge. An action may
+//! The account design, pending integration into the node, uses [`action_gas`].
+//! Account thresholds determine the signature charge. An action may
 //! take effect immediately or pay to store a request for later execution
 //! (`docs/agents/WORKING_DESIGN.md`, item 30). Without the state, [`least_gas`] and
 //! [`action_max_gas`] bound that gas from below and above.
@@ -23,10 +23,7 @@ use crate::transaction::{
     Address, Amount, MAX_DEFINITION_BYTES, MAX_RECIPIENTS, MAX_TX_BODY_BYTES, Transfer, Transfers,
     TxBody, total_amount,
 };
-use crate::transaction_kinds::{
-    Action, ActionBody, CANCEL_BODY_BYTES, EXECUTE_BODY_BYTES, MAX_ACTION_BODY_BYTES,
-    TransactionBody,
-};
+use crate::transaction_kinds::{Action, ActionBody, MAX_ACTION_BODY_BYTES, TransactionBody};
 
 /// Authorization gas per signature the sender's definition requires: one under the default
 /// definition. The size of the authorization is not charged for separately.
@@ -145,8 +142,8 @@ const MAX_EFFECT_GAS: u64 = {
     }
 };
 
-/// The largest gas a transaction of the account design can have ([`action_gas`],
-/// [`cancel_gas`], [`release_gas`]): an account's first action, with the longest declaration
+/// The largest gas a transaction of the account design can have ([`action_gas`]):
+/// an account's first action, with the longest declaration
 /// and the longest payload, signed by every key of the account and of its guardian,
 /// with the dearest effect. Every such transaction is within it in every state, since every
 /// field is capped. It takes the place of [`GAS_MAX`] when the node moves to these
@@ -175,9 +172,7 @@ const _: () = assert!(
     "the length of a definition fits a u16"
 );
 const _: () = assert!(
-    CANCEL_BODY_BYTES <= MAX_ACTION_BODY_BYTES
-        && EXECUTE_BODY_BYTES <= MAX_ACTION_BODY_BYTES
-        && MAX_ACTION_BODY_BYTES <= u16::MAX as usize,
+    MAX_ACTION_BODY_BYTES <= u16::MAX as usize,
     "the length of every body of the account design fits a u16"
 );
 const _: () = assert!(
@@ -207,7 +202,7 @@ pub fn num_new_recipients(
         .count()
 }
 
-/// `S` of the gas table: how many signatures the state asks of an action or a cancel. Built
+/// `S` of the gas table: how many signatures the state asks of an action. Built
 /// only inside this module: by [`num_required_signatures`], from at most two thresholds of at
 /// most [`MAX_KEYS`] each, and by the fewest a body allows, at most `MAX_KEYS + 1`. So it is at
 /// most `2 × MAX_KEYS`.
@@ -219,7 +214,7 @@ pub fn num_new_recipients(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NumRequiredSignatures(u16);
 
-/// Signature count for an action or cancel (gas table, item 30). Add the account's threshold
+/// Signature count for an action (gas table, item 30). Add the account's threshold
 /// to the guardian's threshold when `custodian_definition` is present.
 pub fn num_required_signatures(
     definition: &AccountDefinition,
@@ -238,7 +233,7 @@ const _: () = assert!(
 );
 
 impl NumRequiredSignatures {
-    /// Fewest signatures any state can require of an action or cancel whose body declares
+    /// Fewest signatures any state can require of an action whose body declares
     /// `declared` (`None` if it declares none): the declared threshold or 1, plus 1 when
     /// `signed_with_custodian`, since every threshold is at least 1. At most `MAX_KEYS + 1`,
     /// within the cap.
@@ -406,23 +401,6 @@ pub fn action_gas(
     base_gas(num_signatures.0, num_body_bytes) + declared_gas + effect.gas()
 }
 
-/// The gas of a cancel, where the state asks for `num_signatures` signatures
-/// ([`num_required_signatures`]): what every transaction pays for, and nothing else. The
-/// amounts a cancel returns go to the account that pays its fee, in the one balance change.
-pub const fn cancel_gas(num_signatures: NumRequiredSignatures) -> u64 {
-    // Exact: the body's length fits a `u16`, asserted with the caps above.
-    base_gas(num_signatures.0, CANCEL_BODY_BYTES as u16)
-}
-
-/// The gas of an execute, which releases a delayed action that has `effect` now: what every
-/// transaction pays for, with no signature, and the effect. The release of a transfer has
-/// [`GasEffect::pays`], the release of a definition change has [`GasEffect::writes`] of the
-/// definition it gives, and the release of an alert lowering has [`GasEffect::NOTHING`].
-pub const fn release_gas(effect: GasEffect) -> u64 {
-    // Exact: the body's length fits a `u16`, asserted with the caps above.
-    base_gas(0, EXECUTE_BODY_BYTES as u16) + effect.gas()
-}
-
 /// Lower bound on the gas of `body` in any state: no state charges less, so a body above the
 /// gas maximum is never valid. Replaces [`tx_min_gas`] once the node runs the account design.
 ///
@@ -430,10 +408,8 @@ pub const fn release_gas(effect: GasEffect) -> u64 {
 ///   custodian) and its cheapest effect. Transfers pay in the block to records that exist,
 ///   which costs less than waiting; an alert has no effect. A config change counts no effect,
 ///   since what it writes depends on the state.
-/// - Cancel: 1 signature, plus 1 if signed with the custodian.
-/// - Execute: a release with no effect.
 ///
-/// Exact for transfers, cancels and executes: some state charges this much.
+/// Exact for transfers: some state charges this much.
 pub fn least_gas(body: &TransactionBody) -> u64 {
     match body {
         TransactionBody::Action(action) => {
@@ -449,11 +425,6 @@ pub fn least_gas(body: &TransactionBody) -> u64 {
             };
             action_gas(action, num_signatures, effect)
         }
-        TransactionBody::Cancel(cancel) => cancel_gas(NumRequiredSignatures::fewest(
-            None,
-            cancel.signed_with_custodian,
-        )),
-        TransactionBody::Execute(_) => release_gas(GasEffect::NOTHING),
     }
 }
 

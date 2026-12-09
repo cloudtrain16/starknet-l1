@@ -37,7 +37,6 @@ fn delay_params() -> DelayParams {
     let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800])
         .expect("each step is at least a second and longer than the one before");
     DelayParams::new(
-        16,
         DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
             .expect("the bounds are in order, and the grid is within the shortest delay"),
         alert_delays,
@@ -48,7 +47,7 @@ fn delay_params() -> DelayParams {
         },
         BLOCK_GAS_LIMIT,
     )
-    .expect("16 slots are within the bounds")
+    .expect("the alert delays are within the longest transfer delay")
 }
 
 fn node_config() -> NodeConfig {

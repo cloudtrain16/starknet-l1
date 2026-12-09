@@ -1,8 +1,8 @@
 //! The transaction of the account design (`docs/agents/WORKING_DESIGN.md`, item 28; requirement
-//! AS-N-09 for the custody route, AS-N-11 to AS-N-13 for alerts), in three kinds: an action an
-//! account sends, a cancel and an execute. Every kind is stored, pooled and listed by a block
-//! under its hash, the ledger hash of its body under the kind's tag, so one table and one pool
-//! hold all three. What waits, for how long and who cancels it is item 30 there.
+//! AS-N-09 for the custody route, AS-N-11 to AS-N-13 for alerts): an action an account sends,
+//! the one kind there is. It is stored, pooled and listed by a block under its hash, the
+//! ledger hash of its body under the kind's tag. What waits, for how long and what cancels it
+//! is item 30 there.
 //!
 //! [`Transaction`] here is what the storage trait of the account design stores. It replaces
 //! [`crate::transaction::Transaction`] once the block producer moves to the account design;
@@ -26,10 +26,6 @@ use crate::transaction::{
 
 /// Domain tag of an action's hash.
 pub const ACTION_HASH_TAG: DomainTag = DomainTag::new("SNPQ/ACTION/v0");
-/// Domain tag of a cancel's hash.
-pub const CANCEL_HASH_TAG: DomainTag = DomainTag::new("SNPQ/CANCEL/v0");
-/// Domain tag of an execute's hash.
-pub const EXECUTE_HASH_TAG: DomainTag = DomainTag::new("SNPQ/EXECUTE/v0");
 
 /// The version of a transaction's format: what its body's fields are and how they encode. Every
 /// body carries it as its first field, so it is the first byte of the encoding and part of the
@@ -135,13 +131,6 @@ pub const MAX_ACTION_BODY_BYTES: usize =
 /// Longest encoded [`AccountAuthorization`], in bytes: the owner's authorization, the custody
 /// authorization's tag and the custody authorization.
 pub const MAX_ACCOUNT_AUTHORIZATION_BYTES: usize = 2 * MAX_AUTHORIZATION_BYTES + 1;
-/// Bytes of an encoded [`CancelBody`]: the version, the network, the pending transaction's
-/// hash, the two prices, whether it is signed with the custodian.
-pub const CANCEL_BODY_BYTES: usize =
-    VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN + 2 * AMOUNT_BYTES + 1;
-/// Bytes of an encoded [`ExecuteBody`]: the version, the network, the pending transaction's
-/// hash.
-pub const EXECUTE_BODY_BYTES: usize = VERSION_BYTES + NETWORK_BYTES + DIGEST_LEN;
 
 /// Highest alert level (requirements parameter `MAX_ALERT_LEVEL`): the number of levels above
 /// [`AlertLevel::None`].
@@ -282,10 +271,8 @@ impl Decode for Action {
     }
 }
 
-/// What an account signs to send an action. A transfer or a definition change
-/// executes at once when it has nothing to wait for, and otherwise waits as a delayed action
-/// of the account until an execute or a cancel names it. An [`Action::Alert`] has its own
-/// rule: a raise executes at once and a lowering waits.
+/// What an account signs to send an action. What an action waits for, and what cancels one
+/// that waits, is `docs/agents/WORKING_DESIGN.md`, item 30.
 ///
 /// [`Self::check`] holds the rules a body is held to on its own, before any state is read or
 /// any signature verified.
@@ -507,7 +494,7 @@ impl Decode for ActionBody {
 const CUSTODY_ABSENT: u8 = 0;
 const CUSTODY_PRESENT: u8 = 1;
 
-/// Who authorizes an action or a cancel: the account's keys, and the guardian of the
+/// Who authorizes an action: the account's keys, and the guardian of the
 /// account's definition when it co-signs (AS-N-09). Every signature is on the
 /// body's hash. The guardian is not named here: the account's definition names it.
 ///
@@ -518,9 +505,7 @@ pub struct AccountAuthorization {
     /// The account's own authorization.
     pub owner: Authorization,
     /// The guardian's authorization, present exactly when an action's body names the
-    /// signer set `both`, or a cancel's `signed_with_custodian` is set. A transfer or a
-    /// definition change that carries it has no delay of its own, and only a cancel that
-    /// carries it cancels such an action.
+    /// signer set `both`.
     pub custody: Option<Authorization>,
 }
 
@@ -563,108 +548,6 @@ impl Decode for AccountAuthorization {
     }
 }
 
-/// What the account signs to cancel one of its pending transactions. Valid while
-/// that transaction is pending. It names the transaction by its hash, since an account may have
-/// several pending; the account it belongs to is the pending transaction's sender, read from
-/// the state.
-///
-/// Encoded as its fields in declaration order, `signed_with_custodian` as one byte (0 no,
-/// 1 yes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CancelBody {
-    /// The format of this body.
-    pub version: TransactionVersion,
-    /// The network this transaction is for.
-    pub network: NetworkId,
-    /// The hash of the pending action it cancels.
-    pub pending: TxHash,
-    /// The most the cancel pays per unit of gas, as an action's `price`.
-    pub price: Amount,
-    /// The most of `price`, per unit of gas, that goes to the block's producer.
-    pub priority: Amount,
-    /// Whether the guardian of the account's definition signs this cancel beside the
-    /// account's keys. As for an action, it is part of the hash both sign, and a cancel
-    /// carries a custody authorization exactly when it is set, which a decoder,
-    /// [`Transaction::verify`] and [`Transaction::check_signer_keys`] check. A cancel is valid
-    /// only in the form of the action it names: set exactly when that action was signed with
-    /// the custodian, which the node reads from the state. So the account's keys alone cancel
-    /// what they alone requested, and the guardian alone cancels nothing.
-    pub signed_with_custodian: bool,
-}
-
-impl CancelBody {
-    /// The cancel's hash: the ledger hash under [`CANCEL_HASH_TAG`] of the body's encoding.
-    pub fn cancel_hash(&self) -> TxHash {
-        TxHash(LedgerHasher::hash(CANCEL_HASH_TAG, &self.encode()))
-    }
-}
-
-impl Encode for CancelBody {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        self.version.encode_to(out);
-        self.network.encode_to(out);
-        self.pending.encode_to(out);
-        self.price.encode_to(out);
-        self.priority.encode_to(out);
-        out.push(u8::from(self.signed_with_custodian));
-    }
-}
-
-impl Decode for CancelBody {
-    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            version: TransactionVersion::decode_from(reader)?,
-            network: NetworkId::decode_from(reader)?,
-            pending: TxHash::decode_from(reader)?,
-            price: Amount::decode_from(reader)?,
-            priority: Amount::decode_from(reader)?,
-            signed_with_custodian: reader.read_bool("CancelBody.signed_with_custodian")?,
-        })
-    }
-}
-
-/// What executes a pending transaction once its delay passed. Nobody signs it:
-/// the pending transaction was authorized when it was announced, and the entry is valid at
-/// most once. Its hash depends on the version, the network and the pending transaction's hash
-/// alone, so every party that builds it builds the same transaction.
-///
-/// Encoded as its fields in declaration order: the version, the network, then the pending
-/// transaction's hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExecuteBody {
-    /// The format of this body.
-    pub version: TransactionVersion,
-    /// The network this transaction is for.
-    pub network: NetworkId,
-    /// The hash of the pending action it executes.
-    pub pending: TxHash,
-}
-
-impl ExecuteBody {
-    /// The execute's hash: the ledger hash under [`EXECUTE_HASH_TAG`] of the body's encoding.
-    pub fn execute_hash(&self) -> TxHash {
-        TxHash(LedgerHasher::hash(EXECUTE_HASH_TAG, &self.encode()))
-    }
-}
-
-impl Encode for ExecuteBody {
-    fn encode_to(&self, out: &mut Vec<u8>) {
-        self.version.encode_to(out);
-        self.network.encode_to(out);
-        self.pending.encode_to(out);
-    }
-}
-
-impl Decode for ExecuteBody {
-    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            version: TransactionVersion::decode_from(reader)?,
-            network: NetworkId::decode_from(reader)?,
-            pending: TxHash::decode_from(reader)?,
-        })
-    }
-}
-
 /// Why a transaction's authorizations do not authorize it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError {
@@ -684,12 +567,6 @@ pub enum VerifyError {
     Body(ActionBodyError),
     /// An action carries a declaration, and the definition it is verified under is another.
     DefinitionNotDeclared,
-    /// A cancel's body says whether it is signed with the custodian, and the authorization
-    /// says otherwise.
-    CustodyMismatch {
-        signed_with_custodian: bool,
-        authorization_present: bool,
-    },
     /// An action's body names `signer_set`, and the authorization does not carry the
     /// signatures of that set: a custody authorization is there exactly when
     /// `custody_authorization_present`, and belongs with `both` alone.
@@ -718,13 +595,6 @@ impl fmt::Display for VerifyError {
             Self::DefinitionNotDeclared => {
                 formatter.write_str("the definition is not the one the action declares")
             }
-            Self::CustodyMismatch {
-                signed_with_custodian,
-                authorization_present,
-            } => write!(
-                formatter,
-                "the body says signed with the custodian: {signed_with_custodian}, and a custody authorization is present: {authorization_present}"
-            ),
             Self::SignerSetMismatch {
                 signer_set,
                 custody_authorization_present,
@@ -752,43 +622,34 @@ impl From<ActionBodyError> for VerifyError {
 }
 
 const KIND_ACTION: u8 = 0;
-const KIND_CANCEL: u8 = 1;
-const KIND_EXECUTE: u8 = 2;
 
-/// The body of a transaction of any kind, without its authorization: what the transaction's
+/// The body of a transaction, without its authorization: what the transaction's
 /// hash covers, what a block commits to and what executing the transaction reads. A node holds
 /// a transaction as its body alone where a proof stands for its authorization.
 ///
-/// Encoded as the kind byte of a [`Transaction`] (0 action, 1 cancel, 2 execute), then the
-/// body: the transaction's encoding up to its authorization.
+/// Encoded as the kind byte of a [`Transaction`] (0, an action; no other kind decodes), then
+/// the body: the transaction's encoding up to its authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TransactionBody {
-    /// The body of an action. Boxed: with a declaration it is far larger than the other kinds.
+    /// The body of an action. Boxed: with a declaration it is large.
     Action(Box<ActionBody>),
-    Cancel(CancelBody),
-    Execute(ExecuteBody),
 }
 
 impl TransactionBody {
-    /// Longest encoding of a body of any kind, in bytes: the kind byte and the longest action
-    /// body.
+    /// Longest encoding of a body, in bytes: the kind byte and the longest action body.
     pub const MAX_ENCODED_BYTES: usize = 1 + MAX_ACTION_BODY_BYTES;
 
     /// The hash of the transaction with this body: the body's hash under its kind's tag.
     pub fn tx_hash(&self) -> TxHash {
         match self {
             Self::Action(body) => body.action_hash(),
-            Self::Cancel(body) => body.cancel_hash(),
-            Self::Execute(body) => body.execute_hash(),
         }
     }
 
-    /// The network the transaction is for, which a body of every kind names.
+    /// The network the transaction is for.
     pub const fn network(&self) -> NetworkId {
         match self {
             Self::Action(body) => body.network,
-            Self::Cancel(body) => body.network,
-            Self::Execute(body) => body.network,
         }
     }
 
@@ -796,24 +657,20 @@ impl TransactionBody {
     pub fn encoded_len(&self) -> usize {
         1 + match self {
             Self::Action(body) => body.encoded_len(),
-            Self::Cancel(_) => CANCEL_BODY_BYTES,
-            Self::Execute(_) => EXECUTE_BODY_BYTES,
         }
     }
 
-    /// The body of an action; `None` for a cancel and an execute.
+    /// The body of an action. Always present while an action is the one kind: it stays
+    /// optional until the node moves to this transaction, as [`Transaction::action_body`].
     pub fn action_body(&self) -> Option<&ActionBody> {
         match self {
             Self::Action(body) => Some(body),
-            Self::Cancel(_) | Self::Execute(_) => None,
         }
     }
 
     const fn kind_byte(&self) -> u8 {
         match self {
             Self::Action(_) => KIND_ACTION,
-            Self::Cancel(_) => KIND_CANCEL,
-            Self::Execute(_) => KIND_EXECUTE,
         }
     }
 }
@@ -823,8 +680,6 @@ impl Encode for TransactionBody {
         out.push(self.kind_byte());
         match self {
             Self::Action(body) => body.encode_to(out),
-            Self::Cancel(body) => body.encode_to(out),
-            Self::Execute(body) => body.encode_to(out),
         }
     }
 }
@@ -833,8 +688,6 @@ impl Decode for TransactionBody {
     fn decode_from(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(match reader.read_u8()? {
             KIND_ACTION => Self::Action(Box::new(ActionBody::decode_from(reader)?)),
-            KIND_CANCEL => Self::Cancel(CancelBody::decode_from(reader)?),
-            KIND_EXECUTE => Self::Execute(ExecuteBody::decode_from(reader)?),
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "TransactionBody",
@@ -845,41 +698,33 @@ impl Decode for TransactionBody {
     }
 }
 
-/// A transaction of the account design: one of three kinds.
+/// A transaction of the account design: an action, the one kind there is.
 ///
 /// Identified by [`Self::tx_hash`], the hash of its body under its kind's tag, never by the
 /// authorization. As for [`crate::transaction::Transaction`], the derived equality compares the
 /// whole value: key maps and deduplication on the hash.
 ///
-/// Encoded as one kind byte (0 action, 1 cancel, 2 execute), then the body, then the
-/// authorization for the kinds that carry one, with no framing between them. An action or a
-/// cancel whose body and authorization disagree on the custodian's signature does not decode.
+/// Encoded as one kind byte (0, an action; no other kind decodes), then the body, then the
+/// authorization, with no framing between them. An action whose body and authorization
+/// disagree on the custodian's signature does not decode.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transaction {
-    /// An account's action: executed at once, or announced in the block that includes it and
-    /// executed after the sender's delay. The body is boxed: with a definition it
-    /// is far larger than the other kinds.
+    /// An account's action. The body is boxed: with a declaration it is large.
     Action {
         body: Box<ActionBody>,
         authorization: AccountAuthorization,
     },
-    /// Removes one of the sender's pending transactions.
-    Cancel {
-        body: CancelBody,
-        authorization: AccountAuthorization,
-    },
-    /// Executes a pending transaction.
-    Execute { body: ExecuteBody },
 }
 
 /// The hashes of the keys whose signatures a transaction carries
 /// ([`PublicKey::key_hash`](crate::PublicKey::key_hash)): the owner's, then the
 /// guardian's. What execution compares with the definitions in the state, where it checks that
 /// each is a key of the definition it signs under and that they meet its threshold. The default
-/// value, with neither, is an execute's, which nobody signs.
+/// value, with neither, is no transaction's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SignerKeyHashes {
-    /// The hash of the owner authorization's key; `None` only for an execute.
+    /// The hash of the owner authorization's key. Every transaction carries one: it stays
+    /// optional until the node moves to the account design's transaction.
     pub owner: Option<KeyHash>,
     /// The hash of the custody authorization's key; `None` for a transaction that carries no
     /// custody authorization.
@@ -887,8 +732,8 @@ pub struct SignerKeyHashes {
 }
 
 impl Transaction {
-    /// Longest encoding of any kind, in bytes: the kind byte, the longest action body and the
-    /// longest authorization. A cancel is shorter, since its body is fixed-size and small.
+    /// Longest encoding, in bytes: the kind byte, the longest action body and the longest
+    /// authorization.
     pub const MAX_ENCODED_BYTES: usize =
         1 + MAX_ACTION_BODY_BYTES + MAX_ACCOUNT_AUTHORIZATION_BYTES;
 
@@ -896,8 +741,6 @@ impl Transaction {
     pub fn tx_hash(&self) -> TxHash {
         match self {
             Self::Action { body, .. } => body.action_hash(),
-            Self::Cancel { body, .. } => body.cancel_hash(),
-            Self::Execute { body } => body.execute_hash(),
         }
     }
 
@@ -905,8 +748,6 @@ impl Transaction {
     pub fn body(&self) -> TransactionBody {
         match self {
             Self::Action { body, .. } => TransactionBody::Action(body.clone()),
-            Self::Cancel { body, .. } => TransactionBody::Cancel(*body),
-            Self::Execute { body } => TransactionBody::Execute(*body),
         }
     }
 
@@ -914,41 +755,35 @@ impl Transaction {
     pub fn into_body(self) -> TransactionBody {
         match self {
             Self::Action { body, .. } => TransactionBody::Action(body),
-            Self::Cancel { body, .. } => TransactionBody::Cancel(body),
-            Self::Execute { body } => TransactionBody::Execute(body),
         }
     }
 
     /// The account the body names as the one whose definition authorizes the transaction: the
-    /// sender of an action. `None` for a cancel and an execute, which name only the pending
-    /// transaction; its sender is read from the state.
+    /// sender of an action. Always present while an action is the one kind: it stays optional,
+    /// with [`Self::nonce`], [`Self::action_body`] and [`Self::account_authorization`], until
+    /// the node moves to this transaction and its callers with it.
     pub fn sender(&self) -> Option<Address> {
         match self {
             Self::Action { body, .. } => Some(body.sender),
-            Self::Cancel { .. } | Self::Execute { .. } => None,
         }
     }
 
-    /// The sender's nonce an action expects. `None` for a cancel and an execute, which carry
-    /// no nonce: the pending transaction they name is valid once.
+    /// The sender's nonce an action expects. Always present, as [`Self::sender`].
     pub fn nonce(&self) -> Option<Nonce> {
         self.action_body().map(|body| body.nonce)
     }
 
-    /// The network the transaction is for, which a body of every kind names.
+    /// The network the transaction is for.
     pub const fn network(&self) -> NetworkId {
         match self {
             Self::Action { body, .. } => body.network,
-            Self::Cancel { body, .. } => body.network,
-            Self::Execute { body } => body.network,
         }
     }
 
-    /// The body of an action; `None` for a cancel and an execute.
+    /// The body of an action. Always present, as [`Self::sender`].
     pub fn action_body(&self) -> Option<&ActionBody> {
         match self {
             Self::Action { body, .. } => Some(body),
-            Self::Cancel { .. } | Self::Execute { .. } => None,
         }
     }
 
@@ -961,25 +796,19 @@ impl Transaction {
                 body,
                 authorization,
             } => body.encoded_len() + authorization.encoded_len(),
-            Self::Cancel { authorization, .. } => CANCEL_BODY_BYTES + authorization.encoded_len(),
-            Self::Execute { .. } => EXECUTE_BODY_BYTES,
         }
     }
 
-    /// The authorization of an action or a cancel: the owner's, and the guardian's
-    /// when it co-signs. `None` for an execute, which nobody signs.
+    /// The authorization of an action: the owner's, and the guardian's when it co-signs.
+    /// Always present, as [`Self::sender`].
     pub fn account_authorization(&self) -> Option<&AccountAuthorization> {
         match self {
-            Self::Action { authorization, .. } | Self::Cancel { authorization, .. } => {
-                Some(authorization)
-            }
-            Self::Execute { .. } => None,
+            Self::Action { authorization, .. } => Some(authorization),
         }
     }
 
-    /// How many signatures the transaction carries: 0 for an execute, 1 for an action or a
-    /// cancel the owner signs alone, 2 for one the guardian co-signs. Not how many the
-    /// state asks for, which is what gas charges
+    /// How many signatures the transaction carries: 1 for an action the owner signs alone, 2
+    /// for one the guardian co-signs. Not how many the state asks for, which is what gas charges
     /// ([`num_required_signatures`](crate::num_required_signatures)).
     pub fn num_signatures(&self) -> usize {
         self.account_authorization().map_or(0, |authorization| {
@@ -988,9 +817,8 @@ impl Transaction {
     }
 
     /// The owner's authorization, when it is the only signature the transaction carries: an
-    /// action or a cancel with no custody authorization. `None` for one the guardian
-    /// co-signs, and for an execute, which carries none. This is the one definition of a
-    /// transaction that carries exactly one signature.
+    /// action with no custody authorization. `None` for one the guardian co-signs. This is
+    /// the one definition of a transaction that carries exactly one signature.
     pub fn sole_signature(&self) -> Option<&Authorization> {
         self.account_authorization()
             .and_then(|authorization| match authorization.custody {
@@ -1018,13 +846,11 @@ impl Transaction {
     ///
     /// - An action carries the signatures of the signer set its body names: a custody
     ///   authorization exactly when the set is `both`. The guardian alone signs nothing yet.
-    ///   A cancel carries a custody authorization exactly when its body says it is signed
-    ///   with the custodian.
     /// - An account's first action carries its declaration, which is the definition its
     ///   signers are checked against when it executes, since the state holds none for the
     ///   account yet. The owner's key is one of the declaration's keys.
     ///
-    /// The owner's key of any later action, and of a cancel, is checked against the
+    /// The owner's key of any later action is checked against the
     /// definition the state holds when the transaction executes, and so is the
     /// guardian's key against the guardian's own definition. A first action that declares a
     /// threshold above one is not refused here: that is the state's rule too.
@@ -1032,9 +858,8 @@ impl Transaction {
     /// # Errors
     ///
     /// For the first rule [`VerifyError::SignerSetMismatch`] for an action, or
-    /// [`VerifyError::Body`] with [`ActionBodyError::GuardianSignerSet`], and
-    /// [`VerifyError::CustodyMismatch`] for a cancel; then [`VerifyError::NotAnAccountKey`]
-    /// for the second.
+    /// [`VerifyError::Body`] with [`ActionBodyError::GuardianSignerSet`]; then
+    /// [`VerifyError::NotAnAccountKey`] for the second.
     pub fn check_signer_keys(&self) -> Result<(), VerifyError> {
         match self {
             Self::Action {
@@ -1049,11 +874,6 @@ impl Transaction {
                     None => Ok(()),
                 }
             }
-            Self::Cancel {
-                body,
-                authorization,
-            } => check_custody_presence(authorization, body.signed_with_custodian),
-            Self::Execute { .. } => Ok(()),
         }
     }
 
@@ -1062,12 +882,11 @@ impl Transaction {
     /// the guardian's, verifies on [`Self::tx_hash`] under its own key. The keys it
     /// returns are then what the signatures attest, and execution checks them against the
     /// definitions at the transaction's point in its block: whether each is one of the keys
-    /// it signs for, and whether they meet the threshold. An execute carries no signature and
-    /// always verifies, with no key.
+    /// it signs for, and whether they meet the threshold.
     ///
     /// This, not [`Self::verify`], is how a node checks a transaction before it executes it:
     /// `verify` needs the definition of the account that authorizes the transaction, which
-    /// for a later action or a cancel only the state at its point holds.
+    /// for a later action only the state at its point holds.
     ///
     /// # Errors
     ///
@@ -1086,8 +905,8 @@ impl Transaction {
     }
 
     /// Whether the authorizations authorize the transaction under `definition`, the definition
-    /// of the account that must authorize it: the one the state holds for [`Self::sender`], or
-    /// for the pending transaction's sender for a cancel. An account's first action carries its
+    /// of the account that must authorize it: the one the state holds for [`Self::sender`].
+    /// An account's first action carries its
     /// declaration, and the state holds nothing yet: `definition` is then the declaration's, and
     /// this checks that it is. For any other action the caller answers for `definition` being
     /// the sender's, since a definition does not name its account. An action whose body is
@@ -1097,10 +916,8 @@ impl Transaction {
     /// The owner's authorization is a signature on [`Self::tx_hash`] by a key whose hash is
     /// one of the definition's key hashes: the definition holds no key, and the authorization
     /// carries the one that signs. The custody authorization of an action is present exactly
-    /// when its body names the signer set `both`, and a cancel's exactly when its body says
-    /// so; it is checked against the definition's
-    /// guardian, whose address is its key's. Whether a cancel is in the form of the action it
-    /// names is not checked here: that reads the state. An execute always verifies.
+    /// when its body names the signer set `both`; it is checked against the definition's
+    /// guardian, whose address is its key's.
     ///
     /// TODO: a definition whose threshold is above 1 is refused, since an [`Authorization`]
     /// carries one signature; it must carry at least `threshold` of them (AS-N-01, AS-N-12).
@@ -1119,46 +936,27 @@ impl Transaction {
                     return Err(VerifyError::DefinitionNotDeclared);
                 }
                 check_signer_set_presence(authorization, body.signer_set)?;
-                verify_account(
-                    authorization,
-                    body.signed_with_custodian(),
-                    definition,
-                    &tx_hash,
-                )
+                verify_account(authorization, definition, &tx_hash)
             }
-            Self::Cancel {
-                body,
-                authorization,
-            } => verify_account(
-                authorization,
-                body.signed_with_custodian,
-                definition,
-                &tx_hash,
-            ),
-            Self::Execute { .. } => Ok(()),
         }
     }
 
     const fn kind_byte(&self) -> u8 {
         match self {
             Self::Action { .. } => KIND_ACTION,
-            Self::Cancel { .. } => KIND_CANCEL,
-            Self::Execute { .. } => KIND_EXECUTE,
         }
     }
 }
 
-/// Whether `authorization` authorizes `tx_hash` for the account with `definition`, where the
-/// body says it is signed with the custodian exactly when `signed_with_custodian`: the owner's
-/// authorization is the account's own ([`verify_owner`]), and the custody authorization is
-/// present exactly when the body says so and is the one of the definition's guardian.
+/// Whether `authorization` authorizes `tx_hash` for the account with `definition`: the
+/// owner's authorization is the account's own ([`verify_owner`]), and the custody
+/// authorization, when it carries one, is the one of the definition's guardian. Whether it
+/// carries one is the caller's check ([`check_signer_set_presence`]).
 fn verify_account(
     authorization: &AccountAuthorization,
-    signed_with_custodian: bool,
     definition: &AccountDefinition,
     tx_hash: &TxHash,
 ) -> Result<(), VerifyError> {
-    check_custody_presence(authorization, signed_with_custodian)?;
     verify_owner(&authorization.owner, definition, tx_hash)?;
     match (&authorization.custody, definition.guardian()) {
         (None, _) => Ok(()),
@@ -1186,22 +984,6 @@ fn check_signer_set_presence(
         return Err(VerifyError::SignerSetMismatch {
             signer_set,
             custody_authorization_present,
-        });
-    }
-    Ok(())
-}
-
-/// Whether `authorization` carries a custody authorization exactly when the body says it is
-/// signed with the custodian, which it does exactly when `signed_with_custodian`.
-fn check_custody_presence(
-    authorization: &AccountAuthorization,
-    signed_with_custodian: bool,
-) -> Result<(), VerifyError> {
-    let authorization_present = authorization.custody.is_some();
-    if signed_with_custodian != authorization_present {
-        return Err(VerifyError::CustodyMismatch {
-            signed_with_custodian,
-            authorization_present,
         });
     }
     Ok(())
@@ -1249,14 +1031,6 @@ impl Encode for Transaction {
                 body.encode_to(out);
                 authorization.encode_to(out);
             }
-            Self::Cancel {
-                body,
-                authorization,
-            } => {
-                body.encode_to(out);
-                authorization.encode_to(out);
-            }
-            Self::Execute { body } => body.encode_to(out),
         }
     }
 }
@@ -1289,23 +1063,6 @@ impl Decode for Transaction {
                     authorization,
                 }
             }
-            KIND_CANCEL => {
-                let body = CancelBody::decode_from(reader)?;
-                let authorization = AccountAuthorization::decode_from(reader)?;
-                if body.signed_with_custodian != authorization.custody.is_some() {
-                    return Err(DecodeError::Invalid {
-                        type_name: "Transaction",
-                        reason: "a cancel carries a custody authorization exactly when its body says so",
-                    });
-                }
-                Self::Cancel {
-                    body,
-                    authorization,
-                }
-            }
-            KIND_EXECUTE => Self::Execute {
-                body: ExecuteBody::decode_from(reader)?,
-            },
             tag => {
                 return Err(DecodeError::UnknownTag {
                     type_name: "Transaction",

@@ -269,8 +269,8 @@ impl AccountDefinition {
         &self.key_hashes
     }
 
-    /// Keys needed to authorize any action of the account, or a cancel: 1 to the number of
-    /// keys (AS-N-01).
+    /// Keys needed to authorize any action of the account: 1 to the number of keys
+    /// (AS-N-01).
     pub fn threshold(&self) -> u8 {
         self.threshold
     }

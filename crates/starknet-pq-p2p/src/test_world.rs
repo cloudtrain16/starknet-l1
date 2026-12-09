@@ -68,7 +68,6 @@ pub(crate) fn params_with(step_seconds: &[u64], block_release_gas_limit: u64) ->
         network: NETWORK,
         gas_max: KIND_GAS_MAX,
         delay_params: DelayParams::new(
-            2,
             DelayBounds::new(MIN_TRANSFER_DELAY, 7 * DAY, 365 * DAY, 365 * DAY, GRID)
                 .expect("the bounds are in order, and the grid is within the shortest delay"),
             AlertDelays::new(step_seconds).expect("steps in rising order"),
@@ -174,9 +173,6 @@ impl Tx {
     pub(crate) fn action_body(&self) -> &ActionBody {
         match &self.body {
             TransactionBody::Action(body) => body,
-            TransactionBody::Cancel(_) | TransactionBody::Execute(_) => {
-                panic!("the transaction is not an action")
-            }
         }
     }
 
@@ -189,9 +185,6 @@ impl Tx {
     pub(crate) fn with_body(mut self, change: impl FnOnce(&mut ActionBody)) -> Self {
         match &mut self.body {
             TransactionBody::Action(body) => change(body),
-            TransactionBody::Cancel(_) | TransactionBody::Execute(_) => {
-                panic!("the transaction is not an action")
-            }
         }
         self
     }

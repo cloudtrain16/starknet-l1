@@ -16,7 +16,7 @@ use crate::hash::BlockHash;
 pub const MAX_PROVEN_RANGES_PER_REPLY: usize = 8_192;
 
 /// Most records in one reply, over all its ranges: one per transaction, and a transaction may
-/// add no entry (one the proof does not cover, an execute), so the records need a cap of their
+/// add no entry (one the proof does not cover), so the records need a cap of their
 /// own, here twice the entries of an interval. Provisional (design §8.11).
 pub const MAX_RECORDS_PER_REPLY: usize = 2 * CHECKPOINT_ENTRIES as usize;
 

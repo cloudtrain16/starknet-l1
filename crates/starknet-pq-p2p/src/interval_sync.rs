@@ -35,9 +35,8 @@ use crate::proven_ranges_reply::{ProvenRangesReply, RangeListing};
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
 use crate::storage::{
-    AccountConfig, AccountRecord, BlockStatus, ChainTip, DelayedAction, DelayedSlots,
-    DelayedTransfer, DelayedTransferKey, StateRow, StateRowKey, StateStorage, Storage,
-    StoredHeader, WriteOp,
+    AccountConfig, AccountRecord, BlockStatus, ChainTip, DelayedTransfer, DelayedTransferKey,
+    StateRow, StateRowKey, StateStorage, Storage, StoredHeader, WriteOp,
 };
 use crate::transaction::{Transaction, TxBody};
 use crate::units::PeerId;
@@ -174,20 +173,6 @@ impl<S: StateStorage> StateStorage for IntervalState<'_, S> {
         match self.rows.get(&StateRowKey::AccountConfig(address)) {
             Some(StateRow::AccountConfig(_, config)) => config.clone(),
             _ => self.base.account_config(address),
-        }
-    }
-
-    fn delayed_action(&self, request_hash: TxHash) -> Option<DelayedAction> {
-        match self.rows.get(&StateRowKey::DelayedAction(request_hash)) {
-            Some(StateRow::DelayedAction(_, delayed_action)) => delayed_action.clone(),
-            _ => self.base.delayed_action(request_hash),
-        }
-    }
-
-    fn delayed_by_account(&self, address: Address) -> DelayedSlots {
-        match self.rows.get(&StateRowKey::DelayedByAccount(address)) {
-            Some(StateRow::DelayedByAccount(_, slots)) => slots.clone(),
-            _ => self.base.delayed_by_account(address),
         }
     }
 

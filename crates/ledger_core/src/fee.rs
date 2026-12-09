@@ -6,8 +6,7 @@
 //! the base price, which is burned, and its priority fee, which is the producer's. A block
 //! includes it only if `price` is at least `base_price`.
 //!
-//! The prices are those of whoever pays: of an action's or a cancel's own body, and for a
-//! release the ones its request left in the delayed action.
+//! The prices are those of whoever pays: of an action's own body.
 
 use core::fmt;
 
@@ -42,19 +41,16 @@ pub fn max_fee(gas: u64, price: Amount) -> Option<Amount> {
 /// transaction is then invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BalanceError {
-    /// The balance with the returned amounts does not cover the amounts sent and the fee.
+    /// The balance does not cover the amounts sent and the fee.
     NotCovered,
-    /// The balance with the returned amounts, or the amounts sent with the fee, do not sum to a
-    /// `u128`.
+    /// The amounts sent and the fee do not sum to a `u128`.
     Overflow,
 }
 
 impl fmt::Display for BalanceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::NotCovered => {
-                "the balance with the returned amounts does not cover the amounts sent and the fee"
-            }
+            Self::NotCovered => "the balance does not cover the amounts sent and the fee",
             Self::Overflow => "a sum of the balance rule does not fit a u128",
         })
     }
@@ -63,29 +59,22 @@ impl fmt::Display for BalanceError {
 impl std::error::Error for BalanceError {}
 
 /// The Balance rule: the balance a transaction leaves its payer with, where the payer's balance
-/// is `balance` before it. `amounts_returned` come back to the payer by this same transaction
-/// (the amounts of a delayed transfer that a cancel or a definition change drops) and count
-/// before anything is taken: `amounts_sent`, what the transaction moves out of the balance,
-/// and `fee`, which is [`fee_in_block`] in a block and [`max_fee`] in the pool.
+/// is `balance` before it. It takes `amounts_sent`, what the transaction moves out of the
+/// balance, and `fee`, which is [`fee_in_block`] in a block and [`max_fee`] in the pool.
 ///
 /// # Errors
 ///
-/// [`BalanceError::Overflow`] when `balance + amounts_returned` or `amounts_sent + fee` does
-/// not fit a `u128`, and otherwise [`BalanceError::NotCovered`] when the first is below the
-/// second.
+/// [`BalanceError::Overflow`] when `amounts_sent + fee` does not fit a `u128`, and otherwise
+/// [`BalanceError::NotCovered`] when `balance` is below it.
 pub fn balance_after(
     balance: Amount,
-    amounts_returned: Amount,
     amounts_sent: Amount,
     fee: Amount,
 ) -> Result<Amount, BalanceError> {
-    let available = balance
-        .checked_add(*amounts_returned)
-        .ok_or(BalanceError::Overflow)?;
     let taken = amounts_sent
         .checked_add(*fee)
         .ok_or(BalanceError::Overflow)?;
-    available
+    balance
         .checked_sub(taken)
         .map(Amount)
         .ok_or(BalanceError::NotCovered)
