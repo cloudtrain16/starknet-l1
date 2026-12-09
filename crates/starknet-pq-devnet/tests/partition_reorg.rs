@@ -118,9 +118,14 @@ async fn a_follower_switches_to_a_heavier_chain_mined_apart_and_reverts_its_stat
         follower.handle().num_peers().await.unwrap() == 0
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let stale_height = follower.chain_watch().await.height();
-    assert_eq!(follower.handle().tip().await.unwrap().height, stale_height);
+    // The service handles or drops what it read from a peer before it reports the peer gone,
+    // and the node ignores a peer it no longer has, so the follower's tip no longer moves. The
+    // chain watch follows the tip on its own task, so it is waited for.
+    let stale_height = follower.handle().tip().await.unwrap().height;
+    wait_for("the chain watch reaching the follower's tip", || async {
+        follower.chain_watch().await.height() == stale_height
+    })
+    .await;
     let stale_status = follower.status().await.unwrap();
     assert_eq!(stale_status.producer.num_reorgs, 0);
     assert_eq!(

@@ -397,15 +397,17 @@ async fn a_producer_restarted_while_another_mines_catches_up_and_mines_again() {
 /// listening yet is dialed again until it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_that_starts_later_is_dialed_again() {
-    // A port nothing listens on yet.
-    let late_addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // The early node's first dial reaches a listener that closes it, so that the connection
+    // below can only come from a later dial.
+    let first_dial_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let late_addr = first_dial_target.local_addr().unwrap();
     let early = launch(&config(vec![late_addr], None)).await.unwrap();
-    // The first dial has failed by now.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(early.handle().num_peers().await.unwrap(), 0);
+    let (first_dial, _) = tokio::time::timeout(Duration::from_secs(30), first_dial_target.accept())
+        .await
+        .expect("the early node dials the late node's address")
+        .unwrap();
+    drop(first_dial);
+    drop(first_dial_target);
     let late = launch(&DevnetConfig {
         listen: late_addr,
         ..config(vec![], None)
