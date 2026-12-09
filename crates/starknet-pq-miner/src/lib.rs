@@ -6,9 +6,13 @@
 //!
 //! [`hashing_thread`] is one thread of a miner that is given its work instead: it hashes
 //! batches of header nonces on extra nonces of its own. [`aux_block`] is the work a producer
-//! hands such a miner, as the answer to `createauxblock` writes it.
+//! hands such a miner, as the answer to `createauxblock` writes it. [`aux_rpc_endpoint`] and
+//! [`aux_rpc_credentials`] say where a producer serves that work and what the miner
+//! authenticates with.
 
 pub mod aux_block;
+pub mod aux_rpc_credentials;
+pub mod aux_rpc_endpoint;
 pub mod hashing_thread;
 pub mod seal_search;
 pub mod sealer;

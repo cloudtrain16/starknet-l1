@@ -3160,11 +3160,14 @@ version = "0.1.0"
 name = "starknet-pq-miner"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "http",
  "serde_json",
  "starknet-pq-net",
  "starknet-pq-p2p",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
