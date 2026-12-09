@@ -20,6 +20,7 @@ use starknet_pq_net::transport::{NoSessionAuth, dial};
 use starknet_pq_p2p::authorization_proof::{AuthorizationEntry, ProofBytes, ProofOutput};
 use starknet_pq_p2p::bitcoin_job::BitcoinJob;
 use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::candidate_book::{CandidateCap, CandidateRefreshSecs};
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, Digest};
 use starknet_pq_p2p::interval_size::IntervalSize;
@@ -121,6 +122,8 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
             reward_address: Address::from([1; 32]),
             maturity_secs: 0,
             rebuild_interval_secs: 1,
+            candidate_refresh: CandidateRefreshSecs::new(30).unwrap(),
+            candidate_cap: CandidateCap::DEFAULT,
         }),
         seals_candidates: false,
         replace_proven_signatures: false,

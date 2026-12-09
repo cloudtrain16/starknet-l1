@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::authorization_proof::{ProofBytes, ProofOutput};
 use crate::block::{BlockHeader, RelayedBlock, SealedHeader};
+use crate::candidate_book::{Candidate, CandidateBook};
 use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
 use crate::executor::{Executor, GasLimits, StateFailure, TxStateCheck};
@@ -263,6 +264,37 @@ pub enum OwnBlockError {
     TransactionGone,
 }
 
+/// The block candidate of a reward address ([`Node::candidate_for`]): what the caller mines,
+/// and what it is told about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressCandidate {
+    /// The hash of `header`: what a proof of work for the candidate commits to.
+    pub block_hash: BlockHash,
+    /// The candidate's header: its parent is the tip, its reward address the caller's.
+    pub header: BlockHeader,
+    /// The height of the candidate's block.
+    pub height: Height,
+    /// What the block credits the reward address when it is applied (design §6.4): the block
+    /// reward and the priority fees of its transactions.
+    pub credit: u128,
+    /// The hash of the oldest candidate remembered, which this call made the node forget: the
+    /// cap on remembered candidates was reached, which no honest use does, so the caller logs
+    /// a warning. `None` if nothing was forgotten.
+    pub forgotten: Option<BlockHash>,
+}
+
+/// Why a reward address gets no candidate ([`Node::candidate_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateRefusal {
+    /// The node has no block to offer: it is not a producer, is syncing, or block production
+    /// is stopped, as while a block on the tip would be stamped further ahead of the clock
+    /// than nodes accept.
+    NoTemplate,
+    /// The block reward and the priority fees of the template's transactions pass
+    /// `u128::MAX` together: applying a block of the template would fail (design §4.2).
+    IncomeOverflows,
+}
+
 /// Why a header does not pass the checks that need its parent ([`Node::check_header`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderRefusal {
@@ -338,6 +370,9 @@ struct ProducerState {
     /// The templates emitted on the current tip, oldest first, at most
     /// [`MAX_REMEMBERED_CANDIDATES`]: the block candidates a seal may come back for.
     announced: VecDeque<Template>,
+    /// The candidates made for reward addresses on the current tip ([`Node::candidate_for`]),
+    /// each a header of a shared template this producer emitted on it.
+    candidates: CandidateBook,
 }
 
 /// The node state machine. `S` is the storage, `R` holds the consensus rules the protocol
@@ -472,12 +507,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
                 chain
             }
         };
-        let producer = config.producer.map(|_| ProducerState {
+        let producer = config.producer.map(|producer_config| ProducerState {
             template: None,
             last_shared: None,
             last_rebuild: 0,
             dirty: false,
             announced: VecDeque::new(),
+            candidates: CandidateBook::new(producer_config.candidate_cap),
         });
         let bans = storage
             .bans()
@@ -981,6 +1017,134 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             return Err(OwnBlockError::ProofOfWorkNotMet);
         }
         self.store_own_block(template, seal, now)
+    }
+
+    /// The block candidate that pays `reward_address`, for a caller that mines it (design
+    /// §6.8); `now` is in seconds since the Unix epoch. It is a header of the producer's
+    /// template for that address, so it costs one header hash: no transaction is chosen or
+    /// executed for it.
+    ///
+    /// While a tip stands, an address is answered with the candidate it was answered with
+    /// before, timestamp included, unless one of two things happened. At least the refresh
+    /// time ([`crate::config::ProducerConfig::candidate_refresh`]) passed since that
+    /// candidate was made and the template's transactions are no longer the candidate's; or
+    /// a transaction of the candidate left the pool, evicted or replaced, so that its block
+    /// might not be stored (design §6.5). The address then gets a new candidate, and the
+    /// earlier ones stay remembered, since a proof of work may still come for them. The
+    /// clock alone makes no new candidate. A new tip, or block production that stops,
+    /// forgets every candidate.
+    pub fn candidate_for(
+        &mut self,
+        reward_address: Address,
+        now: u64,
+    ) -> Result<AddressCandidate, CandidateRefusal> {
+        // A sync may have started since the template was last rebuilt (design §3.7).
+        if !self.is_synced() {
+            return Err(CandidateRefusal::NoTemplate);
+        }
+        // A template that holds a transaction the pool lost is rebuilt before a candidate
+        // is made of it, without waiting for the next tick.
+        if self
+            .producer_template()
+            .is_some_and(|shared| self.holds_a_transaction_the_pool_lost(shared))
+        {
+            self.rebuild_template(now, false);
+        }
+        let (Some(producer_config), Some(shared)) =
+            (self.config.producer, self.producer_template().cloned())
+        else {
+            return Err(CandidateRefusal::NoTemplate);
+        };
+        let producer = self
+            .producer
+            .as_ref()
+            .expect("a node with a template is a producer");
+        let refresh_secs = producer_config.candidate_refresh.get();
+        let standing = producer
+            .candidates
+            .latest_of(reward_address)
+            .filter(|latest| {
+                // A local timer: a clock that went back counts as no time passed.
+                let refresh_passed = now.saturating_sub(latest.made_at()) >= refresh_secs;
+                (latest.template().tx_ids == shared.tx_ids || !refresh_passed)
+                    && !self.holds_a_transaction_the_pool_lost(latest.template())
+            })
+            .cloned();
+        if let Some(candidate) = standing {
+            let credit = self.credit_of(&candidate)?;
+            return Ok(Self::address_candidate_of(&candidate, credit, None));
+        }
+        // As for a template: a block stamped further ahead of the clock than nodes accept
+        // is not built yet (design §6.3). The template was in the bound when it was built,
+        // so this refuses only a clock that went back.
+        let timestamp = self.next_block_timestamp(now);
+        if timestamp > now.saturating_add(self.config.max_future_timestamp_secs) {
+            return Err(CandidateRefusal::NoTemplate);
+        }
+        let candidate = Candidate::new(shared, reward_address, timestamp, now);
+        // Before the candidate is remembered: a refusal changes nothing.
+        let credit = self.credit_of(&candidate)?;
+        let producer = self.producer.as_mut().expect("checked above");
+        let insertion = producer.candidates.insert(candidate.clone());
+        Ok(Self::address_candidate_of(
+            &candidate,
+            credit,
+            insertion.forgotten,
+        ))
+    }
+
+    /// What the block of `candidate` credits its reward address (design §6.4).
+    fn credit_of(&self, candidate: &Candidate) -> Result<u128, CandidateRefusal> {
+        candidate
+            .template()
+            .content
+            .priority_fees
+            .and_then(|priority_fees| {
+                priority_fees.checked_add(self.rules.block_reward(candidate.header()))
+            })
+            .ok_or(CandidateRefusal::IncomeOverflows)
+    }
+
+    fn address_candidate_of(
+        candidate: &Candidate,
+        credit: u128,
+        forgotten: Option<BlockHash>,
+    ) -> AddressCandidate {
+        AddressCandidate {
+            block_hash: candidate.block_hash(),
+            header: *candidate.header(),
+            height: candidate.template().height,
+            credit,
+            forgotten,
+        }
+    }
+
+    /// What the candidates of the producer's template share; `None` while the node has no
+    /// template: it is not a producer, is syncing, or block production is stopped.
+    fn producer_template(&self) -> Option<&Arc<SharedTemplate>> {
+        let producer = self.producer.as_ref()?;
+        producer.template.as_ref()?;
+        Some(
+            producer
+                .last_shared
+                .as_ref()
+                .expect("a producer with a template keeps the shared part it was made from"),
+        )
+    }
+
+    /// Whether a transaction of `template` is no longer in the pool: it was evicted or
+    /// replaced since the template was built.
+    fn holds_a_transaction_the_pool_lost(&self, template: &SharedTemplate) -> bool {
+        template
+            .tx_ids
+            .iter()
+            .any(|tx_id| !self.pool.contains(*tx_id))
+    }
+
+    /// The candidate whose block hash is `block_hash`, if this producer made it for a reward
+    /// address on the current tip ([`Node::candidate_for`]) and still remembers it.
+    pub fn address_candidate(&self, block_hash: BlockHash) -> Option<&Candidate> {
+        self.producer.as_ref()?.candidates.get(block_hash)
     }
 
     /// The template of the block candidate `block_hash`, if this producer announced it on the
@@ -3506,6 +3670,15 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             producer
                 .announced
                 .retain(|announced| announced.header.parent_hash == tip.hash);
+            // The candidates made for reward addresses are of the tip they were made on, and
+            // of a producer that produces (design §6.5, §6.8).
+            let on_the_same_tip = producer
+                .last_shared
+                .as_ref()
+                .is_some_and(|last_shared| last_shared.parent_hash == tip.hash);
+            if template.is_none() || !on_the_same_tip {
+                producer.candidates.clear();
+            }
             let mut candidate = None;
             if let Some(template) = &template {
                 producer.last_shared = shared;

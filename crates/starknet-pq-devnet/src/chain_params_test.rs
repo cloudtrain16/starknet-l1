@@ -185,6 +185,8 @@ fn node_config_validates_for_a_relay_node_and_a_producer() {
     assert_eq!(producing.producer, Some(producer));
     assert_eq!(producer.reward_address, reward_address(3));
     assert_eq!(producer.rebuild_interval_secs, REBUILD_INTERVAL_SECS);
+    assert_eq!(producer.candidate_refresh.get(), 60);
+    assert_eq!(producer.candidate_cap.get(), 1_000);
 }
 
 #[test]

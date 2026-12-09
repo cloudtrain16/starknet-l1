@@ -2330,6 +2330,24 @@ block of the other. A fork shares its blocks up to the fork point, and a proof f
 the same block on both sides. The chain ID separates this chain from the other chains in one pool's tree; it is
 not what separates this chain's networks.
 
+**In the code: the candidates of the calls.** The node's side of `createauxblock` is built
+(`Node::candidate_for`); the calls that serve it and the submit side are not. A producer keeps what the
+candidates of its template share, and the candidate of a reward address is that with the address and a
+timestamp: one header hash, with no transaction chosen or executed again. The answer holds the block hash, the
+header, the height and what the block credits the address, the block reward and the priority fees of the
+template's transactions (6.4). While a tip stands, an address is answered with the candidate it was answered
+with before, unless the refresh time passed since that candidate was made (*policy*, 60 s by default whatever
+the block interval, from 1 s to an hour) and the template's transactions are no longer the candidate's, or a transaction of the
+candidate left the pool, evicted or replaced, whose block might then not be stored (6.5): the template is
+rebuilt at that call if it still holds the transaction, and the address gets a new candidate without waiting
+for the refresh time. In both cases the earlier candidates stay remembered. The clock alone makes none. A tip change, or a sync that stops block
+production, forgets them all, as for the candidates of 6.5. The node refuses the call while it is syncing or
+has no template, and where the block reward and the priority fees pass the largest amount together, which
+makes the block invalid (4.2). Candidates are remembered by block hash, up to a cap (*policy*, 1,000 by default, at most
+10,000): at the cap the oldest is forgotten and the answer says so, for the caller to log a warning. The
+candidates sent to miner peers (6.5) are remembered apart, and a seal from a miner peer is taken for those
+alone.
+
 ## 7. Open: reorgs, sync without a state root, chain proofs, block interval
 
 Decisions so far are marked; the rest is open.

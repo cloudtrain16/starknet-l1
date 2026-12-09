@@ -4,6 +4,7 @@ use ledger_core::{
 
 use super::test_support::config;
 use super::*;
+use crate::candidate_book::{CandidateCap, CandidateRefreshSecs};
 
 #[test]
 fn default_test_config_is_valid() {
@@ -96,6 +97,8 @@ fn invalid_configs_are_named() {
         reward_address: Address::default(),
         maturity_secs: 0,
         rebuild_interval_secs: 0,
+        candidate_refresh: CandidateRefreshSecs::new(30).unwrap(),
+        candidate_cap: CandidateCap::DEFAULT,
     });
     assert_eq!(
         producer.validate(),

@@ -11,6 +11,7 @@ use ledger_core::{
     TipCaps, WatchtowerWhitelist,
 };
 use starknet_pq_p2p::block::BlockHeader;
+use starknet_pq_p2p::candidate_book::{CandidateCap, CandidateRefreshSecs};
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
 use starknet_pq_p2p::hash::{Address, BlockHash, DomainTag, ledger_hash};
 use starknet_pq_p2p::merkle::tx_list_root;
@@ -387,6 +388,8 @@ impl ChainParams {
             reward_address,
             maturity_secs: MATURITY_SECS,
             rebuild_interval_secs: REBUILD_INTERVAL_SECS,
+            candidate_refresh: CandidateRefreshSecs::DEFAULT,
+            candidate_cap: CandidateCap::DEFAULT,
         }
     }
 }

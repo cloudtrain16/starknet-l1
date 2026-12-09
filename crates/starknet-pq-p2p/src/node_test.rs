@@ -6,6 +6,7 @@ use super::*;
 use crate::authorization_record::AuthorizationRecord;
 use crate::bitcoin_job::BitcoinJob;
 use crate::block::test_support::{header, relayed, seal, seal_with_extra_nonce, sealed};
+use crate::candidate_book::{CandidateCap, CandidateRefreshSecs};
 use crate::chain_proof::ChainProof;
 use crate::config::ProducerConfig;
 use crate::config::test_support::config;
@@ -70,6 +71,8 @@ fn with_producer(mut config: NodeConfig) -> NodeConfig {
         reward_address: address(PRODUCER),
         maturity_secs: 0,
         rebuild_interval_secs: 1,
+        candidate_refresh: CandidateRefreshSecs::new(30).unwrap(),
+        candidate_cap: CandidateCap::DEFAULT,
     });
     config
 }
@@ -6450,4 +6453,418 @@ fn a_start_that_finds_an_unconnected_stored_block_says_its_tip_is_not_the_best()
     assert_eq!(node.tip().hash, third.hash());
     assert!(node.tip_is_best_stored_block());
     assert_eq!(node.metrics().stored_block_scans, 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// Candidates for a reward address (design §6.8)
+// ---------------------------------------------------------------------------------------
+
+/// The refresh time of [`with_producer`]'s candidates, in seconds.
+const REFRESH_SECS: u64 = 30;
+
+/// A producer's config whose book of candidates holds at most `max_candidates`.
+fn with_candidate_cap(max_candidates: usize) -> NodeConfig {
+    let mut config = with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)]));
+    let producer = config.producer.as_mut().expect("a producer's config");
+    producer.candidate_cap = CandidateCap::new(max_candidates).unwrap();
+    config
+}
+
+#[test]
+fn an_address_is_answered_with_the_same_candidate_while_the_tip_and_the_transactions_stand() {
+    let mut node = node_with(with_producer(config()));
+    let genesis = node.tip().hash;
+    let first = node.candidate_for(address(50), NOW).unwrap();
+    assert_eq!(
+        first,
+        AddressCandidate {
+            block_hash: first.header.hash(),
+            header: BlockHeader {
+                reward_address: address(50),
+                ..node.template().unwrap().header
+            },
+            height: Height(1),
+            credit: REWARD,
+            forgotten: None,
+        }
+    );
+    assert_eq!(first.header.parent_hash, genesis);
+    assert_eq!(first.header.timestamp, NOW);
+    // Asking makes no action: nothing is sent to a miner peer, and the template stands.
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.candidate_for(address(50), NOW), Ok(first));
+
+    // The clock alone makes no new candidate, however long: the template the miner peers
+    // get is stamped anew at every tick, the address's candidate is not.
+    for seconds in [1, REFRESH_SECS - 1, REFRESH_SECS, 10 * REFRESH_SECS] {
+        node.tick(NOW + seconds);
+        assert_eq!(node.template().unwrap().header.timestamp, NOW + seconds);
+        assert_eq!(node.candidate_for(address(50), NOW + seconds), Ok(first));
+    }
+    assert_eq!(
+        node.address_candidate(first.block_hash)
+            .map(Candidate::header),
+        Some(&first.header)
+    );
+}
+
+#[test]
+fn two_addresses_get_two_candidates_of_one_template_that_differ_in_the_address_alone() {
+    let mut node = Node::new(
+        with_producer(funded(&[(1, FUNDS), (2, FUNDS), (3, FUNDS)])),
+        CountingStorage::default(),
+        rules(),
+        NOW,
+    );
+    let peer = pool_peer(&mut node, 1);
+    // Both pay one new address: the first in the block creates its record, the second does
+    // not, so the gas in the block is not the sum of the gas at the tip.
+    deliver(&mut node, peer, &transaction(1, 0, 2, 7, 5));
+    deliver(&mut node, peer, &transaction(2, 0, 3, 7, 5));
+    node.tick(NOW + 1);
+    let template = node.template().unwrap().clone();
+    assert_eq!(template.tx_ids.len(), 2);
+    node.drain_actions();
+    let num_tx_reads = node.storage().num_tx_reads.get();
+
+    let first = node.candidate_for(address(50), NOW + 1).unwrap();
+    let second = node.candidate_for(address(51), NOW + 1).unwrap();
+    let of_the_config = node.candidate_for(address(PRODUCER), NOW + 1).unwrap();
+    // One template: no transaction was read to choose or to execute it again.
+    assert_eq!(node.storage().num_tx_reads.get(), num_tx_reads);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(
+        first.header,
+        BlockHeader {
+            reward_address: address(50),
+            ..template.header
+        }
+    );
+    assert_eq!(
+        second,
+        AddressCandidate {
+            block_hash: second.header.hash(),
+            header: BlockHeader {
+                reward_address: address(51),
+                ..first.header
+            },
+            ..first
+        }
+    );
+    assert_ne!(second.block_hash, first.block_hash);
+    // The candidate of the configured address is the block the miner peers were sent.
+    assert_eq!(of_the_config.header, template.header);
+
+    // The credit is the reward and the priority fees: the transaction at priority 3 goes
+    // first and creates the record, the one at priority 2 finds it.
+    let credit = REWARD + 3 * gas_creating() + 2 * gas();
+    assert_eq!(first.credit, credit);
+    assert_eq!(of_the_config.credit, credit);
+    // It is what applying the block credits: sealed through the miner-peer path, the block
+    // of the same template pays the configured address exactly that.
+    assert_eq!(
+        node.own_block_found(template.header, seal(&template.header), NOW + 1),
+        Ok(of_the_config.block_hash)
+    );
+    assert_eq!(*node.account(address(PRODUCER)).balance, credit);
+}
+
+#[test]
+fn a_new_tip_forgets_every_candidate_and_gives_each_address_a_new_one() {
+    let mut node = node_with(with_producer(config()));
+    let template = node.template().unwrap().clone();
+    let first = node.candidate_for(address(50), NOW).unwrap();
+    let other = node.candidate_for(address(51), NOW).unwrap();
+    // A candidate made for an address is not one the miner peers were sent: the miner-peer
+    // path does not take a seal for it.
+    assert_eq!(
+        node.own_block_found(first.header, seal(&first.header), NOW),
+        Err(OwnBlockError::NotTheTemplate)
+    );
+    assert_eq!(
+        node.own_block_found(template.header, seal(&template.header), NOW),
+        Ok(template.header.hash())
+    );
+    assert_eq!(node.tip().hash, template.header.hash());
+    assert!(node.address_candidate(first.block_hash).is_none());
+    assert!(node.address_candidate(other.block_hash).is_none());
+
+    let on_the_new_tip = node.candidate_for(address(50), NOW).unwrap();
+    assert_eq!(on_the_new_tip.header.parent_hash, template.header.hash());
+    assert_eq!(on_the_new_tip.height, Height(2));
+    // One second after its parent, which was stamped at the clock's time.
+    assert_eq!(on_the_new_tip.header.timestamp, NOW + 1);
+    assert_eq!(on_the_new_tip.forgotten, None);
+    assert_eq!(
+        node.address_candidate(on_the_new_tip.block_hash)
+            .map(Candidate::block_hash),
+        Some(on_the_new_tip.block_hash)
+    );
+}
+
+#[test]
+fn new_transactions_give_an_address_a_new_candidate_only_once_the_refresh_time_passed() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS)])));
+    let peer = pool_peer(&mut node, 1);
+    let first = node.candidate_for(address(50), NOW).unwrap();
+    assert_eq!(first.header.tx_list_commitment, tx_list_root(&[]));
+
+    // The template takes a transaction a second later.
+    let tx = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &tx);
+    node.tick(NOW + 1);
+    let with_tx = node.template().unwrap().clone();
+    assert_eq!(with_tx.tx_ids, vec![tx.tx_hash()]);
+    // An address that asks for the first time gets the template as it is now.
+    let newcomer = node.candidate_for(address(51), NOW + 1).unwrap();
+    assert_eq!(
+        newcomer.header.tx_list_commitment,
+        with_tx.header.tx_list_commitment
+    );
+
+    // The last second before the refresh time: the address's candidate stands.
+    node.tick(NOW + REFRESH_SECS - 1);
+    assert_eq!(
+        node.candidate_for(address(50), NOW + REFRESH_SECS - 1),
+        Ok(first)
+    );
+    // The first second at it: a new candidate, of the template as it is now, stamped now.
+    node.tick(NOW + REFRESH_SECS);
+    let refreshed = node.candidate_for(address(50), NOW + REFRESH_SECS).unwrap();
+    assert_eq!(
+        refreshed,
+        AddressCandidate {
+            block_hash: refreshed.header.hash(),
+            header: BlockHeader {
+                reward_address: address(50),
+                timestamp: NOW + REFRESH_SECS,
+                ..with_tx.header
+            },
+            height: Height(1),
+            credit: REWARD + 2 * gas(),
+            forgotten: None,
+        }
+    );
+    assert_ne!(refreshed.block_hash, first.block_hash);
+    // The earlier candidate is still remembered: a proof may still come for it.
+    assert_eq!(
+        node.address_candidate(first.block_hash)
+            .map(Candidate::header),
+        Some(&first.header)
+    );
+    // The new one stands in its turn, and the newcomer's, whose transactions did not change,
+    // stands past its own refresh time.
+    assert_eq!(
+        node.candidate_for(address(50), NOW + 10 * REFRESH_SECS),
+        Ok(refreshed)
+    );
+    assert_eq!(
+        node.candidate_for(address(51), NOW + 10 * REFRESH_SECS),
+        Ok(newcomer)
+    );
+}
+
+#[test]
+fn a_candidate_whose_transaction_left_the_pool_is_replaced_at_once() {
+    let mut node = node_with(with_producer(funded(&[(1, FUNDS), (2, FUNDS)])));
+    let peer = pool_peer(&mut node, 1);
+    let replaced = transaction(1, 0, 2, 2, 100);
+    deliver(&mut node, peer, &replaced);
+    node.tick(NOW + 1);
+    let first = node.candidate_for(address(50), NOW + 1).unwrap();
+    assert_eq!(
+        first.header.tx_list_commitment,
+        tx_list_root(&[replaced.tx_hash()])
+    );
+    let other_first = node.candidate_for(address(51), NOW + 1).unwrap();
+    node.drain_actions();
+
+    // The sender replaces the transaction within the second: the template is not rebuilt
+    // yet, and the refresh time is far.
+    let replacement = transaction(1, 0, 5, 2, 100);
+    deliver(&mut node, peer, &replacement);
+    assert_eq!(templates(&node.drain_actions()), vec![]);
+    assert_eq!(node.template().unwrap().tx_ids, vec![replaced.tx_hash()]);
+
+    // The next call rebuilds the template and answers with a candidate of it.
+    let second = node.candidate_for(address(50), NOW + 1).unwrap();
+    assert_eq!(
+        second,
+        AddressCandidate {
+            block_hash: second.header.hash(),
+            header: BlockHeader {
+                tx_list_commitment: tx_list_root(&[replacement.tx_hash()]),
+                ..first.header
+            },
+            height: Height(1),
+            credit: REWARD + 5 * gas(),
+            forgotten: None,
+        }
+    );
+    assert_ne!(second.block_hash, first.block_hash);
+    // The rebuilt template went to the miner-peer path as any other.
+    let rebuilt = templates(&node.drain_actions());
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(
+        rebuilt[0].as_ref().map(|template| template.tx_ids.clone()),
+        Some(vec![replacement.tx_hash()])
+    );
+    // The earlier candidate is still remembered, and the new one stands.
+    assert_eq!(
+        node.address_candidate(first.block_hash)
+            .map(Candidate::header),
+        Some(&first.header)
+    );
+    assert_eq!(node.candidate_for(address(50), NOW + 1), Ok(second));
+    assert_eq!(templates(&node.drain_actions()), vec![]);
+
+    // Another address's candidate holds the lost transaction too. The template is rebuilt
+    // already, and the address still gets a new candidate at its next call.
+    let other = node.candidate_for(address(51), NOW + 1).unwrap();
+    assert_eq!(
+        other.header,
+        BlockHeader {
+            reward_address: address(51),
+            ..second.header
+        }
+    );
+    assert_ne!(other.block_hash, other_first.block_hash);
+    assert!(node.address_candidate(other_first.block_hash).is_some());
+}
+
+#[test]
+fn a_full_book_of_candidates_forgets_the_oldest_says_so_and_still_answers() {
+    let mut node = node_with(with_candidate_cap(2));
+    let first = node.candidate_for(address(50), NOW).unwrap();
+    let second = node.candidate_for(address(51), NOW).unwrap();
+    // The last within the cap forgot nothing.
+    assert_eq!((first.forgotten, second.forgotten), (None, None));
+    // The first past it forgets the oldest, and is answered all the same.
+    let third = node.candidate_for(address(52), NOW).unwrap();
+    assert_eq!(third.forgotten, Some(first.block_hash));
+    assert_eq!(third.header.reward_address, address(52));
+    assert!(node.address_candidate(first.block_hash).is_none());
+    assert!(node.address_candidate(second.block_hash).is_some());
+    assert!(node.address_candidate(third.block_hash).is_some());
+    // A standing candidate is answered again without forgetting anything.
+    assert_eq!(
+        node.candidate_for(address(51), NOW),
+        Ok(AddressCandidate {
+            forgotten: None,
+            ..second
+        })
+    );
+    // The address whose candidate was forgotten gets one made now, which forgets the next
+    // oldest.
+    node.tick(NOW + 5);
+    let again = node.candidate_for(address(50), NOW + 5).unwrap();
+    assert_eq!(again.forgotten, Some(second.block_hash));
+    assert_eq!(again.header.timestamp, NOW + 5);
+}
+
+#[test]
+fn a_node_with_no_template_refuses_a_candidate() {
+    // Not a producer.
+    let mut node = new_node();
+    assert_eq!(
+        node.candidate_for(address(50), NOW),
+        Err(CandidateRefusal::NoTemplate)
+    );
+    assert!(node.address_candidate(BlockHash::from([1; 32])).is_none());
+
+    // A producer that syncs: a peer has more work, so block production stops, and the
+    // candidates made before are forgotten with those of the miner peers.
+    let mut node = node_with(with_producer(config()));
+    let before = node.candidate_for(address(50), NOW).unwrap();
+    connect_with_work(&mut node, 1, true, Work(100));
+    assert!(node.template().is_none());
+    assert_eq!(
+        node.candidate_for(address(50), NOW + 1),
+        Err(CandidateRefusal::NoTemplate)
+    );
+    assert!(node.address_candidate(before.block_hash).is_none());
+}
+
+#[test]
+fn a_candidate_whose_income_passes_the_largest_amount_is_refused() {
+    let rules = FixedTargetRules {
+        reward: u128::MAX,
+        ..rules()
+    };
+    let mut node = Node::new(
+        with_producer(funded(&[(1, FUNDS)])),
+        MemoryStorage::new(),
+        rules,
+        NOW,
+    );
+    // The largest credit: the reward alone.
+    assert_eq!(
+        node.candidate_for(address(50), NOW)
+            .map(|candidate| candidate.credit),
+        Ok(u128::MAX)
+    );
+    // One transaction's priority fee more passes it. The address has no candidate of the
+    // template with the transaction yet, so it is another address that asks.
+    let peer = pool_peer(&mut node, 1);
+    deliver(&mut node, peer, &transaction(1, 0, 2, 2, 100));
+    node.tick(NOW + 1);
+    assert_eq!(node.template().unwrap().tx_ids.len(), 1);
+    assert_eq!(
+        node.candidate_for(address(51), NOW + 1),
+        Err(CandidateRefusal::IncomeOverflows)
+    );
+    // The refusal remembered nothing: the address has no candidate, and the book holds the
+    // one of the first address alone.
+    let refused = Candidate::new(
+        Arc::clone(node.producer_template().unwrap()),
+        address(51),
+        NOW + 1,
+        NOW + 1,
+    );
+    assert!(node.address_candidate(refused.block_hash()).is_none());
+    assert_eq!(node.producer.as_ref().unwrap().candidates.len(), 1);
+}
+
+#[test]
+fn a_candidate_is_refused_while_its_block_would_be_stamped_too_far_ahead_of_the_clock() {
+    let mut node = node_with(with_producer(config()));
+    let template = node.template().unwrap().clone();
+    assert_eq!(
+        node.own_block_found(template.header, seal(&template.header), NOW),
+        Ok(template.header.hash())
+    );
+    // The tip is stamped NOW, so its child is stamped NOW + 1 at the earliest. A clock that
+    // went back by the bound less a second still takes it; a second further back does not.
+    let bound = node.config().max_future_timestamp_secs;
+    let accepted = node.candidate_for(address(50), NOW + 1 - bound).unwrap();
+    assert_eq!(accepted.header.timestamp, NOW + 1);
+    assert_eq!(
+        node.candidate_for(address(51), NOW - bound),
+        Err(CandidateRefusal::NoTemplate)
+    );
+    assert_eq!(node.producer.as_ref().unwrap().candidates.len(), 1);
+    // A candidate that stands is answered whatever the clock says.
+    assert_eq!(node.candidate_for(address(50), NOW - bound), Ok(accepted));
+}
+
+#[test]
+fn a_candidate_is_refused_from_the_moment_a_sync_starts() {
+    let mut node = node_with(with_producer(config()));
+    let peer = pool_peer(&mut node, 1);
+    let before = node.candidate_for(address(50), NOW).unwrap();
+    // A block on a parent the node does not hold starts a header sync with its announcer.
+    // The template is rebuilt only at the next tick, and the call is refused before it.
+    let orphan = block_on(BlockHash::from([9; 32]), &[], 1);
+    announce(&mut node, peer, &orphan);
+    assert!(!node.is_synced());
+    assert!(node.template().is_some());
+    assert_eq!(
+        node.candidate_for(address(50), NOW),
+        Err(CandidateRefusal::NoTemplate)
+    );
+    assert_eq!(
+        node.candidate_for(address(51), NOW),
+        Err(CandidateRefusal::NoTemplate)
+    );
+    assert!(node.address_candidate(before.block_hash).is_some());
 }

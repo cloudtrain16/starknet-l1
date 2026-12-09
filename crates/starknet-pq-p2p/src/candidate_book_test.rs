@@ -23,13 +23,16 @@ fn template(tx_byte: u8) -> Arc<SharedTemplate> {
     Arc::new(SharedTemplate::new(parent, 7, Target(99), tx_ids, content))
 }
 
+/// When the tests' candidates were made.
+const MADE_AT: u64 = 1_700_000_100;
+
 fn address(byte: u8) -> Address {
     Address::from([byte; 32])
 }
 
 /// The candidate of `template(1)` for `address(address_byte)` stamped `timestamp`.
 fn candidate(address_byte: u8, timestamp: u64) -> Candidate {
-    Candidate::new(template(1), address(address_byte), timestamp)
+    Candidate::new(template(1), address(address_byte), timestamp, MADE_AT)
 }
 
 fn book(max_candidates: usize) -> CandidateBook {
@@ -39,26 +42,59 @@ fn book(max_candidates: usize) -> CandidateBook {
 #[test]
 fn a_candidate_is_its_templates_header_for_the_address_and_time_with_its_hash() {
     let shared = template(1);
-    let made = Candidate::new(Arc::clone(&shared), address(5), 1_700_000_123);
+    let made = Candidate::new(Arc::clone(&shared), address(5), 1_700_000_123, MADE_AT);
     let header = shared.header(address(5), 1_700_000_123);
     assert_eq!(*made.header(), header);
     assert_eq!(made.block_hash(), header.hash());
     assert_eq!(made.reward_address(), address(5));
     assert!(Arc::ptr_eq(made.template(), &shared));
+    assert_eq!(made.made_at(), MADE_AT);
 }
 
 #[test]
-fn a_cap_is_at_least_one() {
-    assert_eq!(CandidateCap::new(0), Err(ZeroCandidateCap));
+fn a_cap_is_from_one_to_the_largest() {
+    assert_eq!(
+        CandidateCap::new(0),
+        Err(CandidateCapOutOfRange { value: 0 })
+    );
     assert_eq!(CandidateCap::new(1).map(CandidateCap::get), Ok(1));
     assert_eq!(
-        CandidateCap::new(usize::MAX).map(CandidateCap::get),
-        Ok(usize::MAX)
+        CandidateCap::new(MAX_CANDIDATE_CAP).map(CandidateCap::get),
+        Ok(10_000)
+    );
+    assert_eq!(
+        CandidateCap::new(MAX_CANDIDATE_CAP + 1),
+        Err(CandidateCapOutOfRange { value: 10_001 })
     );
     assert_eq!(CandidateCap::DEFAULT.get(), 1_000);
     assert_eq!(
-        ZeroCandidateCap.to_string(),
-        "the cap on remembered candidates must be at least one"
+        CandidateCapOutOfRange { value: 0 }.to_string(),
+        "the cap on remembered candidates is 0, and must be 1..=10000"
+    );
+}
+
+#[test]
+fn a_refresh_time_is_from_a_second_to_the_longest() {
+    assert_eq!(
+        CandidateRefreshSecs::new(0),
+        Err(CandidateRefreshOutOfRange { value: 0 })
+    );
+    assert_eq!(
+        CandidateRefreshSecs::new(1).map(CandidateRefreshSecs::get),
+        Ok(1)
+    );
+    assert_eq!(
+        CandidateRefreshSecs::new(MAX_CANDIDATE_REFRESH_SECS).map(CandidateRefreshSecs::get),
+        Ok(3_600)
+    );
+    assert_eq!(
+        CandidateRefreshSecs::new(MAX_CANDIDATE_REFRESH_SECS + 1),
+        Err(CandidateRefreshOutOfRange { value: 3_601 })
+    );
+    assert_eq!(CandidateRefreshSecs::DEFAULT.get(), 60);
+    assert_eq!(
+        CandidateRefreshOutOfRange { value: 3_601 }.to_string(),
+        "the candidate refresh time is 3601 s, and must be 1..=3600"
     );
 }
 
@@ -98,8 +134,8 @@ fn the_latest_of_an_address_is_the_last_inserted_for_it() {
 #[test]
 fn a_candidate_of_another_template_is_another_candidate_of_the_address() {
     let mut book = book(8);
-    let first = Candidate::new(template(1), address(5), 10);
-    let second = Candidate::new(template(2), address(5), 10);
+    let first = Candidate::new(template(1), address(5), 10, MADE_AT);
+    let second = Candidate::new(template(2), address(5), 10, MADE_AT);
     let _ = book.insert(first.clone());
     let _ = book.insert(second.clone());
     assert_eq!(book.len(), 2);
@@ -175,24 +211,35 @@ fn a_book_of_one_holds_the_last_candidate_inserted() {
 }
 
 #[test]
-fn a_candidate_inserted_again_keeps_its_age_and_is_the_latest_of_its_address() {
+fn a_candidate_made_again_replaces_the_one_held_and_is_the_newest() {
     let mut book = book(2);
     let (older, newer, other) = (candidate(5, 10), candidate(5, 20), candidate(6, 10));
     let _ = book.insert(older.clone());
     let _ = book.insert(newer.clone());
-    // Held already, in a full book: nothing is forgotten, and it is the latest again.
-    assert_eq!(book.insert(older.clone()), Insertion { forgotten: None });
-    assert_eq!(book.len(), 2);
-    assert_eq!(book.latest_of(address(5)), Some(&older));
-    // It is still the oldest, so the next insert forgets it.
+    // The same header made again later: the same hash, in a full book. Nothing is forgotten,
+    // it is the latest of its address again, and it is held with the time it was made at now.
+    let made_again = Candidate::new(template(1), address(5), 10, MADE_AT + 40);
+    assert_eq!(made_again.block_hash(), older.block_hash());
     assert_eq!(
-        book.insert(other),
+        book.insert(made_again.clone()),
+        Insertion { forgotten: None }
+    );
+    assert_eq!(book.len(), 2);
+    assert_eq!(book.latest_of(address(5)), Some(&made_again));
+    assert_eq!(
+        book.get(older.block_hash()).map(Candidate::made_at),
+        Some(MADE_AT + 40)
+    );
+    // It is the newest now, so the next insert forgets the other one of the address.
+    assert_eq!(
+        book.insert(other.clone()),
         Insertion {
-            forgotten: Some(older.block_hash())
+            forgotten: Some(newer.block_hash())
         }
     );
-    assert_eq!(book.latest_of(address(5)), None);
-    assert_eq!(book.get(newer.block_hash()), Some(&newer));
+    assert_eq!(book.latest_of(address(5)), Some(&made_again));
+    assert_eq!(book.latest_of(address(6)), Some(&other));
+    assert_eq!(book.get(newer.block_hash()), None);
 }
 
 #[test]
@@ -222,11 +269,13 @@ fn clearing_forgets_every_candidate_and_every_latest() {
 /// One step of a book's life.
 #[derive(Clone, Debug)]
 enum Step {
-    /// Insert the candidate of `template(tx_byte)` for `address(address_byte)` at `timestamp`.
+    /// Insert the candidate of `template(tx_byte)` for `address(address_byte)` at `timestamp`,
+    /// made `made_after` seconds after [`MADE_AT`].
     Insert {
         tx_byte: u8,
         address_byte: u8,
         timestamp: u64,
+        made_after: u64,
     },
     Clear,
 }
@@ -234,9 +283,14 @@ enum Step {
 fn step() -> impl Strategy<Value = Step> {
     // Few values of each, so that candidates repeat and addresses share candidates' ages.
     prop_oneof![
-        12 => (1u8..3, 1u8..5, 0u64..4).prop_map(|(tx_byte, address_byte, timestamp)| {
-            Step::Insert { tx_byte, address_byte, timestamp }
-        }),
+        12 => (1u8..3, 1u8..5, 0u64..4, 0u64..3).prop_map(
+            |(tx_byte, address_byte, timestamp, made_after)| Step::Insert {
+                tx_byte,
+                address_byte,
+                timestamp,
+                made_after,
+            }
+        ),
         1 => Just(Step::Clear),
     ]
 }
@@ -251,21 +305,34 @@ proptest! {
         steps in proptest::collection::vec(step(), 0..60),
     ) {
         let mut book = book(max_candidates);
-        // The model: the held candidates, oldest first, and the last inserted per address.
+        // The model: the held candidates, the one inserted longest ago first, and the last
+        // inserted per address.
         let mut held: Vec<Candidate> = Vec::new();
         let mut last_inserted: HashMap<Address, Candidate> = HashMap::new();
         for step in steps {
             match step {
-                Step::Insert { tx_byte, address_byte, timestamp } => {
-                    let inserted =
-                        Candidate::new(template(tx_byte), address(address_byte), timestamp);
+                Step::Insert {
+                    tx_byte,
+                    address_byte,
+                    timestamp,
+                    made_after,
+                } => {
+                    let inserted = Candidate::new(
+                        template(tx_byte),
+                        address(address_byte),
+                        timestamp,
+                        MADE_AT + made_after,
+                    );
                     let mut expected_forgotten = None;
-                    if !held.contains(&inserted) {
-                        if held.len() == max_candidates {
-                            expected_forgotten = Some(held.remove(0).block_hash());
-                        }
-                        held.push(inserted.clone());
+                    let held_at = held
+                        .iter()
+                        .position(|candidate| candidate.block_hash() == inserted.block_hash());
+                    if let Some(held_at) = held_at {
+                        held.remove(held_at);
+                    } else if held.len() == max_candidates {
+                        expected_forgotten = Some(held.remove(0).block_hash());
                     }
+                    held.push(inserted.clone());
                     last_inserted.insert(inserted.reward_address(), inserted.clone());
                     prop_assert_eq!(
                         book.insert(inserted),

@@ -6,6 +6,7 @@ use core::fmt;
 use ledger_core::DelayParams;
 
 use crate::block::{BlockHeader, MAX_TXS_PER_BLOCK_WIRE};
+use crate::candidate_book::{CandidateCap, CandidateRefreshSecs};
 use crate::hash::Address;
 use crate::message::MAX_HEADERS_PER_MESSAGE;
 use crate::pool::PoolLimits;
@@ -26,6 +27,11 @@ pub struct ProducerConfig {
     /// Templates are rebuilt for new transactions at most once per this many seconds, and the
     /// timestamp is refreshed at least this often (design §6.5).
     pub rebuild_interval_secs: u64,
+    /// How long the candidate of a reward address stands before new transactions give the
+    /// address a new one ([`crate::node::Node::candidate_for`], design §6.8).
+    pub candidate_refresh: CandidateRefreshSecs,
+    /// The most candidates remembered for reward addresses on one tip (design §6.8).
+    pub candidate_cap: CandidateCap,
 }
 
 /// Everything a node needs besides its storage and rules.

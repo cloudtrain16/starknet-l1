@@ -1,7 +1,7 @@
-//! The block candidates a producer makes per reward address (design §6.8, planned): each a
-//! header made from a shared template for one address, kept by block hash for the proof of
-//! work that may come back for it. The node does not use it yet: it remembers its candidates
-//! as design §6.5 says.
+//! The block candidates a producer makes per reward address (design §6.8): each a header made
+//! from a shared template for one address, kept by block hash for the proof of work that may
+//! come back for it. The candidates a producer sends its miner peers are remembered apart, as
+//! design §6.5 says.
 
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -19,17 +19,25 @@ pub struct Candidate {
     block_hash: BlockHash,
     header: BlockHeader,
     template: Arc<SharedTemplate>,
+    made_at: u64,
 }
 
 impl Candidate {
-    /// The candidate of `template` that pays `reward_address` and is stamped `timestamp`, in
-    /// seconds since the Unix epoch. Costs one header hash.
-    pub fn new(template: Arc<SharedTemplate>, reward_address: Address, timestamp: u64) -> Self {
+    /// The candidate of `template` that pays `reward_address` and is stamped `timestamp`, made
+    /// when the maker's clock read `made_at`; both in seconds since the Unix epoch. Costs one
+    /// header hash.
+    pub fn new(
+        template: Arc<SharedTemplate>,
+        reward_address: Address,
+        timestamp: u64,
+        made_at: u64,
+    ) -> Self {
         let header = template.header(reward_address, timestamp);
         Self {
             block_hash: header.hash(),
             header,
             template,
+            made_at,
         }
     }
 
@@ -52,10 +60,20 @@ impl Candidate {
     pub const fn template(&self) -> &Arc<SharedTemplate> {
         &self.template
     }
+
+    /// What the maker's clock read when it made the candidate, in seconds since the Unix
+    /// epoch. The header's timestamp is later where the parent is stamped ahead of that clock.
+    pub const fn made_at(&self) -> u64 {
+        self.made_at
+    }
 }
 
+/// The largest cap a [`CandidateBook`] takes (*policy*): its candidates' headers and hashes
+/// then stay within a few megabytes.
+pub const MAX_CANDIDATE_CAP: usize = 10_000;
+
 /// The most candidates a [`CandidateBook`] holds: at least one, since a book that holds none
-/// could not keep the candidate it is given.
+/// could not keep the candidate it is given, and at most [`MAX_CANDIDATE_CAP`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CandidateCap(NonZeroUsize);
 
@@ -63,31 +81,87 @@ impl CandidateCap {
     /// 1,000 candidates (*policy*): a safety limit no producer should reach.
     pub const DEFAULT: Self = Self(NonZeroUsize::new(1_000).expect("1,000 is not zero"));
 
-    /// A cap of `max_candidates`; an error if it is zero.
-    pub const fn new(max_candidates: usize) -> Result<Self, ZeroCandidateCap> {
+    /// A cap of `max_candidates`; an error if it is zero or above [`MAX_CANDIDATE_CAP`].
+    pub const fn new(max_candidates: usize) -> Result<Self, CandidateCapOutOfRange> {
         match NonZeroUsize::new(max_candidates) {
-            Some(max_candidates) => Ok(Self(max_candidates)),
-            None => Err(ZeroCandidateCap),
+            Some(nonzero) if max_candidates <= MAX_CANDIDATE_CAP => Ok(Self(nonzero)),
+            _ => Err(CandidateCapOutOfRange {
+                value: max_candidates,
+            }),
         }
     }
 
-    /// The number of candidates: at least one.
+    /// The number of candidates: from one to [`MAX_CANDIDATE_CAP`].
     pub const fn get(self) -> usize {
         self.0.get()
     }
 }
 
-/// A cap of zero candidates was asked for.
+/// A cap of `value` candidates was asked for: zero, or more than [`MAX_CANDIDATE_CAP`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ZeroCandidateCap;
+pub struct CandidateCapOutOfRange {
+    pub value: usize,
+}
 
-impl fmt::Display for ZeroCandidateCap {
+impl fmt::Display for CandidateCapOutOfRange {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the cap on remembered candidates must be at least one")
+        write!(
+            formatter,
+            "the cap on remembered candidates is {}, and must be 1..={MAX_CANDIDATE_CAP}",
+            self.value
+        )
     }
 }
 
-impl std::error::Error for ZeroCandidateCap {}
+impl std::error::Error for CandidateCapOutOfRange {}
+
+/// The longest refresh time a producer takes (*policy*): an hour.
+pub const MAX_CANDIDATE_REFRESH_SECS: u64 = 3_600;
+
+/// The refresh time of a reward address's candidate, in seconds: while a tip stands, the
+/// address gets a new candidate only once this long has passed since its latest was made, and
+/// only if the template's transactions changed. From one to [`MAX_CANDIDATE_REFRESH_SECS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateRefreshSecs(u64);
+
+impl CandidateRefreshSecs {
+    /// A minute (*policy*), as in Namecoin: a fixed default, not derived from the block
+    /// interval.
+    pub const DEFAULT: Self = Self(60);
+
+    /// A refresh time of `secs` seconds; an error if it is zero or above
+    /// [`MAX_CANDIDATE_REFRESH_SECS`].
+    pub const fn new(secs: u64) -> Result<Self, CandidateRefreshOutOfRange> {
+        if secs == 0 || secs > MAX_CANDIDATE_REFRESH_SECS {
+            return Err(CandidateRefreshOutOfRange { value: secs });
+        }
+        Ok(Self(secs))
+    }
+
+    /// The number of seconds: from one to [`MAX_CANDIDATE_REFRESH_SECS`].
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A refresh time of `value` seconds was asked for: zero, or more than
+/// [`MAX_CANDIDATE_REFRESH_SECS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateRefreshOutOfRange {
+    pub value: u64,
+}
+
+impl fmt::Display for CandidateRefreshOutOfRange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the candidate refresh time is {} s, and must be 1..={MAX_CANDIDATE_REFRESH_SECS}",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for CandidateRefreshOutOfRange {}
 
 /// What [`CandidateBook::insert`] did.
 #[must_use = "a forgotten candidate means the cap was reached, which the caller reports"]
@@ -104,7 +178,7 @@ pub struct Insertion {
 pub struct CandidateBook {
     cap: CandidateCap,
     by_hash: HashMap<BlockHash, Candidate>,
-    /// The hashes of `by_hash`, each once, in the order the candidates were first inserted:
+    /// The hashes of `by_hash`, each once, in the order the candidates were last inserted:
     /// oldest first.
     oldest_first: VecDeque<BlockHash>,
     /// Per reward address, the hash of the candidate inserted last for it, while the book
@@ -141,18 +215,19 @@ impl CandidateBook {
     /// Holds `candidate` and makes it the latest of its reward address. A book at its cap first
     /// forgets its oldest candidate, the one inserted before every other it holds, and says so
     /// in the result; if that one was the latest of its address, the address then has none.
-    /// A candidate the book holds already keeps its age and forgets nothing.
+    /// A candidate the book holds already, made again, forgets nothing: it takes the place of
+    /// the one held, with the time it was now made at, and is the newest the book holds.
     pub fn insert(&mut self, candidate: Candidate) -> Insertion {
         let block_hash = candidate.block_hash();
         let reward_address = candidate.reward_address();
         let mut forgotten = None;
-        if !self.by_hash.contains_key(&block_hash) {
-            if self.by_hash.len() == self.cap.get() {
-                forgotten = Some(self.forget_oldest());
-            }
-            self.by_hash.insert(block_hash, candidate);
-            self.oldest_first.push_back(block_hash);
+        if self.by_hash.contains_key(&block_hash) {
+            self.oldest_first.retain(|held| *held != block_hash);
+        } else if self.by_hash.len() == self.cap.get() {
+            forgotten = Some(self.forget_oldest());
         }
+        self.by_hash.insert(block_hash, candidate);
+        self.oldest_first.push_back(block_hash);
         self.latest_by_address.insert(reward_address, block_hash);
         Insertion { forgotten }
     }
