@@ -11,8 +11,8 @@ use crate::chain_proof::ChainProof;
 use crate::hash::BlockHash;
 use crate::message::{BodiesReply, Message};
 use crate::node::fast_sync::fast_sync_test::{
-    HashingVerifier, SIGNED, digest, extend_by_one_range, fold, four_digests, full, listing,
-    node_on_blocks_with_transactions, stored_range,
+    HashingVerifier, SIGNED, actions_with_proofs_checked, digest, extend_by_one_range, fold,
+    four_digests, full, listing, node_on_blocks_with_transactions, stored_range,
 };
 use crate::node::interval_sync::IntervalState;
 use crate::node::tests::{
@@ -20,12 +20,13 @@ use crate::node::tests::{
     funded, messages_to, node_with, pool_peer,
 };
 use crate::node::{Action, DisconnectReason, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS};
+use crate::proof_verifier::ProofCheckId;
 use crate::proven_ranges_reply::ProvenRangesReply;
 use crate::storage::{
     DelayedTransfer, DelayedTransferKey, MemoryStorage, StateRow, StateStorage, Storage, WriteOp,
 };
 use crate::transaction::Transaction;
-use crate::transaction::test_support::transaction;
+use crate::transaction::test_support::{one_transfer_gas, transaction};
 use crate::units::{Height, PeerId};
 
 /// The lister as the syncing node numbers it, and the syncing node as the lister does.
@@ -66,15 +67,34 @@ struct Exchange {
     asked: Vec<&'static str>,
     /// The peers the syncing node disconnected, each with the reason.
     disconnected: Vec<(PeerId, DisconnectReason)>,
+    /// The proofs the syncing node asked to have verified and was given no verdict of.
+    unchecked_proofs: Vec<ProofCheckId>,
 }
 
 /// Hands each node the other's messages, starting with `first`, the syncing node's actions,
-/// until neither sends any.
+/// until neither sends any. Each proof the syncing node asks to have verified is checked at
+/// once ([`actions_with_proofs_checked`]).
 fn exchange(syncer: &mut TestNode, lister: &mut TestNode, first: Vec<Action>) -> Exchange {
+    exchange_draining(syncer, lister, first, actions_with_proofs_checked)
+}
+
+/// [`exchange`], with the syncing node's actions taken by `drain`.
+fn exchange_draining(
+    syncer: &mut TestNode,
+    lister: &mut TestNode,
+    first: Vec<Action>,
+    drain: fn(&mut TestNode) -> Vec<Action>,
+) -> Exchange {
     let mut exchange = Exchange::default();
     let mut actions = first;
     loop {
         exchange.disconnected.extend(disconnects(&actions));
+        exchange
+            .unchecked_proofs
+            .extend(actions.iter().filter_map(|action| match action {
+                Action::VerifyProof { check, .. } => Some(*check),
+                _ => None,
+            }));
         let to_lister = sent_to_lister(&actions);
         if to_lister.is_empty() {
             return exchange;
@@ -85,7 +105,7 @@ fn exchange(syncer: &mut TestNode, lister: &mut TestNode, first: Vec<Action>) ->
             lister.handle_message(SYNCER, message, NOW);
             for reply in messages_to(&lister.drain_actions(), SYNCER) {
                 syncer.handle_message(LISTER, reply, NOW);
-                actions.extend(syncer.drain_actions());
+                actions.extend(drain(syncer));
             }
         }
     }
@@ -350,7 +370,7 @@ fn an_interval_whose_proof_or_records_do_not_hold_is_discarded_whole_and_its_pee
 }
 
 #[test]
-fn a_record_no_account_can_have_fails_the_interval_once_its_blocks_are_executed() {
+fn a_record_no_account_can_have_fails_the_interval_before_its_proof_is_looked_at() {
     let (syncer, exchange) =
         sync_from_a_lister_with(Box::new(|_, hashes| WriteOp::PutBlockRecords {
             block_hash: hashes[1],
@@ -376,8 +396,10 @@ fn a_record_no_account_can_have_fails_the_interval_once_its_blocks_are_executed(
             num_keys: 1
         }))
     );
-    // The bodies were fetched and the blocks executed, in memory: nothing was written.
+    // The bodies were fetched, and the record failed where the entries are derived from
+    // them: no proof was to be verified, and nothing was written.
     assert_eq!(count(&exchange.asked, "GetBodies"), 1);
+    assert_eq!(exchange.unchecked_proofs, vec![]);
     assert_eq!(syncer.tip().height, Height(0));
     assert_eq!(syncer.storage.num_txs(), 0);
     assert_eq!(balance(&syncer, 1), FUNDS);
@@ -731,5 +753,151 @@ fn test_the_interval_state_reads_the_queue_through_the_rows_its_blocks_wrote() {
     assert_eq!(
         state.first_delayed_transfer(queue_key(u64::MAX, u64::MAX)),
         None
+    );
+}
+
+/// The lister with a proven chain of two ranges, which end at its blocks 1 and 3.
+fn lister_proven_to_block_3() -> (TestNode, Vec<BlockHash>, Vec<Transaction>) {
+    let (mut lister, hashes, txs) = lister();
+    let digests = four_digests(&txs);
+    let listed = listing(
+        &hashes,
+        &[(1, &[SIGNED]), (3, &[SIGNED; 2])],
+        fold(digests[0], digests[1]),
+    );
+    assert_eq!(lister.extend_proven_chain(hashes[0], &listed), Ok(()));
+    (lister, hashes, txs)
+}
+
+/// A syncing node that holds the whole interval of the lister's blocks 1 to 3 and waits for
+/// the verdict of its proof, with the name of that check; the lister, and the hashes by
+/// height.
+fn syncer_awaiting_the_verdict() -> (TestNode, TestNode, Vec<BlockHash>, ProofCheckId) {
+    let (mut lister, hashes, _) = lister_proven_to_block_3();
+    let (mut syncer, first) = syncer_meeting(&lister);
+    let exchange = exchange_draining(&mut syncer, &mut lister, first, TestNode::drain_actions);
+    assert_eq!(exchange.disconnected, vec![]);
+    assert_eq!(count(&exchange.asked, "GetBodies"), 1);
+    let [check] = exchange.unchecked_proofs[..] else {
+        panic!("one proof to verify, got {:?}", exchange.unchecked_proofs);
+    };
+    (syncer, lister, hashes, check)
+}
+
+#[test]
+fn a_complete_interval_waits_for_the_verdict_with_no_deadline_and_is_executed_and_written_then() {
+    let (mut syncer, lister, hashes, check) = syncer_awaiting_the_verdict();
+    // Nothing is executed or written before the verdict, and the peer owes nothing: no
+    // deadline passes. The bodies are held once, in what was derived of the interval.
+    let sync = syncer.interval_sync.as_ref().expect("the sync waits");
+    assert_eq!(sync.bodies.len(), 0);
+    let derived = sync.check.as_ref().expect("the interval was derived");
+    assert_eq!(
+        derived
+            .block_bodies
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![1, 0, 2]
+    );
+    assert_eq!(syncer.tip().height, Height(0));
+    assert_eq!(syncer.storage.num_txs(), 0);
+    assert_eq!(balance(&syncer, 1), FUNDS);
+    syncer.tick(NOW + 1_000);
+    assert_eq!(syncer.drain_actions(), vec![]);
+    assert!(!syncer.is_synced());
+
+    assert_eq!(syncer.proof_verified(check, true, NOW + 1_000), None);
+    assert_eq!(syncer.tip().hash, hashes[3]);
+    assert_eq!(syncer.proven_tip(), lister.proven_tip());
+    assert_eq!(syncer.storage.num_txs(), 3);
+    // The peer holds more work still: its next interval is asked for.
+    assert_eq!(
+        kinds_sent_to_lister(&syncer.drain_actions()),
+        vec!["GetProvenRanges"]
+    );
+}
+
+#[test]
+fn the_verdict_of_an_interval_whose_peer_left_commits_it_if_it_verifies_and_disconnects_nobody() {
+    for verifies in [true, false] {
+        let (mut syncer, _, hashes, check) = syncer_awaiting_the_verdict();
+        syncer.peer_disconnected(LISTER, NOW);
+        assert_eq!(syncer.drain_actions(), vec![]);
+        // The interval is all held: it still waits for the verdict.
+        assert!(!syncer.is_synced());
+        assert_eq!(syncer.proof_verified(check, verifies, NOW), None);
+        assert_eq!(disconnects(&syncer.drain_actions()), vec![]);
+        assert!(syncer.is_synced());
+        let tip = if verifies { hashes[3] } else { hashes[0] };
+        assert_eq!(syncer.tip().hash, tip, "verifies: {verifies}");
+        assert_eq!(syncer.proven_tip().end, tip, "verifies: {verifies}");
+    }
+}
+
+#[test]
+fn a_proof_that_does_not_verify_disconnects_the_interval_s_peer_and_nothing_is_written() {
+    let (mut syncer, _, hashes, check) = syncer_awaiting_the_verdict();
+    assert_eq!(syncer.proof_verified(check, false, NOW), None);
+    assert_eq!(
+        disconnects(&syncer.drain_actions()),
+        vec![(
+            LISTER,
+            DisconnectReason::InvalidProvenRanges(ExtendProvenChainError::ProofRejected)
+        )]
+    );
+    assert_eq!(syncer.tip().hash, hashes[0]);
+    assert_eq!(syncer.storage.num_txs(), 0);
+    assert!(syncer.is_synced());
+}
+
+#[test]
+fn an_interval_whose_start_is_no_longer_the_tip_at_the_verdict_is_synced_by_signatures() {
+    let (mut syncer, _, hashes, check) = syncer_awaiting_the_verdict();
+    // Another peer's block lands on the tip while the proof is verified.
+    let other = pool_peer(&mut syncer, 5);
+    let block: RelayedBlock = block_on(hashes[0], &[], 9);
+    announce(&mut syncer, other, &block);
+    assert_eq!(syncer.tip().hash, block.hash());
+    syncer.drain_actions();
+
+    assert_eq!(syncer.proof_verified(check, true, NOW), None);
+    let actions = syncer.drain_actions();
+    // The proof was the peer's to give and it verified: no fault. Its blocks were derived
+    // for a tip that moved, so they are fetched again, by signatures.
+    assert_eq!(disconnects(&actions), vec![]);
+    assert_eq!(kinds_sent_to_lister(&actions), vec!["GetHeaders"]);
+    assert_eq!(syncer.tip().hash, block.hash());
+    assert_eq!(syncer.proven_tip().end, hashes[0]);
+    assert_eq!(syncer.storage.num_txs(), 0);
+}
+
+#[test]
+fn no_proof_is_verified_for_an_interval_with_a_transaction_that_breaks_a_rule() {
+    let (mut lister, hashes, _) = lister_proven_to_block_3();
+    let (mut syncer, first) = syncer_meeting(&lister);
+    // For this node no transfer is includable: the rule needs no state, and the header chain
+    // does not show that a block breaks it.
+    syncer.config.gas_max = one_transfer_gas() - 1;
+    let exchange = exchange_draining(&mut syncer, &mut lister, first, TestNode::drain_actions);
+    // The interval was fetched whole, and then not taken: no proof to verify, and the peer
+    // is synced from by signatures, where the block is refused.
+    assert_eq!(
+        exchange.asked[..5],
+        [
+            "GetProvenRanges",
+            "GetHeaders",
+            "GetBlockTxIds",
+            "GetBodies",
+            "GetHeaders"
+        ]
+    );
+    assert_eq!(exchange.unchecked_proofs, vec![]);
+    assert_eq!(syncer.tip().hash, hashes[0]);
+    assert_eq!(syncer.proven_tip().end, hashes[0]);
+    assert_eq!(syncer.storage.num_txs(), 0);
+    assert_eq!(
+        exchange.disconnected,
+        vec![(LISTER, DisconnectReason::NeverIncludableTx)]
     );
 }

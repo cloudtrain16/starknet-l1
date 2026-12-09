@@ -7,6 +7,8 @@
 //!   caps on inbound connections (all, and per IP) and bans.
 //! - [`message_stats`]: what the connections carried and what handling it cost, per kind of
 //!   message.
+//! - [`proof_check_stats`]: the authorization proofs the service verified for its node, off
+//!   its own task.
 //! - [`service`]: the loop that runs a node on its peers, and the handle to it.
 //!
 //! Not here yet:
@@ -21,5 +23,6 @@
 pub mod framing;
 pub mod message_stats;
 pub mod peer_manager;
+pub mod proof_check_stats;
 pub mod service;
 pub mod transport;

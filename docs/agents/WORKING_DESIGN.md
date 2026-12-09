@@ -2562,23 +2562,44 @@ already holds: what a prover gives its own node, range by range (8.9). It takes 
 - No signature is dropped here: the node verified these transactions itself. A node set to replace them does
   so later (8.7).
 
+**The verdict comes later.** Verifying a proof is the slowest step of taking a listing and the only one
+that reads nothing of the node, so the node does not do it while it handles an event: every other peer would
+wait for it. Everything before the proof is checked when the listing arrives. The node then keeps what it
+derived, asks for the proof to be verified with the output it computed (`Action::VerifyProof`: the service
+runs the verifier on a thread of its own), and goes on. When it is told the verdict (`Node::proof_verified`)
+it writes, if its chain is still the one the listing was derived on:
+
+- The proven chain must not have changed since (another listing extended it, a reorg cut it, a prover took it
+  back to a checkpoint), and each range must still end on the current chain. Otherwise nothing is written, at
+  no cost to whoever sent the listing: its proof verified.
+- A proof that does not verify disconnects the peer that sent it, if it is still connected. A peer that left
+  meanwhile changes nothing else: a listing whose proof verifies is written whoever sent it.
+- While a listing waits for its verdict the node asks nobody for proven ranges, so at most one listing of a
+  peer over blocks the node holds is being verified at a time. The sync of an interval (8.5) is not held back
+  by it and has a proof of its own, one at a time, so at most two peers' proofs are being verified at once. If
+  one is written first, the other is not: the proven chain changed under it. A prover's own node may be given
+  a listing before the last one's verdict.
+- The wait has no deadline: no peer owes anything. A node that stops before the verdict wrote nothing, and
+  asks again when it starts.
+
 The node keeps in memory where its proven chain ends and the size of the interval since its last checkpoint,
 and rebuilds both from its rows at a start.
 
-Checkpoints exist because a chain proof is all or nothing: without them a node would execute the whole chain
-before it could verify anything. The interval between two is how much a node executes in memory before it knows
+Checkpoints exist because a chain proof is all or nothing: without them a node would hold the whole chain
+before it could verify anything. The interval between two is how much a node holds in memory before it knows
 the signatures were there.
 
-| `CHECKPOINT_ENTRIES` | Signatures executed in memory before verifying | Bytes kept per signature, record and proof |
+| `CHECKPOINT_ENTRIES` | Signatures held in memory before the proof verifies | Bytes kept per signature, record and proof |
 |---|---|---|
 | 16,384 | 16,384 | About 13 |
 | 262,144 | 262,144 | About 3 |
 | 1,048,576 | 1,048,576 | About 2 |
 
 Records are a byte or two, so the data in an interval is not what limits it. A small interval costs storage: at
-16,384 the checkpoint proofs are most of what a node keeps. A large one costs work: a node executes the whole
-interval, holds its state in memory, and loses it to a bad reply or a crash. The design takes 262,144, to be
-tuned once execution speed is measured. An interval is one reply, so no listing spans replies.
+16,384 the checkpoint proofs are most of what a node keeps. A large one costs memory and work: a node holds
+the whole interval until its proof verifies, and loses it to a bad reply; it then executes the whole interval
+with its state in memory before it writes anything, and loses that to a crash. The design takes 262,144, to
+be tuned once execution speed is measured. An interval is one reply, so no listing spans replies.
 
 ### 8.5 Sync
 
@@ -2624,7 +2645,8 @@ what its peers list, over blocks it already holds and verified by their signatur
   is not asked again until its answer comes or it reconnects: a reply names no request, so a second request
   to it could be answered by the first one's listing.
 - **The reply.** The listing extends the proven chain if it holds (8.4): the node derives the entries from its
-  own blocks, and takes nothing on trust. A listing that is wrong whoever reads it disconnects its sender: a
+  own blocks, and takes nothing on trust. Its proof is verified off the event loop, and the listing is written
+  with the verdict (8.4, "The verdict comes later"). A listing that is wrong whoever reads it disconnects its sender: a
   proof of another format, a wrong number of records, a record the account cannot have, a range with no entry,
   more than `CHECKPOINT_ENTRIES` entries, or a proof that does not verify. One the node cannot take for a
   reason of its own costs nothing: the listed blocks are not on its chain (the peer may be ahead, or on
@@ -2654,6 +2676,17 @@ what its peers list, over blocks it already holds and verified by their signatur
 (The implementation design lists the headers before the ranges. The code asks for the ranges first, so that
 it fetches the headers of one interval and no more; what a node accepts is the same.)
 
+(A second departure: the code does step 5 before step 4. It derives the entries from the bodies and the
+records without executing, has the proof verified off the event loop, and executes the blocks only once the
+proof verified. The reason is that a proof takes tens of milliseconds to verify, during which the event loop
+serves no peer if it verifies there; and verifying first means the node holds no executed state while it
+waits for the verdict, and executes nothing for a proof that fails. It is possible because every account is
+still of the default definition, whose entries read no state (8.4). Once a definition can change, the entries
+of a block depend on the state before it: the blocks must then be executed first, as the steps say, and the
+state they reach kept until the verdict. What a node accepts is the same in both orders. The rules a block
+must meet whatever the state (4.1) are checked before the proof is asked for: an interval with a block that
+breaks one is not taken, and no proof is verified for it.)
+
 - A peer cannot invent transactions: the blocks are on the validated header chain and the bodies hash to the
   IDs the headers commit to. For one interval, in memory, the node takes only the signatures on trust.
 - The peer that sent the records sent the proof, so a failure is that peer's.
@@ -2676,10 +2709,13 @@ In the code:
   more IDs are held. All of it comes from the peer that
   sent the listing, and is held in memory. A reply that brings nothing the node waits for does not move the
   deadline of what it does wait for.
-- **Executing and committing.** With every transaction held, the node applies the blocks in order to a copy
-  of its state that lives in memory, each block reading the rows the ones before it wrote. It derives the
-  entries of each range from the bodies and the records, folds the digests onto the output its proven chain
-  ends with, and verifies the proof. Then one write holds every block with its seal and transaction list, each
+- **Verifying, executing and committing.** With every transaction held, the node derives the entries of each
+  range from the bodies and the records, folds the digests onto the output its proven chain ends with, and
+  asks for the proof to be verified with the result, off the event loop (8.4, "The verdict comes later").
+  Until the verdict the sync waits, with no deadline, and needs nothing more of the peer: if the peer leaves,
+  the interval is still committed when its proof verifies. With the verdict, if the node's tip and proven
+  chain are still where the interval starts, the node applies the blocks in order to a copy of its state
+  that lives in memory, each block reading the rows the ones before it wrote. Then one write holds every block with its seal and transaction list, each
   covered transaction as a `txs` row of its body alone and each other with its signature, the state rows
   with each block's undo record, the tip, the ranges with their digests, the records, and the proof (with a
   checkpoint by the rule of 8.4). A transaction the node already held with a signature, in a row or in memory, is
@@ -2955,9 +2991,12 @@ The range and prover values are the prover's own and do not affect validity.
 
 - **Does Testnet v1 need more than sync from proofs**, such as sync without replay? That needs a state root and
   execution in the proof, which this design does not have (7.2).
-- **Executing before verifying.** A node runs one interval in memory before its checkpoint verifies. A bad
-  reply costs that execution and one peer. Whether `CHECKPOINT_ENTRIES` bounds this well enough is to be
-  measured.
+- **Executing before verifying.** By the steps of 8.5 a node runs one interval in memory before its
+  checkpoint verifies, and a bad reply costs that execution and one peer. The code verifies first while every
+  account is of the default definition (8.5), so a bad reply costs one verification and one peer; the
+  question returns with definitions that change. Whether `CHECKPOINT_ENTRIES` bounds this well enough is to
+  be measured. The execution of an interval, up to `MAX_INTERVAL_BLOCKS` blocks, still runs on the node's
+  event loop.
 - **When a definition change takes effect**, and what it does to delayed actions. The check follows the state
   as it is at each transaction.
 - **Proving faster than the network fills blocks.** Ranges are proven in parallel, but folding is serial: one

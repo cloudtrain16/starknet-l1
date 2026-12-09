@@ -20,7 +20,7 @@ use starknet_pq_p2p::node::{
 };
 use starknet_pq_p2p::peer::Direction;
 use starknet_pq_p2p::producer::Template;
-use starknet_pq_p2p::proof_verifier::ProofVerifier;
+use starknet_pq_p2p::proof_verifier::{ProofCheckId, ProofVerifier};
 use starknet_pq_p2p::proven_ranges_reply::RangeListing;
 use starknet_pq_p2p::rules::ConsensusRules;
 use starknet_pq_p2p::seal::Seal;
@@ -31,12 +31,13 @@ use starknet_pq_p2p::units::{Height, NetworkId, PeerId};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::framing::{encode_frame, read_message};
 use crate::message_stats::{MessageKindStats, MessageStats, NUM_MESSAGE_KINDS};
 use crate::peer_manager::{PeerManager, PeerManagerConfig};
+use crate::proof_check_stats::{ProofCheckCounts, ProofCheckStats};
 use crate::transport::{PeerLink, SessionAuthenticator, accept_peer, accept_stream, dial};
 
 /// Messages queued to a peer before it is considered stalled, and dropped.
@@ -230,7 +231,7 @@ enum Command {
     WaitingSize(oneshot::Sender<usize>),
     MainChainAt(Height, oneshot::Sender<Option<BlockHash>>),
     BlockTransactions(BlockHash, oneshot::Sender<Option<Vec<Transaction>>>),
-    SetProofVerifier(Box<dyn ProofVerifier + Send>),
+    SetProofVerifier(Box<dyn ProofVerifier + Send + Sync>),
     ProvenTip(oneshot::Sender<ProvenTip>),
     ChainProof(oneshot::Sender<Option<ChainProof>>),
     ProvenEndProof(oneshot::Sender<Option<ChainProof>>),
@@ -250,9 +251,16 @@ pub struct NodeHandle {
     events: broadcast::Sender<NodeEvent>,
     local_addr: Option<SocketAddr>,
     message_stats: Arc<MessageStats>,
+    proof_check_stats: Arc<ProofCheckStats>,
 }
 
 impl NodeHandle {
+    /// The authorization proofs the service verified for its node since it started, and the
+    /// time that took.
+    pub fn proof_check_counts(&self) -> ProofCheckCounts {
+        self.proof_check_stats.snapshot()
+    }
+
     /// What the service's connections carried and what handling it cost since it started, at
     /// each kind's [`Message::kind`].
     pub fn message_stats(&self) -> [MessageKindStats; NUM_MESSAGE_KINDS] {
@@ -488,10 +496,11 @@ impl NodeHandle {
     }
 
     /// Gives the node the verifier of its network's proof format (design §8.8). Until then it
-    /// extends its proven chain by no listing.
+    /// extends its proven chain by no listing. The service verifies each proof on a thread
+    /// of its own, so the verifier is shared between threads.
     pub async fn set_proof_verifier(
         &self,
-        verifier: Box<dyn ProofVerifier + Send>,
+        verifier: Box<dyn ProofVerifier + Send + Sync>,
     ) -> Result<(), ServiceStopped> {
         self.tell(Command::SetProofVerifier(verifier)).await
     }
@@ -525,7 +534,8 @@ impl NodeHandle {
 
     /// Extends the node's proven chain by `listing`, whose first range starts after the block
     /// `after` (design §8.4): a prover's entry point. The node verifies the listing as it
-    /// would a peer's ([`Node::extend_proven_chain`]).
+    /// would a peer's ([`Node::begin_extend_proven_chain`]): the proof on a thread of its
+    /// own, while the service goes on, and this returns once the verdict is in.
     pub async fn extend_proven_chain(
         &self,
         after: BlockHash,
@@ -739,6 +749,7 @@ where
     let (inbound_tx, inbound_rx) = mpsc::channel(1024);
     let (links_tx, links_rx) = mpsc::channel(64);
     let message_stats = Arc::new(MessageStats::default());
+    let proof_check_stats = Arc::new(ProofCheckStats::default());
     // The node loaded its bans from storage; the manager, which chooses whom to dial and whom
     // to let in, starts with none and hears of a ban only when it is made.
     let mut manager = PeerManager::new(config.peer_manager);
@@ -761,6 +772,9 @@ where
         listener,
         message_stats: Arc::clone(&message_stats),
         delayed_tx_requests: BinaryHeap::new(),
+        proof_check_stats: Arc::clone(&proof_check_stats),
+        proof_checks: JoinSet::new(),
+        listing_replies: HashMap::new(),
     };
     let task = tokio::spawn(service.run());
     Ok((
@@ -769,6 +783,7 @@ where
             events: events_tx,
             local_addr,
             message_stats,
+            proof_check_stats,
         },
         task,
     ))
@@ -792,6 +807,22 @@ struct Service<S, R, A> {
     /// The node's batches of delayed transaction requests, each with the time its delay ends,
     /// the earliest first.
     delayed_tx_requests: BinaryHeap<Reverse<(tokio::time::Instant, u64)>>,
+    proof_check_stats: Arc<ProofCheckStats>,
+    /// The proofs being verified for the node ([`Action::VerifyProof`]), each on a blocking
+    /// thread: verifying one takes tens of milliseconds, which the service task does not
+    /// spend. The node asks for few at a time, so this starts few threads.
+    proof_checks: JoinSet<ProofChecked>,
+    /// Who waits for the result of each listing a caller gave ([`Command::ExtendProvenChain`]),
+    /// by the check of its proof.
+    listing_replies: HashMap<ProofCheckId, oneshot::Sender<Result<(), ExtendProvenChainError>>>,
+}
+
+/// A proof the node asked to have verified, once it was.
+struct ProofChecked {
+    check: ProofCheckId,
+    verifies: bool,
+    /// How long verifying took.
+    elapsed: Duration,
 }
 
 impl<S, R, A> Service<S, R, A>
@@ -837,6 +868,10 @@ where
                 }
                 batch = next_due(&mut self.delayed_tx_requests) => {
                     self.node.delayed_tx_requests_due(batch, now_secs());
+                    None
+                }
+                Some(joined) = self.proof_checks.join_next() => {
+                    self.on_proof_checked(joined);
                     None
                 }
                 _ = ticker.tick() => {
@@ -1027,9 +1062,15 @@ where
                 let _ = reply.send(self.node.proven_tip());
             }
             Command::ExtendProvenChain(after, listing, reply) => {
-                // Verifying a proof takes tens of milliseconds, on the service task: a prover
-                // gives its node one listing per range.
-                let _ = reply.send(self.node.extend_proven_chain(after, &listing));
+                match self.node.begin_extend_proven_chain(after, &listing) {
+                    // The caller is answered with the verdict of the proof.
+                    Ok(check) => {
+                        self.listing_replies.insert(check, reply);
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
             Command::Shutdown => return false,
         }
@@ -1244,7 +1285,50 @@ where
                     let due = tokio::time::Instant::now() + Duration::from_millis(delay_millis);
                     self.delayed_tx_requests.push(Reverse((due, batch)));
                 }
+                Action::VerifyProof {
+                    check,
+                    proof,
+                    output,
+                } => {
+                    let verifier = self
+                        .node
+                        .proof_verifier()
+                        .expect("a node asks for a proof to be verified only with a verifier");
+                    self.proof_checks.spawn_blocking(move || {
+                        let started = Instant::now();
+                        let verifies = verifier.verifies(&proof, &output);
+                        ProofChecked {
+                            check,
+                            verifies,
+                            elapsed: started.elapsed(),
+                        }
+                    });
+                }
             }
+        }
+    }
+
+    /// Tells the node the verdict of a proof it asked to have verified, and the caller that
+    /// gave the listing, if one did, the listing's result.
+    fn on_proof_checked(&mut self, joined: Result<ProofChecked, JoinError>) {
+        let ProofChecked {
+            check,
+            verifies,
+            elapsed,
+        } = match joined {
+            Ok(checked) => checked,
+            // A verifier that panics is a bug, here as on any thread: the service stops with
+            // it, as it did when it verified on its own task.
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // Only a runtime that is shutting down cancels a blocking task.
+            Err(_) => return,
+        };
+        debug!(target: "net::service", check = check.0, verifies, ?elapsed, "proof verified");
+        self.proof_check_stats.record(verifies, elapsed);
+        let result = self.node.proof_verified(check, verifies, now_secs());
+        if let Some(reply) = self.listing_replies.remove(&check) {
+            let result = result.expect("the node returns the result of a listing a caller gave");
+            let _ = reply.send(result);
         }
     }
 }

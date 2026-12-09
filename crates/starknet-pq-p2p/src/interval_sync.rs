@@ -5,10 +5,12 @@
 //! The node asks a peer for the ranges after its tip, which is where its proven chain ends.
 //! From the listing it then fetches, from the same peer, the headers up to the listing's end,
 //! each block's transaction IDs, the covered transactions as bodies and the others whole. All
-//! of it is held in memory. Once it is complete the node executes the blocks on a copy of its
-//! state that lives in memory, derives the entries, folds them onto the output its proven
-//! chain ends with, and verifies the proof. Only then is anything written: the blocks, their
-//! state, the records and the proof, in one write.
+//! of it is held in memory. Once it is complete the node derives the entries, folds them onto
+//! the output its proven chain ends with, and asks for the proof to be verified with the
+//! result, which is not done while the node handles an event
+//! ([`crate::node::Action::VerifyProof`]). When it is told that the proof verifies it executes
+//! the blocks on a copy of its state that lives in memory. Only then is anything written: the
+//! blocks, their state, the records and the proof, in one write.
 //!
 //! One interval is synced at a time, from one peer: the peer that sent the records sent the
 //! proof, so a failure is that peer's.
@@ -16,21 +18,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::repeat_n;
 
+use crate::authorization_proof::ProofOutput;
 use crate::authorization_record::AuthorizationRecord;
 use crate::block::SealedHeader;
 use crate::executor::{Executor, GasLimits};
 use crate::hash::{Address, BlockHash, TxHash};
+use crate::interval_size::IntervalSize;
 use crate::merkle::tx_list_root;
 use crate::message::{
     BlockTxIdsReply, BodiesReply, GetHeaders, MAX_BLOCKS_PER_TX_IDS_REQUEST,
     MAX_TX_IDS_PER_REQUEST, Message,
 };
 use crate::node::fast_sync::{
-    DerivedRange, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, count_of,
-    verified_chain_proof,
+    DerivedRange, ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, chain_proof_at_end, count_of,
+    listed_size_and_output,
 };
 use crate::node::{DisconnectReason, HeaderRefusal, Node, check_tx_rules, touched_address};
 use crate::peer::Peer;
+use crate::proof_verifier::ProofCheckId;
 use crate::proven_ranges_reply::{ProvenRangesReply, RangeListing};
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
@@ -73,6 +78,24 @@ enum Stage {
     TxIds,
     /// The bodies of the covered transactions, and the others whole.
     Transactions,
+    /// Nothing more: the interval is complete, and the node waits to be told whether the
+    /// listing's proof verifies ([`Node::proof_verified`]).
+    Verdict,
+}
+
+/// What the node derived of a complete interval when it asked for the listing's proof to be
+/// verified: what it executes and writes if the proof verifies.
+struct IntervalCheck {
+    check: ProofCheckId,
+    /// The output the proof must have.
+    output: ProofOutput,
+    derived_ranges: Vec<DerivedRange>,
+    /// The size of the listing.
+    listed: IntervalSize,
+    /// The bodies of each block's transactions, in the block's order.
+    block_bodies: Vec<Vec<TxBody>>,
+    /// [`Node::num_proven_tip_changes`] when the interval was derived.
+    num_proven_tip_changes: u64,
 }
 
 /// The interval a node is syncing from proofs.
@@ -103,6 +126,8 @@ pub(crate) struct IntervalSync {
     transactions_to_ask: VecDeque<TxHash>,
     bodies_awaited: HashSet<TxHash>,
     transactions_awaited: HashSet<TxHash>,
+    /// What was derived of the interval, while the node waits for the verdict.
+    check: Option<IntervalCheck>,
 }
 
 impl IntervalSync {
@@ -266,6 +291,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             transactions_to_ask: VecDeque::new(),
             bodies_awaited: HashSet::new(),
             transactions_awaited: HashSet::new(),
+            check: None,
         });
         self.send(peer, Message::GetProvenRanges(after));
         // Block production stops while a sync is under way (design §3.7).
@@ -296,11 +322,14 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Ends a sync that did not commit its interval: the peer is disconnected for a fault,
     /// and otherwise synced from by signatures. The syncs that waited for this one start.
+    /// A peer that left while the node waited for the verdict is neither.
     fn end_interval_sync(&mut self, peer: PeerId, end: IntervalEnd, now: u64) {
         self.interval_sync = None;
-        match end {
-            IntervalEnd::NotTaken => self.request_headers(peer, now),
-            IntervalEnd::Fault(reason) => self.disconnect(peer, reason, now),
+        if self.peers.contains_key(&peer) {
+            match end {
+                IntervalEnd::NotTaken => self.request_headers(peer, now),
+                IntervalEnd::Fault(reason) => self.disconnect(peer, reason, now),
+            }
         }
         self.start_deferred_syncs(now);
     }
@@ -328,12 +357,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// Forgets the interval being synced from `peer`, which is gone.
+    /// Forgets the interval being synced from `peer`, which is gone; but not one that is
+    /// complete and waits for the verdict of its proof, which needs nothing more of the peer.
     pub(crate) fn forget_interval_sync_peer(&mut self, peer: PeerId, now: u64) {
         if self
             .interval_sync
             .as_ref()
-            .is_some_and(|sync| sync.peer == peer)
+            .is_some_and(|sync| sync.peer == peer && sync.stage != Stage::Verdict)
         {
             self.interval_sync = None;
             self.start_deferred_syncs(now);
@@ -343,12 +373,13 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// On a tick: a peer that let the sync wait past its deadline. One that did not list its
     /// ranges in time is synced from by signatures, with no penalty (design §8.5); one that
     /// sent a listing and then stopped serving it is disconnected, like a peer that owes a
-    /// reply of the sync by signatures.
+    /// reply of the sync by signatures. While the node waits for the verdict the peer owes
+    /// nothing.
     pub(crate) fn interval_sync_tick(&mut self, now: u64) {
         let Some(sync) = &self.interval_sync else {
             return;
         };
-        if sync.deadline > now {
+        if sync.deadline > now || sync.stage == Stage::Verdict {
             return;
         }
         let (peer, stage) = (sync.peer, sync.stage);
@@ -734,10 +765,11 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         }
     }
 
-    /// Commits the interval if it is complete, and otherwise puts the sync back or ends it.
+    /// Asks for the verdict of the listing's proof if the interval is complete, and
+    /// otherwise puts the sync back or ends it.
     fn finish_or_continue(
         &mut self,
-        sync: IntervalSync,
+        mut sync: IntervalSync,
         result: Result<(), IntervalEnd>,
         now: u64,
     ) {
@@ -748,8 +780,36 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             self.continue_interval(sync, result, now);
             return;
         }
+        let result = self.ask_for_interval_verdict(&mut sync);
+        self.continue_interval(sync, result, now);
+    }
+
+    /// The verdict of the proof named `check`, if it is the one the interval's sync waits
+    /// for: `true` if it was. A proof that verifies commits the interval
+    /// ([`Self::commit_interval`]); one that does not is the peer's fault.
+    pub(crate) fn interval_proof_verified(
+        &mut self,
+        check: ProofCheckId,
+        verifies: bool,
+        now: u64,
+    ) -> bool {
+        if !self.interval_sync.as_ref().is_some_and(|sync| {
+            sync.check
+                .as_ref()
+                .is_some_and(|interval_check| interval_check.check == check)
+        }) {
+            return false;
+        }
+        let sync = self.interval_sync.take().expect("checked above");
         let peer = sync.peer;
-        match self.commit_interval(sync, now) {
+        let committed = if verifies {
+            self.commit_interval(sync, now)
+        } else {
+            Err(IntervalEnd::Fault(DisconnectReason::InvalidProvenRanges(
+                ExtendProvenChainError::ProofRejected,
+            )))
+        };
+        match committed {
             Ok(()) => {
                 // The next interval, from the same peer, while it holds more work. Then the
                 // peers whose sync waited: if an interval started they wait on, and if the
@@ -766,17 +826,23 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             }
             Err(end) => self.end_interval_sync(peer, end, now),
         }
+        true
     }
 
-    /// Design §8.5 steps 4 to 6: executes the interval's blocks on a copy of the state in
-    /// memory, derives the entries, folds the ranges' digests onto the output the proven
-    /// chain ends with, and verifies the listing's proof. If it verifies, one write holds the
-    /// blocks, their transactions, the state after them with each block's undo record, the
-    /// records, the ranges and the proof, and the node's tip is the interval's end. If
-    /// anything fails nothing is written.
-    fn commit_interval(&mut self, sync: IntervalSync, now: u64) -> Result<(), IntervalEnd> {
+    /// Design §8.5 step 5, for a complete interval, which the code does before step 4:
+    /// derives the entries from the bodies and the records, folds the ranges' digests onto
+    /// the output the proven chain ends with, and asks for the listing's proof to be verified
+    /// with the result ([`crate::node::Action::VerifyProof`]). The sync then waits for the
+    /// verdict. Nothing is executed yet: the entries need no state, and the blocks of a
+    /// listing whose proof does not verify are not worth executing. The rules a block must
+    /// meet whatever the state are checked first, so that no proof is verified for an
+    /// interval the node would not take.
+    fn ask_for_interval_verdict(&mut self, sync: &mut IntervalSync) -> Result<(), IntervalEnd> {
         let fault = |error| IntervalEnd::Fault(DisconnectReason::InvalidProvenRanges(error));
-        let listing = sync.listing.expect("a complete interval has its listing");
+        let listing = sync
+            .listing
+            .as_ref()
+            .expect("a complete interval has its listing");
         // The node's chain moved while the interval was fetched: it no longer starts at the
         // tip.
         if self.chain.tip().hash != sync.after || self.proven_tip().end != sync.after {
@@ -789,34 +855,31 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let output = self
             .output_at_proven_end(verifier)
             .map_err(|_| IntervalEnd::NotTaken)?;
-
-        // Step 4: the blocks, executed in memory.
-        let limits = GasLimits {
-            gas_max: self.config.gas_max,
-            block_gas_limit: self.config.block_gas_limit,
-        };
-        let mut state = IntervalState {
-            base: &self.storage,
-            rows: BTreeMap::new(),
-        };
-        let mut executor = Executor::new(self.config.account_cache_size);
-        let mut block_writes: Vec<Vec<WriteOp>> = Vec::with_capacity(sync.blocks.len());
-        let mut block_bodies: Vec<Vec<TxBody>> = Vec::with_capacity(sync.blocks.len());
-        for block in &sync.blocks {
+        // The bodies move to what is derived of the interval: the wait for the verdict has
+        // no deadline, and holds them once.
+        let bodies = std::mem::take(&mut sync.bodies);
+        let block_bodies: Vec<Vec<TxBody>> = sync
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .tx_ids
+                    .iter()
+                    .map(|tx_id| {
+                        bodies
+                            .get(tx_id)
+                            .cloned()
+                            .or_else(|| sync.transactions.get(tx_id).map(Transaction::body))
+                            .expect("a complete interval holds every transaction")
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(bodies);
+        // A block that breaks a rule is not the peer's fault: the header chain holds it. The
+        // sync by signatures marks it invalid.
+        for (block, bodies) in sync.blocks.iter().zip(&block_bodies) {
             let header = &block.stored.header;
-            let bodies: Vec<TxBody> = block
-                .tx_ids
-                .iter()
-                .map(|tx_id| {
-                    sync.bodies
-                        .get(tx_id)
-                        .cloned()
-                        .or_else(|| sync.transactions.get(tx_id).map(Transaction::body))
-                        .expect("a complete interval holds every transaction")
-                })
-                .collect();
-            // A block that breaks a rule is not the peer's fault: the header chain holds
-            // it. The sync by signatures marks it invalid.
             if header.gas > self.config.block_gas_limit
                 || bodies.iter().any(|body| {
                     !self.is_body_includable(body) || check_tx_rules(header, body).is_err()
@@ -824,19 +887,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             {
                 return Err(IntervalEnd::NotTaken);
             }
-            let writes = executor
-                .apply(&state, &self.rules, limits, header, &bodies)
-                .map_err(|_| IntervalEnd::NotTaken)?;
-            for write in &writes {
-                if let WriteOp::PutStateRow(row) = write {
-                    state.rows.insert(row.key(), row.clone());
-                }
-            }
-            block_writes.push(writes);
-            block_bodies.push(bodies);
         }
 
-        // Step 5: the entries, the digests, and the proof.
         let mut derived_ranges = Vec::with_capacity(listing.ranges().len());
         let mut range_start = sync.after;
         let mut num_blocks_before = 0;
@@ -868,8 +920,79 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             range_start = range.last;
             num_blocks_before += num_blocks;
         }
-        let (listed, chain_proof) =
-            verified_chain_proof(verifier, &listing, output, &derived_ranges).map_err(fault)?;
+        let (listed, output) =
+            listed_size_and_output(verifier, listing, output, &derived_ranges).map_err(fault)?;
+        let proof = listing.proof().clone();
+        let num_proven_tip_changes = self.num_proven_tip_changes();
+        let check = self.ask_for_verdict(proof, output);
+        sync.stage = Stage::Verdict;
+        sync.check = Some(IntervalCheck {
+            check,
+            output,
+            derived_ranges,
+            listed,
+            block_bodies,
+            num_proven_tip_changes,
+        });
+        Ok(())
+    }
+
+    /// Design §8.5 steps 4 and 6, for an interval whose proof verified: executes the blocks
+    /// on a copy of the state in memory, and in one write stores the blocks, their
+    /// transactions, the state after them with each block's undo record, the records, the
+    /// ranges and the proof. The node's tip is then the interval's end. If anything fails
+    /// nothing is written.
+    fn commit_interval(&mut self, sync: IntervalSync, now: u64) -> Result<(), IntervalEnd> {
+        let listing = sync.listing.expect("a complete interval has its listing");
+        let IntervalCheck {
+            output,
+            derived_ranges,
+            listed,
+            block_bodies,
+            num_proven_tip_changes,
+            ..
+        } = sync
+            .check
+            .expect("an interval whose proof was verified was derived");
+        // The node's chain moved while the proof was verified: the interval no longer starts
+        // at the tip, or was folded onto a proven chain that changed since.
+        if self.chain.tip().hash != sync.after
+            || self.proven_tip().end != sync.after
+            || self.num_proven_tip_changes() != num_proven_tip_changes
+        {
+            return Err(IntervalEnd::NotTaken);
+        }
+
+        // Step 4: the blocks, executed in memory.
+        let limits = GasLimits {
+            gas_max: self.config.gas_max,
+            block_gas_limit: self.config.block_gas_limit,
+        };
+        let mut state = IntervalState {
+            base: &self.storage,
+            rows: BTreeMap::new(),
+        };
+        let mut executor = Executor::new(self.config.account_cache_size);
+        let mut block_writes: Vec<Vec<WriteOp>> = Vec::with_capacity(sync.blocks.len());
+        for (block, bodies) in sync.blocks.iter().zip(&block_bodies) {
+            // A block that fails on the state is not the peer's fault: the header chain
+            // holds it. The sync by signatures marks it invalid.
+            let writes = executor
+                .apply(&state, &self.rules, limits, &block.stored.header, bodies)
+                .map_err(|_| IntervalEnd::NotTaken)?;
+            for write in &writes {
+                if let WriteOp::PutStateRow(row) = write {
+                    state.rows.insert(row.key(), row.clone());
+                }
+            }
+            block_writes.push(writes);
+        }
+        let chain_proof = chain_proof_at_end(
+            listing.format(),
+            listing.proof().clone(),
+            output,
+            &derived_ranges,
+        );
 
         // Step 6: one write. A body held alone is marked with the block its range starts
         // after.
@@ -941,7 +1064,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         // records is the node's from here.
         self.executor = executor;
         self.touched.extend(touched);
-        self.proven_tip = proven_tip;
+        self.set_proven_tip(proven_tip);
         self.metrics.blocks_connected += count_of(sync.blocks.len());
         self.metrics.txs_connected += count_of(num_txs);
         self.tip_changed(true, now);

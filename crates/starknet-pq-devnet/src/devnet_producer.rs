@@ -418,6 +418,7 @@ impl DevnetProducer {
             tip_header,
             block_intervals: chain_watch.block_intervals().clone(),
             messages: handle.message_stats(),
+            proof_checks: handle.proof_check_counts(),
             storage_file_bytes,
             wallet_timings,
         })

@@ -718,3 +718,100 @@ async fn a_listing_given_to_the_handle_is_the_node_s_to_check_once_it_has_a_veri
         at_genesis
     );
 }
+
+/// A verifier of format 9 whose every range has the same digest, and that says a proof was
+/// handed to it and then waits to be told whether the proof verifies: verifying takes as long
+/// as the test lets it.
+struct GatedVerifier {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    verdicts: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl ProofVerifier for GatedVerifier {
+    fn format(&self) -> u8 {
+        9
+    }
+
+    fn range_digest(&self, _entries: &[AuthorizationEntry]) -> Option<ProofOutput> {
+        Some(ProofOutput([7; 32]))
+    }
+
+    fn fold_output(&self, _chain_output: &ProofOutput, range_digest: &ProofOutput) -> ProofOutput {
+        *range_digest
+    }
+
+    fn verifies(&self, _proof: &ProofBytes, _output: &ProofOutput) -> bool {
+        self.started.send(()).unwrap();
+        self.verdicts
+            .lock()
+            .unwrap()
+            .recv_timeout(WAIT)
+            .expect("the test gives a verdict")
+    }
+}
+
+/// The service verifies a proof off its own task (design §8.5): while one is being verified
+/// it answers its callers, and the listing's result comes with the verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_service_goes_on_while_a_proof_is_verified_and_the_listing_s_result_follows() {
+    let node = spawn_node(true, true).await;
+    let genesis_hash = genesis().hash();
+    // One block on genesis, with no transaction, for a listing to end at.
+    wait_for("a template", || async {
+        node.template().await.unwrap().is_some()
+    })
+    .await;
+    let template = node.template().await.unwrap();
+    let mined = template
+        .expect("a synced producer keeps its template")
+        .header;
+    let seal = BitcoinJob::new(&mined.hash(), 0).unwrap().seal(0);
+    let block_hash = node.own_block_found(mined, seal).await.unwrap().unwrap();
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (verdicts_tx, verdicts_rx) = std::sync::mpsc::channel();
+    node.set_proof_verifier(Box::new(GatedVerifier {
+        started: started_tx,
+        verdicts: std::sync::Mutex::new(verdicts_rx),
+    }))
+    .await
+    .unwrap();
+    let listing = RangeListing::new(
+        vec![ListedRange {
+            last: block_hash,
+            records: vec![],
+        }],
+        9,
+        ProofBytes::new(vec![1; 8]).unwrap(),
+    )
+    .unwrap();
+
+    for (verifies, result, proven_end) in [
+        (
+            false,
+            Err(ExtendProvenChainError::ProofRejected),
+            genesis_hash,
+        ),
+        (true, Ok(()), block_hash),
+    ] {
+        let extending = tokio::spawn({
+            let (node, listing) = (node.clone(), listing.clone());
+            async move { node.extend_proven_chain(genesis_hash, listing).await }
+        });
+        tokio::time::timeout(WAIT, started_rx.recv())
+            .await
+            .expect("the proof reaches the verifier in time")
+            .expect("the verifier is alive");
+        // The verifier holds the proof and has not answered: the service answers meanwhile,
+        // and nothing is written.
+        assert_eq!(node.proven_tip().await.unwrap().end, genesis_hash);
+        assert_eq!(node.tip().await.unwrap().hash, block_hash);
+        assert!(!extending.is_finished());
+
+        verdicts_tx.send(verifies).unwrap();
+        assert_eq!(extending.await.unwrap().unwrap(), result);
+        assert_eq!(node.proven_tip().await.unwrap().end, proven_end);
+    }
+    let counts = node.proof_check_counts();
+    assert_eq!((counts.num_verified, counts.num_rejected), (1, 1));
+}

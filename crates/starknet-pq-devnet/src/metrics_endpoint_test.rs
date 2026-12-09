@@ -70,6 +70,11 @@ fn snapshot(wallet: Option<WalletStats>, tip_header: Option<BlockHeader>) -> Met
         tip_header,
         block_intervals: block_intervals(),
         messages: messages(),
+        proof_checks: ProofCheckCounts {
+            num_verified: 5,
+            num_rejected: 1,
+            verification_nanos: 250_000_000,
+        },
         storage_file_bytes: None,
         wallet_timings: wallet.map(|_| wallet_timings()),
     }
@@ -300,6 +305,9 @@ fn a_producer_exposes_every_figure_under_its_own_name() {
         "spq_txs_refused_total 12",
         "spq_signatures_verified_total 61",
         "spq_signatures_invalid_total 6",
+        "spq_proofs_verified_total 5",
+        "spq_proofs_rejected_total 1",
+        "spq_proof_verification_seconds_total 0.250000000",
         "spq_blocks_invalid_total{validation=\"stateless\"} 7",
         "spq_blocks_invalid_total{validation=\"state\"} 8",
         "spq_chain_blocks_connected_total 33",
@@ -432,8 +440,9 @@ fn every_metric_has_a_help_and_a_type_line_before_its_samples() {
         assert!(index > first_sample, "{name} has no sample");
         num_metrics += 1;
     }
-    // 30 of every process, 9 new with the chain's and the messages', and 9 and 2 of the wallet.
-    assert_eq!(num_metrics, 30 + 9 + 9 + 2);
+    // 30 of every process, 9 new with the chain's and the messages', 3 of the proofs, and 9 and 2
+    // of the wallet.
+    assert_eq!(num_metrics, 30 + 9 + 3 + 9 + 2);
 }
 
 #[test]

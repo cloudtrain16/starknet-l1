@@ -160,7 +160,7 @@ pub async fn launch_on_storage<S, R>(
     config: NodeConfig,
     storage: S,
     rules: R,
-    proof_verifier: Option<Box<dyn ProofVerifier + Send>>,
+    proof_verifier: Option<Box<dyn ProofVerifier + Send + Sync>>,
     run: &RunConfig,
 ) -> Result<RunningProducer, RunError>
 where

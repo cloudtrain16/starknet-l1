@@ -7,7 +7,9 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use crate::authorization_proof::{ProofBytes, ProofOutput};
 use crate::block::{BlockHeader, RelayedBlock, SealedHeader};
 use crate::chain::ChainIndex;
 use crate::config::NodeConfig;
@@ -26,7 +28,7 @@ use crate::producer::{
     BlockContent, Template, TemplateCandidate, TemplateInputs, build_template_with,
     select_transactions,
 };
-use crate::proof_verifier::ProofVerifier;
+use crate::proof_verifier::{ProofCheckId, ProofVerifier};
 use crate::recent::RecentSet;
 use crate::rules::ConsensusRules;
 use crate::seal::Seal;
@@ -48,10 +50,10 @@ mod interval_sync;
 use interval_sync::IntervalSync;
 pub use interval_sync::MAX_INTERVAL_BLOCKS;
 
-use fast_sync::ProvenRangesRequest;
 pub use fast_sync::{
     ExtendProvenChainError, PROOF_REQUEST_TIMEOUT_SECS, PROVEN_RANGES_ASK_INTERVAL_SECS, ProvenTip,
 };
+use fast_sync::{Extension, ListingOrigin, ProvenRangesRequest};
 
 /// Heights below `tip - FIRST_SEEN_RETENTION` leave `first_seen_at_height` (design §5.2:
 /// "heights near the tip").
@@ -144,6 +146,15 @@ pub enum Action {
     DelayTxRequests {
         batch: u64,
         delay_millis: u64,
+    },
+    /// Find out whether `proof` verifies with the public output `output`, under the node's
+    /// verifier ([`Node::proof_verifier`]), and tell the node ([`Node::proof_verified`]).
+    /// Verifying is the one step of taking a listing that reads nothing of the node, and the
+    /// slowest, so the node does not do it while it handles an event (design §8.5).
+    VerifyProof {
+        check: ProofCheckId,
+        proof: ProofBytes,
+        output: ProofOutput,
     },
 }
 
@@ -384,9 +395,19 @@ pub struct Node<S, R> {
     last_control_send: HashMap<PeerId, usize>,
     /// The verifier of the network's proof format (design §8.8); `None` for a node that was
     /// given none, which accepts no proof.
-    proof_verifier: Option<Box<dyn ProofVerifier + Send>>,
+    proof_verifier: Option<Arc<dyn ProofVerifier + Send + Sync>>,
     /// Where the node's proven chain ends (design §8.4).
     proven_tip: ProvenTip,
+    /// How many times `proven_tip` was set since the node started. What the node derived of
+    /// a listing while this had one value holds only while it still has it: the listing was
+    /// folded onto the proven chain as it was then.
+    num_proven_tip_changes: u64,
+    /// How many proofs the node asked to have verified since it started: the next one's name.
+    num_proof_checks: u64,
+    /// The listings over blocks the node holds whose proofs are being verified, each with
+    /// who gave it (design §8.5): at most one from a peer, since the node asks for no ranges
+    /// while one waits here.
+    extensions_awaiting_verdict: HashMap<ProofCheckId, (Extension, ListingOrigin)>,
     /// The request for proven ranges a peer has not answered yet (design §8.5): one at a
     /// time.
     proven_ranges_request: Option<ProvenRangesRequest>,
@@ -498,6 +519,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             last_control_send: HashMap::new(),
             proof_verifier: None,
             proven_tip,
+            num_proven_tip_changes: 0,
+            num_proof_checks: 0,
+            extensions_awaiting_verdict: HashMap::new(),
             proven_ranges_request: None,
             proven_ranges_asked_at: HashMap::new(),
             proven_ranges_asked_at_ip: HashMap::new(),

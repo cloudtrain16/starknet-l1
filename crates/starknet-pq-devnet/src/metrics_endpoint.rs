@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use starknet_pq_metrics::histogram::Histogram;
 use starknet_pq_net::message_stats::{MessageKindStats, NUM_MESSAGE_KINDS, SEND_WAIT_BOUNDS_MS};
+use starknet_pq_net::proof_check_stats::ProofCheckCounts;
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::hash::BlockHash;
 use starknet_pq_p2p::message::Message;
@@ -104,6 +105,8 @@ pub struct MetricsSnapshot {
     /// What the connections carried and what handling it cost, at each kind's
     /// [`Message::kind`].
     pub messages: [MessageKindStats; NUM_MESSAGE_KINDS],
+    /// The authorization proofs verified for the node, and the time that took.
+    pub proof_checks: ProofCheckCounts,
     /// Size of the database file; `None` for a process that keeps its chain in memory, or if
     /// the file could not be read.
     pub storage_file_bytes: Option<u64>,
@@ -424,6 +427,22 @@ pub fn render(info: &ProcessInfo, snapshot: &MetricsSnapshot) -> String {
         "spq_signatures_invalid_total",
         "Transaction signatures that did not verify.",
         node.invalid_signatures,
+    );
+    out.counter(
+        "spq_proofs_verified_total",
+        "Authorization proofs of listings that verified.",
+        snapshot.proof_checks.num_verified,
+    );
+    out.counter(
+        "spq_proofs_rejected_total",
+        "Authorization proofs of listings that did not verify.",
+        snapshot.proof_checks.num_rejected,
+    );
+    out.counter(
+        "spq_proof_verification_seconds_total",
+        "Time spent verifying authorization proofs, on threads of their own: not part of \
+         the time to handle a message.",
+        seconds_from_nanos(snapshot.proof_checks.verification_nanos),
     );
     out.open(
         "spq_blocks_invalid_total",

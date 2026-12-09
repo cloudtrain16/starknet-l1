@@ -4,8 +4,9 @@
 //! hold yet is the `interval_sync` module.
 
 use core::fmt;
+use std::sync::Arc;
 
-use crate::authorization_proof::{CHECKPOINT_ENTRIES, ProofOutput};
+use crate::authorization_proof::{CHECKPOINT_ENTRIES, ProofBytes, ProofOutput};
 use crate::authorization_record::{
     AuthorizationRecord, DefaultRecordError, default_definition_entries,
 };
@@ -14,8 +15,8 @@ use crate::chain_proof::ChainProof;
 use crate::hash::{BlockHash, TxHash};
 use crate::interval_size::IntervalSize;
 use crate::message::Message;
-use crate::node::{DisconnectReason, Node};
-use crate::proof_verifier::ProofVerifier;
+use crate::node::{Action, DisconnectReason, Node};
+use crate::proof_verifier::{ProofCheckId, ProofVerifier};
 use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{
     ListedRange, MAX_PROVEN_RANGES_PER_REPLY, MAX_RECORDS_PER_REPLY, ProvenRangesReply,
@@ -116,7 +117,9 @@ pub enum ExtendProvenChainError {
     NoVerifier,
     /// The proof is of format `found`, and the node's verifier is of another.
     WrongFormat { found: u8 },
-    /// The listing does not start where the node's proven chain ends, which is `proven_end`.
+    /// The listing does not start where the node's proven chain ends, which is `proven_end`;
+    /// or that chain changed while the listing's proof was being verified, and the listing
+    /// was not folded onto the chain that now ends there.
     NotAtProvenEnd { proven_end: BlockHash },
     /// The node's proven chain ends at `proven_end`, which is not a block of its current
     /// chain: a reorg reverted it, and no listing extends it until the reverted ranges are
@@ -285,20 +288,19 @@ impl DerivedRange {
 }
 
 /// The size of `derived_ranges`, every range of `listing` as the node derived it, and the
-/// chain proof that ends at the last of them: the listing's proof, which must verify for the
-/// ranges' digests folded onto `output`, the output of the proven chain the listing extends
-/// (`None` for one with no range).
+/// output the listing's proof must have: the ranges' digests folded onto `output`, the output
+/// of the proven chain the listing extends (`None` for one with no range). The proof is not
+/// looked at.
 ///
 /// # Errors
 ///
-/// [`ExtendProvenChainError::TooManyEntries`] for more entries than [`CHECKPOINT_ENTRIES`],
-/// and [`ExtendProvenChainError::ProofRejected`] for a proof that does not verify.
-pub(crate) fn verified_chain_proof(
+/// [`ExtendProvenChainError::TooManyEntries`] for more entries than [`CHECKPOINT_ENTRIES`].
+pub(crate) fn listed_size_and_output(
     verifier: &dyn ProofVerifier,
     listing: &RangeListing,
     mut output: Option<ProofOutput>,
     derived_ranges: &[DerivedRange],
-) -> Result<(IntervalSize, ChainProof), ExtendProvenChainError> {
+) -> Result<(IntervalSize, ProofOutput), ExtendProvenChainError> {
     let mut listed = IntervalSize::EMPTY;
     for (listed_range, DerivedRange { range, .. }) in listing.ranges().iter().zip(derived_ranges) {
         listed = listed
@@ -318,29 +320,163 @@ pub(crate) fn verified_chain_proof(
             num_entries: listed.num_entries,
         });
     }
-    let output = output.expect("a listing holds at least one range");
-    if !verifier.verifies(listing.proof(), &output) {
-        return Err(ExtendProvenChainError::ProofRejected);
-    }
+    Ok((listed, output.expect("a listing holds at least one range")))
+}
+
+/// The chain proof that ends at the last of `derived_ranges`: `proof`, of format `format`,
+/// which verified with `output`.
+pub(crate) fn chain_proof_at_end(
+    format: u8,
+    proof: ProofBytes,
+    output: ProofOutput,
+    derived_ranges: &[DerivedRange],
+) -> ChainProof {
     let last = &derived_ranges
         .last()
         .expect("a listing holds at least one range")
         .range;
-    let chain_proof = ChainProof {
-        format: listing.format(),
+    ChainProof {
+        format,
         last: last.last,
         last_height: last.last_height,
         output,
-        proof: listing.proof().clone(),
-    };
-    Ok((listed, chain_proof))
+        proof,
+    }
+}
+
+/// A listing over blocks the node holds, as the node derived it: what it writes if the
+/// listing's proof verifies with `output`.
+pub(crate) struct Extension {
+    format: u8,
+    proof: ProofBytes,
+    /// The output the proof must have: the ranges' digests folded onto the output the proven
+    /// chain ended with.
+    output: ProofOutput,
+    derived_ranges: Vec<DerivedRange>,
+    /// The size of the listing.
+    listed: IntervalSize,
+    /// `Node::num_proven_tip_changes` when the listing was derived.
+    num_proven_tip_changes: u64,
+}
+
+/// Who gave the node a listing whose proof is being verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListingOrigin {
+    /// A peer, in a `ProvenRanges` reply.
+    Peer(PeerId),
+    /// The node's caller ([`Node::begin_extend_proven_chain`]): a prover.
+    Caller,
 }
 
 impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// Gives the node the verifier of its network's proof format (design §8.8). Without one
     /// it extends its proven chain by no listing.
-    pub fn set_proof_verifier(&mut self, verifier: Box<dyn ProofVerifier + Send>) {
-        self.proof_verifier = Some(verifier);
+    pub fn set_proof_verifier(&mut self, verifier: Box<dyn ProofVerifier + Send + Sync>) {
+        self.proof_verifier = Some(Arc::from(verifier));
+    }
+
+    /// The node's verifier, for the one that carries out [`Action::VerifyProof`]; `None` for
+    /// a node that was given none, which asks for no proof to be verified.
+    pub fn proof_verifier(&self) -> Option<Arc<dyn ProofVerifier + Send + Sync>> {
+        self.proof_verifier.clone()
+    }
+
+    /// Sets where the node's proven chain ends: what was derived of a listing before no
+    /// longer holds ([`Extension`]).
+    pub(crate) fn set_proven_tip(&mut self, proven_tip: ProvenTip) {
+        self.proven_tip = proven_tip;
+        self.num_proven_tip_changes = self
+            .num_proven_tip_changes
+            .checked_add(1)
+            .expect("a node's proven chain changes fewer than u64::MAX times while it runs");
+    }
+
+    /// How many times the node's proven tip was set since it started: what was derived of a
+    /// listing at one count holds only while the count is the same.
+    pub(crate) const fn num_proven_tip_changes(&self) -> u64 {
+        self.num_proven_tip_changes
+    }
+
+    /// Asks for `proof` to be verified with `output` ([`Action::VerifyProof`]), and returns
+    /// the name the verdict comes back under ([`Self::proof_verified`]).
+    pub(crate) fn ask_for_verdict(
+        &mut self,
+        proof: ProofBytes,
+        output: ProofOutput,
+    ) -> ProofCheckId {
+        let check = ProofCheckId(self.num_proof_checks);
+        self.num_proof_checks = self
+            .num_proof_checks
+            .checked_add(1)
+            .expect("a node asks for fewer than u64::MAX proofs to be verified while it runs");
+        self.actions.push(Action::VerifyProof {
+            check,
+            proof,
+            output,
+        });
+        check
+    }
+
+    /// Whether `proof`, which the node asked to have verified under the name `check`
+    /// ([`Action::VerifyProof`]), verifies with the output it named. If it does, the node
+    /// writes what it derived of the listing, provided its chain is still the one the
+    /// listing was derived on; for an interval it first executes the blocks (design §8.5).
+    /// A proof that does not verify is the fault of the peer that sent it, which is
+    /// disconnected if it is still connected. A peer that left meanwhile changes nothing
+    /// else: a listing whose proof verifies holds whoever sent it.
+    ///
+    /// Returns the result of a listing the caller gave
+    /// ([`Self::begin_extend_proven_chain`]), and `None` for a peer's.
+    ///
+    /// # Panics
+    ///
+    /// If the node waits for no verdict under the name `check`: it asked for none, or was
+    /// told already.
+    pub fn proof_verified(
+        &mut self,
+        check: ProofCheckId,
+        verifies: bool,
+        now: u64,
+    ) -> Option<Result<(), ExtendProvenChainError>> {
+        if self.interval_proof_verified(check, verifies, now) {
+            return None;
+        }
+        let (extension, origin) = self
+            .extensions_awaiting_verdict
+            .remove(&check)
+            .expect("a verdict names a check the node asked for and was not told of yet");
+        match origin {
+            ListingOrigin::Caller => Some(if verifies {
+                self.write_extension(extension)
+            } else {
+                Err(ExtendProvenChainError::ProofRejected)
+            }),
+            ListingOrigin::Peer(peer) => {
+                let is_connected = self.peers.contains_key(&peer);
+                if !verifies {
+                    if is_connected {
+                        self.disconnect(
+                            peer,
+                            DisconnectReason::InvalidProvenRanges(
+                                ExtendProvenChainError::ProofRejected,
+                            ),
+                            now,
+                        );
+                    }
+                    return None;
+                }
+                // A listing that is not written is one the node's chain moved under while its
+                // proof was verified: that costs the peer nothing, as when it moved before
+                // the reply.
+                if self.write_extension(extension).is_ok()
+                    && is_connected
+                    && self.may_ask_for_proven_ranges()
+                {
+                    self.send_proven_ranges_request(peer, now);
+                }
+                None
+            }
+        }
     }
 
     /// Where the node's proven chain ends, and how much of it lies past its last checkpoint.
@@ -366,7 +502,8 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     }
 
     /// Whether the node has ranges to ask for and may ask now: it has a verifier, is synced,
-    /// holds blocks past its proven chain's end, and waits for no such reply.
+    /// holds blocks past its proven chain's end, and waits for no such reply and for the
+    /// verdict of no listing, which would move that end.
     ///
     /// The node extends its proven chain over blocks it holds only
     /// ([`Self::extend_proven_chain`]): one that is behind syncs the blocks first, by their
@@ -374,6 +511,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     fn may_ask_for_proven_ranges(&self) -> bool {
         self.proof_verifier.is_some()
             && self.proven_ranges_request.is_none()
+            && self.extensions_awaiting_verdict.is_empty()
             && self.is_synced()
             && self.chain.tip().height > self.proven_tip.end_height
     }
@@ -428,11 +566,12 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
 
     /// Design §8.5, a `ProvenRanges` reply. One the node does not wait for from this peer is
     /// ignored: one it never asked for, or the late answer to a request it gave up, after
-    /// which the peer can be asked again. A listing that extends the proven chain
-    /// ([`Self::extend_proven_chain`]) has that peer asked again at once: a reply is one
-    /// interval, and more may follow. One that is the listing's fault
-    /// ([`ExtendProvenChainError::is_the_listing_s_fault`]) disconnects the peer, and any
-    /// other costs nothing.
+    /// which the peer can be asked again. The node derives what a listing must prove
+    /// ([`Self::derive_extension`]) and asks for the proof to be verified; once it is
+    /// ([`Self::proof_verified`]) the listing extends the proven chain and that peer is asked
+    /// again at once: a reply is one interval, and more may follow. One that is the
+    /// listing's fault ([`ExtendProvenChainError::is_the_listing_s_fault`]) disconnects the
+    /// peer, and any other costs nothing.
     pub(crate) fn on_proven_ranges(&mut self, peer: PeerId, reply: ProvenRangesReply, now: u64) {
         if self.on_interval_listing(peer, &reply, now) {
             return;
@@ -448,11 +587,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         let ProvenRangesReply::Ranges(listing) = reply else {
             return;
         };
-        match self.extend_proven_chain(request.after, &listing) {
-            Ok(()) => {
-                if self.may_ask_for_proven_ranges() {
-                    self.send_proven_ranges_request(peer, now);
-                }
+        match self.derive_extension(request.after, &listing) {
+            Ok(extension) => {
+                self.await_verdict(extension, ListingOrigin::Peer(peer));
             }
             Err(error) if error.is_the_listing_s_fault() => {
                 self.disconnect(peer, DisconnectReason::InvalidProvenRanges(error), now);
@@ -484,6 +621,9 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// ([`IntervalSize::ends_at_checkpoint_before`]). No signature is dropped here: a node set
     /// to replace them does so on a tick ([`Self::replace_signatures_tick`]).
     ///
+    /// The proof is verified here, before this returns: for a caller that can wait that
+    /// long. One that cannot uses [`Self::begin_extend_proven_chain`].
+    ///
     /// # Errors
     ///
     /// [`ExtendProvenChainError`], with nothing written.
@@ -492,6 +632,52 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
         after: BlockHash,
         listing: &RangeListing,
     ) -> Result<(), ExtendProvenChainError> {
+        let extension = self.derive_extension(after, listing)?;
+        let verifier = self
+            .proof_verifier
+            .as_deref()
+            .expect("a listing is derived with the verifier");
+        if !verifier.verifies(&extension.proof, &extension.output) {
+            return Err(ExtendProvenChainError::ProofRejected);
+        }
+        self.write_extension(extension)
+    }
+
+    /// [`Self::extend_proven_chain`] without the wait for the proof: the node derives what
+    /// `listing` must prove, asks for the proof to be verified ([`Action::VerifyProof`]),
+    /// and returns the name of that check. The listing's result is what
+    /// [`Self::proof_verified`] returns for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtendProvenChainError`] for a listing that fails before its proof is looked at;
+    /// nothing is asked for then.
+    pub fn begin_extend_proven_chain(
+        &mut self,
+        after: BlockHash,
+        listing: &RangeListing,
+    ) -> Result<ProofCheckId, ExtendProvenChainError> {
+        let extension = self.derive_extension(after, listing)?;
+        Ok(self.await_verdict(extension, ListingOrigin::Caller))
+    }
+
+    /// Asks for the proof of `extension` to be verified, and keeps the extension until the
+    /// verdict comes.
+    fn await_verdict(&mut self, extension: Extension, origin: ListingOrigin) -> ProofCheckId {
+        let check = self.ask_for_verdict(extension.proof.clone(), extension.output);
+        self.extensions_awaiting_verdict
+            .insert(check, (extension, origin));
+        check
+    }
+
+    /// What `listing`, whose first range starts after the block `after`, must prove, and
+    /// what the node writes if it does: every check of [`Self::extend_proven_chain`] but the
+    /// proof's own. Nothing is written.
+    fn derive_extension(
+        &self,
+        after: BlockHash,
+        listing: &RangeListing,
+    ) -> Result<Extension, ExtendProvenChainError> {
         let verifier = self
             .proof_verifier
             .as_deref()
@@ -526,11 +712,48 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
             (range_start, range_start_height) = (derived.range.last, derived.range.last_height);
             derived_ranges.push(derived);
         }
-        let (listed, chain_proof) =
-            verified_chain_proof(verifier, listing, output, &derived_ranges)?;
-        let (ops, proven_tip) = self.proven_chain_writes(derived_ranges, listed, chain_proof);
+        let (listed, output) = listed_size_and_output(verifier, listing, output, &derived_ranges)?;
+        Ok(Extension {
+            format: listing.format(),
+            proof: listing.proof().clone(),
+            output,
+            derived_ranges,
+            listed,
+            num_proven_tip_changes: self.num_proven_tip_changes,
+        })
+    }
+
+    /// Writes `extension`, whose proof verified, if the node's chain is still the one it was
+    /// derived on: the proven chain as it was, under the same blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtendProvenChainError::NotAtProvenEnd`] if the proven chain changed since, and
+    /// [`ExtendProvenChainError::RangeNotOnChain`] if a reorg took a listed block off the
+    /// current chain. Nothing is written then.
+    fn write_extension(&mut self, extension: Extension) -> Result<(), ExtendProvenChainError> {
+        if extension.num_proven_tip_changes != self.num_proven_tip_changes {
+            return Err(ExtendProvenChainError::NotAtProvenEnd {
+                proven_end: self.proven_tip.end,
+            });
+        }
+        // A block is on the current chain with every block below it, so the last block of
+        // each range stands for the range.
+        if let Some(index) = extension.derived_ranges.iter().position(|derived| {
+            !self.is_on_current_chain(derived.range.last, derived.range.last_height)
+        }) {
+            return Err(ExtendProvenChainError::RangeNotOnChain { index });
+        }
+        let chain_proof = chain_proof_at_end(
+            extension.format,
+            extension.proof,
+            extension.output,
+            &extension.derived_ranges,
+        );
+        let (ops, proven_tip) =
+            self.proven_chain_writes(extension.derived_ranges, extension.listed, chain_proof);
         self.storage.write(ops);
-        self.proven_tip = proven_tip;
+        self.set_proven_tip(proven_tip);
         Ok(())
     }
 
@@ -678,7 +901,7 @@ impl<S: Storage, R: ConsensusRules> Node<S, R> {
     /// and takes the range end the node has replaced signatures up to back to the new end if
     /// it was past it: the ranges that follow that end from then on are new.
     pub(crate) fn proven_chain_cut_back(&mut self) {
-        self.proven_tip = ProvenTip::from_storage(&self.storage, &self.chain);
+        self.set_proven_tip(ProvenTip::from_storage(&self.storage, &self.chain));
         if self.replaced_signatures_to.1 > self.proven_tip.end_height {
             self.replaced_signatures_to = (self.proven_tip.end, self.proven_tip.end_height);
         }

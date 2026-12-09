@@ -20,16 +20,16 @@ use crate::chain_proof::ChainProof;
 use crate::hash::{BlockHash, DomainTag, ledger_hash};
 use crate::interval_size::IntervalSize;
 use crate::message::Message;
-use crate::node::fast_sync::{DerivedRange, verified_chain_proof};
+use crate::node::fast_sync::{DerivedRange, listed_size_and_output};
 use crate::node::tests::{
     FUNDS, NOW, TestNode, announce, block_on, connect_with_work, deliver, disconnects, funded,
     messages_to, node_with, pool_peer,
 };
 use crate::node::{
-    DisconnectReason, ExtendProvenChainError, Node, PROOF_REQUEST_TIMEOUT_SECS,
+    Action, DisconnectReason, ExtendProvenChainError, Node, PROOF_REQUEST_TIMEOUT_SECS,
     PROVEN_RANGES_ASK_INTERVAL_SECS, ProvenTip,
 };
-use crate::proof_verifier::ProofVerifier;
+use crate::proof_verifier::{ProofCheckId, ProofVerifier};
 use crate::proven_range::ProvenRange;
 use crate::proven_ranges_reply::{
     ListedRange, MAX_RECORDS_PER_REPLY, ProvenRangesReply, RangeListing,
@@ -861,7 +861,7 @@ fn a_listing_holds_at_most_the_entries_of_an_interval() {
                 },
                 block_records: Vec::new(),
             });
-        verified_chain_proof(&HashingVerifier, &listed, None, &derived_ranges)
+        listed_size_and_output(&HashingVerifier, &listed, None, &derived_ranges)
             .map(|(size, _)| size.num_entries)
     };
     // Exactly the number, and one entry more.
@@ -1481,14 +1481,47 @@ fn asked_on_tick(node: &mut TestNode, now: u64) -> Vec<(PeerId, BlockHash)> {
     proven_ranges_requests(&node.drain_actions())
 }
 
-/// The node's actions on a `ProvenRanges` reply from `peer`.
-fn replied(
-    node: &mut TestNode,
-    peer: PeerId,
-    reply: ProvenRangesReply,
-) -> Vec<crate::node::Action> {
+/// The node's actions since they were last drained, with each proof it asked to have verified
+/// checked by the hashing verifier and the verdict given back at once, as a transport does
+/// later: the actions the verdicts caused follow, and no [`Action::VerifyProof`] is left.
+pub(crate) fn actions_with_proofs_checked(node: &mut TestNode) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let mut unchecked = node.drain_actions();
+    while !unchecked.is_empty() {
+        for action in unchecked {
+            match action {
+                Action::VerifyProof {
+                    check,
+                    proof,
+                    output,
+                } => {
+                    let verifies = HashingVerifier.verifies(&proof, &output);
+                    assert_eq!(node.proof_verified(check, verifies, NOW), None);
+                }
+                other => actions.push(other),
+            }
+        }
+        unchecked = node.drain_actions();
+    }
+    actions
+}
+
+/// The proofs the node asked to have verified among `actions`, by the names of the checks.
+fn proof_checks(actions: &[Action]) -> Vec<ProofCheckId> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::VerifyProof { check, .. } => Some(*check),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The node's actions on a `ProvenRanges` reply from `peer`, the proof it asks to have
+/// verified checked at once ([`actions_with_proofs_checked`]).
+fn replied(node: &mut TestNode, peer: PeerId, reply: ProvenRangesReply) -> Vec<Action> {
     node.handle_message(peer, Message::ProvenRanges(reply), NOW);
-    node.drain_actions()
+    actions_with_proofs_checked(node)
 }
 
 /// The peer [`node_on_blocks_with_transactions`] connects.
@@ -1692,7 +1725,7 @@ fn a_node_that_asks_a_node_that_lists_ends_with_the_same_proven_chain() {
         for reply in replies {
             asker.handle_message(FIRST_PEER, reply, NOW);
         }
-        let actions = asker.drain_actions();
+        let actions = actions_with_proofs_checked(&mut asker);
         assert_eq!(disconnects(&actions), vec![]);
         to_lister = messages_to(&actions, FIRST_PEER);
     }
@@ -1817,4 +1850,174 @@ fn a_node_that_is_not_synced_asks_nobody() {
         asked_on_tick(&mut node, NOW + 2),
         vec![(FIRST_PEER, hashes[0])]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The verdict of a listing's proof comes after the listing
+// ---------------------------------------------------------------------------------------------
+
+/// The node's actions on a `ProvenRanges` reply from `peer`, the proof it asks to have
+/// verified left unchecked.
+fn replied_unchecked(node: &mut TestNode, peer: PeerId, reply: ProvenRangesReply) -> Vec<Action> {
+    node.handle_message(peer, Message::ProvenRanges(reply), NOW);
+    node.drain_actions()
+}
+
+/// A node that asked its first peer for proven ranges and was sent the listing of blocks 1
+/// to 3, whose proof it waits for the verdict of, with the name of that check; the hashes
+/// by height, and the digests of [`four_digests`].
+fn node_awaiting_the_verdict_of_a_peer_s_listing()
+-> (TestNode, Vec<BlockHash>, [ProofOutput; 4], ProofCheckId) {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    let listed = listing(
+        &hashes,
+        &[(1, &[SIGNED]), (3, &[SIGNED; 2])],
+        fold(digests[0], digests[1]),
+    );
+    let actions = replied_unchecked(&mut node, FIRST_PEER, ProvenRangesReply::Ranges(listed));
+    let [check] = proof_checks(&actions)[..] else {
+        panic!("one proof to verify, got {actions:?}");
+    };
+    (node, hashes, digests, check)
+}
+
+#[test]
+fn a_peer_s_listing_is_written_once_its_proof_is_verified_and_nothing_is_asked_meanwhile() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_3 = fold(digests[0], digests[1]);
+    assert_eq!(asked_on_tick(&mut node, NOW), vec![(FIRST_PEER, hashes[0])]);
+    let listed = listing(&hashes, &[(1, &[SIGNED]), (3, &[SIGNED; 2])], at_3);
+    let reply = ProvenRangesReply::Ranges(listed.clone());
+
+    // The node asks for the proof to be verified with the output it derived, and that is all.
+    let check = ProofCheckId(0);
+    assert_eq!(
+        replied_unchecked(&mut node, FIRST_PEER, reply.clone()),
+        vec![Action::VerifyProof {
+            check,
+            proof: listed.proof().clone(),
+            output: at_3,
+        }]
+    );
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    assert_eq!(node.storage.chain_proof(), None);
+    // While it waits it asks nobody, however long: the verdict is no peer's to give. And a
+    // second listing is one it did not ask for.
+    assert_eq!(asked_on_tick(&mut node, NOW + 1_000), vec![]);
+    assert_eq!(replied_unchecked(&mut node, FIRST_PEER, reply), vec![]);
+
+    assert_eq!(node.proof_verified(check, true, NOW + 1_000), None);
+    assert_eq!(node.proven_tip().end, hashes[3]);
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.output),
+        Some(at_3)
+    );
+    // The peer whose listing it was is asked for the next.
+    assert_eq!(
+        node.drain_actions(),
+        vec![Action::Send {
+            peer: FIRST_PEER,
+            message: Message::GetProvenRanges(hashes[3]),
+        }]
+    );
+}
+
+#[test]
+fn the_verdict_of_a_listing_whose_peer_left_writes_it_if_it_verifies_and_disconnects_nobody() {
+    for verifies in [true, false] {
+        let (mut node, hashes, _, check) = node_awaiting_the_verdict_of_a_peer_s_listing();
+        node.peer_disconnected(FIRST_PEER, NOW);
+        assert_eq!(node.drain_actions(), vec![]);
+        assert_eq!(node.proof_verified(check, verifies, NOW), None);
+        // Nobody to disconnect, and nobody to ask for the next ranges.
+        assert_eq!(node.drain_actions(), vec![], "verifies: {verifies}");
+        let proven_end = if verifies { hashes[3] } else { hashes[0] };
+        assert_eq!(node.proven_tip().end, proven_end, "verifies: {verifies}");
+    }
+}
+
+#[test]
+fn a_listing_the_chain_moved_under_while_its_proof_was_verified_is_not_written_at_no_cost() {
+    // A reorg takes block 3, which the listing ends at, off the current chain.
+    let (mut node, hashes, _, check) = node_awaiting_the_verdict_of_a_peer_s_listing();
+    reorg_to_a_branch_on(&mut node, hashes[2], &[], 5);
+    node.drain_actions();
+    assert_eq!(node.proof_verified(check, true, NOW), None);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    assert_eq!(stored_range(&node, &hashes, 0), None);
+    assert_eq!(node.storage.chain_proof(), None);
+
+    // A prover's listing extends the proven chain first: the peer's was folded onto the
+    // chain as it was before.
+    let (mut node, hashes, digests, check) = node_awaiting_the_verdict_of_a_peer_s_listing();
+    extend_by_one_range(&mut node, &hashes, 0, 1, 1, digests[0]);
+    assert_eq!(node.proof_verified(check, true, NOW), None);
+    assert_eq!(node.drain_actions(), vec![]);
+    assert_eq!(node.proven_tip().end, hashes[1]);
+    assert_eq!(
+        node.storage.chain_proof().map(|proof| proof.output),
+        Some(digests[0])
+    );
+}
+
+#[test]
+fn a_caller_s_listing_gets_its_result_with_the_verdict() {
+    let (mut node, hashes, txs) = node_on_blocks_with_transactions();
+    let digests = four_digests(&txs);
+    let at_1 = digests[0];
+    let over_1 = listing(&hashes, &[(1, &[SIGNED])], at_1);
+    // A listing that fails before its proof is looked at asks for nothing.
+    assert_eq!(
+        node.begin_extend_proven_chain(hashes[1], &over_1),
+        Err(ExtendProvenChainError::NotAtProvenEnd {
+            proven_end: hashes[0]
+        })
+    );
+    assert_eq!(node.drain_actions(), vec![]);
+
+    // Three times the same listing: a caller may give a listing before the last one's
+    // verdict.
+    let checks: Vec<ProofCheckId> = (0..3)
+        .map(|_| node.begin_extend_proven_chain(hashes[0], &over_1).unwrap())
+        .collect();
+    assert_eq!(proof_checks(&node.drain_actions()), checks);
+    assert_eq!(
+        node.proof_verified(checks[0], false, NOW),
+        Some(Err(ExtendProvenChainError::ProofRejected))
+    );
+    assert_eq!(node.proven_tip().end, hashes[0]);
+    assert_eq!(node.proof_verified(checks[1], true, NOW), Some(Ok(())));
+    assert_eq!(node.proven_tip().end, hashes[1]);
+    // The third was folded onto the proven chain as it was before the second was written.
+    assert_eq!(
+        node.proof_verified(checks[2], true, NOW),
+        Some(Err(ExtendProvenChainError::NotAtProvenEnd {
+            proven_end: hashes[1]
+        }))
+    );
+
+    // A reorg above the proven chain's end leaves that chain as it is, and takes the block
+    // the next listing ends at.
+    let over_3 = listing(&hashes, &[(3, &[SIGNED; 2])], fold(at_1, digests[1]));
+    let check = node.begin_extend_proven_chain(hashes[1], &over_3).unwrap();
+    reorg_to_a_branch_on(&mut node, hashes[2], &[], 5);
+    assert_eq!(
+        node.proof_verified(check, true, NOW),
+        Some(Err(ExtendProvenChainError::RangeNotOnChain { index: 0 }))
+    );
+    assert_eq!(node.proven_tip().end, hashes[1]);
+    assert_eq!(stored_range(&node, &hashes, 1), None);
+    assert_eq!(disconnects(&node.drain_actions()), vec![]);
+}
+
+#[test]
+#[should_panic(expected = "a verdict names a check the node asked for and was not told of yet")]
+fn a_verdict_the_node_does_not_wait_for_is_a_broken_invariant() {
+    let (mut node, _, _, check) = node_awaiting_the_verdict_of_a_peer_s_listing();
+    assert_eq!(node.proof_verified(check, true, NOW), None);
+    node.proof_verified(check, true, NOW);
 }
