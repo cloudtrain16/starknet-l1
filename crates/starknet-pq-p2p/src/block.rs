@@ -13,12 +13,18 @@ pub const BLOCK_HASH_TAG: DomainTag = DomainTag::new("SNPQ/BLOCK/v0");
 pub const MAX_TXS_PER_BLOCK_WIRE: usize = 16_384;
 
 /// A block header (design §6.1). Its proof of work is a [`Seal`] that commits to its hash and
-/// travels beside it. It says nothing about the state: there is no state root.
+/// travels beside it. There is no state root: of the state it commits only to what the release
+/// phase did with the delayed transfers that were due (`release_commitment`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockHeader {
     pub parent_hash: BlockHash,
     /// Merkle root of the block's ordered transaction IDs ([`crate::merkle::tx_list_root`]).
     pub tx_list_commitment: Digest,
+    /// Merkle root of what the block's release phase did with each delayed transfer it
+    /// examined, in order ([`crate::release_outcome::release_commitment`]). The body carries
+    /// none of it: every node derives the outcomes, and a block whose field is not what the
+    /// node's own release phase gives is invalid.
+    pub release_commitment: Digest,
     /// Gas of the block's transactions. Every one of them executes, so it is also the paid gas.
     pub gas: u64,
     /// The base price in force for this block, computed from the parent's base price and gas.
@@ -32,7 +38,7 @@ pub struct BlockHeader {
 
 impl BlockHeader {
     /// Encoded size, in bytes.
-    pub const ENCODED_BYTES: usize = 32 + 32 + 8 + 8 + 32 + 8 + 16;
+    pub const ENCODED_BYTES: usize = 32 + 32 + 32 + 8 + 8 + 32 + 8 + 16;
 
     /// The block hash: `H(BLOCK_HASH_TAG, encoding)`. It does not cover the seal, so a block is
     /// the same block under any seal.
@@ -45,6 +51,7 @@ impl Encode for BlockHeader {
     fn encode_to(&self, out: &mut Vec<u8>) {
         self.parent_hash.encode_to(out);
         self.tx_list_commitment.encode_to(out);
+        self.release_commitment.encode_to(out);
         self.gas.encode_to(out);
         self.base_price.encode_to(out);
         self.reward_address.encode_to(out);
@@ -58,6 +65,7 @@ impl Decode for BlockHeader {
         Ok(Self {
             parent_hash: BlockHash::decode_from(reader)?,
             tx_list_commitment: Digest::decode_from(reader)?,
+            release_commitment: Digest::decode_from(reader)?,
             gas: reader.read_u64()?,
             base_price: reader.read_u64()?,
             reward_address: Address::decode_from(reader)?,
@@ -138,14 +146,15 @@ pub(crate) mod test_support {
     use super::*;
     use crate::bitcoin_job::BitcoinJob;
 
-    /// A header on `parent_hash` with an empty transaction list, base price 1 and the easiest
-    /// target; `salt` tells siblings apart, through the reward address.
+    /// A header on `parent_hash` with an empty transaction list, no release, base price 1 and
+    /// the easiest target; `salt` tells siblings apart, through the reward address.
     pub fn header(parent_hash: BlockHash, salt: u64) -> BlockHeader {
         let mut reward_address = [0u8; 32];
         reward_address[..8].copy_from_slice(&salt.to_le_bytes());
         BlockHeader {
             parent_hash,
             tx_list_commitment: crate::merkle::tx_list_root(&[]),
+            release_commitment: crate::release_outcome::release_commitment(&[]),
             gas: 0,
             base_price: 1,
             reward_address: Address::from(reward_address),

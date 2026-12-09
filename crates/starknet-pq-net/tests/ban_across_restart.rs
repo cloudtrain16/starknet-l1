@@ -6,7 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ledger_core::{AlertDelays, DelayBounds, DelayParams};
+use ledger_core::{
+    AlertDelays, Amount, BLOCK_GAS_LIMIT, DelayBounds, DelayParams, TipCaps, WatchtowerWhitelist,
+};
 use starknet_pq_net::service::{NodeHandle, ServiceConfig, start};
 use starknet_pq_net::transport::NoSessionAuth;
 use starknet_pq_p2p::block::BlockHeader;
@@ -30,15 +32,21 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// How often the service looks for addresses to dial.
 const TICK_INTERVAL: Duration = Duration::from_millis(20);
 
-/// The delay parameters of the test network; no rule reads them yet.
+/// The delay parameters of the test network; no rule a node runs reads them yet.
 fn delay_params() -> DelayParams {
-    let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
-        .expect("no alert delays nothing and each level delays longer than the one below");
+    let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800])
+        .expect("each step is at least a second and longer than the one before");
     DelayParams::new(
         16,
         DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
             .expect("the bounds are in order, and the grid is within the shortest delay"),
         alert_delays,
+        WatchtowerWhitelist::EMPTY,
+        TipCaps {
+            max_config_change_tip: Amount(1_000),
+            max_alert_tip: Amount(1_000),
+        },
+        BLOCK_GAS_LIMIT,
     )
     .expect("16 slots are within the bounds")
 }
@@ -47,11 +55,12 @@ fn node_config() -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs: true,
-        min_version: ProtocolVersion::V8,
-        max_version: ProtocolVersion::V8,
+        min_version: ProtocolVersion::V9,
+        max_version: ProtocolVersion::V9,
         genesis: BlockHeader {
             parent_hash: BlockHash::default(),
             tx_list_commitment: tx_list_root(&[]),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             gas: 0,
             base_price: 1,
             reward_address: Address::default(),

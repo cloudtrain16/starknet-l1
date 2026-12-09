@@ -108,7 +108,7 @@ pub fn tx_debit(body: &TxBody, gas: u64, base_price: u128) -> Option<Amount> {
     body.total_transferred()?.checked_add(*fees).map(Amount)
 }
 
-/// State-diff gas per row a request that waits adds to `delayed_actions`
+/// State-diff gas of the row a transfer that waits adds to the queue of delayed transfers
 /// (`docs/agents/WORKING_DESIGN.md`, item 30). Set to the gas of creating an account record.
 pub const DELAYED_ROW_GAS: u64 = 20_000;
 
@@ -117,7 +117,9 @@ pub const DELAYED_ROW_GAS: u64 = 20_000;
 /// being included. It is the row the request adds to the queue, a balance change per transfer,
 /// and a record for each recipient the request paid to create: [`DELAYED_ROW_GAS`] and
 /// [`BALANCE_CHANGE_GAS`] for one recipient that has a record, and [`RECORD_CREATE_GAS`] more
-/// for one that has none. At most [`MAX_DELAYED_TRANSFER_WEIGHT`]. No rule charges it yet.
+/// for one that has none. At most [`MAX_DELAYED_TRANSFER_WEIGHT`]. The request is charged it
+/// ([`GasEffect::delays`]) and the release phase of a block counts it against the block's
+/// limit.
 pub fn delayed_transfer_weight(delayed_transfer: &DelayedTransfer) -> u64 {
     // Exact: at most `MAX_RECIPIENTS` transfers, and no more records than transfers.
     DELAYED_ROW_GAS
@@ -132,16 +134,14 @@ pub fn delayed_transfer_weight(delayed_transfer: &DelayedTransfer) -> u64 {
 pub const MAX_DELAYED_TRANSFER_WEIGHT: u64 =
     DELAYED_ROW_GAS + MAX_RECIPIENTS as u64 * (BALANCE_CHANGE_GAS + RECORD_CREATE_GAS);
 
-/// The gas of the dearest [`GasEffect`]: the larger of a waiting row, a full list of transfers
-/// that each create a record, and the longest definition written.
+/// The gas of the dearest [`GasEffect`]: the larger of the heaviest delayed transfer and the
+/// longest definition written.
 const MAX_EFFECT_GAS: u64 = {
-    let pays = MAX_RECIPIENTS as u64 * (BALANCE_CHANGE_GAS + RECORD_CREATE_GAS);
     let writes = MAX_ACCOUNT_DEFINITION_BYTES as u64 * DEFINITION_BYTE_GAS;
-    let dearer = if pays > writes { pays } else { writes };
-    if dearer > DELAYED_ROW_GAS {
-        dearer
+    if MAX_DELAYED_TRANSFER_WEIGHT > writes {
+        MAX_DELAYED_TRANSFER_WEIGHT
     } else {
-        DELAYED_ROW_GAS
+        writes
     }
 };
 
@@ -256,11 +256,12 @@ impl NumRequiredSignatures {
 /// includes the transaction decides which, not the signer: one transfer pays at once in one
 /// state and waits in another.
 ///
-/// Its counts are built only by [`Self::pays`] and [`Self::writes`], from a list of transfers
-/// and a definition, so none is past the cap of what it counts.
+/// Its counts are built only by [`Self::pays`], [`Self::delays`] and [`Self::writes`], from a
+/// list of transfers, a delayed transfer and a definition, so none is past the cap of what it
+/// counts.
 ///
 /// ```compile_fail,E0423
-/// // Its counts cannot be built outside `pays` and `writes`.
+/// // Its counts cannot be built outside `pays`, `delays` and `writes`.
 /// let _ = ledger_core::GasEffect(todo!());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +271,12 @@ pub struct GasEffect(Effect);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
     Nothing,
-    Waits,
+    /// A row of the queue holds `num_transfers` transfers, of which the request pays for
+    /// `num_records_paid_for` records.
+    DelaysTransfers {
+        num_transfers: u8,
+        num_records_paid_for: u8,
+    },
     /// `num_transfers` credits, of which `num_created_records` create their recipient's
     /// record.
     PaysTransfers {
@@ -284,15 +290,40 @@ enum Effect {
 }
 
 impl GasEffect {
-    /// Nothing beyond what every transaction pays for: an alert that raises the level, a
-    /// cancel, the release of an alert lowering.
+    /// Nothing beyond what every transaction pays for: an alert.
     pub const NOTHING: Self = Self(Effect::Nothing);
 
-    /// A request that waits: a transfer, a definition change or an alert lowering that becomes
-    /// a row of `delayed_actions`.
-    pub const WAITS: Self = Self(Effect::Waits);
+    /// A transfer that waits: the effect of adding `delayed_transfer` to the queue, which is
+    /// its weight ([`delayed_transfer_weight`]). The request pays now for the block that
+    /// releases the row, which charges nothing.
+    pub fn delays(delayed_transfer: &DelayedTransfer) -> Self {
+        Self::delays_counts(
+            delayed_transfer.transfers().len(),
+            usize::from(delayed_transfer.num_records_paid_for()),
+        )
+    }
 
-    /// A transfer that pays now, at once or by its release: the effect of paying `transfers` in
+    /// A transfer that waits and pays for a record for every distinct recipient: the dearest
+    /// effect `transfers` can have.
+    fn delays_every_new_recipient(transfers: &Transfers) -> Self {
+        Self::delays_counts(
+            transfers.len(),
+            num_new_recipients(transfers.as_slice(), |_| false),
+        )
+    }
+
+    /// A row of the queue that holds `num_transfers` transfers, of which the request pays for
+    /// `num_records_paid_for` records. Both are counts of one list of transfers.
+    fn delays_counts(num_transfers: usize, num_records_paid_for: usize) -> Self {
+        let narrow =
+            |count: usize| u8::try_from(count).expect("at most MAX_RECIPIENTS, which fits a u8");
+        Self(Effect::DelaysTransfers {
+            num_transfers: narrow(num_transfers),
+            num_records_paid_for: narrow(num_records_paid_for),
+        })
+    }
+
+    /// A transfer that pays in its block: the effect of paying `transfers` in
     /// a state where `record_exists` says which addresses have an account record. A credit per
     /// transfer, of which those to a distinct recipient with no record create it.
     pub fn pays(transfers: &Transfers, record_exists: impl FnMut(&Address) -> bool) -> Self {
@@ -306,8 +337,8 @@ impl GasEffect {
         })
     }
 
-    /// A definition change that takes effect, at once or by its release: the effect of writing
-    /// `definition`, the definition a change gives, to the state.
+    /// A config change: the effect of writing a pending change that gives `definition` when
+    /// it is in force.
     pub fn writes(definition: &AccountDefinition) -> Self {
         Self(Effect::WritesDefinition {
             num_definition_bytes: u16::try_from(definition.encoded_len()).expect(
@@ -323,29 +354,18 @@ impl GasEffect {
         num_definition_bytes: MAX_ACCOUNT_DEFINITION_BYTES as u16,
     });
 
-    /// The effect with less gas; `self` on a tie.
-    const fn cheaper(self, other: Self) -> Self {
-        if self.gas() <= other.gas() {
-            self
-        } else {
-            other
-        }
-    }
-
-    /// The effect with more gas; `self` on a tie.
-    const fn dearer(self, other: Self) -> Self {
-        if self.gas() >= other.gas() {
-            self
-        } else {
-            other
-        }
-    }
-
     /// The gas the effect adds to what every transaction pays for.
     const fn gas(self) -> u64 {
         match self.0 {
             Effect::Nothing => 0,
-            Effect::Waits => DELAYED_ROW_GAS,
+            Effect::DelaysTransfers {
+                num_transfers,
+                num_records_paid_for,
+            } => {
+                DELAYED_ROW_GAS
+                    + num_transfers as u64 * BALANCE_CHANGE_GAS
+                    + num_records_paid_for as u64 * RECORD_CREATE_GAS
+            }
             Effect::PaysTransfers {
                 num_transfers,
                 num_created_records,
@@ -371,7 +391,7 @@ const fn base_gas(num_signatures: u16, num_body_bytes: u16) -> u64 {
 
 /// Gas for `body` with the signature count from [`num_required_signatures`] and the
 /// [`GasEffect`] determined by the block state. Writing a declared definition costs gas
-/// even when the action waits. At most [`KIND_GAS_MAX`]: every count it reads is within its
+/// whatever the action does. At most [`KIND_GAS_MAX`]: every count it reads is within its
 /// cap.
 pub fn action_gas(
     body: &ActionBody,
@@ -407,9 +427,9 @@ pub const fn release_gas(effect: GasEffect) -> u64 {
 /// gas maximum is never valid. Replaces [`tx_min_gas`] once the node runs the account design.
 ///
 /// - Action: the fewest signatures (the declared threshold or 1, plus 1 if signed with the
-///   custodian) and its cheapest effect. Transfers pay records that exist or wait, whichever
-///   costs less; an alert raises. A definition change counts no effect, since what it writes
-///   depends on the state.
+///   custodian) and its cheapest effect. Transfers pay in the block to records that exist,
+///   which costs less than waiting; an alert has no effect. A config change counts no effect,
+///   since what it writes depends on the state.
 /// - Cancel: 1 signature, plus 1 if signed with the custodian.
 /// - Execute: a release with no effect.
 ///
@@ -424,9 +444,7 @@ pub fn least_gas(body: &TransactionBody) -> u64 {
             let num_signatures =
                 NumRequiredSignatures::fewest(declared, action.signed_with_custodian());
             let effect = match &action.action {
-                Action::Transfers(transfers) => {
-                    GasEffect::pays(transfers, |_| true).cheaper(GasEffect::WAITS)
-                }
+                Action::Transfers(transfers) => GasEffect::pays(transfers, |_| true),
                 Action::ChangeDefinition(_) | Action::Alert(_) => GasEffect::NOTHING,
             };
             action_gas(action, num_signatures, effect)
@@ -440,22 +458,23 @@ pub fn least_gas(body: &TransactionBody) -> u64 {
 }
 
 /// Upper bound on the gas of `body` in any state that requires `num_signatures`
-/// ([`num_required_signatures`]). Counts the dearest effect: transfers that create a record
-/// for every distinct recipient, or a wait; for a change, a definition of
-/// [`MAX_ACCOUNT_DEFINITION_BYTES`] or a wait; for an alert, a wait. Pass the result to
+/// ([`num_required_signatures`]). Counts the dearest effect: transfers that wait and pay for a
+/// record for every distinct recipient; for a change, a definition of
+/// [`MAX_ACCOUNT_DEFINITION_BYTES`]; for an alert, nothing. Pass the result to
 /// [`action_max_cost`]. Replaces [`tx_max_gas`] once the node runs the account design.
 pub fn action_max_gas(body: &ActionBody, num_signatures: NumRequiredSignatures) -> u64 {
     let effect = match &body.action {
-        Action::Transfers(transfers) => GasEffect::pays(transfers, |_| false),
+        Action::Transfers(transfers) => GasEffect::delays_every_new_recipient(transfers),
         Action::ChangeDefinition(_) => GasEffect::WRITES_LONGEST,
         Action::Alert(_) => GasEffect::NOTHING,
     };
-    action_gas(body, num_signatures, effect.dearer(GasEffect::WAITS))
+    action_gas(body, num_signatures, effect)
 }
 
-/// The most a block that includes `body` takes from its sender at `gas` units: its transfers,
-/// which leave the balance whether they pay now or wait, plus `gas` at its `price`. A change or
-/// an alert transfers nothing, and a later release is its own transaction.
+/// The most the sender's balance must cover for a block to include `body` at `gas` units: its
+/// transfers, whether they pay in the block or wait, plus `gas` at its `price`. A transfer
+/// that waits is debited the fee alone, and its amounts when it is released. A change or an
+/// alert transfers nothing.
 /// `None` if the sum overflows a `u128`, which no balance covers. Replaces [`tx_max_cost`]
 /// once the node runs the account design.
 pub fn action_max_cost(body: &ActionBody, gas: u64) -> Option<Amount> {

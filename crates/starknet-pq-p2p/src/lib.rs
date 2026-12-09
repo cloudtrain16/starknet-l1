@@ -41,9 +41,13 @@ pub mod proof_verifier;
 pub mod proven_range;
 pub mod proven_ranges_reply;
 pub mod recent;
+pub mod release_outcome;
+mod release_phase;
 pub mod rules;
 pub mod seal;
 pub mod storage;
+#[cfg(test)]
+mod test_world;
 pub mod transaction;
 pub mod tx_execution;
 pub mod tx_placement;

@@ -1,198 +1,130 @@
 use proptest::prelude::*;
 
-use super::*;
-use crate::account_delays::AccountDelays;
-use crate::alert_delays::NUM_ALERT_LEVELS;
+use crate::account_definition::AccountDefinition;
+use crate::account_delays::{AccountDelays, RecoveryDelay};
+use crate::action_wait::{
+    change_delay_seconds, longest_transfer_wait_seconds, transfer_wait_seconds,
+};
+use crate::alert_delays::AlertDelays;
 use crate::delay_bounds::MAX_DELAY_BOUND_SECONDS;
-use crate::delayed_slots::{DelayedSlot, TakeSlotError};
 use crate::hash::{DIGEST_LEN, Digest};
-use crate::transaction::KeyHash;
+use crate::signer_set::SignerSet;
+use crate::transaction::{Address, KeyHash};
 
 const HOUR: u64 = 60 * 60;
-/// The delays of the requirements: 24 hours, 48 hours and 7 days.
-const DELAYS: [u64; NUM_ALERT_LEVELS] = [0, 24 * HOUR, 48 * HOUR, 168 * HOUR];
-/// The time of the request in the cases below.
-const REQUESTED_AT: u64 = 1_800_000_000;
 
-fn alert_delays() -> AlertDelays {
-    AlertDelays::new(DELAYS).unwrap()
-}
-
-/// A definition with one key and no watchtowers or guardian, whose delay is `delay_seconds`.
-fn definition(delay_seconds: u64) -> AccountDefinition {
+/// A definition with one key and a guardian, whose delays are these, in hours.
+fn definition(
+    transfer_delay_hours: u64,
+    owner_delay_hours: u64,
+    recovery_delay_hours: Option<u64>,
+) -> AccountDefinition {
+    let recovery_delay = recovery_delay_hours.map_or(RecoveryDelay::Never, |hours| {
+        RecoveryDelay::After(hours * HOUR)
+    });
     AccountDefinition::new(
         vec![KeyHash(Digest([1; DIGEST_LEN]))],
         1,
-        AccountDelays::without_recovery(delay_seconds).unwrap(),
+        AccountDelays::new(
+            transfer_delay_hours * HOUR,
+            owner_delay_hours * HOUR,
+            recovery_delay,
+        )
+        .unwrap(),
         Vec::new(),
-        None,
+        Some(Address(Digest([9; DIGEST_LEN]))),
     )
     .unwrap()
 }
 
-fn time(seconds: u64) -> NonZeroU64 {
-    NonZeroU64::new(seconds).expect("the tests use times above zero")
-}
-
-fn any_level() -> impl Strategy<Value = AlertLevel> {
-    prop::sample::select(AlertLevel::ALL.to_vec())
-}
-
-/// A delay a definition may hold: none, or one up to the longest.
-fn any_delay_seconds() -> impl Strategy<Value = u64> {
-    prop_oneof![Just(0), 1..=MAX_DELAY_BOUND_SECONDS]
-}
-
-/// The release point, in hours after the request, of a transfer of an account with a delay of
-/// 48 hours whose watchtowers are at `watchtower_levels` when the release executes.
-fn release_hours(signed_with_custodian: bool, watchtower_levels: &[AlertLevel]) -> u64 {
-    let alert_delay_seconds =
-        alert_delays().longest_delay_seconds(watchtower_levels.iter().copied());
-    let wait_seconds = action_wait_seconds(
-        &definition(48 * HOUR),
-        signed_with_custodian,
-        alert_delay_seconds,
-    );
-    let release_point = release_point(time(REQUESTED_AT), wait_seconds).unwrap();
-    assert_eq!((release_point - REQUESTED_AT) % HOUR, 0);
-    (release_point - REQUESTED_AT) / HOUR
-}
-
-/// The six cases of the node storage layout design ("The alert rule in six cases"): an account
-/// with a delay of 48 hours, where level 1 is 24 hours and level 3 is 168.
 #[test]
-fn the_six_alert_cases_have_their_release_points() {
-    // No listed watchtower is above level 0 at the release.
-    assert_eq!(release_hours(false, &[AlertLevel::None]), 48);
-    assert_eq!(release_hours(false, &[]), 48);
-    // Level 1 is up: the account's delay is the longer.
-    assert_eq!(release_hours(false, &[AlertLevel::Low]), 48);
-    // Level 3 is up.
-    assert_eq!(release_hours(false, &[AlertLevel::High]), 168);
-    // Level 3 is raised at hour 47: the levels are read at the release, so it is the case
-    // above, counted from the request and not from the raise.
+fn test_a_transfer_waits_the_longer_of_its_delay_and_the_active_step_never_their_sum() {
+    let two_days = definition(48, 48, None);
+    // No alert is active: the account's own delay.
+    assert_eq!(transfer_wait_seconds(&two_days, 0), 48 * HOUR);
+    // A shorter step changes nothing, an equal one neither, a longer one is the wait.
+    assert_eq!(transfer_wait_seconds(&two_days, 24 * HOUR), 48 * HOUR);
+    assert_eq!(transfer_wait_seconds(&two_days, 48 * HOUR), 48 * HOUR);
     assert_eq!(
-        release_hours(false, &[AlertLevel::None, AlertLevel::High]),
-        168
+        transfer_wait_seconds(&two_days, 48 * HOUR + 1),
+        48 * HOUR + 1
     );
-    // Level 3 was up and a lowering to level 1 took effect at hour 100: the release point
-    // falls back to hour 48, which has passed.
-    assert_eq!(release_hours(false, &[AlertLevel::Low]), 48);
-    // The guardian signed the request, and level 1 is up.
-    assert_eq!(release_hours(true, &[AlertLevel::Low]), 24);
-    // With no alert, such an action executes at once.
-    assert_eq!(release_hours(true, &[AlertLevel::None]), 0);
+    assert_eq!(transfer_wait_seconds(&two_days, 168 * HOUR), 168 * HOUR);
+    // An account with no delay pays in its block unless an alert is active.
+    let no_delay = AccountDefinition::single_key(KeyHash(Digest([1; DIGEST_LEN])));
+    assert_eq!(transfer_wait_seconds(&no_delay, 0), 0);
+    assert_eq!(transfer_wait_seconds(&no_delay, 1), 1);
 }
 
 #[test]
-fn the_own_delay_is_the_accounts_unless_the_custodian_signed() {
-    assert_eq!(own_delay_seconds(&definition(90), false), 90);
-    assert_eq!(own_delay_seconds(&definition(90), true), 0);
-    assert_eq!(own_delay_seconds(&definition(0), false), 0);
-    assert_eq!(own_delay_seconds(&definition(0), true), 0);
-}
-
-#[test]
-fn an_action_waits_the_longer_delay_and_not_the_sum() {
-    assert_eq!(action_wait_seconds(&definition(100), false, 70), 100);
-    assert_eq!(action_wait_seconds(&definition(100), false, 250), 250);
-    assert_eq!(action_wait_seconds(&definition(100), false, 100), 100);
-    // An alert holds an action the guardian signed, which has no delay of its own.
-    assert_eq!(action_wait_seconds(&definition(100), true, 70), 70);
-    // With neither delay the action executes at once.
-    assert_eq!(action_wait_seconds(&definition(0), false, 0), 0);
-    assert_eq!(action_wait_seconds(&definition(100), true, 0), 0);
-}
-
-#[test]
-fn a_canceled_slot_waits_as_if_the_accounts_keys_alone_had_requested() {
-    assert_eq!(canceled_slot_wait_seconds(&definition(100), 0), 100);
-    assert_eq!(canceled_slot_wait_seconds(&definition(100), 70), 100);
-    assert_eq!(canceled_slot_wait_seconds(&definition(100), 250), 250);
-    assert_eq!(canceled_slot_wait_seconds(&definition(0), 250), 250);
-    assert_eq!(canceled_slot_wait_seconds(&definition(0), 0), 0);
-}
-
-#[test]
-fn a_lowering_waits_the_delay_of_the_current_level() {
-    let alert_delays = alert_delays();
+fn test_the_longest_wait_of_a_transfer_counts_the_longest_step_of_the_network() {
+    let alert_delays = AlertDelays::new(&[24 * HOUR, 48 * HOUR, 168 * HOUR]).unwrap();
     assert_eq!(
-        lowering_wait_seconds(&alert_delays, AlertLevel::High),
-        604_800
+        longest_transfer_wait_seconds(&definition(48, 48, None), &alert_delays),
+        168 * HOUR
     );
     assert_eq!(
-        lowering_wait_seconds(&alert_delays, AlertLevel::Medium),
-        172_800
+        longest_transfer_wait_seconds(&definition(200, 200, None), &alert_delays),
+        200 * HOUR
     );
+    // On a network with no step, the account's delay alone.
     assert_eq!(
-        lowering_wait_seconds(&alert_delays, AlertLevel::Low),
-        86_400
+        longest_transfer_wait_seconds(&definition(48, 48, None), &AlertDelays::NO_STEPS),
+        48 * HOUR
     );
-    assert_eq!(lowering_wait_seconds(&alert_delays, AlertLevel::None), 0);
 }
 
-/// A sum past the last time is no release point, and not a time that never comes: the request
-/// that would have it is invalid.
 #[test]
-fn a_release_point_that_does_not_fit_is_none() {
-    assert_eq!(release_point(time(u64::MAX), 1), None);
-    assert_eq!(release_point(time(2), u64::MAX - 1), None);
-    // The last time that fits is still a release point.
-    assert_eq!(release_point(time(1), u64::MAX - 1), Some(u64::MAX));
+fn test_the_delay_of_a_change_is_the_one_of_its_signer_set() {
+    let with_recovery = definition(24, 72, Some(240));
+    assert_eq!(
+        change_delay_seconds(&with_recovery, SignerSet::Both),
+        Some(24 * HOUR)
+    );
+    assert_eq!(
+        change_delay_seconds(&with_recovery, SignerSet::Owner),
+        Some(72 * HOUR)
+    );
+    assert_eq!(
+        change_delay_seconds(&with_recovery, SignerSet::Guardian),
+        Some(240 * HOUR)
+    );
+    // A recovery delay of "never" gives the guardian alone no delay at all, and is not a
+    // delay of 0.
+    let without_recovery = definition(24, 72, None);
+    assert_eq!(
+        change_delay_seconds(&without_recovery, SignerSet::Guardian),
+        None
+    );
+    assert_eq!(
+        change_delay_seconds(&without_recovery, SignerSet::Owner),
+        Some(72 * HOUR)
+    );
 }
 
 proptest! {
+    /// The wait of a transfer is at least the account's delay and at least the active step,
+    /// equals one of them, and is never above the longest wait the request was checked
+    /// against, whatever step of the network's table is active.
     #[test]
-    fn the_wait_is_the_longer_of_the_two_delays(
-        delay_seconds in any_delay_seconds(),
-        signed_with_custodian in any::<bool>(),
-        watchtower_levels in prop::collection::vec(any_level(), 0..9),
+    fn test_the_wait_of_a_transfer_is_within_its_longest(
+        transfer_delay_seconds in 0..=MAX_DELAY_BOUND_SECONDS,
+        mut step_seconds in prop::collection::btree_set(1..=MAX_DELAY_BOUND_SECONDS, 0..=3),
+        active_step_index in 0usize..3,
     ) {
-        let definition = definition(delay_seconds);
-        let alert_delay_seconds = alert_delays().longest_delay_seconds(watchtower_levels);
-        let own_delay_seconds = if signed_with_custodian { 0 } else { delay_seconds };
-        let wait_seconds =
-            action_wait_seconds(&definition, signed_with_custodian, alert_delay_seconds);
-        prop_assert_eq!(wait_seconds, own_delay_seconds.max(alert_delay_seconds));
-        // The bound of the storage design: no action waits longer than the longer of its own
-        // delay and the delay of the highest level, whatever a watchtower does.
-        let longest_wait_seconds = longest_action_wait_seconds(&definition, &alert_delays());
-        prop_assert_eq!(longest_wait_seconds, delay_seconds.max(DELAYS[NUM_ALERT_LEVELS - 1]));
-        prop_assert!(wait_seconds <= longest_wait_seconds);
-        // The guardian's signature never lengthens a wait, and never shortens the
-        // time a canceled slot stays taken.
-        prop_assert!(wait_seconds <= action_wait_seconds(&definition, false, alert_delay_seconds));
-        prop_assert_eq!(
-            canceled_slot_wait_seconds(&definition, alert_delay_seconds),
-            delay_seconds.max(alert_delay_seconds)
-        );
-    }
-
-    #[test]
-    fn the_release_point_is_the_sum_when_it_fits(
-        requested_at in 1u64..=u64::MAX,
-        wait_seconds in any::<u64>(),
-    ) {
-        let sum = u128::from(requested_at) + u128::from(wait_seconds);
-        prop_assert_eq!(
-            release_point(time(requested_at), wait_seconds).map(u128::from),
-            Some(sum).filter(|sum| *sum <= u128::from(u64::MAX))
-        );
-    }
-
-    /// A release and a canceled slot ask the same question of a request's time: the two must
-    /// agree at every second and at the ends. Where the sum does not fit, the slot reports it
-    /// rather than answer.
-    #[test]
-    fn a_canceled_slot_is_free_exactly_from_its_actions_release_point(
-        requested_at in prop_oneof![1u64..10_000, (u64::MAX - 10_000)..=u64::MAX],
-        wait_seconds in prop_oneof![0u64..10_000, (u64::MAX - 10_000)..=u64::MAX],
-        now in prop_oneof![0u64..20_000, (u64::MAX - 10_000)..=u64::MAX],
-    ) {
-        let slot = DelayedSlot::Canceled { requested_at: time(requested_at) };
-        let expected = release_point(time(requested_at), wait_seconds)
-            .map(|release_point| now >= release_point)
-            .ok_or(TakeSlotError::FreeTimeOverflow);
-        prop_assert_eq!(slot.is_free(now, wait_seconds), expected);
+        let steps: Vec<u64> = std::mem::take(&mut step_seconds).into_iter().collect();
+        let alert_delays = AlertDelays::new(&steps).unwrap();
+        let definition = AccountDefinition::new(
+            vec![KeyHash(Digest([1; DIGEST_LEN]))],
+            1,
+            AccountDelays::without_recovery(transfer_delay_seconds).unwrap(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let active_step_seconds = steps.get(active_step_index).copied().unwrap_or(0);
+        let wait_seconds = transfer_wait_seconds(&definition, active_step_seconds);
+        prop_assert_eq!(wait_seconds, transfer_delay_seconds.max(active_step_seconds));
+        prop_assert!(wait_seconds <= longest_transfer_wait_seconds(&definition, &alert_delays));
     }
 }

@@ -1,4 +1,4 @@
-use ledger_core::AccountDelays;
+use ledger_core::{AccountDefinition, AccountDelays};
 
 use super::*;
 use crate::storage::MemoryStorage;
@@ -129,14 +129,10 @@ fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() 
         None,
     )
     .expect("one key of one");
-    // An account with no row gets a new one: nothing canceled, nothing pending.
-    assert_eq!(state.account_definition(address(1)), None);
-    state.set_account_definition(address(1), definition.clone());
-    assert_eq!(
-        state.account_definition(address(1)),
-        Some(definition.clone())
-    );
+    // An account with no row gets one.
+    assert_eq!(state.account_config(address(1)), None);
     let config = AccountConfig::new(definition);
+    state.set_account_config(address(1), Some(config.clone()));
     assert_eq!(state.account_config(address(1)), Some(config.clone()));
 
     // A transaction that fails is taken back, in every table: a row the block had written, and
@@ -194,54 +190,6 @@ fn a_block_state_holds_the_four_tables_and_gives_their_undo_rows_in_key_order() 
             StateRow::Account(address(2), AccountRecord::default()),
             StateRow::AccountConfig(address(1), None),
         ]
-    );
-}
-
-#[test]
-fn test_a_definition_written_into_a_config_row_keeps_the_rows_other_fields() {
-    let definition = |delay_seconds: u64| {
-        AccountDefinition::new(
-            vec![ledger_core::KeyHash(crate::hash::Digest([9; 32]))],
-            1,
-            AccountDelays::without_recovery(delay_seconds).unwrap(),
-            vec![],
-            None,
-        )
-        .expect("one key of one")
-    };
-    let config_at_tip = AccountConfig {
-        definition: definition(60),
-        cancel_count: 3,
-        pending_change: Some(ledger_core::PendingChange {
-            change: ledger_core::DefinitionChange::default(),
-            signer_set: ledger_core::SignerSet::Owner,
-            requested_at: 1_000,
-        }),
-    };
-    let executor = Executor::new(16);
-    let mut storage = MemoryStorage::default();
-    crate::storage::Storage::write(
-        &mut storage,
-        vec![crate::storage::WriteOp::PutStateRow(
-            StateRow::AccountConfig(address(1), Some(config_at_tip.clone())),
-        )],
-    );
-    let mut state = BlockState::new(&executor, &storage);
-    assert_eq!(state.account_definition(address(1)), Some(definition(60)));
-    state.set_account_definition(address(1), definition(120));
-    let config = AccountConfig {
-        definition: definition(120),
-        ..config_at_tip.clone()
-    };
-    assert_eq!(state.account_config(address(1)), Some(config.clone()));
-    let (rows, rows_at_tip) = state.into_rows();
-    assert_eq!(
-        rows,
-        vec![StateRow::AccountConfig(address(1), Some(config))]
-    );
-    assert_eq!(
-        rows_at_tip,
-        vec![StateRow::AccountConfig(address(1), Some(config_at_tip))]
     );
 }
 

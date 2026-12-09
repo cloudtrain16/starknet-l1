@@ -229,25 +229,34 @@ impl NodeConfig {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use ledger_core::{AlertDelays, DelayBounds};
+    use ledger_core::{
+        AlertDelays, Amount, BLOCK_GAS_LIMIT, DelayBounds, TipCaps, WatchtowerWhitelist,
+    };
 
     use super::*;
     use crate::block::test_support::header;
     use crate::transaction::test_support::one_transfer_gas_creating;
 
     /// Delay parameters for tests: four slots for delayed transfers, a transfer delay of a
-    /// minute to 7 days with 365 days for the other two, and the alert delays of the
-    /// requirements (24 hours, 48 hours and 7 days).
+    /// minute to 7 days with 365 days for the other two, the alert delays of the
+    /// requirements (24 hours, 48 hours and 7 days), no watchtower, tips of at most 1,000 and
+    /// a release limit of a full block.
     pub fn delay_params() -> DelayParams {
-        let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
-            .expect("no alert delays nothing and each level delays longer than the one below");
+        let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800])
+            .expect("each step is at least a second and longer than the one before");
         DelayParams::new(
             4,
             DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
                 .expect("the bounds are in order, and the grid is within the shortest delay"),
             alert_delays,
+            WatchtowerWhitelist::EMPTY,
+            TipCaps {
+                max_config_change_tip: Amount(1_000),
+                max_alert_tip: Amount(1_000),
+            },
+            BLOCK_GAS_LIMIT,
         )
-        .expect("four slots are within the bounds")
+        .expect("four slots, alert delays within the longest transfer delay, a full block")
     }
 
     /// A config for tests: a pool peer, no producer, the easiest target, an empty genesis
@@ -256,8 +265,8 @@ pub(crate) mod test_support {
         NodeConfig {
             network: NetworkId(1),
             relay_txs: true,
-            min_version: ProtocolVersion::V8,
-            max_version: ProtocolVersion::V8,
+            min_version: ProtocolVersion::V9,
+            max_version: ProtocolVersion::V9,
             // Stamped before the clock of the tests, so that a block stamped at it is valid.
             genesis: BlockHeader {
                 timestamp: 1_600_000_000,

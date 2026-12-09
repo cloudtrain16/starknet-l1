@@ -9,6 +9,7 @@ use super::*;
 use crate::block::test_support::header;
 use crate::config::test_support::delay_params;
 use crate::hash::{BlockHash, TxHash};
+use crate::release_outcome::{ReleaseEffect, ReleaseOutcome};
 use crate::rules::test_support::rules;
 use crate::storage::{
     AccountConfig, AccountDefinition, AlertLevel, DelayedAction, DelayedSlots, DelayedTransfer,
@@ -281,6 +282,58 @@ fn apply_moves_amounts_burns_the_base_fee_and_pays_the_producer_the_priority_fee
 }
 
 #[test]
+fn test_a_block_whose_release_commitment_is_not_the_one_of_no_outcome_is_refused() {
+    let storage = funded(&[(1, FUNDS)]);
+    let expected = release_commitment(&[]);
+    let released_something = release_commitment(&[ReleaseOutcome {
+        tx_id: TxHash::from([7; 32]),
+        effect: ReleaseEffect::Released,
+    }]);
+    for release_commitment in [released_something, Digest([0; 32])] {
+        // A block of the account design's transactions.
+        let mut executor = Executor::new(16);
+        let header = BlockHeader {
+            release_commitment,
+            ..block(9, gas_creating(0))
+        };
+        assert_eq!(
+            apply(
+                &mut executor,
+                &storage,
+                &header,
+                &[transaction(1, 0, 0, 2, 100)]
+            ),
+            Err(StateFailure::ReleaseCommitmentMismatch { expected })
+        );
+        // A block of the original transaction, as the node applies one: an empty one here.
+        let limits = GasLimits {
+            gas_max: KIND_GAS_MAX,
+            block_gas_limit: BLOCK_GAS_LIMIT,
+        };
+        let empty = BlockHeader {
+            release_commitment,
+            ..block(9, 0)
+        };
+        assert_eq!(
+            executor.apply(&storage, &rules(), limits, &empty, &[]),
+            Err(StateFailure::ReleaseCommitmentMismatch { expected })
+        );
+        assert_eq!(balance(&executor, &storage, 9), 0);
+    }
+    // With the commitment of no outcome both blocks are valid.
+    let mut executor = Executor::new(16);
+    let limits = GasLimits {
+        gas_max: KIND_GAS_MAX,
+        block_gas_limit: BLOCK_GAS_LIMIT,
+    };
+    assert_eq!(block(9, 0).release_commitment, expected);
+    executor
+        .apply(&storage, &rules(), limits, &block(9, 0), &[])
+        .unwrap();
+    assert_eq!(balance(&executor, &storage, 9), REWARD);
+}
+
+#[test]
 fn the_base_fee_follows_the_blocks_base_price() {
     let storage = funded(&[(1, FUNDS)]);
     let mut executor = Executor::new(16);
@@ -358,8 +411,8 @@ fn gas_charges_for_a_record_only_where_the_transfer_creates_it() {
     );
     // Two transactions paying the same new address: only the first creates it.
     let txs = [transaction(1, 0, 0, 7, 5), transaction(2, 0, 0, 7, 5)];
-    let in_order = executor.block_gas(&storage, &params(), 1, NOW, &signed(&txs));
-    let in_order = u128::from(in_order.unwrap());
+    let in_order = executor.block_fields(&storage, &params(), 1, NOW, &signed(&txs));
+    let in_order = u128::from(in_order.unwrap().gas);
     assert_eq!(in_order, gas_creating(0) + gas_updating(0));
     // A header carrying the sum of the gas at the tip is refused; the exact one is applied.
     let header = block(9, 2 * gas_creating(0));

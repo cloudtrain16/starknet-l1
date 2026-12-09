@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 3018133ebfc3df03a979fc7920ad50385d6252009495d0e918158c492399ccc5 # shrinks to inputs = (None, [false, false, false, false, false, false, false, false, false], [BlockSpec { seconds_after: 0, base_price: 1, txs: [Transfer { sender: Index(8198552921648689608), nonce_offset: 0, recipients: [], co_signed: false, price: 3, priority: 0, signing: AsTheStateAsks }] }])

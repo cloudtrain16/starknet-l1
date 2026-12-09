@@ -25,6 +25,7 @@ fn stored(height: u64, target: Target) -> StoredHeader {
         header: BlockHeader {
             parent_hash: BlockHash::from([u8::try_from(height).unwrap(); 32]),
             tx_list_commitment: starknet_pq_p2p::hash::Digest::default(),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             gas: 0,
             base_price: 3,
             reward_address: starknet_pq_p2p::hash::Address::default(),

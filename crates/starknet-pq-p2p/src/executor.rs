@@ -24,7 +24,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::block::BlockHeader;
 use crate::block_state::BlockState;
-use crate::hash::Address;
+use crate::hash::{Address, Digest};
+use crate::release_outcome::{ReleaseOutcome, release_commitment};
+use crate::release_phase::run_release_phase;
 use crate::rules::ConsensusRules;
 use crate::storage::{AccountRecord, BlockUndo, StateRow, StateStorage, WriteOp};
 use crate::transaction::{
@@ -61,13 +63,30 @@ pub enum StateFailure {
     GasAboveMax { index: usize },
     /// The header's `gas` is not the sum of the gas of its transactions, which is `found`.
     GasMismatch { header_gas: u64, found: u128 },
-    /// The header's `gas` is above `block_gas_limit`. From [`Executor::block_gas`]: the gas of
-    /// the transactions does not fit a header's `u64`, so it is above every limit.
+    /// The header's `gas` is above `block_gas_limit`. From [`Executor::block_fields`]: the gas
+    /// of the transactions does not fit a header's `u64`, so it is above every limit.
     GasAboveLimit,
+    /// The header's `release_commitment` is not the commitment to what the block's release
+    /// phase did, which is `expected`
+    /// ([`release_commitment`](crate::release_outcome::release_commitment)).
+    ReleaseCommitmentMismatch { expected: Digest },
     /// A balance or a nonce would overflow.
     Overflow { index: usize },
     /// A transaction of the account design is invalid at its point ([`Executor::apply_kinds`]).
     Tx { index: usize, failure: TxFailure },
+    /// The release phase of the block found the state breaking one of its own rules
+    /// ([`Executor::apply_kinds`]): no block is valid on such a state.
+    Release { failure: TxFailure },
+}
+
+/// What the header of a block must carry of its execution ([`Executor::block_fields`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFields {
+    /// The header's `gas`: the sum of the gas of the block's transactions.
+    pub gas: u64,
+    /// The header's `release_commitment`: the commitment to the outcomes of the block's
+    /// release phase.
+    pub release_commitment: Digest,
 }
 
 /// A transaction of the account design as a block executes it: its body, and the keys whose
@@ -184,6 +203,9 @@ impl Executor {
     /// On success the state is the one after the block, and the returned writes hold every
     /// state row the block wrote and then its undo record: the same rows as they were before
     /// the block, in key order. On failure the state is unchanged.
+    ///
+    /// No release phase runs on this path: it examines no row of the queue of delayed
+    /// transfers, so the header's `release_commitment` must be the one of no outcome.
     pub fn apply(
         &mut self,
         storage: &impl StateStorage,
@@ -192,6 +214,7 @@ impl Executor {
         header: &BlockHeader,
         bodies: &[TxBody],
     ) -> Result<Vec<WriteOp>, StateFailure> {
+        check_release_commitment(header, release_commitment(&[]))?;
         let base_price = u128::from(header.base_price);
         let mut state = BlockState::new(self, storage);
         let mut gas_sum = 0u128;
@@ -258,7 +281,9 @@ impl Executor {
     }
 
     /// Applies the block after the tip, where its transactions are of the account design:
+    /// the release phase ([`crate::release_phase`]) on the state the parent left, then
     /// `transactions` in order, each with the keys that signed it, then the producer's income.
+    /// The header's `release_commitment` must be the commitment to the outcomes of the phase.
     /// The rules of each transaction are [`crate::tx_execution`]'s, in a block of the header's
     /// timestamp and base price. As for [`Self::apply`], on success the state is the one after
     /// the block and the returned writes hold every state row the block wrote and then its
@@ -278,6 +303,9 @@ impl Executor {
             base_price: u128::from(header.base_price),
         };
         let mut state = BlockState::new(self, storage);
+        let release_outcomes = run_release_phase(&mut state, params, header.timestamp)
+            .map_err(|failure| StateFailure::Release { failure })?;
+        check_release_commitment(header, release_commitment(&release_outcomes))?;
         let block_totals =
             execute_transactions(&mut state, params, pricing, header.timestamp, transactions)?;
         close_block(&mut state, rules, block_gas_limit, header, block_totals)?;
@@ -285,31 +313,55 @@ impl Executor {
         Ok(self.write_block(header, rows, rows_before))
     }
 
-    /// The gas that [`Self::apply_kinds`] requires of the header of a block after the tip that
-    /// holds `transactions`, stamped `now`, in seconds since the Unix epoch, at `base_price`:
-    /// the sum of their gas, each executed against the state the ones before it left. A
-    /// transaction that would fail the block fails this with the same [`StateFailure`]. The
-    /// block's gas limit is not checked. Nothing is written.
-    pub fn block_gas(
+    /// What [`Self::apply_kinds`] requires of the header of a block after the tip that holds
+    /// `transactions`, stamped `now`, in seconds since the Unix epoch, at `base_price`: the
+    /// commitment to the outcomes of its release phase, and the sum of the gas of its
+    /// transactions, each executed against the state the phase and the ones before it left.
+    /// A release phase or a transaction that would fail the block fails this with the same
+    /// [`StateFailure`]. The block's gas limit is not checked. Nothing is written.
+    pub fn block_fields(
         &self,
         storage: &impl StateStorage,
         params: &ExecutionParams,
         base_price: u128,
         now: u64,
         transactions: &[SignedBody<'_>],
-    ) -> Result<u64, StateFailure> {
+    ) -> Result<BlockFields, StateFailure> {
         let mut state = BlockState::new(self, storage);
+        let release_outcomes = run_release_phase(&mut state, params, now)
+            .map_err(|failure| StateFailure::Release { failure })?;
         let pricing = Pricing::InBlock { base_price };
         let block_totals = execute_transactions(&mut state, params, pricing, now, transactions)?;
-        u64::try_from(block_totals.gas_sum).map_err(|_| StateFailure::GasAboveLimit)
+        Ok(BlockFields {
+            gas: u64::try_from(block_totals.gas_sum).map_err(|_| StateFailure::GasAboveLimit)?,
+            release_commitment: release_commitment(&release_outcomes),
+        })
+    }
+
+    /// The outcomes of the release phase of a block after the tip stamped `now`, in seconds
+    /// since the Unix epoch, in the order the phase examined the rows: what the block's
+    /// `release_commitment` commits to. Nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFailure::Release`] when the phase finds the state breaking one of its rules.
+    pub fn release_outcomes(
+        &self,
+        storage: &impl StateStorage,
+        params: &ExecutionParams,
+        now: u64,
+    ) -> Result<Vec<ReleaseOutcome>, StateFailure> {
+        let mut state = BlockState::new(self, storage);
+        run_release_phase(&mut state, params, now)
+            .map_err(|failure| StateFailure::Release { failure })
     }
 
     /// Checks one transaction of the account design against the state at the tip, as
     /// admission does (design §4.4 step 4): every rule of [`crate::tx_execution`], with the
     /// most the transaction can pay in place of its fee, in a block that would be stamped
-    /// `now`, in seconds since the Unix epoch. Returns what it would take: its gas at the tip's
-    /// state, and whether it would wait, so that admission can refuse what waits without
-    /// repeating the rules of waiting. Nothing is written.
+    /// `now`, in seconds since the Unix epoch. No release phase runs first: the check is
+    /// against the tip's state as it is. Returns what it would take: its gas at the tip's
+    /// state, and whether it would wait. Nothing is written.
     pub fn check_kind_at_tip(
         &self,
         storage: &impl StateStorage,
@@ -431,6 +483,15 @@ fn execute_transactions(
         gas_sum,
         priority_fees,
     })
+}
+
+/// The rule of the header's `release_commitment`: it is `expected`, the commitment to what
+/// the block's release phase did.
+fn check_release_commitment(header: &BlockHeader, expected: Digest) -> Result<(), StateFailure> {
+    if header.release_commitment != expected {
+        return Err(StateFailure::ReleaseCommitmentMismatch { expected });
+    }
+    Ok(())
 }
 
 /// What follows a block's last transaction: the Gas rule on the block, then the producer's

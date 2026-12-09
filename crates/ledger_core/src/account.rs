@@ -21,8 +21,7 @@ pub struct AccountRecord {
     /// The timestamp, in seconds, of the block that first raised the account's active alert,
     /// from which the alert's expiry is counted (`docs/agents/ACCOUNT_TX_DESIGN.md`, 6.3). An
     /// alert that rises to a higher level while it is active keeps this time: only its level,
-    /// and with it its expiry, moves. No rule writes or reads it yet: every record has 0 here
-    /// until the design's stage 3.
+    /// and with it its expiry, moves. 0 in a record that never raised an alert.
     pub alert_raised_at: u64,
 }
 

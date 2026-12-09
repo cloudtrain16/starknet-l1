@@ -399,15 +399,15 @@ fn account_configs_are_rows_of_their_own_table() {
     // A row as an account's declaration writes it, and one with a count and a pending change.
     let (first_config, second_config) = (
         AccountConfig::new(account_definition(7, 0)),
-        AccountConfig {
-            definition: account_definition(8, 3_600),
-            cancel_count: 2,
-            pending_change: Some(PendingChange {
+        AccountConfig::from_parts(
+            account_definition(8, 3_600),
+            2,
+            Some(PendingChange {
                 change: DefinitionChange::default(),
                 signer_set: SignerSet::Both,
                 requested_at: 1_000,
             }),
-        },
+        ),
     );
     let rows = [
         StateRow::AccountConfig(second, Some(second_config.clone())),

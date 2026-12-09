@@ -1,4 +1,6 @@
-use ledger_core::{AlertDelays, DelayBounds};
+use ledger_core::{
+    AlertDelays, Amount, BLOCK_GAS_LIMIT, DelayBounds, TipCaps, WatchtowerWhitelist,
+};
 
 use super::test_support::config;
 use super::*;
@@ -10,13 +12,19 @@ fn default_test_config_is_valid() {
 
 #[test]
 fn the_execution_params_are_the_network_the_gas_cap_and_the_delay_parameters() {
-    let alert_delays = AlertDelays::new([0, 10, 20, 30])
-        .expect("no alert delays nothing and each level delays longer than the one below");
+    let alert_delays = AlertDelays::new(&[10, 20, 30])
+        .expect("each step is at least a second and longer than the one before");
     let delay_params = DelayParams::new(
         2,
         DelayBounds::new(120, 604_800, 31_536_000, 31_536_000, 120)
             .expect("the bounds are in order, and the grid is within the shortest delay"),
         alert_delays,
+        WatchtowerWhitelist::EMPTY,
+        TipCaps {
+            max_config_change_tip: Amount(3),
+            max_alert_tip: Amount(4),
+        },
+        BLOCK_GAS_LIMIT,
     )
     .expect("two slots are in bounds");
     let mut config = config();
@@ -50,7 +58,7 @@ fn invalid_configs_are_named() {
         Err(ConfigError::HeadersPerReply { value: 0 })
     );
     let mut versions = config();
-    versions.min_version = ProtocolVersion(9);
+    versions.min_version = ProtocolVersion(10);
     assert_eq!(versions.validate(), Err(ConfigError::VersionRange));
     let mut gas_max = config();
     gas_max.gas_max = gas_max.block_gas_limit + 1;

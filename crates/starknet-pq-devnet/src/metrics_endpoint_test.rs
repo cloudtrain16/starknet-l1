@@ -242,6 +242,7 @@ fn tip_header() -> BlockHeader {
     BlockHeader {
         parent_hash: BlockHash::default(),
         tx_list_commitment: Digest::default(),
+        release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
         gas: 4_200,
         base_price: 15,
         reward_address: Address::default(),

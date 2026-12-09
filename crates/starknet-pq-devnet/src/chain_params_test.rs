@@ -354,10 +354,7 @@ fn every_node_of_a_devnet_has_the_devnet_s_delay_parameters() {
     assert_eq!(delay_bounds.max_owner_delay_seconds(), 31_536_000);
     assert_eq!(delay_bounds.max_recovery_delay_seconds(), 31_536_000);
     assert_eq!(delay_bounds.time_grid().seconds(), 1);
-    assert_eq!(
-        delay_params.alert_delays().delay_seconds_by_level(),
-        [0, 4, 6, 8]
-    );
+    assert_eq!(delay_params.alert_delays().steps(), [4, 6, 8]);
     let accounts = FundedAccounts::new(&params(7, 10));
     for relay_txs in [true, false] {
         let config = params(7, 10).node_config(accounts.genesis_accounts(), relay_txs, None);
@@ -373,7 +370,13 @@ fn a_stored_chain_is_not_bound_to_the_delay_parameters_yet() {
         1,
         DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
             .expect("the bounds are in order, and the grid is within the shortest delay"),
-        AlertDelays::new([0, 1, 2, 3]).expect("no alert delays nothing, in increasing order"),
+        AlertDelays::new(&[1, 2, 3]).expect("three steps in increasing order"),
+        WatchtowerWhitelist::EMPTY,
+        TipCaps {
+            max_config_change_tip: Amount(1),
+            max_alert_tip: Amount(1),
+        },
+        BLOCK_GAS_LIMIT,
     )
     .expect("one slot and a minute are within the bounds");
     assert_ne!(other_delay_params, config.delay_params);

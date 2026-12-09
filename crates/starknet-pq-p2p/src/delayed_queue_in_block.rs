@@ -14,7 +14,7 @@ use crate::storage::{DelayedTransfer, DelayedTransferKey, StateRow, StateStorage
 /// Why the queue refused a write. Each is a broken invariant of the state or of the caller,
 /// except [`Self::SequenceNumbersExhausted`], which 2^64 - 1 queued transfers reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DelayedQueueError {
+pub enum DelayedQueueError {
     /// Every sequence number was given out: the counter is at `u64::MAX`, the number after
     /// the last one a row can take.
     SequenceNumbersExhausted,

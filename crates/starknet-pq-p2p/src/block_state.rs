@@ -13,8 +13,8 @@ use crate::delayed_queue_in_block::{DelayedQueueError, DelayedQueueInBlock};
 use crate::executor::Executor;
 use crate::hash::{Address, TxHash};
 use crate::storage::{
-    AccountConfig, AccountDefinition, AccountRecord, DelayedAction, DelayedSlots, DelayedTransfer,
-    DelayedTransferKey, StateRow, StateStorage,
+    AccountConfig, AccountRecord, DelayedAction, DelayedSlots, DelayedTransfer, DelayedTransferKey,
+    StateRow, StateStorage,
 };
 
 /// One state table as a block sees it while it executes: the tip's rows, with the rows the
@@ -156,65 +156,6 @@ impl<'a, S: StateStorage> BlockState<'a, S> {
             .write(address, config, || storage.account_config(address));
     }
 
-    /// The definition the account at `address` set, as its config row holds it now; `None`
-    /// for an account that set none.
-    pub(crate) fn account_definition(&mut self, address: Address) -> Option<AccountDefinition> {
-        self.account_config(address).map(|config| config.definition)
-    }
-
-    /// Writes `definition` into the config row of the account at `address`: the row's other
-    /// fields stay, and an account with no row gets a new one.
-    pub(crate) fn set_account_definition(
-        &mut self,
-        address: Address,
-        definition: AccountDefinition,
-    ) {
-        let config = match self.account_config(address) {
-            Some(config) => AccountConfig {
-                definition,
-                ..config
-            },
-            None => AccountConfig::new(definition),
-        };
-        self.set_account_config(address, Some(config));
-    }
-
-    /// The action that waits under `request_hash`, as the block sees it now; `None` when none
-    /// does.
-    pub(crate) fn delayed_action(&mut self, request_hash: TxHash) -> Option<DelayedAction> {
-        let storage = self.storage;
-        self.delayed_actions
-            .read(request_hash, || storage.delayed_action(request_hash))
-    }
-
-    /// Writes the action under `request_hash`; `None` deletes it.
-    pub(crate) fn set_delayed_action(
-        &mut self,
-        request_hash: TxHash,
-        delayed_action: Option<DelayedAction>,
-    ) {
-        let storage = self.storage;
-        self.delayed_actions
-            .write(request_hash, delayed_action, || {
-                storage.delayed_action(request_hash)
-            });
-    }
-
-    /// The slots of the account at `address`, as the block sees them now: its row of
-    /// `delayed_by_account`.
-    pub(crate) fn delayed_by_account(&mut self, address: Address) -> DelayedSlots {
-        let storage = self.storage;
-        self.delayed_by_account
-            .read(address, || storage.delayed_by_account(address))
-    }
-
-    /// Writes the slots of the account at `address`; the slots with none used delete its row.
-    pub(crate) fn set_delayed_by_account(&mut self, address: Address, slots: DelayedSlots) {
-        let storage = self.storage;
-        self.delayed_by_account
-            .write(address, slots, || storage.delayed_by_account(address));
-    }
-
     /// Marks the point [`Self::rollback`] returns to, in every table: before a transaction.
     pub(crate) fn checkpoint(&mut self) {
         self.accounts.checkpoint();
@@ -287,14 +228,6 @@ impl<'a, S: StateStorage> BlockState<'a, S> {
 
 /// The queue of delayed transfers (`docs/agents/ACCOUNT_TX_DESIGN.md`, 2.2), as the block sees
 /// it now.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the rules that put transfers in the queue and release them come with the \
-                  switch (docs/agents/ACCOUNT_TX_DESIGN.md, 5.3, stage 3)"
-    )
-)]
 impl<S: StateStorage> BlockState<'_, S> {
     /// The first row of the queue at or after `from`, with its key: the row of the least key
     /// that is not below `from`. `None` when the queue holds no row there. The head of the
@@ -325,6 +258,54 @@ impl<S: StateStorage> BlockState<'_, S> {
         key: DelayedTransferKey,
     ) -> Result<(), DelayedQueueError> {
         self.delayed_queue.delete(key, self.storage)
+    }
+}
+
+/// The tables of the rules the switch replaced: delayed actions and the slots of an account.
+/// No rule reads or writes them.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tables go with the clean-up (docs/agents/ACCOUNT_TX_DESIGN.md, 5.3, \
+                  stage 4); until then their rows are stored, undone and tested"
+    )
+)]
+impl<S: StateStorage> BlockState<'_, S> {
+    /// The action that waits under `request_hash`, as the block sees it now; `None` when none
+    /// does.
+    pub(crate) fn delayed_action(&mut self, request_hash: TxHash) -> Option<DelayedAction> {
+        let storage = self.storage;
+        self.delayed_actions
+            .read(request_hash, || storage.delayed_action(request_hash))
+    }
+
+    /// Writes the action under `request_hash`; `None` deletes it.
+    pub(crate) fn set_delayed_action(
+        &mut self,
+        request_hash: TxHash,
+        delayed_action: Option<DelayedAction>,
+    ) {
+        let storage = self.storage;
+        self.delayed_actions
+            .write(request_hash, delayed_action, || {
+                storage.delayed_action(request_hash)
+            });
+    }
+
+    /// The slots of the account at `address`, as the block sees them now: its row of
+    /// `delayed_by_account`.
+    pub(crate) fn delayed_by_account(&mut self, address: Address) -> DelayedSlots {
+        let storage = self.storage;
+        self.delayed_by_account
+            .read(address, || storage.delayed_by_account(address))
+    }
+
+    /// Writes the slots of the account at `address`; the slots with none used delete its row.
+    pub(crate) fn set_delayed_by_account(&mut self, address: Address, slots: DelayedSlots) {
+        let storage = self.storage;
+        self.delayed_by_account
+            .write(address, slots, || storage.delayed_by_account(address));
     }
 }
 

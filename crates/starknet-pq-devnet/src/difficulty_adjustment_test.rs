@@ -26,6 +26,7 @@ impl Chain {
             header: BlockHeader {
                 parent_hash: BlockHash::default(),
                 tx_list_commitment: Digest::default(),
+                release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
                 gas: 0,
                 base_price: 1,
                 reward_address: Address::default(),

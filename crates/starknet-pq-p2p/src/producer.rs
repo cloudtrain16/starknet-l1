@@ -6,6 +6,7 @@ use core::cmp::Reverse;
 use crate::block::BlockHeader;
 use crate::hash::{Address, BlockHash, Digest, TxHash};
 use crate::merkle::tx_list_root;
+use crate::release_outcome::release_commitment;
 use crate::storage::ChainTip;
 use crate::units::{Height, Target};
 
@@ -138,6 +139,9 @@ pub fn build_template_with(
     let header = BlockHeader {
         parent_hash: inputs.parent.hash,
         tx_list_commitment: content.tx_list_commitment,
+        // The node applies its blocks with `Executor::apply`, whose release phase examines no
+        // row.
+        release_commitment: release_commitment(&[]),
         gas: content.gas,
         base_price: inputs.base_price,
         reward_address: inputs.reward_address,

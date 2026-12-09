@@ -17,6 +17,7 @@ impl Headers {
         let genesis = BlockHeader {
             parent_hash: BlockHash::default(),
             tx_list_commitment: Digest::default(),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             gas: 0,
             base_price: 1,
             reward_address: Address::default(),
@@ -53,6 +54,7 @@ impl Headers {
             // Every added block gets a transaction-list commitment of its own, so that two
             // children of one parent with the same producer and gas are two blocks.
             tx_list_commitment: Digest([u8::try_from(self.0.len()).unwrap(); 32]),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             ..parent_stored.header
         };
         let hash = header.hash();

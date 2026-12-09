@@ -551,8 +551,9 @@ enum Inbound {
 
 /// What a peer's reader hands its gate.
 enum Backlogged {
-    /// A control message and the bytes its frame took on the wire.
-    Message(Message, usize),
+    /// A control message and the bytes its frame took on the wire. Boxed: a message that
+    /// carries a header is far larger than the other variant.
+    Message(Box<Message>, usize),
     /// The connection ended, for its reader or for its writer. The gate reports it once it
     /// has passed on the messages before.
     Closed,
@@ -1308,7 +1309,10 @@ async fn reader_task<R: AsyncRead + Unpin>(
                             let _ = inbound.send(Inbound::Gone(peer)).await;
                             return;
                         }
-                        if gate.send(Backlogged::Message(message, wire_bytes)).is_err() {
+                        if gate
+                            .send(Backlogged::Message(Box::new(message), wire_bytes))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -1355,11 +1359,7 @@ async fn gate_task(
                 }
                 backlog.remove(wire_bytes);
                 if inbound
-                    .send(Inbound::Message(
-                        peer,
-                        Box::new(message),
-                        Some(being_handled),
-                    ))
+                    .send(Inbound::Message(peer, message, Some(being_handled)))
                     .await
                     .is_err()
                 {

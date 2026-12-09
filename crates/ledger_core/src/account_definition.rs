@@ -319,23 +319,21 @@ impl AccountDefinition {
         self.delays
     }
 
-    /// The delay a transfer or a definition change the owner signs alone waits before it
-    /// takes effect, in seconds of block time; 0 for none (AS-N-07). It is the one delay
-    /// today's rules of how long an action waits read.
+    /// The transfer delay, in seconds of block time; 0 for none (AS-N-07): how long a transfer
+    /// waits at least, and how long a config change signed by both waits.
     pub fn transfer_delay_seconds(&self) -> u64 {
         self.delays.transfer_delay_seconds()
     }
 
-    /// The owner delay, in seconds of block time: at least the transfer delay. Checked,
-    /// held to the network's bounds and stored; no rule of how long an action waits reads it
-    /// yet.
+    /// The owner delay, in seconds of block time: at least the transfer delay. How long a
+    /// config change signed by the owner alone waits.
     pub fn owner_delay_seconds(&self) -> u64 {
         self.delays.owner_delay_seconds()
     }
 
     /// The recovery delay: never, or at least the owner delay, and never without a guardian.
-    /// Checked, held to the network's bounds and stored; no rule of how long an action waits
-    /// reads it yet.
+    /// How long a config change signed by the guardian alone waits; no transaction carries
+    /// one yet.
     pub fn recovery_delay(&self) -> RecoveryDelay {
         self.delays.recovery_delay()
     }
@@ -475,12 +473,12 @@ impl Decode for AccountDefinition {
 /// approve. Applied to the current definition
 /// ([`AccountDefinition::with_change`]), the result must be a definition (AS-N-05).
 ///
-/// The node applies a change to the account's definition when the block that includes the
-/// request executes, whether the change then takes effect or waits, and refuses one whose
-/// result is no definition or is not one the network allows
-/// ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)).
-/// So a change that waits is one that applies: the definition cannot change under it, since a
-/// change that takes effect drops every other delayed action of the account
+/// When the block that includes the request executes, the node applies the change to the
+/// definition in force only to check it, and refuses one whose result is no definition or is
+/// not one the network allows
+/// ([`DelayBounds::check_definition`](crate::DelayBounds::check_definition)). It then stores
+/// the change as the account's pending change. The config in force
+/// ([`AccountConfig::in_force`](crate::AccountConfig::in_force)) applies it once it is due
 /// (`docs/agents/WORKING_DESIGN.md`, item 30).
 ///
 /// Encoded as its fields in declaration order, each as one byte (0 absent, 1 present) then the

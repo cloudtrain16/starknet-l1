@@ -4,7 +4,8 @@ use ledger_core::transaction::{Transfer, Transfers, TxBody};
 use ledger_core::{
     AccountDefinition, Action, ActionBody, AlertDelays, AlertLevel, Amount, Authorization,
     BLOCK_GAS_LIMIT, DelayBounds, DelayParams, Digest, KIND_GAS_MAX, KeyHash, NetworkId, Nonce,
-    PublicKey, Signature, SignatureScheme, SignerSet, TransactionBody, TransactionVersion,
+    PublicKey, Signature, SignatureScheme, SignerSet, TipCaps, TransactionBody, TransactionVersion,
+    WatchtowerWhitelist,
 };
 use starknet_pq_p2p::authorization_proof::{ProofBytes, ProofOutput};
 use starknet_pq_p2p::authorization_record::{AuthorizationRecord, KeyBits};
@@ -63,6 +64,7 @@ fn block(parent_hash: BlockHash, height: u64, salt: u8) -> (BlockHash, StoredHea
     let header = BlockHeader {
         parent_hash,
         tx_list_commitment: Digest::default(),
+        release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
         gas: 0,
         base_price: 1,
         reward_address: Address::from([salt; 32]),
@@ -884,14 +886,14 @@ fn a_refused_file_of_another_format_version_keeps_every_row_it_held() {
 
 #[test]
 fn a_file_of_another_format_version_is_refused() {
-    assert_eq!(FORMAT_VERSION, 7);
+    assert_eq!(FORMAT_VERSION, 8);
     // Version 2 had the proof of work in the header row and no `seals` table. Version 3 had
     // undo records of overwritten records and created addresses, which do not decode as the
     // rows of version 4. Version 4 had a miner address in each seal. Version 5 had rows of
     // `accounts` that end with the alert level, without the time the alert was raised.
     // Version 6 had no queue of delayed transfers: neither its tables nor its rows in an undo
-    // record.
-    for other_version in [1_u64, 2, 3, 4, 5, 6, 8] {
+    // record. Version 7 had headers of 136 bytes, without the release commitment.
+    for other_version in [1_u64, 2, 3, 4, 5, 6, 7, 9] {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("chain.redb");
         {
@@ -1505,12 +1507,23 @@ proptest::proptest! {
             base_price: BasePriceRule::constant(NonZeroU64::MIN),
             reward: 1_000,
         };
-        let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800]).unwrap();
+        let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800]).unwrap();
         let delay_bounds = DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60).unwrap();
         let params = ExecutionParams {
             network: NetworkId(1),
             gas_max: KIND_GAS_MAX,
-            delay_params: DelayParams::new(4, delay_bounds, alert_delays).unwrap(),
+            delay_params: DelayParams::new(
+                4,
+                delay_bounds,
+                alert_delays,
+                WatchtowerWhitelist::EMPTY,
+                TipCaps {
+                    max_config_change_tip: Amount(1_000),
+                    max_alert_tip: Amount(1_000),
+                },
+                BLOCK_GAS_LIMIT,
+            )
+            .unwrap(),
         };
         let directory = TempDir::new().unwrap();
         let mut on_disk = open(&directory);
@@ -1554,6 +1567,7 @@ proptest::proptest! {
             let mut header = BlockHeader {
                 parent_hash,
                 tx_list_commitment: Digest::default(),
+                release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
                 gas: 0,
                 base_price: 1,
                 reward_address: generated_address(block.0),

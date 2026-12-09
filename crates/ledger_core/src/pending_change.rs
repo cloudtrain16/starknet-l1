@@ -1,8 +1,6 @@
 //! The pending config change of an account: the one slot its config row has for a change that
 //! was requested and is not folded into the config yet (`docs/agents/ACCOUNT_TX_DESIGN.md`,
 //! 3.2).
-//!
-//! Nothing writes a pending change yet: the rule that does is the design's stage 3.
 
 use crate::account_definition::DefinitionChange;
 use crate::encoding::{Decode, DecodeError, Encode, Reader};

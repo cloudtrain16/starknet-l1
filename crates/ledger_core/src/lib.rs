@@ -9,6 +9,7 @@ pub mod account_config;
 pub mod account_definition;
 pub mod account_delays;
 pub mod action_wait;
+pub mod active_alert;
 pub mod alert_delays;
 pub mod authorization;
 pub mod delay_bounds;
@@ -27,9 +28,10 @@ pub mod slh_dsa;
 pub mod time_grid;
 pub mod transaction;
 pub mod transaction_kinds;
+pub mod watchtower_whitelist;
 
 pub use account::AccountRecord;
-pub use account_config::AccountConfig;
+pub use account_config::{AccountConfig, ConfigInForce, ConfigRowError, PendingNotDue};
 pub use account_definition::{
     AccountDeclaration, AccountDefinition, AccountDefinitionError, DefinitionChange,
     MAX_ACCOUNT_DECLARATION_BYTES, MAX_ACCOUNT_DEFINITION_BYTES, MAX_DEFINITION_CHANGE_BYTES,
@@ -39,11 +41,9 @@ pub use account_delays::{
     AccountDelays, AccountDelaysError, MAX_ACCOUNT_DELAYS_BYTES, MAX_RECOVERY_DELAY_BYTES,
     RecoveryDelay,
 };
-pub use action_wait::{
-    action_wait_seconds, canceled_slot_wait_seconds, longest_action_wait_seconds,
-    longest_lowering_wait_seconds, lowering_wait_seconds, own_delay_seconds, release_point,
-};
-pub use alert_delays::{AlertDelays, AlertDelaysError, NUM_ALERT_LEVELS};
+pub use action_wait::{change_delay_seconds, longest_transfer_wait_seconds, transfer_wait_seconds};
+pub use active_alert::{ActiveAlert, AlertRecordError, active_alert};
+pub use alert_delays::{AlertDelays, AlertDelaysError, MAX_ALERT_STEPS};
 pub use authorization::{
     Authorization, AuthorizationError, MAX_AUTHORIZATION_BYTES, PublicKey, SchemeLengthError,
     SchemeMismatch, Signature, SignatureScheme, SigningError, SigningKey,
@@ -51,7 +51,7 @@ pub use authorization::{
 pub use delay_bounds::{
     DefinitionDelayError, DelayBounds, DelayBoundsError, MAX_DELAY_BOUND_SECONDS,
 };
-pub use delay_params::{DelayParams, DelayParamsError};
+pub use delay_params::{DelayParams, DelayParamsError, TipCaps};
 pub use delayed_action::{ActionTag, DelayedAction, DelayedActionError};
 pub use delayed_slots::{
     DELAYED_SLOT_BYTES, DelayedSlot, DelayedSlots, DelayedSlotsError, MAX_DELAYED_TRANSFER_SLOTS,
@@ -85,4 +85,7 @@ pub use transaction::{
 pub use transaction_kinds::{
     AccountAuthorization, Action, ActionBody, ActionBodyError, AlertLevel, CancelBody, ExecuteBody,
     MAX_ALERT_LEVEL, NetworkId, SignerKeyHashes, TransactionBody, TransactionVersion, VerifyError,
+};
+pub use watchtower_whitelist::{
+    MAX_WHITELISTED_WATCHTOWERS, WatchtowerWhitelist, WatchtowerWhitelistError,
 };

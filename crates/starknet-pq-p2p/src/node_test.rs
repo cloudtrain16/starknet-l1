@@ -81,7 +81,7 @@ fn ip(id: u64) -> IpAddr {
 
 fn handshake<S: Storage>(node: &Node<S, FixedTargetRules>, relay_txs: bool, work: Work) -> Message {
     Message::Handshake(Handshake {
-        version: ProtocolVersion::V8,
+        version: ProtocolVersion::V9,
         network: node.config().network,
         relay_txs,
         seals_candidates: false,
@@ -203,6 +203,7 @@ fn block_with_gas(parent: BlockHash, txs: &[&Transaction], salt: u64, gas: u128)
     relayed(
         BlockHeader {
             tx_list_commitment: tx_list_root(&tx_ids),
+            release_commitment: crate::release_outcome::release_commitment(&[]),
             gas: u64::try_from(gas).unwrap(),
             reward_address: address(PRODUCER),
             timestamp: NOW + salt,
@@ -261,7 +262,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
     let Message::Handshake(mut expected) = handshake(&node, true, Work(1)) else {
         unreachable!("a handshake");
     };
-    expected.version = ProtocolVersion::V8;
+    expected.version = ProtocolVersion::V9;
     assert_eq!(sent, vec![Message::Handshake(expected)]);
 
     // A message before the handshake.
@@ -273,7 +274,7 @@ fn handshake_is_sent_first_and_mismatches_disconnect() {
 
     node.peer_connected(PeerId(2), ip(2), Direction::Inbound, NOW);
     let wrong_network = Message::Handshake(Handshake {
-        version: ProtocolVersion::V8,
+        version: ProtocolVersion::V9,
         network: NetworkId(99),
         relay_txs: true,
         seals_candidates: false,
@@ -316,13 +317,13 @@ fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
     let earlier = PeerId(1);
     node.peer_connected(earlier, ip(1), Direction::Inbound, NOW);
     node.drain_actions();
-    node.handle_message(earlier, says(&node, 7), NOW);
+    node.handle_message(earlier, says(&node, 8), NOW);
     assert_eq!(
         disconnects(&node.drain_actions()),
         vec![(
             earlier,
             DisconnectReason::NoCommonVersion {
-                theirs: ProtocolVersion(7)
+                theirs: ProtocolVersion(8)
             }
         )]
     );
@@ -331,7 +332,7 @@ fn a_peer_of_an_earlier_version_is_refused_and_a_later_one_speaks_this_one() {
     let later = PeerId(2);
     node.peer_connected(later, ip(2), Direction::Inbound, NOW);
     node.drain_actions();
-    node.handle_message(later, says(&node, 9), NOW);
+    node.handle_message(later, says(&node, 10), NOW);
     assert_eq!(disconnects(&node.drain_actions()), vec![]);
     assert_eq!(node.num_peers(), 1);
 }
@@ -2911,6 +2912,7 @@ fn header_violations_disconnect_the_relayer() {
         relayed(
             BlockHeader {
                 tx_list_commitment: tx_list_root(&tx_ids),
+                release_commitment: crate::release_outcome::release_commitment(&[]),
                 ..header
             },
             tx_ids,

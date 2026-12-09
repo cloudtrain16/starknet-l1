@@ -11,6 +11,7 @@ fn header(target: Target) -> BlockHeader {
     BlockHeader {
         parent_hash: BlockHash(Digest([1; 32])),
         tx_list_commitment: Digest([2; 32]),
+        release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
         gas: 5,
         base_price: 1,
         reward_address: Address::from([4; 32]),

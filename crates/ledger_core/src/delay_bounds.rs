@@ -6,8 +6,9 @@
 //! configuration is built. A devnet sets seconds where a production network sets hours.
 //!
 //! A definition is held to the bounds where it enters a network's state, a declaration or a
-//! definition change ([`DelayBounds::check_definition`], design 3.1). No rule reads the time
-//! grid yet.
+//! definition change ([`DelayBounds::check_definition`], design 3.1). The time
+//! grid rounds every time a rule computes: when a change is due, when an alert expires, when
+//! a transfer is released.
 
 use core::fmt;
 

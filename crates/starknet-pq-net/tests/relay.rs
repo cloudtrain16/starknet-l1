@@ -7,7 +7,10 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use ledger_core::{AlertDelays, DelayBounds, DelayParams, SigningKey};
+use ledger_core::{
+    AlertDelays, BLOCK_GAS_LIMIT, DelayBounds, DelayParams, SigningKey, TipCaps,
+    WatchtowerWhitelist,
+};
 use starknet_pq_net::framing::{read_message, write_message};
 use starknet_pq_net::service::{
     AccountAtTip, BlockContents, BlockSelector, NodeEvent, NodeHandle, ServiceConfig, SubmitReport,
@@ -49,6 +52,7 @@ fn genesis() -> BlockHeader {
     BlockHeader {
         parent_hash: BlockHash::default(),
         tx_list_commitment: tx_list_root(&[]),
+        release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
         gas: 0,
         base_price: 1,
         reward_address: Address::default(),
@@ -57,15 +61,21 @@ fn genesis() -> BlockHeader {
     }
 }
 
-/// The delay parameters of the test network; no rule reads them yet.
+/// The delay parameters of the test network; no rule a node runs reads them yet.
 fn delay_params() -> DelayParams {
-    let alert_delays = AlertDelays::new([0, 86_400, 172_800, 604_800])
-        .expect("no alert delays nothing and each level delays longer than the one below");
+    let alert_delays = AlertDelays::new(&[86_400, 172_800, 604_800])
+        .expect("each step is at least a second and longer than the one before");
     DelayParams::new(
         16,
         DelayBounds::new(60, 604_800, 31_536_000, 31_536_000, 60)
             .expect("the bounds are in order, and the grid is within the shortest delay"),
         alert_delays,
+        WatchtowerWhitelist::EMPTY,
+        TipCaps {
+            max_config_change_tip: Amount(1_000),
+            max_alert_tip: Amount(1_000),
+        },
+        BLOCK_GAS_LIMIT,
     )
     .expect("16 slots are within the bounds")
 }
@@ -74,8 +84,8 @@ fn node_config(relay_txs: bool, producer: bool) -> NodeConfig {
     NodeConfig {
         network: NETWORK,
         relay_txs,
-        min_version: ProtocolVersion::V8,
-        max_version: ProtocolVersion::V8,
+        min_version: ProtocolVersion::V9,
+        max_version: ProtocolVersion::V9,
         genesis: genesis(),
         genesis_accounts: vec![(PAYER.address(), PAYER_FUNDS)],
         signature_scheme: SignatureScheme::SlhBlake2s128s,
@@ -431,7 +441,7 @@ async fn a_burst_of_requests_larger_than_the_send_queue_is_answered_in_full() {
     let (mut replies, mut control) = link.stream.into_split();
     let genesis_hash = genesis().hash();
     let handshake = Message::Handshake(Handshake {
-        version: ProtocolVersion::V8,
+        version: ProtocolVersion::V9,
         network: NETWORK,
         relay_txs: false,
         seals_candidates: false,

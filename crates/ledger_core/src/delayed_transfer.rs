@@ -3,8 +3,9 @@
 //!
 //! The queue is one ordered table, `delayed_transfers` (`docs/agents/ACCOUNT_TX_DESIGN.md`,
 //! 2.1). A transfer enters under a [`DelayedTransferKey`] and leaves at the head; nothing reads
-//! or removes a row in the middle, and nothing is stored per account. Nothing writes these rows
-//! yet: the rules that do are the design's stage 3.
+//! or removes a row in the middle, and nothing is stored per account. A transfer that
+//! waits writes its row, and a block's release phase deletes it or writes it again under a
+//! later key.
 
 use core::fmt;
 

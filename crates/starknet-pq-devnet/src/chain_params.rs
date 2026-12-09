@@ -6,8 +6,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ledger_core::{
-    AccountDeclaration, AccountDefinition, AlertDelays, BLOCK_GAS_LIMIT, DelayBounds, DelayParams,
-    Encode, GAS_MAX, MAX_DELAY_BOUND_SECONDS, NUM_ALERT_LEVELS, Salt, SigningKey,
+    AccountDeclaration, AccountDefinition, AlertDelays, Amount, BLOCK_GAS_LIMIT, DelayBounds,
+    DelayParams, Encode, GAS_MAX, MAX_ALERT_STEPS, MAX_DELAY_BOUND_SECONDS, Salt, SigningKey,
+    TipCaps, WatchtowerWhitelist,
 };
 use starknet_pq_p2p::block::BlockHeader;
 use starknet_pq_p2p::config::{NodeConfig, ProducerConfig};
@@ -67,13 +68,19 @@ pub const MAX_TRANSFER_DELAY_SECS: u64 = 7 * 24 * 60 * 60;
 /// (`MAX_OWNER_DELAY`, `MAX_RECOVERY_DELAY`): 365 days, the longest any network allows.
 pub const MAX_OWNER_DELAY_SECS: u64 = MAX_DELAY_BOUND_SECONDS;
 /// The grid every due time is rounded up to, in seconds (`TIME_GRID`): one second, so that
-/// rounding lengthens no delay of a devnet. No rule reads it yet.
+/// rounding lengthens no delay of a devnet.
 pub const TIME_GRID_SECS: u64 = 1;
-/// The delay of each alert level, in seconds, by level number: seconds, where the
-/// requirements have 24 hours, 48 hours and 7 days, for the same reason. Each level above none
-/// delays longer than [`MIN_TRANSFER_DELAY_SECS`], so that an alert lengthens the wait of an
-/// account with the shortest delay.
-pub const ALERT_DELAYS_SECS: [u64; NUM_ALERT_LEVELS] = [0, 4, 6, 8];
+/// The steps of the network's alerts, in seconds, the step of level 1 first: seconds, where
+/// the requirements have 24 hours, 48 hours and 7 days, for the same reason. Each step is
+/// longer than [`MIN_TRANSFER_DELAY_SECS`], so that an alert lengthens the wait of an account
+/// with the shortest delay.
+pub const ALERT_DELAYS_SECS: [u64; MAX_ALERT_STEPS] = [4, 6, 8];
+/// The most a config change names as its priority fee per unit of gas, in base units
+/// (`MAX_CONFIG_CHANGE_TIP`). A placeholder: the production value is open.
+pub const MAX_CONFIG_CHANGE_TIP: u128 = 1_000;
+/// The most an alert names as its priority fee per unit of gas, in base units
+/// (`MAX_ALERT_TIP`). A placeholder: the production value is open.
+pub const MAX_ALERT_TIP: u128 = 1_000;
 /// Accounts the genesis state funds when a network names no number, so that transactions can
 /// be sent from the first block.
 pub const DEFAULT_NUM_FUNDED_ACCOUNTS: u64 = 256;
@@ -259,6 +266,7 @@ impl ChainParams {
         BlockHeader {
             parent_hash: BlockHash::default(),
             tx_list_commitment: tx_list_root(&[]),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             gas: 0,
             base_price: BASE_PRICE,
             reward_address: reward_address(self.network.0),
@@ -331,8 +339,8 @@ impl ChainParams {
         NodeConfig {
             network: self.network,
             relay_txs,
-            min_version: ProtocolVersion::V8,
-            max_version: ProtocolVersion::V8,
+            min_version: ProtocolVersion::V9,
+            max_version: ProtocolVersion::V9,
             genesis: self.genesis(),
             genesis_accounts,
             signature_scheme: self.scheme,
@@ -387,11 +395,12 @@ impl ChainParams {
 
 /// What every devnet sets for delayed actions: [`MAX_PENDING_TRANSFERS`], the bounds on an
 /// account's delays ([`MIN_TRANSFER_DELAY_SECS`], [`MAX_TRANSFER_DELAY_SECS`],
-/// [`MAX_OWNER_DELAY_SECS`] for the owner delay and the recovery delay, [`TIME_GRID_SECS`])
-/// and [`ALERT_DELAYS_SECS`].
+/// [`MAX_OWNER_DELAY_SECS`] for the owner delay and the recovery delay, [`TIME_GRID_SECS`]),
+/// [`ALERT_DELAYS_SECS`], no watchtower on the whitelist yet, the tip caps
+/// ([`MAX_CONFIG_CHANGE_TIP`], [`MAX_ALERT_TIP`]), and a release limit of [`BLOCK_GAS_LIMIT`].
 pub fn delay_params() -> DelayParams {
-    let alert_delays = AlertDelays::new(ALERT_DELAYS_SECS)
-        .expect("no alert delays nothing and no level delays less than the one below it");
+    let alert_delays = AlertDelays::new(&ALERT_DELAYS_SECS)
+        .expect("three steps, each of at least a second and longer than the one before");
     let delay_bounds = DelayBounds::new(
         MIN_TRANSFER_DELAY_SECS,
         MAX_TRANSFER_DELAY_SECS,
@@ -400,8 +409,21 @@ pub fn delay_params() -> DelayParams {
         TIME_GRID_SECS,
     )
     .expect("the devnet's bounds are in order, and its grid is within the shortest delay");
-    DelayParams::new(MAX_PENDING_TRANSFERS, delay_bounds, alert_delays)
-        .expect("the devnet's slots are within the bounds")
+    DelayParams::new(
+        MAX_PENDING_TRANSFERS,
+        delay_bounds,
+        alert_delays,
+        WatchtowerWhitelist::EMPTY,
+        TipCaps {
+            max_config_change_tip: Amount(MAX_CONFIG_CHANGE_TIP),
+            max_alert_tip: Amount(MAX_ALERT_TIP),
+        },
+        BLOCK_GAS_LIMIT,
+    )
+    .expect(
+        "the devnet's slots are within the bounds, its alert delays within its longest \
+         transfer delay, and a full block holds the heaviest delayed transfer",
+    )
 }
 
 /// The reward address of the producer numbered `producer_id`: the id in the last eight bytes,
@@ -418,9 +440,9 @@ pub fn reward_address(producer_id: u64) -> Address {
 /// blocks follow, if it has one. A data directory is bound to it, so a later run with other
 /// parameters is refused instead of continuing a chain it cannot extend.
 ///
-/// `config.delay_params` are not in the line yet: no rule reads them, so no stored chain depends
-/// on them. They join it when the node moves to the transaction kinds, where the stored format
-/// changes and every data directory starts over anyway.
+/// `config.delay_params` are not in the line yet: no rule a node runs reads them, so no stored
+/// chain depends on them. They join it when the node moves to the transaction kinds, where the
+/// stored format changes and every data directory starts over anyway.
 pub fn network_params(
     config: &NodeConfig,
     difficulty_adjustment: Option<DifficultyAdjustment>,

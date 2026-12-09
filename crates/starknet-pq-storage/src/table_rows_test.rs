@@ -14,6 +14,7 @@ fn stored_header(status: BlockStatus) -> StoredHeader {
         header: BlockHeader {
             parent_hash: BlockHash::from([7; 32]),
             tx_list_commitment: Digest([8; 32]),
+            release_commitment: starknet_pq_p2p::release_outcome::release_commitment(&[]),
             gas: 9,
             base_price: 10,
             reward_address: Address::from([11; 32]),
@@ -666,7 +667,10 @@ fn a_block_undo_holds_rows_of_the_account_configs_table_under_its_own_tag() {
     // guardian, 27 bytes and 32 for each hash or address. Then the cancel count, and the
     // pending change behind its byte: seven presence bytes, the transfer delay and the owner
     // delay, the signer set and the time of the request.
-    assert_eq!(config.definition.encode().len(), 27 + 4 * 32);
+    assert_eq!(
+        config.stored_definition_for_display().encode().len(),
+        27 + 4 * 32
+    );
     assert_eq!(
         config.encode().len(),
         27 + 4 * 32 + 8 + 1 + 7 + 2 * 8 + 1 + 8

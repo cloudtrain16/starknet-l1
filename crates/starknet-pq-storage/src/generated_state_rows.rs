@@ -97,10 +97,10 @@ pub fn generated_account_definition() -> impl Strategy<Value = AccountDefinition
 /// transfers were canceled `key_byte` times, and a change of its delay that its owner signed
 /// is pending.
 pub fn account_config(key_byte: u8) -> AccountConfig {
-    AccountConfig {
-        definition: account_definition(key_byte),
-        cancel_count: u64::from(key_byte),
-        pending_change: Some(PendingChange {
+    AccountConfig::from_parts(
+        account_definition(key_byte),
+        u64::from(key_byte),
+        Some(PendingChange {
             change: DefinitionChange {
                 transfer_delay_seconds: Some(7_200),
                 owner_delay_seconds: Some(7_200),
@@ -109,7 +109,7 @@ pub fn account_config(key_byte: u8) -> AccountConfig {
             signer_set: SignerSet::Owner,
             requested_at: 1_000,
         }),
-    }
+    )
 }
 
 /// A config row in every shape a row takes: any definition, any cancel count, and no pending
@@ -152,10 +152,8 @@ pub fn generated_account_config() -> impl Strategy<Value = AccountConfig> {
         any::<u64>(),
         proptest::option::of(pending_change),
     )
-        .prop_map(|(definition, cancel_count, pending_change)| AccountConfig {
-            definition,
-            cancel_count,
-            pending_change,
+        .prop_map(|(definition, cancel_count, pending_change)| {
+            AccountConfig::from_parts(definition, cancel_count, pending_change)
         })
 }
 
