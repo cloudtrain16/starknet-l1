@@ -24,6 +24,7 @@ pub mod aux_pow;
 pub mod bitcoin_job;
 pub mod block;
 mod block_state;
+pub mod candidate_book;
 pub mod chain;
 pub mod chain_proof;
 pub mod config;
