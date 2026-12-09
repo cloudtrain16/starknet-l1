@@ -1,125 +1,131 @@
 # Starknet L1
 
-Starknet L1 is the node software for Starknet L1 (SNL1), a post-quantum network for holding and
-moving STRK. The network has one token, one account type (a k-of-n multisig, where a single key
-is 1 of 1), a few transaction types and no smart contracts. Its point is safety over convenience.
-An account can make every outgoing transfer and every change to its config wait in public, so an
-owner whose key was stolen has time to cancel. Watchtowers can lengthen that wait during an
-attack, and a guardian signs with the owner, never alone.
+Node software for Starknet L1, a post-quantum base layer for STRK.
 
-Blocks are sealed by proof of work merge-mined with Bitcoin. Signatures are post-quantum, and so
-are the hash and the proofs. A node checks a transaction's signature when the transaction is new.
-Later a STARK proof covers the signatures of a range of blocks. A node that joins after that
-checks the proof instead of the signatures, which it never downloads: fast sync
-(`docs/agents/WORKING_DESIGN.md`, section 8).
+**Disclaimer: this is a working repository.** Starknet L1 is in early, active development. The
+design, scope, protocol and data formats will change, and parts described here are not built yet.
+The code has not been audited and runs only on development networks. Do not use it to hold
+anything of value.
 
-The project is early. A development network runs end to end, but on the original transaction: an
-account has one key and its transfers execute at once. The account features above have their types,
-storage and execution rules, and the node does not run them yet. See [Status](#status).
+## Overview
 
-Starknet L1 is under active development. It has not been audited yet and runs development
-networks, and its protocol and formats are still changing.
+This repository contains the node software for Starknet L1 (SN L1), a post-quantum base layer
+for holding and moving STRK. The background and motivation for the network are at
+[starknet.io/l1](https://starknet.io/l1).
 
-## Where the design lives
+**The current scope of Starknet L1 is deliberately minimal:**
 
-Neither document below is an official specification of Starknet L1.
+- **One token, no smart contracts.** One token (STRK), one account type and a few transaction
+  types. Applications run on the layers above, such as Starknet L2, which keeps the base layer
+  lightweight.
+- **Post-quantum cryptography.** SN L1's signatures, hash and proofs are all hash-based: SLH-DSA
+  signatures, a post-quantum hash and STARK proofs.
 
-1. **The implementation design.** The design the code is built to, with the product
-   requirements behind it. It is an internal StarkWare document and is not published. It has
-   one part per subject (accounts, cryptography, transactions, fees, AI guardians, consensus,
-   the bridge, state and storage, fast sync, the RPC API, testnet readiness). Several of its
-   questions are still open, among them the signature scheme, the block time and the bridge's
-   signers.
-2. **[`docs/agents/WORKING_DESIGN.md`](docs/agents/WORKING_DESIGN.md).** The working document
-   of the agents that write the code: the protocol as the code implements it today.
-   It opens with a numbered list of its decisions. The account design
-   starts at the item "Accounts with configs, delayed transfers and alerts" and runs
-   through item 31. [`docs/agents`](docs/agents/README.md) holds it with the review checklist.
+**Accounts designed to recover from a stolen key:**
+
+- **Multisig.** Every account is designed as a k-of-n multisig, where a single key is 1-of-1.
+  Today an authorization carries one signature.
+- **Delayed transfers.** An account can make every outgoing transfer, and every change to its own
+  rules, wait in public for a delay it sets, so the owner has time to cancel what they did not
+  authorize.
+- **Watchtowers.** An account can choose watchtowers from a list the network approves. A
+  watchtower can raise an alert that extends the account's delays during a suspected attack.
+
+The node does not run these account rules yet: see [Status](#status).
+
+Blocks are sealed by proof of work. Nodes check signatures as transactions arrive, and STARK proofs
+then cover the signatures of whole ranges of blocks. A node that joins later verifies those proofs
+instead of the signatures they cover, so it does not download those signatures (fast sync, in
+section 8 of the [design notes](docs/agents/WORKING_DESIGN.md)).
 
 ## Status
 
-| Area | Today | Not yet |
+A development network runs end to end. Its accounts have one key and their transfers execute at
+once.
+
+| Area | Built | Not yet |
 |---|---|---|
-| Consensus | Proof-of-work chain with a difficulty adjustment that holds a block interval. A block's seal is a Bitcoin-format header and coinbase, checked as AuxPoW. | Real pools: the miner seals a simulated Bitcoin mining job. Checkpoints. |
-| Network | Transaction and block relay, header sync, a transaction pool. One TCP connection per peer. | Discovery (the code is vendored in `third_party/reth-discv5` but not wired; peers are given by address). Session authentication. |
-| Transactions and fees | Transfers from one account to many. The base price is burned, the priority fee goes to the producer, plus a constant block reward. | The open fee questions (fee drain, a maximum fee). |
-| Signatures | SLH-DSA-SHA2-128s and SLH-BLAKE2s-128s, both hash-based. The second is not a NIST parameter set: this repository implements SLH-DSA once, checks it against the FIPS 205 SHAKE vectors, and instantiates it with BLAKE2s. A network uses one. | The choice of scheme. |
-| Accounts | The account design's transaction, an action (transfers, a config change or an alert), and account configs with key hashes, a guardian, delays and watchtowers, as types and encodings in `ledger_core`. A config row and a queue of delayed transfers in storage. The executor's rules for a block of actions, with the release phase of the queue and the header's commitment to its outcomes, tested but not called by the node. | Running them on the node: its account today has one key and its transfers execute at once. An authorization of several signatures, for a threshold above one. Recovery by the guardian. |
-| Authorization proofs | Recursive STARK proofs that a range of blocks' transactions are signed (SLH-BLAKE2s-128s, in `prover/`), a prover that follows the chain and keeps one chain proof of it (`spq-prover prove`), and proving workers that make the proofs on several machines (`spq-prover work`). A node that is behind syncs on the prover's checkpoints, by proofs in place of signatures (fast sync: `docs/agents/WORKING_DESIGN.md`, section 8). | Proofs of the state. |
-| STRK bridge | | All of it. |
-| Running it | Storage on disk (redb), a devnet script, Kubernetes manifests, Prometheus metrics and a Cloud Monitoring dashboard. A devnet runs on GKE. | A wallet for users (the devnet wallet sends fabricated payments) and an explorer. |
+| Consensus | Proof-of-work chain with difficulty adjustment. Blocks are sealed with a Bitcoin-format header and coinbase, verified as AuxPoW. | Real mining pools (the miner uses a simulated Bitcoin job). A limit on how deep a reorg can go (an open question). |
+| Networking | Transaction and block relay, header sync, transaction pool. One TCP connection per peer. | Peer discovery (vendored in `third_party/reth-discv5`, not yet wired in; peers are given by address). Session authentication. |
+| Transactions and fees | Transfers from one account to many. The base fee is burned, the priority fee goes to the block producer, plus a fixed block reward. | Open fee questions, such as a maximum fee. |
+| Signatures | Two hash-based schemes: SLH-DSA-SHA2-128s, and SLH-BLAKE2s-128s (our FIPS 205 implementation, checked against the official SHAKE vectors, then instantiated with BLAKE2s, which has no official vectors and is not a NIST parameter set). A network uses one. | Final choice of scheme. |
+| Accounts | The account transaction (transfers, a config change or an alert), account configs with key hashes, a guardian, delays and watchtowers, and a queue of delayed transfers in storage. The rules for executing them, tested. | Running those rules on the node. Authorizations with several signatures, for a threshold above one. Recovery by the guardian. |
+| Authorization proofs | Recursive STARK proofs that a range of blocks is correctly signed, a prover that follows the chain, and proving workers that spread the work across machines. Fast sync from the prover's checkpoints. | Proofs of state. |
+| STRK bridge | — | Not started. |
+| Operations | On-disk storage (redb), devnet scripts, Kubernetes manifests, Prometheus metrics and a monitoring dashboard. | A user wallet and a block explorer. |
 
 ## Quickstart
 
-The toolchains are pinned (`rust-toolchain.toml`, and a nightly in `prover/rust-toolchain.toml`),
-so rustup installs them on the first build. The tests run with
-[cargo-nextest](https://nexte.st).
+**Prerequisites:** [rustup](https://rustup.rs/) and [cargo-nextest](https://nexte.st/). The
+toolchains are pinned (`rust-toolchain.toml`, plus a nightly in `prover/rust-toolchain.toml`) and
+installed on the first build.
 
-Run the tests of the main workspace:
+Run the tests:
 
 ```bash
 cargo nextest run --workspace --all-targets --locked
 ```
 
-Run a development network of three producers, a miner, a wallet and a late joiner on localhost.
-It logs to `devnet-logs/` and runs until interrupted:
+Start a local development network (three block producers, a miner, a wallet and a late-joining
+node). Logs go to `devnet-logs/`; stop it with Ctrl-C:
 
 ```bash
 scripts/devnet.sh 3
 ```
 
-Start a small network of its own (two producers, a miner and a wallet) and check it end to end,
-the way an agent does before a commit. It takes 10 to 15 seconds after the build:
+Run an end-to-end check on a small network (about 15 seconds after the build):
 
 ```bash
 scripts/verify-devnet.sh
 ```
 
-The prover workspace builds and tests from its own directory. Its tests that prove are ignored
-by default and take about two minutes on a laptop:
+Test the prover, which lives in its own workspace. The proving tests are skipped by default and
+take several minutes on a laptop:
 
 ```bash
 cd prover && cargo nextest run --workspace --all-targets --locked --run-ignored all
 ```
 
-[`docs/DEVNET.md`](docs/DEVNET.md) says what the devnet runs, what its log lines mean and what
-each metric counts. The header of `scripts/devnet.sh` lists all of its options. [`deploy/k8s`](deploy/k8s/README.md) runs a devnet on Kubernetes.
+See [`docs/DEVNET.md`](docs/DEVNET.md) for more on running a devnet.
 
-## Repository
+## Repository layout
 
-| Path | What |
+| Path | Contents |
 |---|---|
-| `crates/ledger_core` | What every party shares: transactions, encodings and hashes, account records and definitions, signature schemes, gas. |
-| `crates/starknet-pq-p2p` | The peer protocol without I/O: pool, relay, sync, validation, the executor and its state. |
-| `crates/starknet-pq-net` | The protocol on sockets. |
-| `crates/starknet-pq-producer`, `-miner`, `-wallet` | A block producer, a miner and a wallet, as libraries. |
-| `crates/starknet-pq-storage` | Chain and state on disk. |
-| `crates/starknet-pq-api` | The node's JSON-RPC API for wallets and explorers. |
-| `crates/starknet-pq-proof-verifier` | The verifier of authorization proofs, on the stable toolchain. |
-| `crates/starknet-pq-devnet` | The `spq-devnet` binary that runs each of them. |
-| `crates/fakes`, `crates/starknet-pq-metrics` | Fake accounts for tests; shared metric types. |
-| `prover/` | A separate workspace on a nightly toolchain: authorization proofs (`circuit_proofs`), and the prover and proving workers of the `spq-prover` binary (`prover_node`). |
-| `docs/` | The devnet guide, and in `docs/agents/` the agents' working design and reliability checklist. |
+| `crates/ledger_core` | Shared core: transactions, encodings and hashes, accounts, signature schemes, gas. |
+| `crates/starknet-pq-p2p` | Peer protocol logic without I/O: pool, relay, sync, validation, execution and state. |
+| `crates/starknet-pq-net` | The peer protocol over TCP. |
+| `crates/starknet-pq-producer`, `-miner`, `-wallet` | Block producer, miner and wallet, as libraries. |
+| `crates/starknet-pq-storage` | Chain and state storage on disk. |
+| `crates/starknet-pq-api` | JSON-RPC API for wallets and explorers. |
+| `crates/starknet-pq-proof-verifier` | Verifier for authorization proofs. |
+| `crates/starknet-pq-devnet` | The `spq-devnet` binary. |
+| `crates/fakes`, `crates/starknet-pq-metrics` | Test fixtures and shared metric types. |
+| `prover/` | Separate workspace (nightly toolchain): authorization proofs and the `spq-prover` binary. |
+| `docs/` | Devnet guide and design notes. |
 | `deploy/` | Kubernetes manifests, dashboard and runbook. |
-| `scripts/` | The devnet and the verify script. |
-| `third_party/` | Code adapted from other projects, each with a `SOURCE.md`. |
+| `devtools/demo-wallet` | A web wallet for testing transactions on a devnet by hand. Devnet keys only. |
+| `scripts/` | Devnet and verification scripts. |
+| `third_party/` | Adapted third-party code, each with a `SOURCE.md`. |
 
-The layout table in [`AGENTS.md`](AGENTS.md) describes each crate in full.
+## Design
 
-## Contributing
+[`docs/agents/WORKING_DESIGN.md`](docs/agents/WORKING_DESIGN.md) describes the protocol as the code
+implements it today. It is a working document, not a specification, and it changes with the code.
 
-Every change reaches `main` through a pull request and the merge queue, and has to pass CI,
-automated review and its own tests. [`AGENTS.md`](AGENTS.md) has the rules: conventional-commit
-PR titles, what to run before pushing, and constant-time code on secrets.
-[`.claude/rules/`](.claude/rules) has the testing and code-style rules.
+## Community
 
-The repository is published to be read. It does not take outside pull requests at this stage.
+Questions and discussion: [community forum](https://community.starknet.io/c/l1/29).
+
+We are not accepting outside pull requests at this stage.
 
 ## Security
 
-[`SECURITY.md`](SECURITY.md) says how to report a vulnerability.
+See [`SECURITY.md`](SECURITY.md) to report a vulnerability privately.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). `third_party/` holds code adapted
-from other projects under their own licenses, which each directory carries with a `SOURCE.md`.
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+Code in `third_party/` is adapted from other projects and stays under its original license. Each
+directory there has a `SOURCE.md` that records the upstream source, its license, and our changes.
