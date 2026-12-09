@@ -378,6 +378,6 @@ fn a_proven_ranges_request_is_its_tag_and_a_block_hash_and_the_reply_fits_a_fram
     );
     assert_eq!(
         MAX_PROVEN_RANGES_REPLY_BYTES,
-        1 + 4 + 8_192 * 36 + 524_288 * 3 + 1 + 4 + 262_144
+        1 + 4 + 8_192 * 36 + 524_288 * 3 + 1 + 4 + 2_097_152
     );
 }

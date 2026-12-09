@@ -391,8 +391,12 @@ taken once 6 are above it; and 16 ranges wait for their proofs at once (`spq-pro
 Under the shipped load a block holds up to 141 signatures, and usually somewhat fewer ("Tune"),
 so a range is one to four blocks. A change needs only a restart of the prover pod.
 
-**What to expect** under the standard format, with the workers on n2-highcpu-32 spot machines
-(Intel at 2.8 GHz) and the shipped `config.yaml`:
+**What to expect** under the standard format, with the shipped `config.yaml`. A worker's
+process peaks near 29 GB, so the spot pool needs machines of 32 vCPUs with more than 32 GB
+(an n2-standard-32, not an n2-highcpu-32). The proving figures below were measured on
+n2-highcpu-32 machines (Intel at 2.8 GHz) under the previous standard format (a 2^20-row
+trace, 23 queries) and are to be measured again; on a 32-core machine the current format
+proves 3 signatures in about 17.7 seconds and 6 in about 23.8:
 
 - **Proving.** A worker proves about 34 signatures a minute, about 1.8 seconds per signature
   whatever the range's size. A range's proof is a tree of leaves of 3 signatures and folds,
@@ -408,7 +412,7 @@ so a range is one to four blocks. A change needs only a restart of the prover po
 - **How many workers.** The signatures the chain takes per minute × 1.8 / 60, and one more to
   catch up after a slow stretch. The shipped 141 payments a minute keep about 4.2 workers
   busy, so the manifest has 5; a load of 100 a minute keeps 3 busy, and 4 keep pace with it.
-- **Size.** A proof is 173,300 bytes whatever it covers: 22 signatures' worth. A node takes a
+- **Size.** A proof is 1,185,676 bytes whatever it covers: 151 signatures' worth. A node takes a
   range's records and the chain proof in one reply, and the bodies of its transactions
   (about 128 bytes each) in place of the signed transactions (about 8,000 bytes each).
 - **Verifying.** A node verifies a chain proof in about 73 ms on one core, whatever it covers.

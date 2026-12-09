@@ -22,30 +22,29 @@ pub struct AuthorizationProofConfig {
 impl AuthorizationProofConfig {
     /// The config proofs are made and checked with.
     ///
-    /// - FRI: 96 bits of security, from 27 bits of grinding plus 23 queries at a blowup factor of
-    ///   8, the proving repo's config for its own recursive proofs. The higher the blowup, the
-    ///   fewer the queries, so the smaller the proof and the circuit that verifies it.
-    /// - Target: a 2^20-row trace. A signature is 338,480 BLAKE2s G-gate rows, so 3 fill 97% of
-    ///   that component; the fold, which verifies two proofs at this FRI config, needs 772,320
-    ///   of them. The fold's 558,503 rows of `qm31_ops` and 141,762 of `m31_to_u32` are what
-    ///   those components' targets, 2^20 and 2^18, are sized for; the leaf needs fewer of
-    ///   both. A larger target fits more signatures per leaf but pads every fold to it too:
-    ///   the work per signature stays the same and the prover's memory doubles.
+    /// - FRI: the config guarantees at least 100 bits of proven security in the Johnson radius
+    ///   regime.
+    /// - Target: a 2^23-row trace, which the fold sets: verifying two proofs at this FRI config
+    ///   takes 5,336,800 BLAKE2s G-gate rows, 3,711,242 of `qm31_ops`, 978,654 of `m31_to_u32`,
+    ///   533,680 of `triple_xor` and 122,376 of `eq`, which the targets are sized for. A
+    ///   signature is 338,480 G-gate rows, so a leaf of 3 fills 12% of that component and is
+    ///   padded to the fold's size.
     pub const STANDARD: Self = Self {
         leaf_signatures: 3,
+        // TODO(leo-starkware): add 24 bit grinding in the commit phase of FRI once the stwo dependency is bumped.
         fri_config: FriConfig {
             pow_bits: 27,
-            log_blowup_factor: 3,
+            log_blowup_factor: 1,
             log_last_layer_degree_bound: 0,
-            n_queries: 23,
+            n_queries: 153,
             fold_step: 4,
         },
         target_sizes: ComponentSizes {
-            eq: 1 << 15,
-            qm31_ops: 1 << 20,
-            m31_to_u32: 1 << 18,
-            triple_xor: 1 << 17,
-            blake_g_gate: 1 << 20,
+            eq: 1 << 17,
+            qm31_ops: 1 << 22,
+            m31_to_u32: 1 << 20,
+            triple_xor: 1 << 20,
+            blake_g_gate: 1 << 23,
         },
     };
 }

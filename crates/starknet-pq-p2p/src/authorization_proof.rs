@@ -14,8 +14,8 @@ use ledger_core::{
     LedgerHasher, Reader, TxHash,
 };
 
-/// Longest proof, in bytes. The standard format's proof is 173,300 bytes (design §8.1).
-pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 256 * 1024;
+/// Longest proof, in bytes. The standard format's proof is 1,185,676 bytes (design §8.1).
+pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 /// The bytes of a proof: at least one, and at most [`MAX_AUTHORIZATION_PROOF_BYTES`]. No proof
 /// is empty, so no value of this type is: what holds one can be written and read back.

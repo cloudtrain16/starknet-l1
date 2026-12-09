@@ -141,8 +141,7 @@ impl TreeCircuits {
 
 /// Both circuits of a tree with the commitments to their preprocessed traces, and the twiddles
 /// of their one trace size: everything about proving a node that does not depend on what the
-/// node proves. Under [`AuthorizationProofConfig::STANDARD`] the two commitments are about
-/// 2.8 GB, kept as long as the prover.
+/// node proves. The two commitments are kept as long as the prover.
 pub(crate) struct CommittedTree {
     pub config: AuthorizationProofConfig,
     /// The layout and commitment config of every proof of the tree, as the fold verifies them.

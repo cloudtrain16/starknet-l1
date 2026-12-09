@@ -52,7 +52,7 @@ data:
   # Every node but the miner: the proof format, "standard", "insecure-test" or "none". A node
   # verifies the proofs of its format and asks its peers for proven ranges; with "none" it
   # verifies every signature. "insecure-test" has no security at all: it is for trying the
-  # prover on small machines (a worker proves in up to 3.8 GB in place of 14.5). Every node
+  # prover on small machines (a worker proves in up to 3.8 GB in place of 29). Every node
   # and the prover must agree. A node's volume keeps the proofs it took, and a prover stops on
   # a volume whose chain proof is of another format, so change it with "Start over" (README).
   PROOFS: "standard"

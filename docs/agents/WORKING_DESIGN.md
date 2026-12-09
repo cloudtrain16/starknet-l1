@@ -2465,17 +2465,18 @@ fold output   BLAKE2s(circuit_hash_left ‖ output_left ‖ circuit_hash_right �
   state (8.3).
 - **Not a proof of execution.** This one proves which keys signed, and names no header and no state.
 - **Format.** A one-byte tag fixes the circuit and its parameters, and a node accepts only its network's. Tag 0
-  is the standard format (`AuthorizationProofConfig::STANDARD`: 3 signatures per leaf, a 2^20-row trace, FRI at
-  blowup 8 with 23 queries and 27 bits of grinding, 96 bits of security). It proves SLH-BLAKE2s-128s
+  is the standard format (`AuthorizationProofConfig::STANDARD`: 3 signatures per leaf, a 2^23-row trace, FRI at
+  blowup 2 with 153 queries and 27 bits of grinding: 103.5 bits in the query phase in the Johnson radius regime,
+  0.5 bit a query; the commit phase is to gain 24 bits of grinding once the proving dependency offers it). It proves SLH-BLAKE2s-128s
   signatures, the scheme of the circuit. Tag 255 (`crates/starknet-pq-proof-verifier`) is an insecure test format (one
   signature per leaf, a 2^19-row trace, 4 queries) that proves in seconds on a laptop, for tests and local runs
   only.
-- **Costs**, measured on a 15-core machine under the standard format:
-  - a proof is 173,300 bytes whatever it covers, against 7,856 bytes per signature;
-  - verifying one takes about 23 ms, after a one-time setup of 0.8 s;
-  - proving takes about 3.4 s per leaf and 3.2 s per fold, with about 13 GB of memory whatever the list.
-    Both were measured before the prover kept its circuits' commitments (8.9), which takes 6 to 12% off a
-    proof at the test format and adds about 1.4 GB; they are to be measured again.
+- **Costs**, measured on a 32-core machine under the standard format:
+  - a proof is 1,185,676 bytes whatever it covers, against 7,856 bytes per signature, so it is smaller than
+    the signatures it covers from 151 of them; `MAX_AUTHORIZATION_PROOF_BYTES` is 2 MiB;
+  - verifying one takes about 314 ms;
+  - proving 3 signatures (one leaf and one fold) takes about 17.7 s and 6 (two leaves) about 23.8 s, after a
+    setup of about 5 s, with about 29 GB of memory at the peak whatever the list.
 
 ### 8.2 Records
 
@@ -2980,17 +2981,16 @@ protocol role: it is trusted by no one, and any node may run one.
   tables). A prover makes it once for the leaf and once for the fold when it starts, with the FFT twiddles of
   their one trace size, and each proof borrows them; the proofs are the same bytes as when each made its own.
   At the test format a proof takes 6 to 12% less time for it (on 4 cores: 2.45 s to 2.30 s
-  a proof built for AVX2, 4.7 s to 4.1 s built for no target CPU). At the standard format the two commitments are 2.8 GB, held as long as the prover
-  (3.3 GB resident after setup, against 0.5 GB without them).
+  a proof built for AVX2, 4.7 s to 4.1 s built for no target CPU). The two commitments are held as long as the prover; their size at the standard
+  format's 2^23-row trace is to be measured.
 - **Building it for the machine's CPU.** The proving backend compiles its AVX2 and AVX-512 code only when the
   build's target has them. `prover/.cargo/config.toml` therefore builds x86-64 for `x86-64-v3` (AVX2): without a
   target CPU a proof takes 1.8 times as long (4.1 s against 2.30 s, same machine and format, both with the
   commitments kept). On a machine
   with AVX-512, `RUSTFLAGS="-C target-cpu=native"` takes a further fifth off (1.87 s), for a binary that runs
   only on such a CPU. An aarch64 build needs nothing.
-- **Memory.** About 14.5 GB to prove at the standard format, the same for any range: the 13 GB measured when
-  each proof made its own commitment, and the 1.4 GB of the commitment of the circuit that is not being proven.
-  To be measured again.
+- **Memory.** About 29 GB to prove at the standard format, the same for any range (28.6 GB at the peak for 3
+  signatures, 29.2 GB for 6, on a 32-core machine).
 
 ### 8.10 Parameters
 
@@ -3035,7 +3035,7 @@ The range and prover values are the prover's own and do not affect validity.
   prover's ranges with another's chain proof.
 - **How a network moves from one proof format to the next.**
 - **Wire caps on proof messages.** A reply holds at most `CHECKPOINT_ENTRIES` entries and one proof of at most
-  `MAX_AUTHORIZATION_PROOF_BYTES` (256 KiB). The caps on its ranges and records (8.5) are provisional, and
+  `MAX_AUTHORIZATION_PROOF_BYTES` (2 MiB). The caps on its ranges and records (8.5) are provisional, and
   they bind the prover: an interval is one reply, so a prover must take a checkpoint before its ranges or its
   transactions pass them, whatever the entries count. A replier whose interval does not fit lists nothing.
 - **Requests for ranges are not limited per peer.** Each costs the replier the reads of one reply.

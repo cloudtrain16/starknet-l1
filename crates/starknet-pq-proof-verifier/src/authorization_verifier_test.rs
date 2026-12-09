@@ -17,7 +17,7 @@ fn test_empty_list_has_no_proof_and_short_bytes_are_malformed() {
         assert_eq!(verifier.verify(&[0; 64], &[]), Err(VerifyError::Empty));
         // Short, and one byte over the cap. Neither is a proof; that the cap is checked before
         // any parsing is the code's to show, not this test's: zeros would not parse either.
-        assert_eq!(MAX_AUTHORIZATION_PROOF_BYTES, 262_144);
+        assert_eq!(MAX_AUTHORIZATION_PROOF_BYTES, 2_097_152);
         for len in [0, 1, 64, MAX_AUTHORIZATION_PROOF_BYTES + 1] {
             assert_eq!(
                 verifier.verify(&vec![0; len], &[entry(1)]),

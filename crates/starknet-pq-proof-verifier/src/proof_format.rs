@@ -15,14 +15,14 @@ pub const INSECURE_TEST_PROOF_FORMAT: u8 = 255;
 /// A proof format: the parameters of the proofs a network uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofFormat {
-    /// [`AuthorizationProofConfig::STANDARD`]: 96 bits of security, a 173,300-byte proof, about
-    /// 14.5 GB to prove.
+    /// [`AuthorizationProofConfig::STANDARD`]: 103.5 bits in the query phase of FRI, a
+    /// 1,185,676-byte proof, about 29 GB to prove.
     Standard,
     /// One signature per leaf, a 2^19-row trace and 4 FRI queries with 10 bits of grinding: **no
     /// security at all**. The same circuits and tree, a prover in up to 3.8 GB at its peak (on
     /// lists of 1, 4 and 8 signatures, the prover holding both circuits' commitments), for tests
-    /// and local runs on a laptop; never for a network that settles anything. It is no faster per signature than the standard format, and its proof
-    /// is 33,056 bytes.
+    /// and local runs on a laptop; never for a network that settles anything. Its proof is
+    /// 33,056 bytes.
     InsecureTest,
 }
 
@@ -72,13 +72,13 @@ impl ProofFormat {
         match self {
             Self::Standard => CircuitKeys {
                 leaf_circuit_hash: digest_of_hex(
-                    b"0a57f22f6658d8f6352e97210d4f466cccc65e500e9c096371c02527d8d28b29",
+                    b"95dc68871dac83f00fac09df8baf35f680f6ca164ba290a49ae0b11eeed154a8",
                 ),
                 fold_circuit_hash: digest_of_hex(
-                    b"bbf5f3843cb7b11c3a4f0931657e1169f4e4a63585f249733240354d9441a0b8",
+                    b"47dc059e580744a000d4177cdc313bb85f7832ae91938de2f385abda83b0e373",
                 ),
                 fold_root: digest_of_hex(
-                    b"04622248f891f6986a92f3d15c9d70b4ecbbf525c157ddccd5d289ae6fce6f3b",
+                    b"45ed9fbd98d286a67d1a08a5738b2ff97c9c115acc08879930264a1a4ea41b31",
                 ),
             },
             Self::InsecureTest => CircuitKeys {

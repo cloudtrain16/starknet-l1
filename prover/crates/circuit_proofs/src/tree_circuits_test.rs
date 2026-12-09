@@ -19,8 +19,8 @@ fn test_standard_circuits_share_one_layout() {
     let layout = &circuits.shared_config.preprocessed_column_log_sizes;
     assert_eq!(&circuits.leaf.preprocessed_trace.log_sizes(), layout);
     assert_eq!(&circuits.fold.preprocessed_trace.log_sizes(), layout);
-    assert_eq!(circuits.leaf.trace_log_size(), 20);
-    assert_eq!(circuits.fold.trace_log_size(), 20);
+    assert_eq!(circuits.leaf.trace_log_size(), 23);
+    assert_eq!(circuits.fold.trace_log_size(), 23);
     // The two circuits differ, so their hashes tell a leaf proof from a fold proof.
     assert!(circuits.leaf != circuits.fold);
 }
@@ -45,19 +45,19 @@ fn test_the_commitments_a_prover_keeps_give_the_pinned_keys() {
 fn test_the_standard_fold_takes_these_rows_to_verify_two_proofs() {
     // What the standard config's target is sized from on the fold's side, as
     // `test_each_signature_adds_the_same_rows` is on the leaf's: verifying two proofs at its FRI
-    // config takes 772,320 G-gate rows, so a third proof does not fit 2^20, and the fold alone
-    // needs the 2^20 `qm31_ops` rows and the 2^18 `m31_to_u32` rows.
+    // config takes 5,336,800 G-gate rows, so the trace is 2^23, and the fold alone needs the
+    // 2^22 `qm31_ops` rows and the 2^20 `m31_to_u32` and `triple_xor` rows.
     let config = AuthorizationProofConfig::STANDARD;
     let (layout, pcs_config) = layout_and_pcs_config(&config.target_sizes, config.fri_config);
     let fold = fold_shape(&shared_config(layout, pcs_config));
     assert_eq!(
         raw_component_sizes(&fold),
         ComponentSizes {
-            eq: 19_440,
-            qm31_ops: 558_503,
-            m31_to_u32: 141_762,
-            triple_xor: 77_232,
-            blake_g_gate: 772_320,
+            eq: 122_376,
+            qm31_ops: 3_711_242,
+            m31_to_u32: 978_654,
+            triple_xor: 533_680,
+            blake_g_gate: 5_336_800,
         }
     );
 }
@@ -76,18 +76,18 @@ fn test_a_leaf_of_no_signatures_is_refused() {
 
 #[test]
 fn test_a_leaf_over_the_target_is_refused() {
-    // Four signatures need 135,368 triple-XOR rows, over 2^17, before their 1,353,680 G-gate
-    // rows overflow 2^20: components are checked in the order padding visits them.
+    // 23 signatures need 134,987 eq rows, over 2^17, though their 7,785,040 G-gate rows fit
+    // 2^23: components are checked in the order padding visits them.
     let config = AuthorizationProofConfig {
-        leaf_signatures: 4,
+        leaf_signatures: 23,
         ..AuthorizationProofConfig::STANDARD
     };
     assert_eq!(
         TreeCircuits::build(&config).err(),
         Some(SetupError::CircuitExceedsTarget {
             circuit: TreeCircuit::Leaf,
-            component: "triple_xor",
-            rows: 135_368,
+            component: "eq",
+            rows: 134_987,
             target: 1 << 17,
         })
     );
@@ -95,14 +95,13 @@ fn test_a_leaf_over_the_target_is_refused() {
 
 #[test]
 fn test_a_fold_over_the_target_is_refused() {
-    // At a blowup factor of 2 a proof needs 70 queries, and verifying two such proofs does not
-    // fit the target.
+    // At 200 queries, verifying two proofs does not fit the target.
     let config = AuthorizationProofConfig {
         fri_config: FriConfig {
-            pow_bits: 26,
+            pow_bits: 27,
             log_blowup_factor: 1,
             log_last_layer_degree_bound: 0,
-            n_queries: 70,
+            n_queries: 200,
             fold_step: 4,
         },
         ..AuthorizationProofConfig::STANDARD
@@ -112,8 +111,8 @@ fn test_a_fold_over_the_target_is_refused() {
         Some(SetupError::CircuitExceedsTarget {
             circuit: TreeCircuit::Fold,
             component: "eq",
-            rows: 55_468,
-            target: 1 << 15,
+            rows: 159_200,
+            target: 1 << 17,
         })
     );
 }

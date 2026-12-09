@@ -35,7 +35,7 @@ scheme must be SLH-BLAKE2s-128s, the one the proofs cover. The prover's own proc
 nothing: without a worker, nothing is proven.
 
 `work` runs a proving worker: a process without a node that connects to a prover, proves the
-ranges it is given and sends the proofs back. It takes about 14.5 GB of memory and every core.
+ranges it is given and sends the proofs back. It takes about 29 GB of memory and every core.
 The connection is not authenticated or encrypted; the prover's node verifies every proof.
 
   --workers-listen ADDR  (prove) the address its proving workers connect to

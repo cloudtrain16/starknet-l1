@@ -93,8 +93,8 @@ impl fmt::Display for ProveError {
 impl std::error::Error for ProveError {}
 
 /// Makes authorization proofs under one config. Holds both circuits' preprocessed traces and the
-/// commitments to them, which every proof borrows: about 3.3 GB under
-/// [`AuthorizationProofConfig::STANDARD`], 2.8 GB of it the commitments.
+/// commitments to them, which every proof borrows. Under
+/// [`AuthorizationProofConfig::STANDARD`] a prover peaks near 29 GB while it proves.
 pub struct AuthorizationProver {
     circuits: CommittedTree,
     keys: TreeKeys,
