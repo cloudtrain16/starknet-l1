@@ -20,6 +20,7 @@
 //!   accepts for safety (everything relayed is self-verifying) but not for liveness against an
 //!   on-path attacker.
 
+pub mod fee_receipt;
 pub mod framing;
 pub mod message_stats;
 pub mod peer_manager;

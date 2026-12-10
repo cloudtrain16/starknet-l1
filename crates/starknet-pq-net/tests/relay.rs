@@ -561,6 +561,7 @@ async fn a_local_submission_reports_the_senders_account_of_its_own_turn() {
     assert_eq!(
         node.tx_status(first_id).await.unwrap(),
         TxStatus {
+            receipt: None,
             tip: genesis_tip,
             placement: TxPlacement::Pool {
                 price_below_base: false
@@ -597,6 +598,7 @@ async fn a_local_submission_reports_the_senders_account_of_its_own_turn() {
     // Blocks: the genesis block by each way of naming it, with and without its bodies, and
     // nothing above the tip or under an unknown hash.
     let genesis_block = BlockContents {
+        receipts: None,
         hash: genesis_tip.hash,
         stored: node.header(genesis_tip.hash).await.unwrap().unwrap(),
         tx_ids: vec![],
@@ -616,6 +618,7 @@ async fn a_local_submission_reports_the_senders_account_of_its_own_turn() {
             node.block_contents(selector, true).await.unwrap(),
             Some(BlockContents {
                 bodies: Some(vec![]),
+                receipts: Some(vec![]),
                 ..genesis_block.clone()
             }),
             "{selector:?} with bodies"

@@ -99,6 +99,7 @@ fn a_status_carries_only_the_fields_of_its_placement() {
         serde_json::to_value(TxStatusResult::from(TxStatus {
             tip: tip(10),
             placement,
+            receipt: None,
         }))
         .unwrap()
     };
@@ -182,6 +183,7 @@ fn a_block_lists_its_hashes_and_its_bodies_only_when_asked() {
             status: BlockStatus::Stored,
         },
         tx_ids: vec![body.tx_hash()],
+        receipts: None,
         bodies,
     };
     let tx_hash = to_hex(body.tx_hash().as_bytes());
