@@ -44,7 +44,9 @@ pub(crate) fn for_block(
         receipts.push(FeeReceipt {
             gas,
             burned: u128::from(gas) * base_price,
-            priority_fee: body.priority_fee(base_price)?.checked_mul(u128::from(gas))?,
+            priority_fee: body
+                .priority_fee(base_price)?
+                .checked_mul(u128::from(gas))?,
         });
     }
     (gas_sum == header.gas).then_some(receipts)

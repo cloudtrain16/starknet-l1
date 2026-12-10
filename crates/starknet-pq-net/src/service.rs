@@ -927,7 +927,11 @@ where
             if !chain.is_on_main_chain(hash) {
                 return None;
             }
-            let undo = if bodies.is_empty() { None } else { storage.block_undo(hash) };
+            let undo = if bodies.is_empty() {
+                None
+            } else {
+                storage.block_undo(hash)
+            };
             fee_receipt::for_block(&stored.header, bodies, undo)
         });
         Some(BlockContents {
@@ -1020,7 +1024,11 @@ where
             Command::TxStatus(tx_id, reply) => {
                 let placement = self.node.tx_placement(tx_id);
                 let receipt = match placement {
-                    TxPlacement::Included { block_hash, position, .. } => self
+                    TxPlacement::Included {
+                        block_hash,
+                        position,
+                        ..
+                    } => self
                         .block_contents(BlockSelector::Hash(block_hash), true)
                         .and_then(|block| block.receipts)
                         .and_then(|receipts| receipts.get(position).copied()),

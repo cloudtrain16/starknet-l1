@@ -282,7 +282,11 @@ impl BlockResult {
                 .iter()
                 .map(|tx_id| to_hex(tx_id.as_bytes()))
                 .collect(),
-            receipts: block.receipts.as_ref().map(|fees| fees.iter().copied().map(Into::into).collect()),
+            receipts: block
+                .receipts
+                .as_ref()
+                .filter(|_| with_bodies)
+                .map(|fees| fees.iter().copied().map(Into::into).collect()),
             transactions: with_bodies.then(|| {
                 block
                     .bodies
