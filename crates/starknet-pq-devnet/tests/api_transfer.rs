@@ -191,11 +191,22 @@ fn hex(bytes: &[u8]) -> String {
 /// A transfer of `amount` from the payer to `recipient` at `nonce`, signed with the payer's
 /// key, whose price leaves room for the whole priority at the devnet's base price.
 fn transfer(node: &DevnetProducer, nonce: u64, recipient: Address, amount: u128) -> Transaction {
-    let key = node.accounts.key(PAYER);
+    signed_transfer(node, PAYER, nonce, recipient, amount, PRIORITY)
+}
+
+fn signed_transfer(
+    node: &DevnetProducer,
+    payer: usize,
+    nonce: u64,
+    recipient: Address,
+    amount: u128,
+    tip_room: u128,
+) -> Transaction {
+    let key = node.accounts.key(payer);
     let body = TxBody {
         sender: key.address(),
         nonce: Nonce(nonce),
-        price: Amount(u128::from(BASE_PRICE) + PRIORITY),
+        price: Amount(u128::from(BASE_PRICE) + tip_room),
         priority: Amount(PRIORITY),
         transfers: Transfers::new(vec![Transfer {
             recipient,
@@ -404,6 +415,12 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
     let tip_ref = json!({"hash": tip["hash"], "height": tip["height"]});
     let status = result(api, "spq_getTransactionStatus", json!({"hash": paid_hash})).await;
     let included_height = included["height"].as_u64().unwrap();
+    let receipt_gas = ledger_core::tx_gas(&paid.body, 1);
+    let receipt = json!({
+        "gas": receipt_gas,
+        "burned": (u128::from(receipt_gas) * u128::from(BASE_PRICE)).to_string(),
+        "priority_fee": (u128::from(receipt_gas) * PRIORITY).to_string(),
+    });
     assert_eq!(
         status,
         json!({
@@ -412,6 +429,7 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
             "block_hash": included["block_hash"],
             "height": included_height,
             "position": 0,
+            "receipt": receipt,
             "depth": tip["height"].as_u64().unwrap() - included_height + 1,
         })
     );
@@ -446,7 +464,9 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
             "definition": null,
         }])
     );
+    assert_eq!(with_bodies["receipts"], json!([receipt]));
     let mut without_bodies = with_bodies.clone();
+    without_bodies.as_object_mut().unwrap().remove("receipts");
     without_bodies
         .as_object_mut()
         .unwrap()
@@ -608,6 +628,69 @@ async fn a_transfer_sent_through_the_api_is_pooled_included_and_refused_by_code(
     // A stopped server answers nothing more.
     assert!(TcpStream::connect(api).await.is_err());
     api_node.shutdown().await;
+    producer.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_transfers_report_the_fees_each_paid_in_the_same_block() {
+    let producer = launch(&config(vec![], Some(1))).await.unwrap();
+    let producer_addr = producer.handle().local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = producer.serve_api(&PARAMS, listener).unwrap();
+    let api = server.local_addr();
+    // Two distinct recipients. Only the first payment creates a record. Its price also
+    // caps the offered priority of three at one base unit per gas.
+    let new_account = signed_transfer(&producer, PAYER, 0, Address::from([0xab; 32]), AMOUNT, 1);
+    let funded_recipient = producer.accounts.address(2);
+    let existing_account = signed_transfer(&producer, 5, 0, funded_recipient, AMOUNT, PRIORITY);
+    for payment in [&new_account, &existing_account] {
+        assert_eq!(submit(api, payment).await["result"]["status"], "pool");
+    }
+    wait_for("both transfers in the template", || async {
+        producer
+            .handle()
+            .template()
+            .await
+            .unwrap()
+            .filter(|t| t.tx_ids.len() == 2)
+    })
+    .await;
+    let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![producer_addr]))
+        .await
+        .unwrap();
+    let new_hash = hex(new_account.tx_hash().as_bytes());
+    let included = wait_for("both transfers to be mined", || async {
+        let status = result(api, "spq_getTransactionStatus", json!({"hash": new_hash})).await;
+        (status["status"] == "included").then_some(status)
+    })
+    .await;
+    let hash = &included["block_hash"];
+    let block = result(
+        api,
+        "spq_getBlock",
+        json!({"block_id": hash, "bodies": true}),
+    )
+    .await;
+    assert_eq!(block["gas"], 126_096);
+    for (payment, gas, tip_per_gas) in [
+        (&new_account, 73_048u64, 1u128),
+        (&existing_account, 53_048, PRIORITY),
+    ] {
+        let id = hex(payment.tx_hash().as_bytes());
+        let status = result(api, "spq_getTransactionStatus", json!({"hash": id})).await;
+        assert_eq!(&status["block_hash"], hash);
+        let pos = status["position"].as_u64().unwrap() as usize;
+        assert_eq!(block["tx_hashes"][pos], id);
+        let expected = json!({
+            "gas": gas,
+            "burned": (u128::from(gas) * u128::from(BASE_PRICE)).to_string(),
+            "priority_fee": (u128::from(gas) * tip_per_gas).to_string(),
+        });
+        assert_eq!(status["receipt"], expected);
+        assert_eq!(block["receipts"][pos], expected);
+    }
+    miner.shutdown().await;
+    server.stop().await;
     producer.shutdown().await;
 }
 

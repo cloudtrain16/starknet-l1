@@ -99,6 +99,7 @@ fn a_status_carries_only_the_fields_of_its_placement() {
         serde_json::to_value(TxStatusResult::from(TxStatus {
             tip: tip(10),
             placement,
+            receipt: None,
         }))
         .unwrap()
     };
@@ -182,6 +183,7 @@ fn a_block_lists_its_hashes_and_its_bodies_only_when_asked() {
             status: BlockStatus::Stored,
         },
         tx_ids: vec![body.tx_hash()],
+        receipts: None,
         bodies,
     };
     let tx_hash = to_hex(body.tx_hash().as_bytes());
@@ -216,6 +218,24 @@ fn a_block_lists_its_hashes_and_its_bodies_only_when_asked() {
     }]);
     assert_eq!(
         serde_json::to_value(BlockResult::new(&contents(Some(vec![body.clone()])), true)).unwrap(),
+        with
+    );
+    let priced = BlockContents {
+        receipts: Some(vec![FeeReceipt {
+            gas: 52_048,
+            burned: u128::MAX,
+            priority_fee: 0,
+        }]),
+        ..contents(Some(vec![body.clone()]))
+    };
+    assert_eq!(
+        serde_json::to_value(BlockResult::new(&priced, false)).unwrap(),
+        without
+    );
+    with["receipts"] =
+        json!([{"gas": 52_048, "burned": u128::MAX.to_string(), "priority_fee": "0"}]);
+    assert_eq!(
+        serde_json::to_value(BlockResult::new(&priced, true)).unwrap(),
         with
     );
     // Asked for, and not all held: the field is there, and null.

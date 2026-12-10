@@ -34,6 +34,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, ones
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
+use crate::fee_receipt::{self, FeeReceipt};
 use crate::framing::{encode_frame, read_message};
 use crate::message_stats::{MessageKindStats, MessageStats, NUM_MESSAGE_KINDS};
 use crate::peer_manager::{PeerManager, PeerManagerConfig};
@@ -134,6 +135,8 @@ pub struct TipWithHeader {
 pub struct TxStatus {
     pub tip: ChainTip,
     pub placement: TxPlacement,
+    /// The fees paid at this inclusion, when the node holds the execution data.
+    pub receipt: Option<FeeReceipt>,
 }
 
 /// Which stored block a read is about.
@@ -157,6 +160,9 @@ pub struct BlockContents {
     /// The bodies, in block order: `None` when not asked for, or when the node does not hold
     /// them all.
     pub bodies: Option<Vec<TxBody>>,
+    /// Receipts in transaction order, when bodies were requested and the block was executed
+    /// on the current chain.
+    pub receipts: Option<Vec<FeeReceipt>>,
 }
 
 /// Whether the node has caught up with its peers, for a health check.
@@ -917,11 +923,23 @@ where
         } else {
             None
         };
+        let receipts = bodies.as_deref().and_then(|bodies| {
+            if !chain.is_on_main_chain(hash) {
+                return None;
+            }
+            let undo = if bodies.is_empty() {
+                None
+            } else {
+                storage.block_undo(hash)
+            };
+            fee_receipt::for_block(&stored.header, bodies, undo)
+        });
         Some(BlockContents {
             hash,
             stored,
             tx_ids,
             bodies,
+            receipts,
         })
     }
 
@@ -1004,9 +1022,22 @@ where
                 }));
             }
             Command::TxStatus(tx_id, reply) => {
+                let placement = self.node.tx_placement(tx_id);
+                let receipt = match placement {
+                    TxPlacement::Included {
+                        block_hash,
+                        position,
+                        ..
+                    } => self
+                        .block_contents(BlockSelector::Hash(block_hash), true)
+                        .and_then(|block| block.receipts)
+                        .and_then(|receipts| receipts.get(position).copied()),
+                    _ => None,
+                };
                 let _ = reply.send(TxStatus {
                     tip: self.node.tip(),
-                    placement: self.node.tx_placement(tx_id),
+                    placement,
+                    receipt,
                 });
             }
             Command::BlockContents(selector, with_bodies, reply) => {

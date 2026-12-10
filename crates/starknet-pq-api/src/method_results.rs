@@ -2,6 +2,7 @@
 //! amounts and prices as decimal strings.
 
 use serde::Serialize;
+use starknet_pq_net::fee_receipt::FeeReceipt;
 use starknet_pq_net::service::{AccountAtTip, BlockContents, TipWithHeader, TxStatus};
 use starknet_pq_p2p::hash::{Address, TxHash};
 use starknet_pq_p2p::storage::{AccountRecord, ChainTip};
@@ -109,6 +110,24 @@ impl SubmitResult {
     }
 }
 
+/// Fees actually charged for a transaction. Monetary amounts use decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FeeReceiptResult {
+    pub gas: u64,
+    pub burned: String,
+    pub priority_fee: String,
+}
+
+impl From<FeeReceipt> for FeeReceiptResult {
+    fn from(receipt: FeeReceipt) -> Self {
+        Self {
+            gas: receipt.gas,
+            burned: receipt.burned.to_string(),
+            priority_fee: receipt.priority_fee.to_string(),
+        }
+    }
+}
+
 /// The result of `spq_getTransactionStatus`. `price_below_base` comes with
 /// [`StatusName::Pool`] alone, and `block_hash`, `height`, `position` and `depth` with
 /// [`StatusName::Included`] alone.
@@ -132,6 +151,8 @@ pub struct TxStatusResult {
     /// counted: 1 for a transaction in the tip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FeeReceiptResult>,
 }
 
 impl From<TxStatus> for TxStatusResult {
@@ -144,6 +165,7 @@ impl From<TxStatus> for TxStatusResult {
             height: None,
             position: None,
             depth: None,
+            receipt: None,
         };
         match status.placement {
             TxPlacement::Unknown => {}
@@ -161,6 +183,7 @@ impl From<TxStatus> for TxStatusResult {
                 result.block_hash = Some(to_hex(block_hash.as_bytes()));
                 result.height = Some(height.0);
                 result.position = Some(position);
+                result.receipt = status.receipt.map(Into::into);
                 // A block of the current chain is at or below the tip.
                 result.depth = Some(status.tip.height.0.saturating_sub(height.0) + 1);
             }
@@ -236,6 +259,9 @@ pub struct BlockResult {
     /// node does not hold them all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transactions: Option<Option<Vec<BodyResult>>>,
+    /// In the same order as `tx_hashes`, for an executed canonical block with its bodies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipts: Option<Vec<FeeReceiptResult>>,
 }
 
 impl BlockResult {
@@ -256,6 +282,11 @@ impl BlockResult {
                 .iter()
                 .map(|tx_id| to_hex(tx_id.as_bytes()))
                 .collect(),
+            receipts: block
+                .receipts
+                .as_ref()
+                .filter(|_| with_bodies)
+                .map(|fees| fees.iter().copied().map(Into::into).collect()),
             transactions: with_bodies.then(|| {
                 block
                     .bodies

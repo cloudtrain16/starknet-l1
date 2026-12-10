@@ -65,8 +65,15 @@ the tip is another block. `spq_getNetwork` and `spq_getBlock` name no tip and ta
 | `spq_getTip` | none | `hash`, `height`, `timestamp`, `next_base_price` |
 | `spq_getAccount` | `address`, `at` | `tip`, `address`, `exists`, `balance`, `nonce`, `pool_tx` (the account's transaction in the pool, or `null`) |
 | `spq_submitTransaction` | `transaction`: the canonical encoding, as hex | `hash`, and `status`: `pool`, `waiting` or `included` |
-| `spq_getTransactionStatus` | `hash`, `at` | `tip`, and `status`: `unknown`, `pool` (with `price_below_base`), `waiting`, or `included` (with `block_hash`, `height`, `position` and `depth`, which is 1 in the tip) |
+| `spq_getTransactionStatus` | `hash`, `at` | `tip`, and `status`: `unknown`, `pool` (with `price_below_base`), `waiting`, or `included` (with `block_hash`, `height`, `position` and `depth`, which is 1 in the tip, plus `receipt` when available) |
 | `spq_getBlock` | `block_id`: a hash, a height on the current chain or `"latest"`; `bodies` | `hash`, `height`, `parent_hash`, `timestamp`, `gas`, `base_price`, `reward_address`, `tx_list_commitment`, `tx_hashes`, and with `bodies` the decoded `transactions`, which is `null` if the node does not hold every body of the block; the whole result is `null` for a block the node does not store |
+
+For the current transfer format, an included transaction's `receipt` contains numeric
+`gas` and decimal-string `burned` and `priority_fee` in base units. With `bodies: true`,
+an executed block on the current chain also returns `receipts` in `tx_hashes` order.
+The array is empty for an empty block. The fields are omitted when execution data is
+unavailable or the transaction is no longer included. A wallet can pin its status read
+with `at` and an indexer can read all receipts in one block request.
 
 A transaction the node refuses is an error: its code, its name as the message, and `data`.
 
