@@ -647,7 +647,12 @@ async fn two_transfers_report_the_fees_each_paid_in_the_same_block() {
         assert_eq!(submit(api, payment).await["result"]["status"], "pool");
     }
     wait_for("both transfers in the template", || async {
-        producer.handle().template().await.unwrap().filter(|t| t.tx_ids.len() == 2)
+        producer
+            .handle()
+            .template()
+            .await
+            .unwrap()
+            .filter(|t| t.tx_ids.len() == 2)
     })
     .await;
     let miner = launch(&config(vec![], Some(1)).miner_of_network(vec![producer_addr]))
@@ -660,7 +665,12 @@ async fn two_transfers_report_the_fees_each_paid_in_the_same_block() {
     })
     .await;
     let hash = &included["block_hash"];
-    let block = result(api, "spq_getBlock", json!({"block_id": hash, "bodies": true})).await;
+    let block = result(
+        api,
+        "spq_getBlock",
+        json!({"block_id": hash, "bodies": true}),
+    )
+    .await;
     assert_eq!(block["gas"], 126_096);
     for (payment, gas, tip_per_gas) in [
         (&new_account, 73_048u64, 1u128),
