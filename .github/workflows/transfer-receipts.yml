@@ -1,0 +1,21 @@
+name: Transfer receipt checks
+on:
+  push:
+    branches: [verify/transfer-receipts]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install
+      - name: Formatting diff
+        run: cargo fmt --all && git diff && git restore .
+      - name: Node and HTTP integration
+        run: cargo test --locked -p starknet-pq-devnet --test api_transfer
+      - name: Networking and RPC tests
+        run: cargo test --locked -p starknet-pq-net -p starknet-pq-api
+      - name: Workspace lints
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
